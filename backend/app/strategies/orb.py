@@ -73,11 +73,17 @@ class OpeningRangeBreakout(Strategy):
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
                 )
                 
-            # Thesis Broken: Expansion rejected
-            if ctx.facts.is_rejected:
+            # Thesis Broken: Momentum faded
+            vwap = float(last.get("vwap", close))
+            if ctx.position.qty > 0 and close < vwap:
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Thesis broken: Expansion rejected", price=close
+                    strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close
+                )
+            elif ctx.position.qty < 0 and close > vwap:
+                return Signal(
+                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                    strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
                 )
             return None
 
