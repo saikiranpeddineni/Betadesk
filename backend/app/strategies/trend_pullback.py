@@ -162,7 +162,8 @@ class TrendPullback(Strategy):
                             reason=f"Trend pullback long (er20 {er20:.2f}, wick {wick_ratio:.2f})",
                             price=close_px,
                             stop_loss=round(stop, 4),
-                            take_profit=round(close_px + (close_px - stop) * reward_risk, 4),
+                            scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+                            trail_stop_dist=round(close_px - stop, 4),
                         )
 
         # Short Setup (downtrend pullback)
@@ -186,7 +187,8 @@ class TrendPullback(Strategy):
                             reason=f"Trend pullback short (er20 {er20:.2f}, wick {wick_ratio:.2f})",
                             price=close_px,
                             stop_loss=round(stop, 4),
-                            take_profit=round(close_px - (stop - close_px) * reward_risk, 4),
+                            scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
+                            trail_stop_dist=round(stop - close_px, 4),
                         )
 
         return None

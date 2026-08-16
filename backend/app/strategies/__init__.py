@@ -12,3 +12,6 @@ from app.strategies.pipeline import SignalPipeline  # noqa: F401
 # Restored strategies
 from app.strategies import momentum
 from app.strategies import rsi_reversion
+from app.strategies import bb_squeeze
+from app.strategies import gap_and_go
+from app.strategies import trend_pullback

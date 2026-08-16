@@ -208,7 +208,8 @@ class BollingerBandSqueeze(Strategy):
                 reason=f"BB Squeeze breakout up confirmed (vol z {vol_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(close + p["reward_risk"] * (close - stop), 4),
+                scale_out_target=round(close + p["reward_risk"] * (close - stop), 4),
+                trail_stop_dist=round(close - stop, 4),
             )
 
         if confirmed_short:
@@ -221,7 +222,8 @@ class BollingerBandSqueeze(Strategy):
                 reason=f"BB Squeeze breakout down confirmed (vol z {vol_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(close - p["reward_risk"] * (stop - close), 4),
+                scale_out_target=round(close - p["reward_risk"] * (stop - close), 4),
+                trail_stop_dist=round(stop - close, 4),
             )
 
         return None

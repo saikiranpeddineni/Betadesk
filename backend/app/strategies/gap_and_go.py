@@ -126,7 +126,8 @@ class GapAndGo(Strategy):
                 reason=f"Gap up continuation breakout (vol z {vol_z:.1f})",
                 price=close_px,
                 stop_loss=round(stop, 4),
-                take_profit=round(close_px + (close_px - stop) * reward_risk, 4),
+                scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+                trail_stop_dist=round(close_px - stop, 4),
             )
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
@@ -140,7 +141,8 @@ class GapAndGo(Strategy):
                 reason=f"Gap down continuation breakdown (vol z {vol_z:.1f})",
                 price=close_px,
                 stop_loss=round(stop, 4),
-                take_profit=round(close_px - (stop - close_px) * reward_risk, 4),
+                scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
+                trail_stop_dist=round(stop - close_px, 4),
             )
 
         return None
