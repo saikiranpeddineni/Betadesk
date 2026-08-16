@@ -1,0 +1,101 @@
+"""Strategy framework.
+
+A strategy is a pure decision function: given the enriched bar frame and a
+small context (position, regime, equity), emit a Signal or None. Strategies
+never size positions or talk to brokers -- the AI pipeline gates their
+signals and the risk manager sizes them. The same instance code runs live
+and in backtests.
+
+Register new strategies with @register; they appear automatically in the
+API, UI and backtester.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import pandas as pd
+
+from app.core.domain import Position, Regime, Signal
+from app.strategies.events import EventType, MarketFacts
+
+
+@dataclass
+class StrategyContext:
+    position: Position | None
+    equity: float
+    regime: Regime
+    now: datetime
+    debug_mode: bool = False
+    # Populated by scanner when a symbol is a known top gainer or loser.
+    # Values: "gainer" (long bias) | "loser" (short bias) | None (neutral)
+    mover_bias: str | None = None
+    # Raw % change for the mover (positive for gainers, negative for losers)
+    mover_change_pct: float = 0.0
+    # Relative strength score vs SPY (0.0 to 1.0, populated when available)
+    rs_score: float | None = None
+    
+    # Event-Driven Architecture facts
+    event_type: EventType | None = None
+    facts: MarketFacts | None = None
+
+
+class Strategy(ABC):
+    """Subclass and set: name, description, default_params; implement on_bar."""
+
+    name: str = "abstract"
+    description: str = ""
+    default_params: dict = {}
+
+    # --- Self-describing strategy traits (read by the pipeline and engine) ---
+    is_breakout: bool = False                   # True for breakout-style entries
+    ml_threshold: float = 0.53                  # per-strategy ML gate override
+    evaluation_horizons: list[str] = field(default_factory=lambda: ["15m", "close"])  # type: ignore[assignment]
+    max_allocation: float = 50_000.0            # max notional per trade (informational)
+    regime_weights: dict[Regime, float] = {     # how much to weight this strategy per regime
+        Regime.TREND_UP: 1.0,
+        Regime.TREND_DOWN: 1.0,
+        Regime.RANGE: 1.0,
+        Regime.VOLATILE: 1.0,
+    }
+
+    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
+        self.params: dict = {**self.default_params, **(params or {})}
+        self.enabled = enabled
+
+    @abstractmethod
+    def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
+        """Called once per newly closed bar with the enriched frame (oldest->newest)."""
+
+    def reset(self) -> None:
+        """Clear per-session state (fresh backtest / engine restart)."""
+
+    def describe(self) -> dict:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "enabled": self.enabled,
+            "params": self.params,
+        }
+
+
+REGISTRY: dict[str, type[Strategy]] = {}
+
+
+def register(cls: type[Strategy]) -> type[Strategy]:
+    if cls.name in REGISTRY:
+        raise ValueError(f"Duplicate strategy name {cls.name!r}")
+    REGISTRY[cls.name] = cls
+    return cls
+
+
+def create_strategies(overrides: dict[str, dict] | None = None) -> list[Strategy]:
+    """Instantiate every registered strategy, applying {name: {enabled, params}} overrides."""
+    overrides = overrides or {}
+    out: list[Strategy] = []
+    for name, cls in REGISTRY.items():
+        cfg = overrides.get(name, {})
+        out.append(cls(params=cfg.get("params"), enabled=cfg.get("enabled", True)))
+    return out

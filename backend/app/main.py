@@ -1,0 +1,114 @@
+"""AlphaDesk application entrypoint.
+
+Run from the repo root:
+    uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+
+The FastAPI app serves the REST API, the /ws event stream, and (when built)
+the production frontend from frontend/dist.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from app import __version__
+from app.api.routes import router
+from app.api.ws import EventHub
+from app.config import FRONTEND_DIST, Settings, get_settings
+from app.core.engine import TradingEngine
+from app.core.logging import applog, configure_std_logging
+from app.db.database import Database
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    configure_std_logging()
+    settings = settings or get_settings()
+    db = Database(settings.resolved_db_path)
+    engine = TradingEngine(settings, db)
+    hub = EventHub()
+    engine.publish = hub.publish
+    applog.subscribe(lambda entry: hub.publish("log", entry.model_dump(mode="json")))
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        hub.set_loop(asyncio.get_running_loop())
+        await engine.ensure_data()
+        applog.info("app", f"AlphaDesk v{__version__} ready -- mode={settings.mode}")
+        yield
+        await engine.shutdown()
+
+    app = FastAPI(title="AlphaDesk", version=__version__, lifespan=lifespan)
+    app.state.settings = settings
+    app.state.db = db
+    app.state.engine = engine
+    app.state.hub = hub
+    app.state.backtest_lock = asyncio.Lock()
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            f"http://localhost:{settings.port}",
+            f"http://127.0.0.1:{settings.port}",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(router)
+
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket) -> None:
+        bootstrap = {
+            "status": engine.status(),
+            "quotes": engine.quotes_payload(),
+            "orders": engine.orders_payload(),
+            "insights": [i.model_dump(mode="json") for i in engine.insights.recent(30)],
+            "logs": [e.model_dump(mode="json") for e in applog.recent(100)],
+            "metrics": engine.metrics_payload(),
+        }
+        if engine.broker is not None:
+            try:
+                bootstrap["positions"] = [p.to_payload() for p in await engine.broker.positions()]
+                account = await engine.broker.account()
+                bootstrap["account"] = {
+                    "equity": account.equity,
+                    "cash": account.cash,
+                    "buying_power": account.buying_power,
+                    "day_pnl": round(engine.portfolio.day_pnl(account.equity), 2) if engine.portfolio else 0.0,
+                    "day_pnl_pct": 0.0,
+                    "drawdown_pct": round(engine.portfolio.drawdown_pct(account.equity), 2) if engine.portfolio else 0.0,
+                }
+            except Exception:  # noqa: BLE001
+                pass
+        await hub.handle(ws, bootstrap)
+
+    if FRONTEND_DIST.exists():
+        app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
+    else:
+        @app.get("/")
+        async def index_placeholder() -> dict:
+            return {
+                "app": "AlphaDesk API",
+                "version": __version__,
+                "note": "Frontend not built. Run the install script, or use `npm run dev` in frontend/ for development.",
+                "docs": "/docs",
+            }
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    import uvicorn
+
+    s = get_settings()
+    uvicorn.run(app, host=s.host, port=s.port)

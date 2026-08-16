@@ -1,0 +1,111 @@
+"""Relative Strength Strategy - Event Driven.
+
+Trades the RELATIVE_LAG event type.
+Looks for an asset that is lagging the market but starting to catch up.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+from datetime import time
+from zoneinfo import ZoneInfo
+
+from app.core.domain import Regime, Signal, SignalAction
+from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.events import EventType
+
+ET = ZoneInfo("America/New_York")
+
+@register
+class RelativeStrength(Strategy):
+    name = "relative_strength"
+    description = "Trades RELATIVE_LAG events when an asset diverges from the sector."
+
+    is_breakout = False
+    evaluation_horizons = ["close"]
+    regime_weights = {
+        Regime.TREND_UP: 1.20,
+        Regime.TREND_DOWN: 0.80,
+        Regime.RANGE: 0.10,
+        Regime.VOLATILE: 0.90,
+    }
+    default_params = {
+        "reward_risk": 2.5,
+    }
+
+    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
+        super().__init__(params, enabled)
+        self._traded: set[tuple[str, object]] = set()
+
+    def reset(self) -> None:
+        self._traded.clear()
+
+    def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
+        if df.empty or ctx.event_type is None or ctx.facts is None:
+            return None
+
+        et_dates = df.index.tz_convert(ET).date
+        today = et_dates[-1]
+        last_row = df.iloc[-1]
+        close_px = float(last_row["close"])
+        now_time = df.index[-1].astimezone(ET).time()
+
+        # --- Position Management (Thesis Exit) ---
+        if ctx.position is not None and ctx.position.strategy == self.name:
+            # EOD Exit
+            if now_time >= time(15, 55):
+                return Signal(
+                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                    strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
+                )
+            # Normal exits handled by SL/TP in this strategy
+            return None
+
+        # --- Entry Logic ---
+        if (symbol, today) in self._traded:
+            return None
+
+        if ctx.event_type != EventType.RELATIVE_LAG:
+            return None
+
+        vol_z = ctx.facts.volume_z
+        dist_vwap = ctx.facts.distance_from_vwap_pct
+        atr = float(last_row.get("atr14", close_px * 0.015))
+        
+        # Local 30-bar high/low for breakout confirmation
+        local_df = df.iloc[-30:-1]
+        if local_df.empty:
+            return None
+            
+        local_high = float(local_df["high"].max())
+        local_low = float(local_df["low"].min())
+
+        # Long setup (Sector strong, stock lagged but is breaking out)
+        if ctx.rs_score is not None and ctx.rs_score > 0.8 and dist_vwap < 0 and close_px > local_high:
+            self._traded.add((symbol, today))
+            return Signal(
+                symbol=symbol,
+                action=SignalAction.ENTER_LONG,
+                confidence=0.8,
+                strategy=self.name,
+                reason=f"RELATIVE_LAG Event: RS {ctx.rs_score:.2f} > 0.8, breaking local high",
+                price=close_px,
+                stop_loss=round(close_px - 1.5 * atr, 4),
+                take_profit=round(close_px + 1.5 * atr * self.params["reward_risk"], 4),
+            )
+
+        # Short setup (Sector weak, stock lagged but is breaking down)
+        if ctx.rs_score is not None and ctx.rs_score < 0.2 and dist_vwap > 0 and close_px < local_low:
+            self._traded.add((symbol, today))
+            return Signal(
+                symbol=symbol,
+                action=SignalAction.ENTER_SHORT,
+                confidence=0.8,
+                strategy=self.name,
+                reason=f"RELATIVE_LAG Event: RS {ctx.rs_score:.2f} < 0.2, breaking local low",
+                price=close_px,
+                stop_loss=round(close_px + 1.5 * atr, 4),
+                take_profit=round(close_px - 1.5 * atr * self.params["reward_risk"], 4),
+            )
+
+        return None
