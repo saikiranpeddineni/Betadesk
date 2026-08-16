@@ -155,7 +155,8 @@ class MomentumCross(Strategy):
                 reason=f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}",
                 price=close,
                 stop_loss=stop,
-                take_profit=close + p["reward_risk"] * normal_risk,
+                scale_out_target=close + p["reward_risk"] * normal_risk,
+                trail_stop_dist=p["atr_stop_mult"] * atr,
             )
         if (
             crossed_down
@@ -175,6 +176,7 @@ class MomentumCross(Strategy):
                 reason=f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}",
                 price=close,
                 stop_loss=stop,
-                take_profit=close - p["reward_risk"] * normal_risk,
+                scale_out_target=close - p["reward_risk"] * normal_risk,
+                trail_stop_dist=p["atr_stop_mult"] * atr,
             )
         return None

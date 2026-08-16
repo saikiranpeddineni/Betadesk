@@ -86,7 +86,7 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     
     # "is_accepted": price is holding its ground without immediate reversal
     # e.g., if we broke an ORB, are we closing near the highs of the breakout bar?
-    is_accepted = bar_range > 0 and (body / bar_range > 0.5)
+    is_accepted = bar_range > 0 and not is_rejected
 
     facts = MarketFacts(
         distance_from_vwap_pct=dist_vwap,

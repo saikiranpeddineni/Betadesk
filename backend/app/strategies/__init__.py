@@ -8,3 +8,7 @@ from app.strategies import news_breakout  # SHOCK
 
 from app.strategies.base import REGISTRY, Strategy, StrategyContext, create_strategies  # noqa: F401
 from app.strategies.pipeline import SignalPipeline  # noqa: F401
+
+# Restored strategies
+from app.strategies import momentum
+from app.strategies import rsi_reversion

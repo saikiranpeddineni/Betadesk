@@ -46,6 +46,19 @@ class Rsi2Reversion(Strategy):
 
         if ctx.position is not None:
             if ctx.position.strategy == self.name:
+                from zoneinfo import ZoneInfo
+                from datetime import time
+                ET = ZoneInfo("America/New_York")
+                now_time = df.index[-1].astimezone(ET).time()
+                if now_time >= time(15, 55):
+                    return Signal(
+                        symbol=symbol,
+                        action=SignalAction.EXIT,
+                        confidence=1.0,
+                        strategy=self.name,
+                        reason="End of day exit (15:55 ET)",
+                        price=close,
+                    )
                 if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"]:
                     return Signal(
                         symbol=symbol,
@@ -108,7 +121,8 @@ class Rsi2Reversion(Strategy):
                 reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal)",
                 price=close,
                 stop_loss=stop,
-                take_profit=close + p["reward_risk"] * normal_risk,
+                scale_out_target=close + p["reward_risk"] * normal_risk,
+                trail_stop_dist=p["atr_stop_mult"] * atr,
             )
 
         # Short Entry: RSI2 Overbought in a downtrend, with red reversal
@@ -124,7 +138,8 @@ class Rsi2Reversion(Strategy):
                 reason=f"RSI(2) {rsi2:.1f} spike below VWAP (Red Reversal)",
                 price=close,
                 stop_loss=stop,
-                take_profit=close - p["reward_risk"] * normal_risk,
+                scale_out_target=close - p["reward_risk"] * normal_risk,
+                trail_stop_dist=p["atr_stop_mult"] * atr,
             )
 
         return None

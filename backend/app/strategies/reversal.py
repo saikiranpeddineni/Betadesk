@@ -53,22 +53,12 @@ class VwapReversion(Strategy):
             # If the displacement normalizes (e.g., we cross back to VWAP), thesis is complete.
             vwap = float(last.get("vwap", close))
             
+            ema9 = float(last.get("ema9", close))
             # EOD Exit
             if now_time >= time(15, 55):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
-                )
-                
-            if ctx.position.qty > 0 and close >= vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
-                )
-            elif ctx.position.qty < 0 and close <= vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
                 )
                 
             # Thesis Broken: Displacement is getting worse again
