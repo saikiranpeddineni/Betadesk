@@ -137,6 +137,17 @@ class MomentumCross(Strategy):
             symbol, close, vwap_now, effective_atr, OrderSide.SELL, max_stretch_atr=2.5
         )
 
+        # BNF Panic Blocker: Don't short if the stock is deeply oversold on the multi-day chart
+        daily_sma = float(last.get("daily_sma20", 0.0))
+        if daily_sma <= 0 and "sma_7800" in last and pd.notna(last["sma_7800"]):
+            daily_sma = float(last["sma_7800"])
+        
+        is_bnf_panic = False
+        if daily_sma > 0:
+            stretch_pct = ((daily_sma - close) / daily_sma) * 100.0
+            if stretch_pct > 15.0:
+                is_bnf_panic = True
+
         if (
             crossed_up
             and close > vwap_now
@@ -155,8 +166,7 @@ class MomentumCross(Strategy):
                 reason=f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}",
                 price=close,
                 stop_loss=stop,
-                scale_out_target=close + p["reward_risk"] * normal_risk,
-                trail_stop_dist=p["atr_stop_mult"] * atr,
+                take_profit=close + p["reward_risk"] * normal_risk,
             )
         if (
             crossed_down
@@ -165,6 +175,7 @@ class MomentumCross(Strategy):
             and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
             and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
             and is_short_structurally_sound
+            and not is_bnf_panic
         ):
             stop = close + p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
@@ -176,7 +187,6 @@ class MomentumCross(Strategy):
                 reason=f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}",
                 price=close,
                 stop_loss=stop,
-                scale_out_target=close - p["reward_risk"] * normal_risk,
-                trail_stop_dist=p["atr_stop_mult"] * atr,
+                take_profit=close - p["reward_risk"] * normal_risk,
             )
         return None
