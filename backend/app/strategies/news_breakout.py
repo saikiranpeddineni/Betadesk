@@ -52,6 +52,7 @@ class NewsBreakout(Strategy):
         last_row = df.iloc[-1]
         close_px = float(last_row["close"])
         vwap = float(last_row.get("vwap", close_px))
+        atr = float(last_row.get("atr14", close_px * 0.01))
         now_time = df.index[-1].astimezone(ET).time()
 
         # --- Active Position Management (Thesis Exit) ---
@@ -63,13 +64,13 @@ class NewsBreakout(Strategy):
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
                 )
             
-            # Thesis broken: Momentum faded
-            if ctx.position.qty > 0 and close_px < vwap:
+            # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
+            if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close_px
                 )
-            elif ctx.position.qty < 0 and close_px > vwap:
+            elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close_px
@@ -84,13 +85,13 @@ class NewsBreakout(Strategy):
         if now_time > cutoff_t:
             return None
 
-        # Only process SHOCK events
-        if ctx.event_type != EventType.SHOCK:
+        vol_z = ctx.facts.volume_z
+        
+        # Only process SHOCK events OR massive intraday volume spikes
+        if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
             return None
 
         vol_z = ctx.facts.volume_z
-        atr = float(last_row.get("atr14", close_px * 0.01))
-        
         # 2. Long Setup: Price above VWAP, Gap > 0
         if close_px > vwap and ctx.facts.gap_pct > 0:
             stop = close_px - self.params["atr_stop_mult"] * atr

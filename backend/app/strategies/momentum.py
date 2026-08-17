@@ -78,24 +78,6 @@ class MomentumCross(Strategy):
                     price=close,
                 )
                 
-            if ctx.position.qty > 0 and crossed_down:
-                return Signal(
-                    symbol=symbol,
-                    action=SignalAction.EXIT,
-                    confidence=0.9,
-                    strategy=self.name,
-                    reason="EMA9 crossed back below EMA20 -- momentum faded",
-                    price=close,
-                )
-            if ctx.position.qty < 0 and crossed_up:
-                return Signal(
-                    symbol=symbol,
-                    action=SignalAction.EXIT,
-                    confidence=0.9,
-                    strategy=self.name,
-                    reason="EMA9 crossed back above EMA20 -- momentum faded",
-                    price=close,
-                )
             return None
 
         if atr <= 0 or vol_z < p["vol_z_min"]:
@@ -115,6 +97,10 @@ class MomentumCross(Strategy):
         vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
         
         minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
+        
+        # Settle the indicators: Ignore first 15 mins of open chop
+        if minutes_from_open < 15:
+            return None
 
 
         if minutes_from_open > 30:
