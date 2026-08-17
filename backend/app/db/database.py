@@ -83,6 +83,18 @@ class Database:
                 row.payload = payload
             s.commit()
 
+    def get_last_strategy(self, symbol: str, mode: str) -> str:
+        with self._session() as s:
+            stmt = select(OrderRow).where(OrderRow.mode == mode).order_by(OrderRow.ts.desc()).limit(100)
+            for row in s.scalars(stmt):
+                try:
+                    payload = json.loads(row.payload)
+                    if payload.get("symbol") == symbol:
+                        return payload.get("strategy", "alpaca")
+                except Exception:
+                    continue
+        return "alpaca"
+
     def save_trade(self, trade: TradeRecord, mode: str) -> None:
         with self._session() as s:
             s.merge(
@@ -104,6 +116,13 @@ class Database:
                 stmt = stmt.where(TradeRow.mode == mode)
             return [json.loads(r.payload) for r in s.scalars(stmt)]
 
+    def recent_orders(self, mode: str | None = None, limit: int = 200) -> list[dict]:
+        with self._session() as s:
+            stmt = select(OrderRow).order_by(OrderRow.ts.desc()).limit(limit)
+            if mode:
+                stmt = stmt.where(OrderRow.mode == mode)
+            return [json.loads(r.payload) for r in s.scalars(stmt)]
+
     def save_equity(self, equity: float, cash: float, mode: str, ts: datetime | None = None) -> None:
         with self._session() as s:
             s.add(EquityRow(ts=ts or datetime.now(UTC), mode=mode, equity=equity, cash=cash))
@@ -118,7 +137,7 @@ class Database:
                 .limit(limit)
             )
             rows = list(s.scalars(stmt))
-        return [(r.ts, r.equity) for r in reversed(rows)]
+        return [(r.ts.replace(tzinfo=UTC), r.equity) for r in reversed(rows)]
 
     # ---- backtests ----
 

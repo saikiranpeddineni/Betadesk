@@ -57,6 +57,20 @@ class AlpacaBroker(Broker):
             "broker.alpaca",
             f"Connected to Alpaca ({'paper' if self.is_paper else 'LIVE'}) -- equity ${float(acct.equity):,.2f}",
         )
+        
+        # Silent poll to prevent duplication of pre-existing trades on restart
+        from alpaca.trading.requests import GetOrdersRequest
+        from alpaca.trading.enums import QueryOrderStatus
+        after = datetime.now(UTC) - timedelta(hours=24)
+        try:
+            raw = await asyncio.to_thread(
+                self._client.get_orders,
+                GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=after, limit=500),
+            )
+            for o in raw:
+                self._emitted_fill_ids.add(str(o.id))
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("broker.alpaca", f"Initial silent poll failed: {exc}")
 
     async def account(self) -> AccountSnapshot:
         acct = await asyncio.to_thread(self._client.get_account)
@@ -86,9 +100,10 @@ class AlpacaBroker(Broker):
 
     async def open_orders(self) -> list[Order]:
         from alpaca.trading.requests import GetOrdersRequest
+        from alpaca.trading.enums import QueryOrderStatus
 
         raw = await asyncio.to_thread(
-            self._client.get_orders, GetOrdersRequest(status="open", limit=200)
+            self._client.get_orders, GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200)
         )
         return [self._to_order(o) for o in raw]
 
@@ -130,12 +145,18 @@ class AlpacaBroker(Broker):
             "time_in_force": TimeInForce.DAY,
             "client_order_id": req.client_order_id,
         }
-        if req.stop_loss is not None and req.take_profit is not None:
+        if req.stop_loss is not None or req.take_profit is not None:
             from alpaca.trading.enums import OrderClass
 
-            kwargs["order_class"] = OrderClass.BRACKET
-            kwargs["stop_loss"] = StopLossRequest(stop_price=round(req.stop_loss, 2))
-            kwargs["take_profit"] = TakeProfitRequest(limit_price=round(req.take_profit, 2))
+            if req.stop_loss is not None and req.take_profit is not None:
+                kwargs["order_class"] = OrderClass.BRACKET
+            else:
+                kwargs["order_class"] = OrderClass.OTO
+
+            if req.stop_loss is not None:
+                kwargs["stop_loss"] = StopLossRequest(stop_price=round(req.stop_loss, 2))
+            if req.take_profit is not None:
+                kwargs["take_profit"] = TakeProfitRequest(limit_price=round(req.take_profit, 2))
 
         if req.order_type == OrderType.LIMIT:
             request = LimitOrderRequest(limit_price=round(req.limit_price, 2), **kwargs)
@@ -165,12 +186,13 @@ class AlpacaBroker(Broker):
     async def poll_fills(self) -> None:
         """Detect newly filled orders; call once per engine tick."""
         from alpaca.trading.requests import GetOrdersRequest
+        from alpaca.trading.enums import QueryOrderStatus
 
         after = datetime.now(UTC) - timedelta(hours=24)
         try:
             raw = await asyncio.to_thread(
                 self._client.get_orders,
-                GetOrdersRequest(status="closed", after=after, limit=200),
+                GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=after, limit=200),
             )
         except Exception as exc:  # noqa: BLE001
             applog.warning("broker.alpaca", f"fill poll failed: {exc}")
@@ -226,3 +248,26 @@ class AlpacaBroker(Broker):
         except Exception as exc:  # noqa: BLE001
             applog.error("broker.alpaca", f"flatten failed: {exc}")
         return []
+
+    async def resize_protective_orders(self, symbol: str, new_qty: float) -> None:
+        """Surgically resize open stop-loss/take-profit legs when scaling out."""
+        from alpaca.trading.requests import GetOrdersRequest, ReplaceOrderRequest
+        from alpaca.trading.enums import QueryOrderStatus
+
+        if new_qty <= 0:
+            return
+
+        try:
+            raw = await asyncio.to_thread(
+                self._client.get_orders,
+                GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()]),
+            )
+            for o in raw:
+                # OTO/bracket legs are typically stop, stop_limit, or limit
+                if str(o.type) in ("OrderType.STOP", "OrderType.STOP_LIMIT", "OrderType.LIMIT") or str(o.type).endswith("stop") or str(o.type).endswith("limit"):
+                    if float(o.qty or 0) > new_qty:
+                        req = ReplaceOrderRequest(qty=int(new_qty))
+                        await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
+                        applog.info("broker.alpaca", f"Resized leg {str(o.id)[:8]} for {symbol} to {int(new_qty)} shares")
+        except Exception as exc:  # noqa: BLE001
+            applog.error("broker.alpaca", f"Failed to resize protective orders for {symbol}: {exc}")

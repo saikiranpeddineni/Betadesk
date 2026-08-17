@@ -289,6 +289,10 @@ class PaperBroker(Broker):
                 orders.append(order)
         return orders
 
+    async def resize_protective_orders(self, symbol: str, new_qty: float) -> None:
+        """Paper broker manages stops internally via Position, so no explicit order resizing is needed."""
+        pass
+
     # ---- market simulation ----
 
     def process_bar(self, symbol: str, bar: pd.Series, ts: datetime) -> None:

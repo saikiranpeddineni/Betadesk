@@ -114,7 +114,7 @@ class ReplayDataManager:
         prefer_cache: bool = True,
     ) -> pd.DataFrame:
         """Delegate history calls (like the scanner's 1Day request) to the real data manager."""
-        return await self.real_data.history(symbol, timeframe, start, end, limit, prefer_cache)
+        return await self.real_data.history(symbol, timeframe, start, end, prefer_cache=prefer_cache)
 
     def last_prices(self, symbols: list[str]) -> dict[str, float]:
         out = {}

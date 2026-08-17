@@ -23,7 +23,7 @@ def _equity_series(curve: list[tuple[datetime, float]]) -> pd.Series:
     if not curve:
         return pd.Series(dtype=float)
     ts, eq = zip(*curve, strict=True)
-    return pd.Series(eq, index=pd.DatetimeIndex(ts), dtype=float).sort_index()
+    return pd.Series(eq, index=pd.to_datetime(ts, utc=True), dtype=float).sort_index()
 
 
 def max_drawdown_pct(equity: pd.Series) -> float:

@@ -63,6 +63,9 @@ class Broker(ABC):
     async def flatten_all(self, reason: str = "flatten") -> list[Order]: ...
 
     @abstractmethod
+    async def resize_protective_orders(self, symbol: str, new_qty: float) -> None: ...
+
+    @abstractmethod
     def drain_fills(self) -> list[Fill]:
         """Return fills that occurred since the last drain (and clear them)."""
 

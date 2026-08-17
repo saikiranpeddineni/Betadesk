@@ -185,8 +185,51 @@ class TradingEngine:
                 self.broker.update_price(symbol, price, now)
 
         account = await self.broker.account()
-        self.portfolio.roll_session(self.clock.session_date(), account.equity)
-        self.portfolio.peak_equity = account.equity
+        
+        # 1. Restore Equity History
+        history = self.db.equity_history(mode, limit=1000)
+        self.portfolio.equity_curve = history
+        if history:
+            self.portfolio.peak_equity = max(eq for _, eq in history)
+            
+        today = self.clock.session_date()
+        today_points = [eq for ts, eq in history if ts.astimezone(ET).date() == today]
+        start_equity = today_points[0] if today_points else account.equity
+        self.portfolio.roll_session(today, start_equity)
+        
+        # 2. Restore Past Trades
+        from app.core.domain import TradeRecord
+        from app.portfolio.tracker import _OpenLot
+        
+        recent = self.db.recent_trades(mode, limit=500)
+        for t_dict in reversed(recent):
+            t = TradeRecord(**t_dict)
+            self.portfolio.trades.append(t)
+            self.portfolio.realized_pnl += t.pnl
+            if t.exit_at.astimezone(ET).date() == today:
+                self.portfolio.day_realized_pnl += t.pnl
+                self.portfolio.day_trades_today += 1
+                
+        # 3. Restore Past Orders
+        from app.core.domain import Order
+        db_orders = self.db.recent_orders(mode, limit=200)
+        for o_dict in reversed(db_orders):
+            self.recent_orders.append(Order(**o_dict))
+                
+        # 4. Reconstruct Open Lots
+        for pos in await self.broker.positions():
+            strat = pos.strategy
+            if strat == "alpaca":
+                strat = self.db.get_last_strategy(pos.symbol, self.mode)
+            
+            self.portfolio._lots[pos.symbol.upper()] = _OpenLot(
+                qty=pos.qty,
+                avg_price=pos.avg_entry_price,
+                entry_ts=pos.opened_at,
+                strategy=strat,
+            )
+            
+        self.portfolio.peak_equity = max(self.portfolio.peak_equity, account.equity)
         self.portfolio.mark_equity(account.equity, utcnow())
 
         self.state = EngineState.RUNNING
@@ -367,6 +410,10 @@ class TradingEngine:
 
     async def _evaluate_symbol(self, symbol: str, position, equity: float, now: datetime) -> None:  # noqa: ANN001
         assert self.data and self.broker and self.risk and self.pipeline
+        if position is not None:
+            lot = self.portfolio._lots.get(symbol.upper())
+            if lot:
+                position.strategy = lot.strategy
         df = enrich(self.data.frame(symbol, "1Min", limit=600))
         if df.empty or len(df) < 30:
             return
@@ -406,7 +453,12 @@ class TradingEngine:
             if sig.action == SignalAction.SCALE_OUT_HALF:
                 if position is not None:
                     scale_qty = abs(position.qty) / 2.0
+                    remaining_qty = abs(position.qty) - scale_qty
                     applog.info("engine", f"{symbol}: strategy scale out -- {sig.reason}")
+                    
+                    # Update resting stop-loss on broker to perfectly match the remaining quantity
+                    await self.broker.resize_protective_orders(symbol, remaining_qty)
+                    
                     req = OrderRequest(
                         symbol=symbol,
                         side=OrderSide.SELL if position.qty > 0 else OrderSide.BUY,
@@ -455,6 +507,7 @@ class TradingEngine:
                 order.filled_qty = fill.qty
                 order.filled_avg_price = fill.price
                 order.filled_at = fill.ts
+                self.db.save_order(order, self.mode)
             trade = self.portfolio.on_fill(fill)
             if trade is not None:
                 self.risk.on_trade_closed(trade, now=now)
@@ -522,7 +575,14 @@ class TradingEngine:
             positions = await self.broker.positions()
         except Exception:  # noqa: BLE001
             return
-        self.publish("positions", [p.to_payload() for p in positions])
+        out = []
+        for p in positions:
+            payload = p.to_payload()
+            lot = self.portfolio._lots.get(p.symbol.upper())
+            if lot:
+                payload["strategy"] = lot.strategy
+            out.append(payload)
+        self.publish("positions", out)
 
     def quotes_payload(self) -> list[dict]:
         if self.data is None:

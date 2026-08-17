@@ -11,6 +11,23 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import sys
+
+# Workaround for asyncio Proactor issue on Windows (ConnectionResetError on websocket close)
+if sys.platform == "win32":
+    try:
+        from asyncio.proactor_events import _ProactorBasePipeTransport
+        _orig_call_connection_lost = _ProactorBasePipeTransport._call_connection_lost
+
+        def _patched_call_connection_lost(self, exc):
+            try:
+                _orig_call_connection_lost(self, exc)
+            except (ConnectionResetError, ConnectionAbortedError):
+                pass
+
+        _ProactorBasePipeTransport._call_connection_lost = _patched_call_connection_lost
+    except ImportError:
+        pass
 
 from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware

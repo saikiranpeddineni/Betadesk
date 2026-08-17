@@ -126,7 +126,15 @@ async def get_positions(request: Request) -> list[dict]:
     engine = _engine(request)
     if engine.broker is None:
         return []
-    return [p.to_payload() for p in await engine.broker.positions()]
+    positions = await engine.broker.positions()
+    out = []
+    for p in positions:
+        payload = p.to_payload()
+        lot = engine.portfolio._lots.get(p.symbol.upper())
+        if lot:
+            payload["strategy"] = lot.strategy
+        out.append(payload)
+    return out
 
 
 @router.post("/positions/{symbol}/close")
