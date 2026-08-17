@@ -27,15 +27,20 @@ export function BacktestModal(props: { onClose: () => void }) {
 
   const watchlist = status?.watchlist ?? [];
   const [symbols, setSymbols] = useState<string[]>(watchlist.slice(0, 3));
+  const [rangeMode, setRangeMode] = useState<"days" | "dates">("days");
   const [days, setDays] = useState(5);
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
   const [mlGate, setMlGate] = useState(true);
   const [cash, setCash] = useState(100000);
+  const [disableScanner, setDisableScanner] = useState(false);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<BacktestResult | null>(null);
   
   const [activeTab, setActiveTab] = useState<"new" | "history">("new");
   const [history, setHistory] = useState<BacktestSummary[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [draftSymbol, setDraftSymbol] = useState("");
 
   useEffect(() => {
     if (activeTab === "history" && history.length === 0) {
@@ -73,12 +78,24 @@ export function BacktestModal(props: { onClose: () => void }) {
     setRunning(true);
     setResult(null);
     try {
-      const res = await api.runBacktest({
+      const payload: any = {
         symbols,
-        days,
         starting_cash: cash,
         use_ml_gate: mlGate,
-      });
+        disable_scanner: disableScanner,
+      };
+      if (rangeMode === "days") {
+        payload.days = days;
+      } else {
+        if (!startDate || !endDate) {
+          showToast("error", "Please select both start and end dates");
+          setRunning(false);
+          return;
+        }
+        payload.start_date = startDate;
+        payload.end_date = endDate;
+      }
+      const res = await api.runBacktest(payload);
       setResult(res);
     } catch (e) {
       showToast("error", (e as Error).message);
@@ -110,8 +127,8 @@ export function BacktestModal(props: { onClose: () => void }) {
             <div className="form-grid">
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label>Symbols</label>
-            <div className="row" style={{ flexWrap: "wrap" }}>
-              {watchlist.map((sym) => (
+            <div className="row" style={{ flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+              {Array.from(new Set([...watchlist, ...symbols])).map((sym) => (
                 <button
                   key={sym}
                   className={`btn sm ${symbols.includes(sym) ? "primary" : "ghost"}`}
@@ -120,16 +137,56 @@ export function BacktestModal(props: { onClose: () => void }) {
                   {sym}
                 </button>
               ))}
+              <input
+                type="text"
+                placeholder="Add symbol…"
+                value={draftSymbol}
+                onChange={(e) => setDraftSymbol(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    const newSyms = draftSymbol
+                      .split(",")
+                      .map((s) => s.trim().toUpperCase())
+                      .filter((s) => s && !symbols.includes(s));
+                    if (newSyms.length > 0) {
+                      setSymbols([...symbols, ...newSyms]);
+                    }
+                    setDraftSymbol("");
+                  }
+                }}
+                style={{ width: 300, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: 4, background: "var(--bg)", color: "var(--fg)" }}
+              />
             </div>
           </div>
           <div className="field">
-            <label>Lookback (days)</label>
-            <input
-              type="number" className="num" min={1} max={90} value={days}
-              onChange={(e) => setDays(Number(e.target.value))}
-            />
-            <span className="hint">Demo/synthetic: any range. Yahoo 1m data: ≤7 days.</span>
+            <label>Mode</label>
+            <select className="num" value={rangeMode} onChange={(e) => setRangeMode(e.target.value as any)}>
+              <option value="days">Lookback (days)</option>
+              <option value="dates">Date Range</option>
+            </select>
           </div>
+          {rangeMode === "days" ? (
+            <div className="field">
+              <label>Lookback (days)</label>
+              <input
+                type="number" className="num" min={1} max={90} value={days}
+                onChange={(e) => setDays(Number(e.target.value))}
+              />
+              <span className="hint">Demo/synthetic: any range. Yahoo 1m data: ≤7 days.</span>
+            </div>
+          ) : (
+            <div className="field row" style={{ gap: 8 }}>
+              <div style={{ flex: 1 }}>
+                <label>Start Date</label>
+                <input type="date" className="num" style={{ width: "100%" }} value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+              </div>
+              <div style={{ flex: 1 }}>
+                <label>End Date</label>
+                <input type="date" className="num" style={{ width: "100%" }} value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+              </div>
+            </div>
+          )}
           <div className="field">
             <label>Starting cash</label>
             <input
@@ -142,6 +199,13 @@ export function BacktestModal(props: { onClose: () => void }) {
             <div className="row">
               <button className={`switch ${mlGate ? "on" : ""}`} onClick={() => setMlGate(!mlGate)} />
               <span className="muted">{mlGate ? "ML/heuristic gate on" : "raw strategy signals"}</span>
+            </div>
+          </div>
+          <div className="field">
+            <label>Disable scanner</label>
+            <div className="row">
+              <button className={`switch ${disableScanner ? "on" : ""}`} onClick={() => setDisableScanner(!disableScanner)} />
+              <span className="muted">{disableScanner ? "Scanner off" : "Dynamic scanning on"}</span>
             </div>
           </div>
         </div>

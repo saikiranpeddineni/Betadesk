@@ -26,6 +26,8 @@ export interface RiskConfig {
   max_open_positions: number;
   max_daily_loss_pct: number;
   max_drawdown_pct: number;
+  profit_sweep_pct: number;
+  derisk_capital_pct: number;
   consecutive_loss_limit: number;
   cooldown_minutes: number;
   no_entry_minutes_before_close: number;

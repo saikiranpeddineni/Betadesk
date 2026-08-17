@@ -6,7 +6,7 @@ Everything the dashboard does goes through these routes; the WebSocket at
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -288,9 +288,12 @@ async def train_model(body: TrainBody, request: Request) -> dict:
 
 class BacktestBody(BaseModel):
     symbols: list[str]
-    days: int = Field(default=5, ge=1, le=90)
+    days: int | None = Field(default=None, ge=1, le=90)
+    start_date: str | None = None
+    end_date: str | None = None
     starting_cash: float = Field(default=100_000.0, gt=0)
     use_ml_gate: bool = True
+    disable_scanner: bool = False
     strategies: dict[str, dict] | None = None
 
 
@@ -303,13 +306,30 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
         raise HTTPException(status_code=409, detail="A backtest is already running")
     async with lock:
         data = await engine.ensure_data()
-        end = utcnow()
+        
+        if body.start_date and body.end_date:
+            from zoneinfo import ZoneInfo
+            ET = ZoneInfo("America/New_York")
+            try:
+                start = datetime.fromisoformat(body.start_date).replace(tzinfo=ET)
+                end = datetime.fromisoformat(body.end_date).replace(tzinfo=ET)
+                if "T" not in body.start_date:
+                    start = start.replace(hour=9, minute=30, second=0, microsecond=0)
+                if "T" not in body.end_date:
+                    end = end.replace(hour=16, minute=0, second=0, microsecond=0)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid date format") from exc
+        else:
+            end = utcnow()
+            start = end - timedelta(days=body.days or 5)
+            
         params = BacktestParams(
             symbols=[s.upper() for s in body.symbols],
-            start=end - timedelta(days=body.days),
+            start=start,
             end=end,
             starting_cash=body.starting_cash,
             use_ml_gate=body.use_ml_gate,
+            disable_scanner=body.disable_scanner,
             strategies=body.strategies,
             risk=engine.risk_config,
         )

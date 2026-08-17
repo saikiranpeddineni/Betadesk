@@ -10,6 +10,8 @@ const FIELDS: { key: keyof RiskConfig; label: string; hint: string; step?: numbe
   { key: "max_open_positions", label: "Max open positions", hint: "concurrent positions across all symbols" },
   { key: "max_daily_loss_pct", label: "Max daily loss %", hint: "halts trading for the session", step: 0.5 },
   { key: "max_drawdown_pct", label: "Max drawdown % (kill switch)", hint: "halts until manually reset", step: 1 },
+  { key: "profit_sweep_pct", label: "Profit sweep %", hint: "triggers harvest and de-risk", step: 0.1 },
+  { key: "derisk_capital_pct", label: "De-risk capital %", hint: "future capital size post-sweep", step: 1 },
   { key: "consecutive_loss_limit", label: "Loss streak limit", hint: "losses in a row before cooldown" },
   { key: "cooldown_minutes", label: "Cooldown minutes", hint: "pause after a loss streak" },
   { key: "no_entry_minutes_before_close", label: "No entries before close (min)", hint: "stop opening new trades" },

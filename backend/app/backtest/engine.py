@@ -32,6 +32,7 @@ class BacktestParams(BaseModel):
     starting_cash: float = 100_000.0
     slippage_bps: float = 2.0
     use_ml_gate: bool = True
+    disable_scanner: bool = False
     strategies: dict[str, dict] | None = None
     risk: RiskConfig | None = None
 
@@ -205,12 +206,15 @@ async def run_backtest(
     engine.strategies = create_strategies(params.strategies)
     
     from app.core.scanner import MarketScanner
-    engine.scanner = MarketScanner(
-        data_manager=engine.data,
-        core_watchlist=engine._base_watchlist,
-        risk_config=risk_cfg,
-    )
-    
+    if not params.disable_scanner:
+        engine.scanner = MarketScanner(
+            data_manager=engine.data,
+            core_watchlist=engine._base_watchlist,
+            risk_config=risk_cfg,
+        )
+    else:
+        engine.scanner = None
+        
     engine.state = "running"
     
     # 4. Tick through time

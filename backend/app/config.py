@@ -36,6 +36,8 @@ class RiskConfig(BaseModel):
     max_open_positions: int = Field(4, ge=1, le=50)
     max_daily_loss_pct: float = Field(2.0, ge=0.1, le=25.0)
     max_drawdown_pct: float = Field(10.0, ge=1.0, le=50.0)
+    profit_sweep_pct: float = Field(1.0, ge=0.1, le=50.0)
+    derisk_capital_pct: float = Field(25.0, ge=1.0, le=100.0)
 
     # --- Cooldowns (global + per-symbol + per-strategy) ---
     consecutive_loss_limit: int = Field(3, ge=1, le=20)
@@ -87,6 +89,8 @@ class Settings(BaseSettings):
     max_open_positions: int = Field(4, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(2.0, validation_alias="MAX_DAILY_LOSS_PCT")
     max_drawdown_pct: float = Field(10.0, validation_alias="MAX_DRAWDOWN_PCT")
+    profit_sweep_pct: float = Field(1.0, validation_alias="PROFIT_SWEEP_PCT")
+    derisk_capital_pct: float = Field(25.0, validation_alias="DERISK_CAPITAL_PCT")
     consecutive_loss_limit: int = Field(3, validation_alias="CONSECUTIVE_LOSS_LIMIT")
     cooldown_minutes: int = Field(30, validation_alias="COOLDOWN_MINUTES")
     symbol_cooldown_minutes: int = Field(30, validation_alias="SYMBOL_COOLDOWN_MINUTES")

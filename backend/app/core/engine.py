@@ -405,8 +405,35 @@ class TradingEngine:
         if self._tick_count % EQUITY_PERSIST_EVERY_TICKS == 0:
             self.db.save_equity(account.equity, account.cash, self.mode, now)
 
+        # 6b. Profit Sweep Check
+        target = (self.portfolio.session_start_equity * self.risk_config.profit_sweep_pct) / 100.0
+        if not self.risk.de_risked_mode and self.portfolio.day_pnl(account.equity) >= target:
+            await self._execute_profit_sweep(positions, account, target)
+
         # 7. broadcast
         self._broadcast_tick(account, now, new_closed)
+
+    async def _execute_profit_sweep(self, positions, account, target: float) -> None:
+        applog.info("engine", f"Profit Sweep Triggered! Day P&L >= {target:.2f}. Harvesting profits...")
+        target_realized = target
+        shortfall = target_realized - self.portfolio.day_realized_pnl
+        if shortfall > 0:
+            winners = sorted(
+                [p for p in positions if float(p.unrealized_pnl or 0) > 0],
+                key=lambda p: float(p.unrealized_pnl or 0),
+                reverse=True
+            )
+            harvested = 0.0
+            for w in winners:
+                if harvested >= shortfall:
+                    break
+                pnl = float(w.unrealized_pnl)
+                applog.trade("engine", f"Harvesting {w.symbol} for +${pnl:.2f} profit")
+                await self.broker.close_position(w.symbol, reason="profit sweep")
+                harvested += pnl
+        
+        self.risk.de_risked_mode = True
+        applog.info("engine", "Portfolio De-Risked: Future trades will be sized at 25%")
 
     async def _evaluate_symbol(self, symbol: str, position, equity: float, now: datetime) -> None:  # noqa: ANN001
         assert self.data and self.broker and self.risk and self.pipeline
