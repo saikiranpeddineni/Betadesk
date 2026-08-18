@@ -108,11 +108,12 @@ class OpeningRangeBreakout(Strategy):
         
         # We need the ORB high/low to set a structural stop
         today_df = df[et_dates == today]
-        if len(today_df) < 15:
+        if len(today_df) < 1:
             return None
             
-        or_high = float(today_df["high"].iloc[:15].max())
-        or_low = float(today_df["low"].iloc[:15].min())
+        or_bars = min(15, len(today_df))
+        or_high = float(today_df["high"].iloc[:or_bars].max())
+        or_low = float(today_df["low"].iloc[:or_bars].min())
         
         dist_orb = ctx.facts.distance_from_orb_pct
         

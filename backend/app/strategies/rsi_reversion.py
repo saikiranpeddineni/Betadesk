@@ -38,17 +38,6 @@ class Rsi2Reversion(Strategy):
         p = self.params
         if len(df) < 70:
             return None
-            
-        from zoneinfo import ZoneInfo
-        from datetime import time
-        ET = ZoneInfo("America/New_York")
-        now_time = df.index[-1].astimezone(ET).time()
-        
-        # Block the noisy opening auction
-        mins_since_open = (now_time.hour - 9) * 60 + (now_time.minute - 30)
-        if mins_since_open < 15:
-            return None
-
         last = df.iloc[-1]
         if any(pd.isna(last.get(c)) for c in ("rsi2", "ema50", "atr14")):
             return None
@@ -132,7 +121,8 @@ class Rsi2Reversion(Strategy):
                 reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal)",
                 price=close,
                 stop_loss=stop,
-                take_profit=close + p["reward_risk"] * normal_risk,
+                scale_out_target=close + p["reward_risk"] * normal_risk,
+                trail_stop_dist=p["atr_stop_mult"] * atr,
             )
 
         # Short Entry: RSI2 Overbought in a downtrend, with red reversal
@@ -148,7 +138,8 @@ class Rsi2Reversion(Strategy):
                 reason=f"RSI(2) {rsi2:.1f} spike below VWAP (Red Reversal)",
                 price=close,
                 stop_loss=stop,
-                take_profit=close - p["reward_risk"] * normal_risk,
+                scale_out_target=close - p["reward_risk"] * normal_risk,
+                trail_stop_dist=p["atr_stop_mult"] * atr,
             )
 
         return None

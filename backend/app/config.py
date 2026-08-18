@@ -87,8 +87,6 @@ class Settings(BaseSettings):
     max_open_positions: int = Field(4, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(2.0, validation_alias="MAX_DAILY_LOSS_PCT")
     max_drawdown_pct: float = Field(10.0, validation_alias="MAX_DRAWDOWN_PCT")
-    profit_sweep_pct: float = Field(1.0, validation_alias="PROFIT_SWEEP_PCT")
-    derisk_capital_pct: float = Field(25.0, validation_alias="DERISK_CAPITAL_PCT")
     consecutive_loss_limit: int = Field(3, validation_alias="CONSECUTIVE_LOSS_LIMIT")
     cooldown_minutes: int = Field(30, validation_alias="COOLDOWN_MINUTES")
     symbol_cooldown_minutes: int = Field(30, validation_alias="SYMBOL_COOLDOWN_MINUTES")

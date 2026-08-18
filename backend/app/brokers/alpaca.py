@@ -233,6 +233,13 @@ class AlpacaBroker(Broker):
 
     async def close_position(self, symbol: str, reason: str = "manual") -> Order | None:
         try:
+            from alpaca.trading.requests import GetOrdersRequest
+            from alpaca.trading.enums import QueryOrderStatus
+            req = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()])
+            open_orders = await asyncio.to_thread(self._client.get_orders, req)
+            for o in open_orders:
+                await asyncio.to_thread(self._client.cancel_order_by_id, o.id)
+            
             raw = await asyncio.to_thread(self._client.close_position, symbol.upper())
             self._meta[str(raw.id)] = ("engine", reason)
             applog.trade("broker.alpaca", f"Closing {symbol} ({reason})")
@@ -265,9 +272,25 @@ class AlpacaBroker(Broker):
             for o in raw:
                 # OTO/bracket legs are typically stop, stop_limit, or limit
                 if str(o.type) in ("OrderType.STOP", "OrderType.STOP_LIMIT", "OrderType.LIMIT") or str(o.type).endswith("stop") or str(o.type).endswith("limit"):
-                    if float(o.qty or 0) > new_qty:
-                        req = ReplaceOrderRequest(qty=int(new_qty))
-                        await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
-                        applog.info("broker.alpaca", f"Resized leg {str(o.id)[:8]} for {symbol} to {int(new_qty)} shares")
+                        try:
+                            req = ReplaceOrderRequest(qty=int(new_qty))
+                            await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
+                            applog.info("broker.alpaca", f"Resized leg {str(o.id)[:8]} for {symbol} to {int(new_qty)} shares")
+                        except Exception as e:
+                            if "advanced orders" in str(e).lower() or "42210000" in str(e):
+                                # Alpaca bracket limitation: cancel the advanced order and replace it with a simple order
+                                await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
+                                from alpaca.trading.requests import LimitOrderRequest, StopOrderRequest
+                                from alpaca.trading.enums import OrderSide as ASide, TimeInForce
+                                side = ASide.BUY if str(o.side).lower() == "buy" else ASide.SELL
+                                if "stop" in str(o.type).lower() and o.stop_price:
+                                    new_req = StopOrderRequest(symbol=symbol.upper(), qty=int(new_qty), side=side, time_in_force=TimeInForce.DAY, stop_price=float(o.stop_price))
+                                    await asyncio.to_thread(self._client.submit_order, new_req)
+                                elif o.limit_price:
+                                    new_req = LimitOrderRequest(symbol=symbol.upper(), qty=int(new_qty), side=side, time_in_force=TimeInForce.DAY, limit_price=float(o.limit_price))
+                                    await asyncio.to_thread(self._client.submit_order, new_req)
+                                applog.info("broker.alpaca", f"Replaced advanced leg {str(o.id)[:8]} with simple order for {int(new_qty)} shares")
+                            else:
+                                raise
         except Exception as exc:  # noqa: BLE001
             applog.error("broker.alpaca", f"Failed to resize protective orders for {symbol}: {exc}")

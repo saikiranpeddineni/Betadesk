@@ -95,7 +95,6 @@ class RiskManager:
         # Per-symbol tracking
         self.symbol_cooldowns: dict[str, datetime] = {}
         self._pdt_warned = False
-        self.de_risked_mode: bool = False
 
     # ---- risk state persistence (survives restarts) ----
 
@@ -111,7 +110,6 @@ class RiskManager:
             "hard_halt_reason": self.hard_halt_reason,
             "daily_halted": self.daily_halted,
             "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
-            "de_risked_mode": self.de_risked_mode,
         }
 
     def restore_risk_state(self, data: dict) -> None:
@@ -145,7 +143,6 @@ class RiskManager:
                 self.daily_halt_date = date.fromisoformat(data["daily_halt_date"])
             except Exception:  # noqa: BLE001
                 pass
-        self.de_risked_mode = data.get("de_risked_mode", False)
 
     # ---- lifecycle hooks ----
 
@@ -373,9 +370,6 @@ class RiskManager:
         qty = int(risk_amount / stop_distance)
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
         qty = min(qty, int(max_notional / price))
-        
-        if self.de_risked_mode:
-            qty = int(qty * (cfg.derisk_capital_pct / 100.0))
             
         if signal.action == SignalAction.ENTER_LONG:
             qty = min(qty, int(max(0.0, ctx.cash) / price))

@@ -61,27 +61,11 @@ class VwapReversion(Strategy):
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
                 )
                 
-            if ctx.position.qty > 0 and close >= vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
-                )
-            elif ctx.position.qty < 0 and close <= vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
-                )
-                
             # Thesis Broken: Displacement is getting worse again
             # We rely on trailing stops (set on entry) for this
             return None
 
         # --- Entry Logic ---
-        
-        # Block the noisy opening auction
-        mins_since_open = (now_time.hour - 9) * 60 + now_time.minute - 30
-        if mins_since_open < 15:
-            return None
         
         # Only process REVERSAL events
         if ctx.event_type != EventType.REVERSAL:
@@ -111,7 +95,8 @@ class VwapReversion(Strategy):
                 reason=f"Abnormal Downside Reversal Event ({dist_vwap:.1f}% below VWAP)",
                 price=close,
                 stop_loss=stop,
-                take_profit=vwap,
+                scale_out_target=vwap,
+                trail_stop_dist=self.params["atr_stop_mult"] * atr,
             )
             
         # Short Entry: Upside displacement + exhaustion + losing local level
@@ -125,7 +110,8 @@ class VwapReversion(Strategy):
                 reason=f"Abnormal Upside Reversal Event ({dist_vwap:.1f}% above VWAP)",
                 price=close,
                 stop_loss=stop,
-                take_profit=vwap,
+                scale_out_target=vwap,
+                trail_stop_dist=self.params["atr_stop_mult"] * atr,
             )
 
         return None
