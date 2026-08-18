@@ -203,9 +203,7 @@ class RiskManager:
         self.strategy_consecutive_losses.clear()
         self.strategy_cooldowns.clear()
         self.symbol_cooldowns.clear()
-        if self.de_risked_mode:
-            self.de_risked_mode = False
-            applog.info("risk", "New session -- profit sweep de-risking cleared, returning to 100% size")
+        self.symbol_cooldowns.clear()
 
     def reset_hard_halt(self) -> None:
         self.hard_halted = False
