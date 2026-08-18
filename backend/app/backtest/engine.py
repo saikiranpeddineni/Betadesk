@@ -152,8 +152,11 @@ async def run_backtest(
     # We load data for the requested symbols AND all scanner candidates
     all_symbols = set([s.upper() for s in params.symbols] + CANDIDATE_POOL)
     
+    # Fetch with a 2-day buffer so that at exactly params.start we already have history
+    fetch_start = params.start - timedelta(days=2)
+    
     for symbol in sorted(all_symbols):
-        raw = await data.history(symbol, "1Min", params.start, params.end)
+        raw = await data.history(symbol, "1Min", fetch_start, params.end)
         if raw.empty or len(raw) < 60:
             if symbol in params.symbols:
                 warnings.append(f"{symbol}: insufficient data ({len(raw)} bars) -- skipped")
@@ -227,6 +230,13 @@ async def run_backtest(
     for step in range(total_ticks):
         # We look into the future by 1 minute, just like TradingEngine does
         ts = replay_data.all_ts[step]
+        
+        # Only simulate ticks that are actually within the requested range
+        if ts < params.start:
+            replay_data.current_idx += 1
+            replay_data.current_ts = ts
+            continue
+            
         engine.clock.now = (ts + timedelta(minutes=1)).to_pydatetime()
         
         await engine._tick(now=engine.clock.now)
