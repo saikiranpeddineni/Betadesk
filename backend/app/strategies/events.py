@@ -59,12 +59,10 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
         if prev_close > 0:
             gap_pct = (today_open - prev_close) / prev_close * 100.0
             
-    # ORB calculations (dynamic up to 15min)
+    # ORB calculations (assuming 15min)
     today_df = df[et_dates == today]
-    num_bars = len(today_df)
-    or_bars = min(15, num_bars)
-    or_high = float(today_df["high"].iloc[:or_bars].max()) if num_bars >= 1 else None
-    or_low = float(today_df["low"].iloc[:or_bars].min()) if num_bars >= 1 else None
+    or_high = float(today_df["high"].iloc[:15].max()) if len(today_df) >= 15 else None
+    or_low = float(today_df["low"].iloc[:15].min()) if len(today_df) >= 15 else None
     
     dist_orb = None
     if or_high and or_low:
@@ -88,7 +86,7 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     
     # "is_accepted": price is holding its ground without immediate reversal
     # e.g., if we broke an ORB, are we closing near the highs of the breakout bar?
-    is_accepted = bar_range > 0 and not is_rejected
+    is_accepted = bar_range > 0 and (body / bar_range > 0.5)
 
     facts = MarketFacts(
         distance_from_vwap_pct=dist_vwap,
