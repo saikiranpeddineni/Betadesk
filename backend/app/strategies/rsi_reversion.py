@@ -86,6 +86,9 @@ class Rsi2Reversion(Strategy):
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
         mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
 
+        # Block the noisy opening auction
+        if mins_since_open < 15:
+            return None
 
         if mins_since_open > 30:
             structural_uptrend = ema20_now > vwap_now
@@ -121,8 +124,7 @@ class Rsi2Reversion(Strategy):
                 reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal)",
                 price=close,
                 stop_loss=stop,
-                scale_out_target=close + p["reward_risk"] * normal_risk,
-                trail_stop_dist=p["atr_stop_mult"] * atr,
+                take_profit=close + p["reward_risk"] * normal_risk,
             )
 
         # Short Entry: RSI2 Overbought in a downtrend, with red reversal
@@ -138,8 +140,7 @@ class Rsi2Reversion(Strategy):
                 reason=f"RSI(2) {rsi2:.1f} spike below VWAP (Red Reversal)",
                 price=close,
                 stop_loss=stop,
-                scale_out_target=close - p["reward_risk"] * normal_risk,
-                trail_stop_dist=p["atr_stop_mult"] * atr,
+                take_profit=close - p["reward_risk"] * normal_risk,
             )
 
         return None

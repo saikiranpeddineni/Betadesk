@@ -84,12 +84,12 @@ class NewsBreakout(Strategy):
         if now_time > cutoff_t:
             return None
 
-        # Only process SHOCK events
-        if ctx.event_type != EventType.SHOCK:
-            return None
-
         vol_z = ctx.facts.volume_z
         atr = float(last_row.get("atr14", close_px * 0.01))
+        
+        # Only process SHOCK events OR massive intraday volume spikes
+        if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+            return None
         
         # 2. Long Setup: Price above VWAP, Gap > 0
         if close_px > vwap and ctx.facts.gap_pct > 0:
