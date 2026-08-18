@@ -78,10 +78,7 @@ class VwapReversion(Strategy):
 
         # --- Entry Logic ---
         
-        # Block the noisy opening auction
-        mins_since_open = (now_time.hour - 9) * 60 + now_time.minute - 30
-        if mins_since_open < 15:
-            return None
+        # Block the noisy opening auction (REMOVED: catch early runners)
         
         # Only process REVERSAL events
         if ctx.event_type != EventType.REVERSAL:

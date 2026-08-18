@@ -86,9 +86,7 @@ class Rsi2Reversion(Strategy):
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
         mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
 
-        # Block the noisy opening auction
-        if mins_since_open < 15:
-            return None
+        # Block the noisy opening auction (REMOVED: catch early runners)
 
         if mins_since_open > 30:
             structural_uptrend = ema20_now > vwap_now
