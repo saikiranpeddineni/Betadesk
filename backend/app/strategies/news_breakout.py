@@ -63,13 +63,14 @@ class NewsBreakout(Strategy):
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
                 )
             
-            # Thesis broken: Momentum faded
-            if ctx.position.qty > 0 and close_px < vwap:
+            atr_val = float(last_row.get("atr14", close_px * 0.01))
+            # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
+            if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close_px
                 )
-            elif ctx.position.qty < 0 and close_px > vwap:
+            elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close_px

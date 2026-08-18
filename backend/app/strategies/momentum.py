@@ -27,6 +27,17 @@ class MomentumCross(Strategy):
         "entry_cutoff_time": "15:45",
     }
 
+    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
+        super().__init__(params, enabled)
+        self._traded: set[tuple[str, object]] = set()
+        self._targets: dict[str, float] = {}
+        self._scaled_out: set[tuple[str, object]] = set()
+
+    def reset(self) -> None:
+        self._traded.clear()
+        self._targets.clear()
+        self._scaled_out.clear()
+
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
@@ -48,6 +59,8 @@ class MomentumCross(Strategy):
         from datetime import time
         ET = ZoneInfo("America/New_York")
         now_time = df.index[-1].astimezone(ET).time()
+        et_dates = df.index.tz_convert(ET).date
+        today = et_dates[-1]
         cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
 
         close = float(last["close"])
@@ -64,6 +77,18 @@ class MomentumCross(Strategy):
             if ctx.position.strategy != self.name:
                 return None
                 
+            vwap_val = float(last.get("vwap", close))
+            
+            # Scale out 50% at target
+            target = self._targets.get(symbol)
+            if target and (symbol, today) not in self._scaled_out:
+                if (ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target):
+                    self._scaled_out.add((symbol, today))
+                    return Signal(
+                        symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
+                        strategy=self.name, reason="Scaled out 50% at 2R", price=close
+                    )
+                    
             from zoneinfo import ZoneInfo
             from datetime import time
             ET = ZoneInfo("America/New_York")
@@ -96,6 +121,23 @@ class MomentumCross(Strategy):
                     reason="EMA9 crossed back above EMA20 -- momentum faded",
                     price=close,
                 )
+                
+            # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
+            if ctx.position.qty > 0 and close < (vwap_val - 0.5 * effective_atr):
+                return Signal(
+                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                    strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close
+                )
+            elif ctx.position.qty < 0 and close > (vwap_val + 0.5 * effective_atr):
+                return Signal(
+                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                    strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
+                )
+                
+            return None
+
+        # Entry logic: Only trade once per day per symbol to avoid overtrading whipsaws
+        if (symbol, today) in self._traded:
             return None
 
         if atr <= 0 or vol_z < p["vol_z_min"]:
@@ -157,7 +199,10 @@ class MomentumCross(Strategy):
             and is_long_structurally_sound
         ):
             stop = close - p["atr_stop_mult"] * effective_atr
-            normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
+            risk = close - stop
+            self._traded.add((symbol, today))
+            self._targets[symbol] = close + p["reward_risk"] * risk
+            
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -166,7 +211,7 @@ class MomentumCross(Strategy):
                 reason=f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}",
                 price=close,
                 stop_loss=stop,
-                take_profit=close + p["reward_risk"] * normal_risk,
+                omit_take_profit=True,
             )
         if (
             crossed_down
@@ -178,7 +223,10 @@ class MomentumCross(Strategy):
             and not is_bnf_panic
         ):
             stop = close + p["atr_stop_mult"] * effective_atr
-            normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
+            risk = stop - close
+            self._traded.add((symbol, today))
+            self._targets[symbol] = close - p["reward_risk"] * risk
+            
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
@@ -187,6 +235,6 @@ class MomentumCross(Strategy):
                 reason=f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}",
                 price=close,
                 stop_loss=stop,
-                take_profit=close - p["reward_risk"] * normal_risk,
+                omit_take_profit=True,
             )
         return None
