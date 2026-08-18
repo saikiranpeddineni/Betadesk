@@ -28,6 +28,7 @@ export interface RiskConfig {
   max_drawdown_pct: number;
   consecutive_loss_limit: number;
   cooldown_minutes: number;
+  max_daily_trades: number;
   no_entry_minutes_before_close: number;
   flatten_minutes_before_close: number;
   min_price: number;

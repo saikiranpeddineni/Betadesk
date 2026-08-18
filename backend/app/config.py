@@ -43,7 +43,7 @@ class RiskConfig(BaseModel):
     symbol_cooldown_minutes: int = Field(30, ge=0, le=390)       # per-ticker cooldown after a loss
     strategy_consecutive_loss_limit: int = Field(3, ge=1, le=20) # per-strategy consecutive loss limit
     strategy_cooldown_minutes: int = Field(30, ge=0, le=390)     # per-strategy pause duration
-    max_daily_trades: int = Field(6, ge=1, le=50)                # hard cap on total entries per session
+    max_daily_trades: int = Field(50, ge=1, le=200)                # hard cap on total entries per session
 
     # --- Session Windows ---
     no_entry_minutes_before_close: int = Field(30, ge=0, le=180)
@@ -92,7 +92,7 @@ class Settings(BaseSettings):
     symbol_cooldown_minutes: int = Field(30, validation_alias="SYMBOL_COOLDOWN_MINUTES")
     strategy_consecutive_loss_limit: int = Field(3, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
     strategy_cooldown_minutes: int = Field(30, validation_alias="STRATEGY_COOLDOWN_MINUTES")
-    max_daily_trades: int = Field(6, validation_alias="MAX_DAILY_TRADES")
+    max_daily_trades: int = Field(50, validation_alias="MAX_DAILY_TRADES")
     no_entry_minutes_before_close: int = Field(30, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
     entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")

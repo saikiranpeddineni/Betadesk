@@ -14,6 +14,7 @@ const FIELDS: { key: keyof RiskConfig; label: string; hint: string; step?: numbe
   { key: "cooldown_minutes", label: "Cooldown minutes", hint: "pause after a loss streak" },
   { key: "no_entry_minutes_before_close", label: "No entries before close (min)", hint: "stop opening new trades" },
   { key: "flatten_minutes_before_close", label: "Flatten before close (min)", hint: "close everything for the day" },
+  { key: "max_daily_trades", label: "Max daily trades", hint: "hard cap on total entries per session" },
   { key: "ml_confidence_threshold", label: "AI confidence threshold", hint: "min ML probability to trade (0-1)", step: 0.05 },
 ];
 
