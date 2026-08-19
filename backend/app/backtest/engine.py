@@ -244,6 +244,7 @@ async def run_backtest(
         
         if on_progress and total_ticks and step % 200 == 0:
             on_progress(step / total_ticks)
+            await asyncio.sleep(0)  # Yield control to the event loop so WebSocket messages are sent
 
     # Wrap up
     final_now = engine.clock.now + timedelta(minutes=2)
