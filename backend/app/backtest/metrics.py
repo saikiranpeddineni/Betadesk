@@ -50,8 +50,9 @@ def compute_metrics(
         if len(rets) >= 2 and float(rets.std(ddof=0)) > 0:
             mean, std = float(rets.mean()), float(rets.std(ddof=0))
             sharpe = round(mean / std * math.sqrt(TRADING_DAYS), 2)
-            downside = rets[rets < 0]
-            dstd = float(downside.std(ddof=0)) if len(downside) > 1 else 0.0
+            # Standard downside deviation: sqrt(mean(min(r,0)^2)) over ALL observations
+            downside_sq = np.minimum(rets.to_numpy(), 0.0) ** 2
+            dstd = float(math.sqrt(downside_sq.mean()))
             sortino = round(mean / dstd * math.sqrt(TRADING_DAYS), 2) if dstd > 0 else None
         span_days = max((equity.index[-1] - equity.index[0]).total_seconds() / 86400.0, 0.0)
         if span_days >= 1.0 and starting_equity > 0 and final_equity > 0:

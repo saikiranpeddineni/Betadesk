@@ -1,0 +1,227 @@
+﻿commit 6dabb4ea1db105f62793cb10f02fdcef8e6c4236
+Author: Sai Kiran <speddineni@oneshield.com>
+Date:   Mon Aug 17 17:32:56 2026 +0530
+
+    fix(strategies): isolate news_breakout right tail and settle indicator whipsaws
+    
+    - Added profitability.md rule
+    - news_breakout: triggered SHOCK independently of gap and buffered VWAP exit to protect exceptional winners
+    - momentum: added 15-min open settlement filter and removed panicky EMA9 crosses to stop whipsaw exits
+    - reversal, rsi_reversion: added 15-min open settlement block
+    - events.py: preserved ORB EXPANSION events unaffected
+
+diff --git a/.agents/rules/profitability.md b/.agents/rules/profitability.md
+new file mode 100644
+index 0000000..9cb55f5
+--- /dev/null
++++ b/.agents/rules/profitability.md
+@@ -0,0 +1,27 @@
++---
++name: Profitability Preservation Policy
++description: Core rules for modifying trading strategies to ensure profitable code is never broken.
++---
++
++# Profitability Preservation Rule (MANDATORY)
++
++You must explicitly refer to this rule **EVERY TIME** you propose or make a code change.
++
++## 1. NEVER Break Profitable Code
++- If a strategy or a piece of code is currently making a profit, **DO NOT TOUCH IT**.
++- Do not attempt to "optimize," "refactor," or "widen thresholds" on code that is already working and generating positive P&L.
++- The only exception is if the user explicitly orders a change despite its profitability, in which case you must warn them first.
++
++## 2. Enhance Losing Code Safely
++- If a strategy is making a loss or missing trades, you may attempt to enhance it.
++- **HOWEVER**, any enhancements must be strictly isolated. You must ensure that changes made to fix the losing code do not inadvertently alter the behavior of the profit-making code (e.g., modifying shared utility functions, base classes, or global thresholds like ORB).
++
++## 3. Mandatory Change Log & Justification
++- Whenever a change is made, you must keep a precise, written note of:
++  1. What exactly was changed.
++  2. The specific reason for the change (e.g., "Strategy X was hitting stop losses at 9:32 AM due to gap volatility").
++  3. Why this change will not impact the profitable strategies.
++- This log should be documented in the conversation and/or in the code comments as required.
++
++## 4. Verification
++- Before making any code change, state: "Applying Profitability Preservation Rule:" and briefly explain how the planned change strictly isolates the fix and preserves all profitable code.
+diff --git a/backend/app/strategies/momentum.py b/backend/app/strategies/momentum.py
+index c06aa54..6e7dd67 100644
+--- a/backend/app/strategies/momentum.py
++++ b/backend/app/strategies/momentum.py
+@@ -78,24 +78,6 @@ class MomentumCross(Strategy):
+                     price=close,
+                 )
+                 
+-            if ctx.position.qty > 0 and crossed_down:
+-                return Signal(
+-                    symbol=symbol,
+-                    action=SignalAction.EXIT,
+-                    confidence=0.9,
+-                    strategy=self.name,
+-                    reason="EMA9 crossed back below EMA20 -- momentum faded",
+-                    price=close,
+-                )
+-            if ctx.position.qty < 0 and crossed_up:
+-                return Signal(
+-                    symbol=symbol,
+-                    action=SignalAction.EXIT,
+-                    confidence=0.9,
+-                    strategy=self.name,
+-                    reason="EMA9 crossed back above EMA20 -- momentum faded",
+-                    price=close,
+-                )
+             return None
+ 
+         if atr <= 0 or vol_z < p["vol_z_min"]:
+@@ -115,6 +97,10 @@ class MomentumCross(Strategy):
+         vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
+         
+         minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
++        
++        # Settle the indicators: Ignore first 15 mins of open chop
++        if minutes_from_open < 15:
++            return None
+ 
+ 
+         if minutes_from_open > 30:
+diff --git a/backend/app/strategies/news_breakout.py b/backend/app/strategies/news_breakout.py
+index 6d5ff87..b9e6815 100644
+--- a/backend/app/strategies/news_breakout.py
++++ b/backend/app/strategies/news_breakout.py
+@@ -52,6 +52,7 @@ class NewsBreakout(Strategy):
+         last_row = df.iloc[-1]
+         close_px = float(last_row["close"])
+         vwap = float(last_row.get("vwap", close_px))
++        atr = float(last_row.get("atr14", close_px * 0.01))
+         now_time = df.index[-1].astimezone(ET).time()
+ 
+         # --- Active Position Management (Thesis Exit) ---
+@@ -63,13 +64,13 @@ class NewsBreakout(Strategy):
+                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
+                 )
+             
+-            # Thesis broken: Momentum faded
+-            if ctx.position.qty > 0 and close_px < vwap:
++            # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
++            if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr):
+                 return Signal(
+                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                     strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close_px
+                 )
+-            elif ctx.position.qty < 0 and close_px > vwap:
++            elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr):
+                 return Signal(
+                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                     strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close_px
+@@ -84,13 +85,13 @@ class NewsBreakout(Strategy):
+         if now_time > cutoff_t:
+             return None
+ 
+-        # Only process SHOCK events
+-        if ctx.event_type != EventType.SHOCK:
++        vol_z = ctx.facts.volume_z
++        
++        # Only process SHOCK events OR massive intraday volume spikes
++        if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+             return None
+ 
+         vol_z = ctx.facts.volume_z
+-        atr = float(last_row.get("atr14", close_px * 0.01))
+-        
+         # 2. Long Setup: Price above VWAP, Gap > 0
+         if close_px > vwap and ctx.facts.gap_pct > 0:
+             stop = close_px - self.params["atr_stop_mult"] * atr
+diff --git a/backend/app/strategies/reversal.py b/backend/app/strategies/reversal.py
+index 75cd70b..853e8c7 100644
+--- a/backend/app/strategies/reversal.py
++++ b/backend/app/strategies/reversal.py
+@@ -61,12 +61,28 @@ class VwapReversion(Strategy):
+                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
+                 )
+                 
++            if ctx.position.qty > 0 and close >= vwap:
++                return Signal(
++                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
++                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
++                )
++            elif ctx.position.qty < 0 and close <= vwap:
++                return Signal(
++                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
++                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
++                )
++                
+             # Thesis Broken: Displacement is getting worse again
+             # We rely on trailing stops (set on entry) for this
+             return None
+ 
+         # --- Entry Logic ---
+         
++        # Block the noisy opening auction
++        mins_since_open = (now_time.hour - 9) * 60 + now_time.minute - 30
++        if mins_since_open < 15:
++            return None
++        
+         # Only process REVERSAL events
+         if ctx.event_type != EventType.REVERSAL:
+             return None
+@@ -95,8 +111,7 @@ class VwapReversion(Strategy):
+                 reason=f"Abnormal Downside Reversal Event ({dist_vwap:.1f}% below VWAP)",
+                 price=close,
+                 stop_loss=stop,
+-                scale_out_target=vwap,
+-                trail_stop_dist=self.params["atr_stop_mult"] * atr,
++                take_profit=vwap,
+             )
+             
+         # Short Entry: Upside displacement + exhaustion + losing local level
+@@ -110,8 +125,7 @@ class VwapReversion(Strategy):
+                 reason=f"Abnormal Upside Reversal Event ({dist_vwap:.1f}% above VWAP)",
+                 price=close,
+                 stop_loss=stop,
+-                scale_out_target=vwap,
+-                trail_stop_dist=self.params["atr_stop_mult"] * atr,
++                take_profit=vwap,
+             )
+ 
+         return None
+diff --git a/backend/app/strategies/rsi_reversion.py b/backend/app/strategies/rsi_reversion.py
+index 8039ba0..08b6905 100644
+--- a/backend/app/strategies/rsi_reversion.py
++++ b/backend/app/strategies/rsi_reversion.py
+@@ -38,6 +38,17 @@ class Rsi2Reversion(Strategy):
+         p = self.params
+         if len(df) < 70:
+             return None
++            
++        from zoneinfo import ZoneInfo
++        from datetime import time
++        ET = ZoneInfo("America/New_York")
++        now_time = df.index[-1].astimezone(ET).time()
++        
++        # Block the noisy opening auction
++        mins_since_open = (now_time.hour - 9) * 60 + (now_time.minute - 30)
++        if mins_since_open < 15:
++            return None
++
+         last = df.iloc[-1]
+         if any(pd.isna(last.get(c)) for c in ("rsi2", "ema50", "atr14")):
+             return None
+@@ -121,8 +132,7 @@ class Rsi2Reversion(Strategy):
+                 reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal)",
+                 price=close,
+                 stop_loss=stop,
+-                scale_out_target=close + p["reward_risk"] * normal_risk,
+-                trail_stop_dist=p["atr_stop_mult"] * atr,
++                take_profit=close + p["reward_risk"] * normal_risk,
+             )
+ 
+         # Short Entry: RSI2 Overbought in a downtrend, with red reversal
+@@ -138,8 +148,7 @@ class Rsi2Reversion(Strategy):
+                 reason=f"RSI(2) {rsi2:.1f} spike below VWAP (Red Reversal)",
+                 price=close,
+                 stop_loss=stop,
+-                scale_out_target=close - p["reward_risk"] * normal_risk,
+-                trail_stop_dist=p["atr_stop_mult"] * atr,
++                take_profit=close - p["reward_risk"] * normal_risk,
+             )
+ 
+         return None

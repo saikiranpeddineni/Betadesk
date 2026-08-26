@@ -1,0 +1,12 @@
+exit_at,symbol,strategy,side,qty,entry_price,exit_price,pnl,r_multiple,exit_reason
+2026-08-20T13:41:00+00:00,QQQ,orb,long,34.0,714.4779,713.1873,-43.88,-0.81,Momentum faded (Close < VWAP)
+2026-08-20T14:10:00+00:00,AMZN,gap_and_go,short,46.0,262.4375,261.9424,22.77,0.51,Banked +50% at +1R
+2026-08-20T14:17:00+00:00,MU,orb,long,25.0,955.151,947.9404,-180.26,-1.03,stop_loss
+2026-08-20T14:20:00+00:00,AMZN,gap_and_go,short,47.0,262.4375,261.4123,48.18,1.05,stop_loss
+2026-08-20T14:47:00+00:00,AAPL,momentum,short,77.0,317.1266,316.9234,15.65,0.19,EMA9 crossed back above EMA20 -- momentum faded
+2026-08-20T14:57:00+00:00,SNDK,orb,long,15.0,1630.0459,1605.0389,-375.11,-1.01,stop_loss
+2026-08-20T15:42:00+00:00,NVDA,bb_squeeze,short,56.0,216.8266,215.98,47.41,1.02,scale_out
+2026-08-20T15:43:00+00:00,NVDA,bb_squeeze,short,28.0,216.8266,216.0432,21.94,0.94,Banked +50% at +1R
+2026-08-20T16:24:00+00:00,NVDA,bb_squeeze,short,28.0,216.8266,216.8734,-1.31,-0.06,stop_loss
+2026-08-20T16:45:00+00:00,QQQ,bb_squeeze,short,34.0,711.1177,712.6825,-53.2,-1.1,stop_loss
+2026-08-20T19:55:00+00:00,MU,gap_and_go,long,25.0,961.7623,969.686,198.09,0.5,end of day

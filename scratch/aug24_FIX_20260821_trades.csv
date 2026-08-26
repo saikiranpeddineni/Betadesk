@@ -1,0 +1,8 @@
+exit_at,symbol,strategy,side,qty,entry_price,exit_price,pnl,r_multiple,exit_reason
+2026-08-21T14:01:00+00:00,TSLA,orb,long,34.0,352.3204,354.2991,67.28,0.93,Banked +50% at +1R
+2026-08-21T14:06:00+00:00,TSLA,orb,long,17.0,352.3204,356.5437,71.8,1.99,Scaled out 50% at 2R
+2026-08-21T14:15:00+00:00,TSLA,orb,long,18.0,352.3204,357.5985,95.01,2.49,stop_loss
+2026-08-21T14:22:00+00:00,QQQ,orb,short,17.0,711.1277,709.4319,28.83,0.96,Banked +50% at +1R
+2026-08-21T14:28:00+00:00,QQQ,orb,short,17.0,711.1277,711.2722,-2.46,-0.08,stop_loss
+2026-08-21T17:00:00+00:00,TSLA,orb,long,34.0,361.0522,364.782,126.81,1.0,Banked +50% at +1R
+2026-08-21T19:55:00+00:00,TSLA,orb,long,34.0,361.0522,362.9674,65.12,0.52,end of day

@@ -10,9 +10,10 @@ AI feature pipeline. It is idempotent and safe on short frames (NaN warmup).
 
 from __future__ import annotations
 
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
-from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
 
@@ -104,9 +105,14 @@ def efficiency_ratio(series: pd.Series, period: int = 20) -> pd.Series:
 
 
 def enrich(df: pd.DataFrame) -> pd.DataFrame:
-    """Append the standard indicator column set. Returns a new DataFrame."""
+    """Append the standard indicator column set. Returns a frame ready for reads.
+
+    Already-enriched frames are returned AS-IS (no copy) -- callers treat the
+    result as read-only. This is the hot path for replays (once per symbol per
+    tick); skipping the copy removes a large share of replay runtime.
+    """
     if df.empty or is_enriched(df):
-        return df.copy()
+        return df
     out = df.copy()
     close = out["close"]
 

@@ -43,6 +43,12 @@ class SignalPipeline:
             return weights.regime_weights.get(regime, 1.0)
         return 1.0
 
+    def _effective_threshold(self, strategy: str) -> float:
+        """Global floor, raised by any stricter per-strategy override."""
+        cls = REGISTRY.get(strategy)
+        per_strategy = getattr(cls, "ml_threshold", 0.0) if cls else 0.0
+        return max(self.ml_threshold, float(per_strategy))
+
     def process(
         self,
         symbol: str,
@@ -74,8 +80,9 @@ class SignalPipeline:
             weight = self.regime_weight(sig.strategy, regime)
             sig.ml_probability = round(ml, 4)
             sig.score = round(sig.confidence * weight * ml, 4)
-            if ml < self.ml_threshold:
-                rejected.append((sig, f"ML confidence {ml:.2f} below threshold {self.ml_threshold:.2f}"))
+            threshold = self._effective_threshold(sig.strategy)
+            if ml < threshold:
+                rejected.append((sig, f"ML confidence {ml:.2f} below threshold {threshold:.2f}"))
             elif sig.score < MIN_COMPOSITE_SCORE:
                 rejected.append(
                     (sig, f"composite score {sig.score:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "

@@ -1,0 +1,10 @@
+﻿diff --git a/scratch/events_0a.py b/backend/app/strategies/events.py
+index 60a72f9..12948ae 100644
+--- a/scratch/events_0a.py
++++ b/backend/app/strategies/events.py
+@@ -1,4 +1,4 @@
+-∩╗┐from __future__ import annotations
++from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ from enum import Enum

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.core.domain import Signal, SignalAction
+from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 
 
@@ -25,13 +25,15 @@ class Rsi2Reversion(Strategy):
         Regime.RANGE: 1.20,
         Regime.VOLATILE: 0.80,
     }
-    
+
     default_params = {
         "rsi2_entry": 5.0,
         "rsi2_exit": 70.0,
         "ema_slope_lookback": 15,
         "atr_stop_mult": 1.5,
         "reward_risk": 1.5,
+        "skip_volatile_regime": True,   # panic regimes keep falling (60d: PF 0.36)
+        "require_stabilization": True,  # higher-low / lower-high before entering
     }
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
@@ -46,8 +48,8 @@ class Rsi2Reversion(Strategy):
 
         if ctx.position is not None:
             if ctx.position.strategy == self.name:
-                from zoneinfo import ZoneInfo
                 from datetime import time
+                from zoneinfo import ZoneInfo
                 ET = ZoneInfo("America/New_York")
                 now_time = df.index[-1].astimezone(ET).time()
                 if now_time >= time(15, 55):
@@ -59,16 +61,7 @@ class Rsi2Reversion(Strategy):
                         reason="End of day exit (15:55 ET)",
                         price=close,
                     )
-                if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"]:
-                    return Signal(
-                        symbol=symbol,
-                        action=SignalAction.EXIT,
-                        confidence=0.9,
-                        strategy=self.name,
-                        reason=f"RSI(2) normalized to {rsi2:.0f}",
-                        price=close,
-                    )
-                elif ctx.position.qty < 0 and rsi2 <= 100 - p["rsi2_exit"]:
+                if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"] or ctx.position.qty < 0 and rsi2 <= 100 - p["rsi2_exit"]:
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.EXIT,
@@ -81,7 +74,7 @@ class Rsi2Reversion(Strategy):
 
         ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
         vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
-        
+
         from zoneinfo import ZoneInfo
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
         mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
@@ -106,12 +99,22 @@ class Rsi2Reversion(Strategy):
         effective_atr = max(atr, bar_tr)
         is_green = close > float(last["open"])
         is_red = close < float(last["open"])
-        
+
         if atr <= 0:
             return None
 
+        # Knife-catch protection: RSI(2) dips in panic regimes keep falling --
+        # require the current bar to hold above (long) / below (short) the
+        # prior bar's extreme before committing.
+        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+            return None
+        prev_bar = df.iloc[-2]
+        stabilized_long = not self.params["require_stabilization"] or float(prev_bar["low"]) < float(last["low"])
+        stabilized_short = not self.params["require_stabilization"] or float(prev_bar["high"]) > float(last["high"])
+
         # Long Entry: RSI2 Oversold in an uptrend, with green reversal
-        if rsi2 <= p["rsi2_entry"] and close > vwap_now and not structural_downtrend and is_green:
+        if (rsi2 <= p["rsi2_entry"] and close > vwap_now and not structural_downtrend
+                and is_green and stabilized_long):
             stop = close - p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr
             return Signal(
@@ -127,7 +130,8 @@ class Rsi2Reversion(Strategy):
 
         # Short Entry: RSI2 Overbought in a downtrend, with red reversal
         short_entry_thresh = 100 - p["rsi2_entry"]
-        if rsi2 >= short_entry_thresh and close < vwap_now and not structural_uptrend and is_red:
+        if (rsi2 >= short_entry_thresh and close < vwap_now and not structural_uptrend
+                and is_red and stabilized_short):
             stop = close + p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr
             return Signal(

@@ -6,11 +6,12 @@ that show signs of rejection (exhaustion).
 
 from __future__ import annotations
 
-import pandas as pd
-from zoneinfo import ZoneInfo
 from datetime import time
+from zoneinfo import ZoneInfo
 
-from app.core.domain import Signal, SignalAction
+import pandas as pd
+
+from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.events import EventType
 
@@ -23,6 +24,9 @@ class VwapReversion(Strategy):
     default_params = {
         "atr_stop_mult": 1.5,
         "min_target_atr": 0.5,
+        "skip_volatile_regime": True,   # knife-catch protection
+        "require_stabilization": True,  # higher-low (long) / lower-high (short)
+        "max_entry_vol_z": 6.0,         # volume climax = falling blade; stand aside
     }
 
     from app.core.domain import Regime
@@ -52,53 +56,59 @@ class VwapReversion(Strategy):
             # Thesis: We are trading a reversion to the mean.
             # If the displacement normalizes (e.g., we cross back to VWAP), thesis is complete.
             vwap = float(last.get("vwap", close))
-            
-            ema9 = float(last.get("ema9", close))
+
             # EOD Exit
             if now_time >= time(15, 55):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
                 )
-                
-            if ctx.position.qty > 0 and close >= vwap:
+
+            if ctx.position.qty > 0 and close >= vwap or ctx.position.qty < 0 and close <= vwap:
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
                 )
-            elif ctx.position.qty < 0 and close <= vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
-                )
-                
+
             # Thesis Broken: Displacement is getting worse again
             # We rely on trailing stops (set on entry) for this
             return None
 
         # --- Entry Logic ---
-        
+
         # Block the noisy opening auction (REMOVED: catch early runners)
-        
+
         # Only process REVERSAL events
         if ctx.event_type != EventType.REVERSAL:
             return None
-            
+
+        # Panic climaxes keep falling: entering at peak volume/volatility is how
+        # this strategy produced its only two historical losses.
+        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+            return None
+        vol_z = float(last.get("vol_z", 0.0))
+        if self.params["max_entry_vol_z"] is not None and vol_z > self.params["max_entry_vol_z"]:
+            return None
+
         atr = float(last.get("atr14", close * 0.01))
         vwap = float(last.get("vwap", close))
         dist_vwap = ctx.facts.distance_from_vwap_pct
-        
+
         # Ensure we have enough room to target
         if abs(close - vwap) < self.params["min_target_atr"] * atr:
             return None
 
+        prev = df.iloc[-2]
+        stabilized_long = not self.params["require_stabilization"] or float(prev["low"]) < float(last["low"])
+        stabilized_short = not self.params["require_stabilization"] or float(prev["high"]) > float(last["high"])
+
         confidence = 0.8
-        
+
         is_green = close > float(last["open"])
         is_red = close < float(last["open"])
 
         # Long Entry: Downside displacement + exhaustion + reclaiming local level
-        if dist_vwap < 0 and is_green:
+        if dist_vwap < 0 and is_green and stabilized_long:
             stop = close - self.params["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,
@@ -110,9 +120,9 @@ class VwapReversion(Strategy):
                 stop_loss=stop,
                 take_profit=vwap,
             )
-            
+
         # Short Entry: Upside displacement + exhaustion + losing local level
-        if dist_vwap > 0 and is_red:
+        if dist_vwap > 0 and is_red and stabilized_short:
             stop = close + self.params["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,

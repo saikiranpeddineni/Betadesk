@@ -235,6 +235,20 @@ input.num { font-family: var(--mono); }
 .watch-row:hover .del { visibility: visible; }
 .watch-row .del:hover { color: var(--red); }
 
+.mover-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  vertical-align: middle;
+}
+.mover-gainer { color: var(--green); background: rgba(80, 200, 120, 0.12); }
+.mover-loser  { color: var(--red);   background: rgba(230, 90, 90, 0.12); }
+.mover-gap    { color: var(--accent, #6aa1ff); background: rgba(106, 161, 255, 0.12); }
+
 .watch-add { display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); }
 .watch-add input { flex: 1; min-width: 0; text-transform: uppercase; }
 

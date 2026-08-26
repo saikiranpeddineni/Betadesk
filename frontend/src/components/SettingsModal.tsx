@@ -12,6 +12,9 @@ const FIELDS: { key: keyof RiskConfig; label: string; hint: string; step?: numbe
   { key: "max_drawdown_pct", label: "Max drawdown % (kill switch)", hint: "halts until manually reset", step: 1 },
   { key: "consecutive_loss_limit", label: "Loss streak limit", hint: "losses in a row before cooldown" },
   { key: "cooldown_minutes", label: "Cooldown minutes", hint: "pause after a loss streak" },
+  { key: "strategy_consecutive_loss_limit", label: "Strategy loss streak limit", hint: "losses in a row before a strategy pauses" },
+  { key: "strategy_cooldown_minutes", label: "Strategy cooldown minutes", hint: "how long a strategy stays paused after its loss streak" },
+  { key: "symbol_cooldown_minutes", label: "Symbol cooldown minutes", hint: "per-ticker lockout after a loss on that symbol" },
   { key: "no_entry_minutes_before_close", label: "No entries before close (min)", hint: "stop opening new trades" },
   { key: "flatten_minutes_before_close", label: "Flatten before close (min)", hint: "close everything for the day" },
   { key: "max_daily_trades", label: "Max daily trades", hint: "hard cap on total entries per session" },
@@ -43,10 +46,18 @@ export function SettingsModal(props: { onClose: () => void }) {
     }
     setSaving(true);
     try {
-      await api.updateRisk(payload);
+      const saved = await api.updateRisk(payload);
+      const savedNum = saved as unknown as Record<string, number>;
+      const clamped = Object.entries(payload)
+        .filter(([k, v]) => Math.abs(savedNum[k] - v) > 1e-9)
+        .map(([k, v]) => `${k}: requested ${v}, applied ${savedNum[k]}`);
       const s = await api.status();
       useStore.getState().setStatus(s);
-      showToast("info", "Risk settings saved");
+      if (clamped.length > 0) {
+        showToast("error", `Saved with policy-ceiling clamps — raise RISK_CEILING_* in .env (restart needed) to go higher. ${clamped.join("; ")}`);
+      } else {
+        showToast("info", "Risk settings saved");
+      }
       props.onClose();
     } catch (e) {
       showToast("error", (e as Error).message);

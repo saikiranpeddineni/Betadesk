@@ -1,0 +1,8 @@
+exit_at,symbol,strategy,side,qty,entry_price,exit_price,pnl,r_multiple,exit_reason
+2026-08-20T13:41:00+00:00,QQQ,orb,long,34.0,714.4779,713.1873,-43.88,-0.81,Momentum faded (Close < VWAP)
+2026-08-20T14:17:00+00:00,MU,orb,long,25.0,955.151,948.3253,-170.64,-1.03,stop_loss
+2026-08-20T14:20:00+00:00,AMZN,gap_and_go,short,93.0,262.4375,261.4123,95.34,1.05,stop_loss
+2026-08-20T14:47:00+00:00,AAPL,momentum,short,77.0,317.1266,316.9234,15.65,0.25,EMA9 crossed back above EMA20 -- momentum faded
+2026-08-20T15:42:00+00:00,NVDA,bb_squeeze,short,56.0,216.8266,215.98,47.41,1.68,scale_out
+2026-08-20T15:56:00+00:00,NVDA,bb_squeeze,short,56.0,216.8266,216.2132,34.35,1.22,stop_loss
+2026-08-20T19:55:00+00:00,MU,gap_and_go,long,25.0,961.7623,969.686,198.09,0.5,end of day

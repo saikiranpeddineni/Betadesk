@@ -8,6 +8,8 @@ system adapts as conditions change.
 
 from __future__ import annotations
 
+import os
+
 import pandas as pd
 
 from app.core.domain import Regime
@@ -15,6 +17,7 @@ from app.core.domain import Regime
 ER_TREND_THRESHOLD = 0.30
 VOL_PERCENTILE_THRESHOLD = 0.85
 SLOPE_LOOKBACK = 10
+SLOPE_MIN_PCT = 0.02  # |10-bar EMA20 slope| below this counts as directionless
 
 
 def detect_regime(df: pd.DataFrame) -> tuple[Regime, dict]:
@@ -24,9 +27,11 @@ def detect_regime(df: pd.DataFrame) -> tuple[Regime, dict]:
         return Regime.RANGE, details
 
     er = df["er20"].iloc[-1]
-    atr_pct = (df["atr14"] / df["close"] * 100.0).tail(390)
-    current_vol = atr_pct.iloc[-1]
-    vol_percentile = float((atr_pct <= current_vol).mean()) if pd.notna(current_vol) else 0.5
+    atr_pct = (df["atr14"] / df["close"] * 100.0).tail(390).dropna()
+    current_vol = atr_pct.iloc[-1] if len(atr_pct) else float("nan")
+    vol_percentile = (
+        float((atr_pct <= current_vol).mean()) if pd.notna(current_vol) and len(atr_pct) else 0.5
+    )
 
     ema = df["ema20"]
     slope_pct = 0.0
@@ -41,9 +46,21 @@ def detect_regime(df: pd.DataFrame) -> tuple[Regime, dict]:
     }
 
     if er_val >= ER_TREND_THRESHOLD:
-        return (Regime.TREND_UP if slope_pct > 0 else Regime.TREND_DOWN), details
+        if slope_pct > SLOPE_MIN_PCT:
+            return Regime.TREND_UP, details
+        if slope_pct < -SLOPE_MIN_PCT:
+            return Regime.TREND_DOWN, details
+        # Trend strength without a decisive direction: fall through to the
+        # volatility check rather than defaulting to TREND_DOWN.
     if vol_percentile >= VOL_PERCENTILE_THRESHOLD:
         return Regime.VOLATILE, details
+
+    # Persistent grind: a low efficiency ratio with a decisive EMA20 slope is
+    # still a direction. Calling it RANGE down-weights breakout strategies to
+    # 0.10x exactly when trend-following matters most (2026-08-24 flush).
+    if os.environ.get("BOT_REGIME_SLOPE") == "1" and abs(slope_pct) >= SLOPE_MIN_PCT * 4:
+        return (Regime.TREND_UP, details) if slope_pct > 0 else (Regime.TREND_DOWN, details)
+
     return Regime.RANGE, details
 
 

@@ -78,7 +78,7 @@ def test_engine_start_stop_demo(client):
 
 def test_live_mode_is_gated(client):
     r = client.post("/api/engine/start", json={"mode": "live", "confirm": "LIVE"})
-    assert r.status_code == 400
+    assert r.status_code == 403
     assert "disabled" in r.json()["detail"].lower()
 
 

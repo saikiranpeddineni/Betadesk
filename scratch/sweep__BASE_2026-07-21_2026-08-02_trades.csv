@@ -1,0 +1,93 @@
+day,symbol,strategy,side,qty,entry,exit,pnl,r,exit_reason
+2026-07-21,QQQ,orb,short,35.0,703.8492,705.7211,-65.52,-1.08,stop_loss
+2026-07-21,AAPL,orb,long,76.0,327.3555,326.6347,-54.78,-1.1,stop_loss
+2026-07-21,MU,gap_and_go,long,13.0,943.6637,967.05,304.02,2.42,scale_out
+2026-07-22,MU,gap_and_go,long,13.0,943.6637,971.0657,356.23,2.83,end of day
+2026-07-22,AMD,orb,long,46.0,545.109,545.6608,25.38,0.13,Momentum faded (Close < VWAP)
+2026-07-22,NVDA,orb,long,121.0,207.3315,206.7786,-66.9,-0.57,Momentum faded (Close < VWAP)
+2026-07-22,NVDA,bb_squeeze,long,60.0,208.6367,209.86,73.4,1.89,scale_out
+2026-07-23,NVDA,bb_squeeze,long,60.0,208.6367,212.3575,223.25,5.75,end of day
+2026-07-23,NVDA,orb,long,119.0,210.6721,209.6781,-118.29,-1.04,stop_loss
+2026-07-23,META,orb,long,41.0,613.6027,610.1679,-140.83,-1.02,Momentum faded (Close < VWAP)
+2026-07-23,AMD,momentum,short,45.0,550.4299,551.5103,-48.62,-0.39,Momentum faded (Close > VWAP)
+2026-07-23,MSFT,orb,short,66.0,378.3843,378.4557,-4.71,-0.08,stop_loss
+2026-07-23,QQQ,orb,short,18.0,691.5467,689.4679,37.42,1.39,Scaled out 50% at 2R
+2026-07-23,SPY,orb,short,17.0,737.1625,735.9722,20.24,1.26,Scaled out 50% at 2R
+2026-07-23,TSLA,orb,short,79.0,319.1212,320.5641,-113.99,-1.05,stop_loss
+2026-07-23,SPY,orb,short,17.0,737.1625,737.3074,-2.46,-0.15,stop_loss
+2026-07-23,QQQ,orb,short,18.0,691.5467,691.6883,-2.55,-0.09,stop_loss
+2026-07-24,AMZN,gap_and_go,short,106.0,235.8428,233.5867,239.15,1.18,end of day
+2026-07-24,NVDA,momentum,long,120.0,208.3517,207.1586,-143.17,-1.04,stop_loss
+2026-07-24,QQQ,orb,short,18.0,689.1821,686.4473,49.23,1.55,Scaled out 50% at 2R
+2026-07-24,MU,orb,short,26.0,936.2627,936.4473,-4.8,-0.02,stop_loss
+2026-07-24,AMD,orb,short,47.0,529.894,529.996,-4.79,-0.02,stop_loss
+2026-07-24,AAPL,orb,long,38.0,326.4853,328.7492,86.03,1.93,Scaled out 50% at 2R
+2026-07-24,TSLA,orb,short,40.0,315.137,310.4821,186.2,1.96,Scaled out 50% at 2R
+2026-07-24,QQQ,orb,short,18.0,689.1821,689.3178,-2.44,-0.08,stop_loss
+2026-07-24,NVDA,orb,long,120.0,209.3619,209.3181,-5.26,-0.05,stop_loss
+2026-07-24,SPY,orb,long,34.0,742.9336,741.5617,-46.64,-1.12,stop_loss
+2026-07-24,QQQ,bb_squeeze,long,36.0,691.2382,689.722,-54.58,-1.1,stop_loss
+2026-07-25,MU,vwap_reversion,long,27.0,914.3428,909.688,-125.68,-1.04,stop_loss
+2026-07-25,AAPL,orb,long,39.0,326.4853,333.2133,262.39,5.72,end of day
+2026-07-25,TSLA,orb,short,40.0,315.137,311.5823,142.19,1.5,end of day
+2026-07-27,NVDA,orb,short,125.0,201.2697,202.5905,-165.1,-1.03,stop_loss
+2026-07-27,MU,gap_and_go,short,13.5,921.3257,899.05,300.72,2.26,scale_out
+2026-07-27,AMD,orb,short,25.0,504.0842,496.9094,179.37,1.4,Scaled out 50% at 2R
+2026-07-27,QQQ,orb,short,18.0,684.3531,681.6563,48.54,1.48,Scaled out 50% at 2R
+2026-07-27,SPY,orb,short,17.0,741.2017,739.4279,30.15,1.51,Scaled out 50% at 2R
+2026-07-28,MU,gap_and_go,short,13.5,921.3257,888.4727,443.52,3.33,end of day
+2026-07-28,AMD,orb,short,25.0,504.0842,493.9438,253.51,1.97,end of day
+2026-07-28,SPY,orb,short,17.0,741.2017,738.9278,38.66,1.93,end of day
+2026-07-28,QQQ,orb,short,19.0,684.3531,681.8263,48.01,1.39,end of day
+2026-07-28,QQQ,orb,short,18.0,673.1853,669.6939,62.85,2.26,Scaled out 50% at 2R
+2026-07-28,SPY,orb,short,34.0,736.9326,738.1176,-40.29,-1.14,stop_loss
+2026-07-28,MU,orb,short,31.0,807.9734,813.4427,-169.55,-0.76,Momentum faded (Close > VWAP)
+2026-07-28,AMD,orb,short,56.0,449.73,452.9706,-181.47,-1.03,stop_loss
+2026-07-28,QQQ,orb,short,19.0,673.1853,673.3246,-2.65,-0.09,stop_loss
+2026-07-28,META,orb,short,21.0,593.7012,588.1226,117.15,2.3,Scaled out 50% at 2R
+2026-07-28,AAPL,momentum,short,75.0,337.2675,338.3277,-79.52,-0.94,EMA9 crossed back above EMA20 -- momentum faded
+2026-07-28,META,orb,short,22.0,593.7012,594.2338,-11.72,-0.22,stop_loss
+2026-07-28,MSFT,orb,long,63.0,399.7099,398.7302,-61.72,-1.09,stop_loss
+2026-07-28,MU,relative_strength,short,31.0,817.0766,812.66,136.91,1.76,take_profit
+2026-07-28,AMD,vwap_reversion,short,54.0,463.4173,455.4311,431.25,3.87,Reversion achieved (hit VWAP)
+2026-07-29,MSFT,orb,short,65.0,391.2917,391.3683,-4.98,-0.05,stop_loss
+2026-07-29,META,orb,short,43.0,588.6223,590.7381,-90.98,-1.06,stop_loss
+2026-07-29,AMZN,momentum,long,111.0,229.7459,229.0042,-82.33,-1.07,stop_loss
+2026-07-29,QQQ,orb,short,38.0,671.0458,672.9946,-74.05,-1.07,stop_loss
+2026-07-29,NVDA,orb,short,65.0,194.5111,192.3585,139.92,2.15,Scaled out 50% at 2R
+2026-07-29,AMD,orb,short,29.0,440.5519,431.3963,265.51,1.83,Scaled out 50% at 2R
+2026-07-29,AMZN,orb,short,112.0,228.2643,228.3057,-4.64,-0.11,stop_loss
+2026-07-29,MU,vwap_reversion,long,32.0,782.9866,778.8442,-132.56,-1.04,stop_loss
+2026-07-29,AAPL,orb,long,75.0,341.2332,340.9518,-21.11,-0.47,Momentum faded (Close < VWAP)
+2026-07-29,AMD,orb,short,29.0,440.5519,440.6381,-2.5,-0.02,stop_loss
+2026-07-29,MU,vwap_reversion,long,33.0,766.7133,766.5567,-5.17,-0.05,stop_loss
+2026-07-30,NVDA,orb,short,66.0,194.5111,194.5489,-2.49,-0.04,stop_loss
+2026-07-30,AMD,vwap_reversion,short,57.0,448.6603,449.2048,-31.04,-0.27,stop_loss
+2026-07-30,AMD,vwap_reversion,short,57.0,447.4655,438.06,536.11,6.13,take_profit
+2026-07-30,MU,gap_and_go,long,16.0,802.4405,839.69,595.99,2.53,scale_out
+2026-07-30,MSFT,orb,long,58.0,442.8836,445.4909,151.22,0.49,Momentum faded (Close < VWAP)
+2026-07-30,SPY,bb_squeeze,long,35.0,737.4175,737.2725,-5.07,-0.1,stop_loss
+2026-07-30,NVDA,bb_squeeze,short,135.0,192.9614,193.6487,-92.79,-1.06,stop_loss
+2026-07-30,SPY,orb,long,17.0,738.4177,739.612,20.3,1.36,Scaled out 50% at 2R
+2026-07-31,QQQ,gap_and_go,long,19.0,675.215,684.26,171.85,2.4,scale_out
+2026-07-31,MU,gap_and_go,long,16.0,802.4405,875.1749,1163.75,4.94,end of day
+2026-07-31,QQQ,gap_and_go,long,19.0,675.215,683.3933,155.39,2.17,end of day
+2026-07-31,AMD,vwap_reversion,short,53.0,493.1913,486.5823,350.28,2.8,end of day
+2026-07-31,SPY,orb,long,18.0,738.4177,741.2567,51.1,3.23,end of day
+2026-07-31,MU,orb,long,28.0,923.7047,911.1777,-350.76,-1.01,stop_loss
+2026-07-31,MSFT,orb,long,57.0,461.6423,458.8282,-160.4,-1.03,stop_loss
+2026-07-31,SPY,orb,short,17.0,743.0714,740.378,45.79,2.27,Scaled out 50% at 2R
+2026-07-31,TSLA,orb,short,42.0,307.3285,302.8706,187.23,2.36,Scaled out 50% at 2R
+2026-07-31,TSLA,orb,short,43.0,307.3285,307.3915,-2.71,-0.03,stop_loss
+2026-07-31,NVDA,gap_and_go,long,132.0,198.8298,197.4105,-187.35,-1.03,stop_loss
+2026-07-31,MU,vwap_reversion,long,30.0,847.5695,842.3315,-157.14,-1.03,stop_loss
+2026-07-31,META,gap_and_go,long,47.0,551.4003,548.5603,-133.48,-1.04,stop_loss
+2026-07-31,MSFT,bb_squeeze,long,28.0,459.6119,462.39,77.79,1.66,scale_out
+2026-07-31,SPY,orb,short,18.0,743.0714,743.2186,-2.65,-0.12,stop_loss
+2026-07-31,AMZN,orb,long,48.0,269.7939,271.3757,75.93,1.77,Scaled out 50% at 2R
+2026-07-31,MU,vwap_reversion,long,31.0,828.9858,828.8242,-5.01,-0.05,stop_loss
+2026-07-31,MU,vwap_reversion,long,31.0,832.0364,831.0338,-31.08,-0.29,stop_loss
+2026-07-31,AMZN,orb,long,49.0,269.7939,269.736,-2.84,-0.06,stop_loss
+2026-07-31,MU,vwap_reversion,long,31.0,837.0674,854.09,527.7,5.01,take_profit
+2026-07-31,MU,bb_squeeze,short,31.0,838.1823,838.3476,-5.12,-0.04,stop_loss
+2026-08-01,MSFT,bb_squeeze,long,28.0,459.6119,465.6069,167.86,3.59,end of day

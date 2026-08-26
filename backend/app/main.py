@@ -10,8 +10,8 @@ the production frontend from frontend/dist.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import sys
+from contextlib import asynccontextmanager
 
 # Workaround for asyncio Proactor issue on Windows (ConnectionResetError on websocket close)
 if sys.platform == "win32":
@@ -43,7 +43,6 @@ from app.db.database import Database
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    configure_std_logging()
     settings = settings or get_settings()
     db = Database(settings.resolved_db_path)
     engine = TradingEngine(settings, db)
@@ -53,6 +52,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # Configure std logging HERE, not at import time: uvicorn applies its
+        # own dictConfig after module import, which disables pre-existing
+        # loggers -- the 2026-08-25 session produced a 0-byte log file.
+        configure_std_logging()
         hub.set_loop(asyncio.get_running_loop())
         await engine.ensure_data()
         applog.info("app", f"AlphaDesk v{__version__} ready -- mode={settings.mode}")
@@ -65,6 +68,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.engine = engine
     app.state.hub = hub
     app.state.backtest_lock = asyncio.Lock()
+    app.state.train_lock = asyncio.Lock()
 
     app.add_middleware(
         CORSMiddleware,
@@ -95,12 +99,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 bootstrap["positions"] = [p.to_payload() for p in await engine.broker.positions()]
                 account = await engine.broker.account()
+                day_pnl = engine.portfolio.day_pnl(account.equity) if engine.portfolio else 0.0
+                base_eq = (engine.portfolio.session_start_equity or account.equity or 1.0) if engine.portfolio else 1.0
                 bootstrap["account"] = {
                     "equity": account.equity,
                     "cash": account.cash,
                     "buying_power": account.buying_power,
-                    "day_pnl": round(engine.portfolio.day_pnl(account.equity), 2) if engine.portfolio else 0.0,
-                    "day_pnl_pct": 0.0,
+                    "day_pnl": round(day_pnl, 2),
+                    "day_pnl_pct": round(day_pnl / base_eq * 100.0, 3),
                     "drawdown_pct": round(engine.portfolio.drawdown_pct(account.equity), 2) if engine.portfolio else 0.0,
                 }
             except Exception:  # noqa: BLE001

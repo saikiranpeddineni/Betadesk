@@ -65,6 +65,14 @@ class Broker(ABC):
     @abstractmethod
     async def resize_protective_orders(self, symbol: str, new_qty: float) -> None: ...
 
+    async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+        """Ratchet an open position's stop to a better price (trailing).
+
+        Only ever called with an improvement in the position's favor.
+        Returns True when the protective order was updated. Default: unsupported.
+        """
+        return False
+
     @abstractmethod
     def drain_fills(self) -> list[Fill]:
         """Return fills that occurred since the last drain (and clear them)."""

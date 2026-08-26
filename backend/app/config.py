@@ -25,7 +25,12 @@ VALID_BROKERS = ("paper_sim", "alpaca")
 
 
 class RiskConfig(BaseModel):
-    """Runtime-tunable risk parameters. Defaults favor capital preservation."""
+    """Runtime-tunable risk parameters. Defaults favor capital preservation.
+
+    Hard ceilings encode standing policy: risk settings may be tightened at
+    will but can never exceed these caps -- API updates, stored configs and
+    tuning sweeps are all clamped silently-with-warning.
+    """
 
     # --- Order Execution ---
     entry_order_type: str = Field("market", pattern="^(market|limit)$")
@@ -33,14 +38,15 @@ class RiskConfig(BaseModel):
     # --- Core Risk ---
     risk_per_trade_pct: float = Field(0.5, ge=0.01, le=5.0)
     max_position_pct: float = Field(100.0, ge=1.0, le=100.0)
-    max_open_positions: int = Field(4, ge=1, le=50)
-    max_daily_loss_pct: float = Field(2.0, ge=0.1, le=25.0)
-    max_drawdown_pct: float = Field(10.0, ge=1.0, le=50.0)
+    max_open_positions: int = Field(20, ge=1, le=1000)
+    max_daily_loss_pct: float = Field(25.0, ge=0.1, le=100.0)
+    max_drawdown_pct: float = Field(10.0, ge=1.0, le=100.0)
 
     # --- Cooldowns (global + per-symbol + per-strategy) ---
     consecutive_loss_limit: int = Field(3, ge=1, le=20)
     cooldown_minutes: int = Field(30, ge=1, le=390)
     symbol_cooldown_minutes: int = Field(30, ge=0, le=390)       # per-ticker cooldown after a loss
+    symbol_cooldown_escalation: bool = Field(True)               # double cooldown per repeat loss
     strategy_consecutive_loss_limit: int = Field(3, ge=1, le=20) # per-strategy consecutive loss limit
     strategy_cooldown_minutes: int = Field(30, ge=0, le=390)     # per-strategy pause duration
     max_daily_trades: int = Field(50, ge=1, le=200)                # hard cap on total entries per session
@@ -48,14 +54,87 @@ class RiskConfig(BaseModel):
     # --- Session Windows ---
     no_entry_minutes_before_close: int = Field(30, ge=0, le=180)
     flatten_minutes_before_close: int = Field(5, ge=0, le=60)
+    # ET windows where new entries are blocked, e.g. "10:05-10:40,15:00-15:30"
+    entry_block_windows: str = Field("", max_length=200)
 
     # --- Instrument Quality ---
     min_price: float = Field(5.0, ge=0.0)
     min_avg_dollar_volume: float = Field(1_000_000.0, ge=0.0)
     min_stop_pct: float = Field(0.0, ge=0.0, le=5.0)  # 0 = original behavior (no minimum enforced)
+    # Stop distance floored at this % of the session's traded range so stops can't
+    # sit inside ordinary noise. 0 = disabled. Addresses "noise-tight stop" deaths
+    # measured in the 2026-08-24 post-mortem (stops of 0.2-0.9% on 3-5% range days).
+    min_stop_range_pct: float = Field(0.0, ge=0.0, le=50.0)
+    # Stop distance CEILING in units of intraday ATR14: an entry whose stop is
+    # farther than k noise-units away has no nearby invalidation point and
+    # historically resolves as a full-R donation on failed breakouts.
+    # 0 = disabled.
+    max_stop_atr_mult: float = Field(0.0, ge=0.0, le=50.0)
 
     # --- ML Gate ---
     ml_confidence_threshold: float = Field(0.55, ge=0.0, le=1.0)
+
+    model_config = {"validate_assignment": True}
+
+    def model_post_init(self, __context) -> None:
+        """Clamp risk settings to standing policy ceilings (never-increase).
+
+        Tightening is always allowed; values above the caps are silently
+        lowered-with-warning so API updates, stored configs and tuning sweeps
+        can never exceed policy (restores the guardrail that was live on
+        2026-08-25 -- without it a mid-session UI edit could raise exposure
+        unchecked).
+        """
+        try:
+            from app.core.logging import applog
+
+            ceilings = risk_ceilings()
+            for field_name in (
+                "risk_per_trade_pct",
+                "max_position_pct",
+                "max_open_positions",
+                "max_daily_loss_pct",
+                "max_drawdown_pct",
+            ):
+                cap = ceilings.get(field_name)
+                if cap is None:
+                    continue
+                val = getattr(self, field_name)
+                if val > cap:
+                    applog.warning(
+                        "config",
+                        f"Risk ceilings applied (policy: minimal risk): "
+                        f"{field_name} {val} -> {cap}",
+                    )
+                    setattr(self, field_name, cap)
+        except Exception:  # noqa: BLE001 - bootstrap before Settings exists
+            pass
+
+
+# Bootstrap fallbacks used only when Settings is unavailable (first import);
+# live values always come from Settings / .env -- never edit these to raise risk.
+DEFAULT_RISK_CEILINGS: dict = {
+    "risk_per_trade_pct": 1.0,
+    "max_position_pct": 25.0,
+    "max_open_positions": 4,
+    "max_daily_loss_pct": 1.0,
+    "max_drawdown_pct": 20.0,
+}
+
+
+def risk_ceilings() -> dict:
+    """Policy ceilings for risk values, configurable via RISK_CEILING_* env vars."""
+    try:
+        s = get_settings()
+        return {
+            "risk_per_trade_pct": s.risk_ceiling_per_trade_pct,
+            "max_position_pct": s.risk_ceiling_max_position_pct,
+            "max_open_positions": s.risk_ceiling_max_open_positions,
+            "max_daily_loss_pct": s.risk_ceiling_max_daily_loss_pct,
+            "max_drawdown_pct": s.risk_ceiling_max_drawdown_pct,
+        }
+    except Exception:  # noqa: BLE001 - bootstrap before Settings exists
+        return dict(DEFAULT_RISK_CEILINGS)
 
 
 class Settings(BaseSettings):
@@ -84,8 +163,8 @@ class Settings(BaseSettings):
     # Risk defaults (seed RiskConfig)
     risk_per_trade_pct: float = Field(0.5, validation_alias="RISK_PER_TRADE_PCT")
     max_position_pct: float = Field(20.0, validation_alias="MAX_POSITION_PCT")
-    max_open_positions: int = Field(4, validation_alias="MAX_OPEN_POSITIONS")
-    max_daily_loss_pct: float = Field(2.0, validation_alias="MAX_DAILY_LOSS_PCT")
+    max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
+    max_daily_loss_pct: float = Field(25.0, validation_alias="MAX_DAILY_LOSS_PCT")
     max_drawdown_pct: float = Field(10.0, validation_alias="MAX_DRAWDOWN_PCT")
     consecutive_loss_limit: int = Field(3, validation_alias="CONSECUTIVE_LOSS_LIMIT")
     cooldown_minutes: int = Field(30, validation_alias="COOLDOWN_MINUTES")
@@ -96,6 +175,7 @@ class Settings(BaseSettings):
     no_entry_minutes_before_close: int = Field(30, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
     entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
+    max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")
     flatten_minutes_before_close: int = Field(5, validation_alias="FLATTEN_MINUTES_BEFORE_CLOSE")
 
     # Paper simulator
@@ -110,6 +190,16 @@ class Settings(BaseSettings):
         "SPY,QQQ,AAPL,NVDA,TSLA,MSFT,AMD,META", validation_alias="DEFAULT_WATCHLIST"
     )
     scanner_refresh_minutes: int = Field(15, validation_alias="SCANNER_REFRESH_MINUTES")
+    # Live top-mover injection into the watchlist. Disable for closer
+    # backtest/live parity (backtests never see screener-driven symbols).
+    enable_mover_screener: bool = Field(True, validation_alias="ENABLE_MOVER_SCREENER")
+
+    # ---- Risk policy ceilings (never-increase guardrail, tunable via .env) ----
+    risk_ceiling_per_trade_pct: float = Field(1.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
+    risk_ceiling_max_position_pct: float = Field(25.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
+    risk_ceiling_max_open_positions: int = Field(4, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
+    risk_ceiling_max_daily_loss_pct: float = Field(1.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    risk_ceiling_max_drawdown_pct: float = Field(20.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
 
 
     # AI
@@ -166,6 +256,7 @@ class Settings(BaseSettings):
             no_entry_minutes_before_close=self.no_entry_minutes_before_close,
             flatten_minutes_before_close=self.flatten_minutes_before_close,
             min_stop_pct=self.min_stop_pct,
+            max_stop_atr_mult=self.max_stop_atr_mult,
             ml_confidence_threshold=self.ml_confidence_threshold,
         )
 

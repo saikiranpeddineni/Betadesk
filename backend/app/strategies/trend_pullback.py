@@ -1,15 +1,15 @@
-"""Trend Pullback / EMA Cloud Strategy.
+﻿"""Trend Pullback / EMA Cloud Strategy.
 
 Buys pullbacks in established trends instead of chasing breakouts.
 Waits for price to dip into the EMA20/EMA50 value zone on low volume,
-then enters on a rejection wick candle. High R:R (typically 2.5–3.5R).
+then enters on a rejection wick candle. High R:R (typically 2.5â€“3.5R).
 """
 
 from __future__ import annotations
 
-import pandas as pd
-from datetime import time
 from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
@@ -34,7 +34,7 @@ class TrendPullback(Strategy):
     default_params = {
         "min_er20": 0.35,       # Efficiency Ratio -- trend strength gate
         "max_vol_z": 0.5,       # max volume Z on the pullback (low-volume dip required)
-        "min_wick_ratio": 0.40, # rejection wick must be ≥ 40% of candle range
+        "min_wick_ratio": 0.40, # rejection wick must be â‰¥ 40% of candle range
         "reward_risk": 3.0,
     }
 
@@ -48,14 +48,14 @@ class TrendPullback(Strategy):
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty:
             return None
-            
+
         last_row = df.iloc[-1]
-            
+
         # Early exit management for open positions (VWAP Trailing Runner)
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
                 return None
-                
+
             from datetime import time
             now_time = df.index[-1].astimezone(ET).time()
             if now_time >= time(15, 55):
@@ -67,37 +67,36 @@ class TrendPullback(Strategy):
                     reason="End of day exit (15:55 ET)",
                     price=float(last_row["close"]),
                 )
-                
+
             vwap = float(last_row["vwap"]) if pd.notna(last_row.get("vwap")) else None
             if vwap is not None:
-                # If we scaled out 50% (runner), use VWAP to exit the rest
-                if ctx.position.qty > 0 and abs(ctx.position.qty) < getattr(ctx.position, "initial_qty", abs(ctx.position.qty)):
-                    if float(last_row["close"]) < vwap:
-                        return Signal(
-                            symbol=symbol,
-                            action=SignalAction.EXIT,
-                            confidence=0.9,
-                            strategy=self.name,
-                            reason="Runner momentum faded (Close < VWAP)",
-                            price=float(last_row["close"]),
-                        )
-                if ctx.position.qty < 0 and abs(ctx.position.qty) < getattr(ctx.position, "initial_qty", abs(ctx.position.qty)):
-                    if float(last_row["close"]) > vwap:
-                        return Signal(
-                            symbol=symbol,
-                            action=SignalAction.EXIT,
-                            confidence=0.9,
-                            strategy=self.name,
-                            reason="Runner momentum faded (Close > VWAP)",
-                            price=float(last_row["close"]),
-                        )
+                initial = ctx.position.initial_qty
+                has_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+                if ctx.position.qty > 0 and has_runner and float(last_row["close"]) < vwap:
+                    return Signal(
+                        symbol=symbol,
+                        action=SignalAction.EXIT,
+                        confidence=0.9,
+                        strategy=self.name,
+                        reason="Runner momentum faded (Close < VWAP)",
+                        price=float(last_row["close"]),
+                    )
+                if ctx.position.qty < 0 and has_runner and float(last_row["close"]) > vwap:
+                    return Signal(
+                        symbol=symbol,
+                        action=SignalAction.EXIT,
+                        confidence=0.9,
+                        strategy=self.name,
+                        reason="Runner momentum faded (Close > VWAP)",
+                        price=float(last_row["close"]),
+                    )
             return None
 
         et_dates = df.index.tz_convert(ET).date
         today = et_dates[-1]
 
         # Only trade once per symbol per day
-        if (symbol, today) in self._traded:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
 
         p = self.params
@@ -124,7 +123,7 @@ class TrendPullback(Strategy):
         # Trend strength gate
         if er20 < p["min_er20"]:
             return None
-            
+
         vwap = float(last_row["vwap"]) if "vwap" in last_row and pd.notna(last_row["vwap"]) else None
 
         is_uptrend = (ema20 > ema50) and ((ema20 - ema50) / ema50 >= 0.002)
@@ -143,7 +142,7 @@ class TrendPullback(Strategy):
 
         # Long Setup (uptrend pullback)
         if is_uptrend:
-            # Price dipped into the value zone (between EMA20 and EMA50 ± buffer)
+            # Price dipped into the value zone (between EMA20 and EMA50 Â± buffer)
             if low_px <= ema20 and low_px >= (ema50 - 0.5 * atr14):
                 # RSI is cooled down (not overbought, not in freefall)
                 if 40.0 <= rsi14 <= 55.0:
@@ -153,7 +152,6 @@ class TrendPullback(Strategy):
                     if close_px > open_px and close_px > ema20 and wick_ratio >= p["min_wick_ratio"]:
                         confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
                         stop = ema50 - 0.5 * atr14
-                        self._traded.add((symbol, today))
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.ENTER_LONG,
@@ -178,7 +176,6 @@ class TrendPullback(Strategy):
                     if close_px < open_px and close_px < ema20 and wick_ratio >= p["min_wick_ratio"]:
                         confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
                         stop = ema50 + 0.5 * atr14
-                        self._traded.add((symbol, today))
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.ENTER_SHORT,

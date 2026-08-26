@@ -17,7 +17,8 @@ Capital preservation rules, in evaluation order:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -34,6 +35,8 @@ from app.core.domain import (
     TradeRecord,
 )
 from app.core.logging import applog
+
+ET = ZoneInfo("America/New_York")
 
 PDT_EQUITY_MIN = 25_000.0
 PDT_MAX_DAY_TRADES = 3  # in any rolling 5-business-day window
@@ -94,7 +97,12 @@ class RiskManager:
         self.strategy_cooldowns: dict[str, datetime] = {}
         # Per-symbol tracking
         self.symbol_cooldowns: dict[str, datetime] = {}
+        # Symbols discovered live by the scanner/screener — exempt from
+        # min_price / min_avg_dollar_volume entry floors (synced by engine)
+        self.live_mover_symbols: set[str] = set()
+        self.symbol_loss_streaks: dict[str, int] = {}
         self._pdt_warned = False
+        self._blocked_windows: list[tuple[time, time]] | None = None
 
     # ---- risk state persistence (survives restarts) ----
 
@@ -150,17 +158,25 @@ class RiskManager:
         strategy = trade.strategy or "manual"
         now_dt = now or datetime.now(UTC)
 
-        if trade.pnl <= 0:
+        # Scratches (breakeven stops / trail exits near entry) are neither wins
+        # nor losses for streak purposes -- punishing them would pause trading
+        # after routine runner-protection exits.
+        r = trade.r_multiple
+        is_scratch = r is not None and -0.35 < float(r) < 0.35
+
+        if trade.pnl <= 0 and not is_scratch:
             symbol = trade.symbol.upper()
-            # Per-symbol cooldown
+            # Per-symbol cooldown, escalating on repeat losses of the same ticker
             if self.config.symbol_cooldown_minutes > 0:
-                self.symbol_cooldowns[symbol] = now_dt + timedelta(
-                    minutes=self.config.symbol_cooldown_minutes
-                )
+                streak = self.symbol_loss_streaks.get(symbol, 0) + 1
+                self.symbol_loss_streaks[symbol] = streak
+                factor = 2 ** min(streak - 1, 3) if self.config.symbol_cooldown_escalation else 1
+                minutes = min(self.config.symbol_cooldown_minutes * factor, 390)
+                self.symbol_cooldowns[symbol] = now_dt + timedelta(minutes=minutes)
                 applog.warning(
                     "risk",
-                    f"Loss on {symbol} -- cooling down this ticker for "
-                    f"{self.config.symbol_cooldown_minutes} minutes",
+                    f"Loss on {symbol} (streak {streak}) -- cooling down this ticker for "
+                    f"{minutes} minutes",
                 )
             # Global consecutive loss tracking
             self.consecutive_losses += 1
@@ -183,8 +199,10 @@ class RiskManager:
                     f"pausing for {self.config.strategy_cooldown_minutes} minutes",
                 )
         else:
-            self.consecutive_losses = 0
-            self.strategy_consecutive_losses[strategy] = 0
+            if not is_scratch:
+                self.consecutive_losses = 0
+                self.strategy_consecutive_losses[strategy] = 0
+            self.symbol_loss_streaks.pop(trade.symbol.upper(), None)
             # Clear expired strategy cooldowns
             now_dt2 = now_dt
             self.strategy_cooldowns = {k: v for k, v in self.strategy_cooldowns.items() if v > now_dt2}
@@ -200,7 +218,7 @@ class RiskManager:
         self.strategy_consecutive_losses.clear()
         self.strategy_cooldowns.clear()
         self.symbol_cooldowns.clear()
-        self.symbol_cooldowns.clear()
+        self.symbol_loss_streaks.clear()
 
     def reset_hard_halt(self) -> None:
         self.hard_halted = False
@@ -254,6 +272,22 @@ class RiskManager:
 
     # ---- lightweight pre-check (no market data needed) ----
 
+    def _blocked_entry_windows(self) -> list[tuple[time, time]]:
+        if self._blocked_windows is None:
+            windows: list[tuple[time, time]] = []
+            raw = str(getattr(self.config, "entry_block_windows", "") or "")
+            for chunk in raw.split(","):
+                chunk = chunk.strip()
+                if "-" not in chunk:
+                    continue
+                try:
+                    start_s, end_s = chunk.split("-", 1)
+                    windows.append((time.fromisoformat(start_s.strip()), time.fromisoformat(end_s.strip())))
+                except ValueError:
+                    applog.warning("risk", f"Ignoring malformed entry_block_windows chunk: {chunk!r}")
+            self._blocked_windows = windows
+        return self._blocked_windows
+
     def is_entry_permitted(self, signal: Signal, now: datetime | None = None) -> RiskDecision:
         """Lightweight gate for halts, cooldowns, and time windows.
 
@@ -274,6 +308,11 @@ class RiskManager:
             return RiskDecision(False, f"strategy '{strategy}' cooldown active")
         if self.is_symbol_in_cooldown(symbol, now):
             return RiskDecision(False, f"ticker-specific cooldown active for {symbol}")
+        now = now or datetime.now(UTC)
+        local_t = now.astimezone(ET).time()
+        for start_t, end_t in self._blocked_entry_windows():
+            if start_t <= local_t <= end_t:
+                return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
         if not self.clock.in_entry_window(cfg.no_entry_minutes_before_close, now):
             return RiskDecision(False, "outside entry window (market closed or too near close)")
         return RiskDecision(True, "permitted")
@@ -314,12 +353,15 @@ class RiskManager:
         if bars.empty:
             return RiskDecision(False, "no market data")
         price = signal.price or float(bars["close"].iloc[-1])
-        if price < cfg.min_price:
-            return RiskDecision(False, f"price {price:.2f} below minimum {cfg.min_price}")
-        recent = bars.tail(30)
-        avg_dollar_vol = float((recent["close"] * recent["volume"]).mean())
-        if avg_dollar_vol < cfg.min_avg_dollar_volume:
-            return RiskDecision(False, f"illiquid: avg ${avg_dollar_vol:,.0f}/min below minimum")
+        # Screener-discovered live movers bypass instrument-quality floors
+        # (policy: never reject a scanner/screener symbol on size or liquidity)
+        if symbol not in self.live_mover_symbols:
+            if price < cfg.min_price:
+                return RiskDecision(False, f"price {price:.2f} below minimum {cfg.min_price}")
+            recent = bars.tail(30)
+            avg_dollar_vol = float((recent["close"] * recent["volume"]).mean())
+            if avg_dollar_vol < cfg.min_avg_dollar_volume:
+                return RiskDecision(False, f"illiquid: avg ${avg_dollar_vol:,.0f}/min below minimum")
 
         # 5. PDT protection (rolling window)
         pdt_count = ctx.rolling_day_trades if ctx.rolling_day_trades > 0 else ctx.day_trades_today
@@ -354,6 +396,22 @@ class RiskManager:
             elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
                 stop_loss = round(price + min_dist, 4)
 
+        # 7b. Session-range stop floor: a stop tighter than a fraction of the
+        # day's traded range sits inside ordinary noise and gets harvested.
+        if getattr(cfg, "min_stop_range_pct", 0.0) > 0:
+            try:
+                dates = bars.index.tz_convert(ET).date
+                today_bars = bars[dates == dates[-1]]
+                if len(today_bars) >= 5:
+                    day_range = float(today_bars["high"].max()) - float(today_bars["low"].min())
+                    floor_dist = day_range * (cfg.min_stop_range_pct / 100.0)
+                    if signal.action == SignalAction.ENTER_LONG and (price - stop_loss) < floor_dist:
+                        stop_loss = round(price - floor_dist, 4)
+                    elif signal.action == SignalAction.ENTER_SHORT and (stop_loss - price) < floor_dist:
+                        stop_loss = round(price + floor_dist, 4)
+            except Exception as exc:  # noqa: BLE001
+                applog.debug("risk", f"session-range stop floor skipped: {exc}")
+
         # 8. Stop geometry validation (direction sanity check)
         if signal.action == SignalAction.ENTER_LONG and stop_loss >= price:
             return RiskDecision(False, f"long stop must be below entry ({stop_loss:.4f} >= {price:.4f})")
@@ -365,12 +423,24 @@ class RiskManager:
         if stop_distance < min_distance:
             return RiskDecision(False, f"stop too tight ({stop_distance:.4f})")
 
+        # Stop-width ceiling: a stop farther than k * ATR14 means the setup has
+        # no nearby invalidation point -- the position sizes down so far that a
+        # normal noise pullback still costs the full risk budget (measured
+        # 2026-08-25: ARCT 6x, PRME 9x, IMTX 5x ATR stops all resolved -1R).
+        if cfg.max_stop_atr_mult > 0 and atr is not None and atr > 0:
+            if stop_distance > cfg.max_stop_atr_mult * atr:
+                return RiskDecision(
+                    False,
+                    f"stop wider than {cfg.max_stop_atr_mult:g}x ATR "
+                    f"({stop_distance / atr:.1f}x) -- no nearby invalidation",
+                )
+
         # 9. Fixed % position sizing (unchanged from Original)
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
         qty = int(risk_amount / stop_distance)
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
         qty = min(qty, int(max_notional / price))
-            
+
         if signal.action == SignalAction.ENTER_LONG:
             qty = min(qty, int(max(0.0, ctx.cash) / price))
         if qty < 1:

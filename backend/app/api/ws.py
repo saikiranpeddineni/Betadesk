@@ -44,14 +44,15 @@ class EventHub:
         if not self._clients:
             return
         payload = json.dumps(jsonable_encoder(message), default=str)
-        dead: list[WebSocket] = []
-        for ws in list(self._clients):
+
+        async def _send(ws: WebSocket) -> None:
             try:
-                await ws.send_text(payload)
+                await asyncio.wait_for(ws.send_text(payload), timeout=2.0)
             except Exception:  # noqa: BLE001
-                dead.append(ws)
-        for ws in dead:
-            self._clients.discard(ws)
+                self._clients.discard(ws)
+
+        # Concurrent sends so one slow client can't stall the rest (head-of-line).
+        await asyncio.gather(*[_send(ws) for ws in list(self._clients)])
 
     async def handle(self, ws: WebSocket, bootstrap: dict) -> None:
         await ws.accept()

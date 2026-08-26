@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.core.domain import Signal, SignalAction, OrderSide
+from app.core.domain import OrderSide, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
 
@@ -55,12 +55,10 @@ class MomentumCross(Strategy):
         if any(pd.isna(last.get(c)) for c in needed) or any(pd.isna(prev.get(c)) for c in ("ema9", "ema20")):
             return None
 
-        from zoneinfo import ZoneInfo
         from datetime import time
+        from zoneinfo import ZoneInfo
         ET = ZoneInfo("America/New_York")
         now_time = df.index[-1].astimezone(ET).time()
-        et_dates = df.index.tz_convert(ET).date
-        today = et_dates[-1]
         cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
 
         close = float(last["close"])
@@ -76,12 +74,12 @@ class MomentumCross(Strategy):
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
                 return None
-                
+
             vwap_val = float(last.get("vwap", close))
-            
+
             # (Scale out logic removed, peak run used hard take profit)
-            from zoneinfo import ZoneInfo
             from datetime import time
+            from zoneinfo import ZoneInfo
             ET = ZoneInfo("America/New_York")
             now_time = df.index[-1].astimezone(ET).time()
             if now_time >= time(15, 55):
@@ -93,7 +91,7 @@ class MomentumCross(Strategy):
                     reason="End of day exit (15:55 ET)",
                     price=close,
                 )
-                
+
             if ctx.position.qty > 0 and crossed_down:
                 return Signal(
                     symbol=symbol,
@@ -112,7 +110,7 @@ class MomentumCross(Strategy):
                     reason="EMA9 crossed back above EMA20 -- momentum faded",
                     price=close,
                 )
-                
+
             # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
             if ctx.position.qty > 0 and close < (vwap_val - 0.5 * effective_atr):
                 return Signal(
@@ -124,15 +122,14 @@ class MomentumCross(Strategy):
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
                 )
-                
+
             return None
 
         # (Removed once-per-day block that was added later)
 
         if atr <= 0 or vol_z < p["vol_z_min"]:
             return None
-            
-        cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
+
         if now_time > cutoff_t:
             return None
         confidence = min(0.85, 0.55 + 0.05 * max(0.0, vol_z) + 0.1 * (float(last["er20"]) if pd.notna(last.get("er20")) else 0.0))
@@ -144,7 +141,7 @@ class MomentumCross(Strategy):
         # relative to the VWAP reset, so we ignore structural checks before 10:00 AM ET.
         ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
         vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
-        
+
         minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
 
 
@@ -169,10 +166,8 @@ class MomentumCross(Strategy):
         )
 
         # BNF Panic Blocker: Don't short if the stock is deeply oversold on the multi-day chart
-        daily_sma = float(last.get("daily_sma20", 0.0))
-        if daily_sma <= 0 and "sma_7800" in last and pd.notna(last["sma_7800"]):
-            daily_sma = float(last["sma_7800"])
-        
+        daily_sma = float(ctx.daily_sma20) if ctx.daily_sma20 else 0.0
+
         is_bnf_panic = False
         if daily_sma > 0:
             stretch_pct = ((daily_sma - close) / daily_sma) * 100.0
@@ -189,7 +184,7 @@ class MomentumCross(Strategy):
         ):
             stop = close - p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
-            
+
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -211,7 +206,7 @@ class MomentumCross(Strategy):
         ):
             stop = close + p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
-            
+
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

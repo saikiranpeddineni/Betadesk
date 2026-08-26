@@ -122,6 +122,7 @@ class Position(BaseModel):
     qty: float  # positive = long, negative = short
     avg_entry_price: float
     market_price: float
+    initial_qty: float | None = None  # signed qty at open; None when restored/unknown
     stop_loss: float | None = None
     take_profit: float | None = None
     scale_out_target: float | None = None

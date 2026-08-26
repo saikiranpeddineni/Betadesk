@@ -9,7 +9,6 @@ import pytest
 from app.ai.model import SignalModel
 from app.backtest.engine import BacktestParams, run_backtest
 from app.backtest.metrics import compute_metrics, max_drawdown_pct
-from app.config import DATA_DIR, RiskConfig
 from app.core.domain import TradeRecord
 from app.data.manager import DataManager
 from app.data.synthetic import SyntheticProvider, generate_day
@@ -45,12 +44,15 @@ async def test_backtest_runs_and_reports(data, model, risk_config):
         risk=risk_config,
     )
     result = await run_backtest(data, model, params)
-    assert result.bars_processed > 2000
+    assert result.bars_processed > 1000  # ~390 one-minute replay ticks per session
     assert len(result.equity_curve) > 100
     m = result.metrics
     for key in ("total_return_pct", "max_drawdown_pct", "sharpe", "win_rate", "profit_factor",
                 "total_trades", "expectancy", "final_equity"):
         assert key in m
+    # The frame-advance regression guard: a frozen replay window produces 0
+    # trades while looking perfectly "healthy". Synthetic sessions must trade.
+    assert m["total_trades"] >= 1, "replay produced zero trades -- frame advance is likely broken"
     # Equity stays positive and drawdown respected the 10% kill switch bound (with slack for gaps)
     assert m["final_equity"] > 0
     assert m["max_drawdown_pct"] < 25.0

@@ -1,4 +1,4 @@
-"""Relative Strength Strategy - Event Driven.
+﻿"""Relative Strength Strategy - Event Driven.
 
 Trades the RELATIVE_LAG event type.
 Looks for an asset that is lagging the market but starting to catch up.
@@ -6,9 +6,10 @@ Looks for an asset that is lagging the market but starting to catch up.
 
 from __future__ import annotations
 
-import pandas as pd
 from datetime import time
 from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
@@ -31,6 +32,8 @@ class RelativeStrength(Strategy):
     }
     default_params = {
         "reward_risk": 2.5,
+        "vol_z_min": 1.0,               # lag catching up needs participation
+        "skip_volatile_regime": True,   # divergence fades in panic tapes
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -62,27 +65,32 @@ class RelativeStrength(Strategy):
             return None
 
         # --- Entry Logic ---
-        if (symbol, today) in self._traded:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
 
         if ctx.event_type != EventType.RELATIVE_LAG:
             return None
 
-        vol_z = ctx.facts.volume_z
+        # 60-day ledger: PF 0.51 at 20.8% WR -- entries without volume
+        # participation or during panic regimes almost never caught up.
+        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+            return None
+        if ctx.facts.volume_z < self.params["vol_z_min"]:
+            return None
+
         dist_vwap = ctx.facts.distance_from_vwap_pct
         atr = float(last_row.get("atr14", close_px * 0.015))
-        
+
         # Local 30-bar high/low for breakout confirmation
         local_df = df.iloc[-30:-1]
         if local_df.empty:
             return None
-            
+
         local_high = float(local_df["high"].max())
         local_low = float(local_df["low"].min())
 
         # Long setup (Sector strong, stock lagged but is breaking out)
         if ctx.rs_score is not None and ctx.rs_score > 0.8 and dist_vwap < 0 and close_px > local_high:
-            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -96,7 +104,6 @@ class RelativeStrength(Strategy):
 
         # Short setup (Sector weak, stock lagged but is breaking down)
         if ctx.rs_score is not None and ctx.rs_score < 0.2 and dist_vwap > 0 and close_px < local_low:
-            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
