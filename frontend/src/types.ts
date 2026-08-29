@@ -167,6 +167,7 @@ export interface SessionStats {
   gross_loss: number;
   profit_factor: number | null;
   realized_pnl: number;
+  day_realized_pnl: number;
   avg_win: number;
   avg_loss: number;
   day_trades_today: number;

@@ -23,6 +23,8 @@ const FIELDS: { key: keyof RiskConfig; label: string; hint: string; step?: numbe
 
 export function SettingsModal(props: { onClose: () => void }) {
   const status = useStore((s) => s.status);
+  const strategies = useStore((s) => s.strategies);
+  const setStrategies = useStore((s) => s.setStrategies);
   const showToast = useStore((s) => s.showToast);
   const initial = status?.risk?.config;
   const [draft, setDraft] = useState<Record<string, string>>(() => {
@@ -33,6 +35,15 @@ export function SettingsModal(props: { onClose: () => void }) {
     return d;
   });
   const [saving, setSaving] = useState(false);
+
+  async function toggleStrategy(name: string, enabled: boolean) {
+    try {
+      await api.updateStrategy(name, { enabled });
+      setStrategies(await api.strategies());
+    } catch (e) {
+      showToast("error", (e as Error).message);
+    }
+  }
 
   async function save() {
     const payload: Record<string, number> = {};
@@ -83,6 +94,28 @@ export function SettingsModal(props: { onClose: () => void }) {
               <span className="hint">{f.hint}</span>
             </div>
           ))}
+        </div>
+
+        <div style={{ marginTop: 18, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+          <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+            <b>Strategies</b> — changes apply immediately
+          </div>
+          <div>
+            {strategies.map((s) => (
+              <div className="strat-row" key={s.name}>
+                <div className="info">
+                  <div className="name">{s.name}</div>
+                  <div className="desc" title={s.description}>{s.description}</div>
+                </div>
+                <button
+                  className={`switch ${s.enabled ? "on" : ""}`}
+                  onClick={() => toggleStrategy(s.name, !s.enabled)}
+                  title={s.enabled ? "Disable" : "Enable"}
+                />
+              </div>
+            ))}
+            {strategies.length === 0 && <div className="empty-state">Strategies unavailable</div>}
+          </div>
         </div>
 
         <div style={{ marginTop: 18, borderTop: "1px solid var(--border)", paddingTop: 12 }}>

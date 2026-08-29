@@ -9,7 +9,6 @@ export function SidePanel() {
     <div className="side">
       <InsightsPanel />
       <PerformancePanel />
-      <StrategiesPanel />
     </div>
   );
 }
@@ -84,9 +83,11 @@ function PerformancePanel() {
           <div className="v num">{stats?.win_rate != null ? `${stats.win_rate}%` : "—"}</div>
         </div>
         <div className="kv">
-          <div className="k">Realized P&L</div>
-          <div className={`v num ${pnlClass(stats?.realized_pnl as number | null)}`}>
-            {fmtSigned(stats?.realized_pnl as number | null)}
+          <div className="k" title={`Since engine start: ${fmtSigned(stats?.realized_pnl as number | null)}`}>
+            Day realized P&L
+          </div>
+          <div className={`v num ${pnlClass(stats?.day_realized_pnl as number | null)}`}>
+            {fmtSigned(stats?.day_realized_pnl as number | null)}
           </div>
         </div>
         <div className="kv">
@@ -101,43 +102,6 @@ function PerformancePanel() {
           <div className="k">Sharpe</div>
           <div className="v num">{m.sharpe ?? "—"}</div>
         </div>
-      </div>
-    </div>
-  );
-}
-
-function StrategiesPanel() {
-  const strategies = useStore((s) => s.strategies);
-  const setStrategies = useStore((s) => s.setStrategies);
-  const showToast = useStore((s) => s.showToast);
-
-  async function toggle(name: string, enabled: boolean) {
-    try {
-      await api.updateStrategy(name, { enabled });
-      setStrategies(await api.strategies());
-    } catch (e) {
-      showToast("error", (e as Error).message);
-    }
-  }
-
-  return (
-    <div className="panel" style={{ flexShrink: 0 }}>
-      <div className="panel-head"><span>Strategies</span></div>
-      <div>
-        {strategies.map((s) => (
-          <div className="strat-row" key={s.name}>
-            <div className="info">
-              <div className="name">{s.name}</div>
-              <div className="desc" title={s.description}>{s.description}</div>
-            </div>
-            <button
-              className={`switch ${s.enabled ? "on" : ""}`}
-              onClick={() => toggle(s.name, !s.enabled)}
-              title={s.enabled ? "Disable" : "Enable"}
-            />
-          </div>
-        ))}
-        {strategies.length === 0 && <div className="empty-state">Loading strategies…</div>}
       </div>
     </div>
   );
