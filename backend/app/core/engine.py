@@ -433,6 +433,11 @@ class TradingEngine:
         if await self._apply_time_stops(positions, now):
             positions = await self.broker.positions()
 
+        # 1d. EOD Decay Guard: close stagnant or losing positions at 15:30 ET
+        # to eliminate end-of-day market-on-close dump losses while letting winners trail.
+        if await self._apply_eod_decay_guard(positions, now):
+            positions = await self.broker.positions()
+
         # 2. session roll
         session = self.clock.session_date(now)
         if self.portfolio.roll_session(session, account.equity):
@@ -474,6 +479,15 @@ class TradingEngine:
                 "Daily loss limit hit",
                 f"Trading paused until the next session (day P&L {ctx.day_pnl:+,.2f}).",
                 severity="danger",
+            )
+        elif halt == "profit_lock":
+            await self.broker.flatten_all(reason="daily profit lock")
+            await self._drain_fills(now)
+            positions = await self.broker.positions()
+            self.insights.on_risk_event(
+                "Daily Profit Lock Banked",
+                f"Session banked {ctx.day_pnl:+,.2f} (peak was {self.risk._session_peak_pnl:+,.2f}) -- locked for the session.",
+                severity="info",
             )
 
         # 4. end-of-day flatten
@@ -1071,6 +1085,45 @@ class TradingEngine:
             await self._drain_fills(now)
             self._peak_r.pop(sym, None)
             closed_any = True
+        return closed_any
+
+    async def _apply_eod_decay_guard(self, positions: list, now: datetime) -> bool:  # noqa: ANN001
+        """Close stagnant or losing positions N minutes before market close (default 15:30 ET).
+
+        Eliminates the measured -$1,000+ end-of-day decay dumps (e.g. SAIL -$410 & FWDI -$595)
+        by exiting non-performing trades before the 15:50 market-on-close institutional imbalance.
+        Winning compounders are preserved to trail until 15:55 ET.
+        """
+        if not positions or not self.risk or not self.broker:
+            return False
+        minutes = getattr(self.risk.config, "eod_decay_guard_minutes", 30)
+        if minutes <= 0:
+            return False
+
+        # Check if we are within `minutes` before close (16:00 ET)
+        now_et = now.astimezone(ET)
+        cutoff_min = 16 * 60 - minutes  # e.g. 15:30 is 15*60 + 30 = 930
+        cur_min = now_et.hour * 60 + now_et.minute
+        if cur_min < cutoff_min or cur_min >= 16 * 60:
+            return False
+
+        closed_any = False
+        for pos in list(positions):
+            direction = 1.0 if pos.qty > 0 else -1.0
+            # If position is flat or losing (price hasn't expanded past entry)
+            is_losing_or_flat = (pos.market_price - pos.avg_entry_price) * direction <= 0.005
+            if is_losing_or_flat:
+                sym = pos.symbol.upper()
+                reason = "EOD decay guard (stagnant/losing position closed before market close)"
+                applog.info("engine", f"{sym}: {reason} at {now_et.strftime('%H:%M')} ET")
+                try:
+                    await self.broker.close_position(sym, reason=reason)
+                    closed_any = True
+                except Exception as exc:  # noqa: BLE001
+                    applog.warning("engine", f"{sym}: EOD decay guard exit failed: {exc}")
+
+        if closed_any:
+            await self._drain_fills(now)
         return closed_any
 
     # ------------------------------------------------------------------

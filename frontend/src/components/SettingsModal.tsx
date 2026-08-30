@@ -17,6 +17,9 @@ const FIELDS: { key: keyof RiskConfig; label: string; hint: string; step?: numbe
   { key: "symbol_cooldown_minutes", label: "Symbol cooldown minutes", hint: "Suggested: 15 – 60 min | Per-ticker lockout after a loss on that symbol (0 to disable)" },
   { key: "no_entry_minutes_before_close", label: "No entries before close (min)", hint: "Suggested: 30 min (15:30 ET) | Stop opening new trade positions before close" },
   { key: "flatten_minutes_before_close", label: "Flatten before close (min)", hint: "Suggested: 5 min (15:55 ET) | Automatically close all open positions for EOD" },
+  { key: "eod_decay_guard_minutes", label: "EOD decay cutoff (min)", hint: "Suggested: 30 min (15:30 ET) | Closes stagnant/losing trades before 16:00 ET close" },
+  { key: "daily_profit_lock_arm_pct", label: "Profit lock trigger %", hint: "Suggested: 2.0% ($2,000 on $100k) | Session profit milestone that arms the trailing lock", step: 0.1 },
+  { key: "daily_profit_lock_giveback_pct", label: "Max profit giveback %", hint: "Suggested: 25% | Max giveback from peak before locking profit and halting session", step: 1 },
   { key: "max_daily_trades", label: "Max daily trades", hint: "Suggested: 25 – 100 | Hard cap on total entries permitted per session" },
   { key: "ml_confidence_threshold", label: "AI confidence threshold", hint: "Suggested: 0.50 – 0.60 | Minimum ML model probability required to trade (0-1)", step: 0.01 },
 ];
