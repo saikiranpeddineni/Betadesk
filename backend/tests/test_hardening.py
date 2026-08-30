@@ -1,4 +1,4 @@
-﻿"""Regression tests for the 2026-08 hardening pass."""
+"""Regression tests for the 2026-08 hardening pass."""
 
 from __future__ import annotations
 
@@ -231,18 +231,18 @@ def test_engine_feeds_mover_context_to_strategies():
     assert abs(meta["CCC"]["rs_score"] - 0.5) < 0.01
 
 
-def test_risk_ceilings_clamp_never_reject():
-    from app.config import risk_ceilings, RiskConfig
+def test_risk_config_fully_customizable():
+    from app.config import RiskConfig
 
-    cfg = RiskConfig(risk_per_trade_pct=1.7, max_position_pct=60,
-                     max_open_positions=9, max_daily_loss_pct=4.0,
-                     max_drawdown_pct=45)
-    assert cfg.risk_per_trade_pct == risk_ceilings()["risk_per_trade_pct"]
-    assert cfg.max_position_pct == risk_ceilings()["max_position_pct"]
-    assert cfg.max_open_positions == risk_ceilings()["max_open_positions"]
-    assert cfg.max_daily_loss_pct == risk_ceilings()["max_daily_loss_pct"]
-    assert cfg.max_drawdown_pct == risk_ceilings()["max_drawdown_pct"]
-
-    # tightening is always allowed
-    tight = RiskConfig(risk_per_trade_pct=0.25, max_daily_loss_pct=0.5)
-    assert tight.risk_per_trade_pct == 0.25 and tight.max_daily_loss_pct == 0.5
+    cfg = RiskConfig(
+        risk_per_trade_pct=1.7,
+        max_position_pct=60,
+        max_open_positions=9,
+        max_daily_loss_pct=4.0,
+        max_drawdown_pct=45,
+    )
+    assert cfg.risk_per_trade_pct == 1.7
+    assert cfg.max_position_pct == 60
+    assert cfg.max_open_positions == 9
+    assert cfg.max_daily_loss_pct == 4.0
+    assert cfg.max_drawdown_pct == 45

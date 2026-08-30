@@ -1,4 +1,4 @@
-﻿"""Risk manager rule and sizing tests."""
+"""Risk manager rule and sizing tests."""
 
 from __future__ import annotations
 
@@ -53,10 +53,7 @@ def test_position_sizing_from_stop_distance(rm: RiskManager, bars):
     stop = price - 2.0
     decision = rm.evaluate_entry(long_signal(price=price, stop=stop), ctx(), bars, now=MID_SESSION)
     assert decision.approved, decision.reason
-    # 1% of 100k = $1000 risk / $2 stop distance = 500 shares by risk,
-    # then capped by the max_position_pct policy ceiling (25% of equity).
-    from app.config import risk_ceilings
-    notional_cap = int(100_000 * risk_ceilings()["max_position_pct"] / 100.0 / price)
+    notional_cap = int(100_000 * rm.config.max_position_pct / 100.0 / price)
     assert decision.order.qty == min(500, notional_cap)
     assert decision.order.stop_loss == pytest.approx(stop, abs=0.01)
     assert decision.order.take_profit > price

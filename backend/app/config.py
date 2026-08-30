@@ -25,90 +25,44 @@ VALID_BROKERS = ("paper_sim", "alpaca")
 
 
 class RiskConfig(BaseModel):
-    """Runtime-tunable risk parameters. Defaults favor capital preservation.
-
-    Hard ceilings encode standing policy: risk settings may be tightened at
-    will but can never exceed these caps -- API updates, stored configs and
-    tuning sweeps are all clamped silently-with-warning.
-    """
+    """Runtime-tunable risk parameters. All settings are fully user-configurable without hardcoded clamping."""
 
     # --- Order Execution ---
     entry_order_type: str = Field("market", pattern="^(market|limit)$")
 
     # --- Core Risk ---
-    risk_per_trade_pct: float = Field(0.5, ge=0.01, le=5.0)
-    max_position_pct: float = Field(100.0, ge=1.0, le=100.0)
-    max_open_positions: int = Field(20, ge=1, le=1000)
-    max_daily_loss_pct: float = Field(25.0, ge=0.1, le=100.0)
-    max_drawdown_pct: float = Field(10.0, ge=1.0, le=100.0)
+    risk_per_trade_pct: float = Field(0.5, ge=0.001)
+    max_position_pct: float = Field(25.0, ge=0.01, le=500.0)
+    max_open_positions: int = Field(4, ge=1, le=10000)
+    max_daily_loss_pct: float = Field(3.0, ge=0.01, le=100.0)
+    max_drawdown_pct: float = Field(20.0, ge=0.01, le=100.0)
 
     # --- Cooldowns (global + per-symbol + per-strategy) ---
-    consecutive_loss_limit: int = Field(3, ge=1, le=20)
-    cooldown_minutes: int = Field(30, ge=1, le=390)
-    symbol_cooldown_minutes: int = Field(30, ge=0, le=390)       # per-ticker cooldown after a loss
+    consecutive_loss_limit: int = Field(5, ge=1, le=1000)
+    cooldown_minutes: int = Field(1, ge=0, le=1440)
+    symbol_cooldown_minutes: int = Field(1, ge=0, le=1440)       # per-ticker cooldown after a loss
     symbol_cooldown_escalation: bool = Field(True)               # double cooldown per repeat loss
-    strategy_consecutive_loss_limit: int = Field(3, ge=1, le=20) # per-strategy consecutive loss limit
-    strategy_cooldown_minutes: int = Field(30, ge=0, le=390)     # per-strategy pause duration
-    max_daily_trades: int = Field(50, ge=1, le=200)                # hard cap on total entries per session
+    strategy_consecutive_loss_limit: int = Field(3, ge=1, le=1000) # per-strategy consecutive loss limit
+    strategy_cooldown_minutes: int = Field(1, ge=0, le=1440)     # per-strategy pause duration
+    max_daily_trades: int = Field(50, ge=1, le=100000)           # hard cap on total entries per session
 
     # --- Session Windows ---
-    no_entry_minutes_before_close: int = Field(30, ge=0, le=180)
-    flatten_minutes_before_close: int = Field(5, ge=0, le=60)
+    no_entry_minutes_before_close: int = Field(30, ge=0, le=390)
+    flatten_minutes_before_close: int = Field(5, ge=0, le=390)
     # ET windows where new entries are blocked, e.g. "10:05-10:40,15:00-15:30"
-    entry_block_windows: str = Field("", max_length=200)
+    entry_block_windows: str = Field("", max_length=500)
 
     # --- Instrument Quality ---
-    min_price: float = Field(5.0, ge=0.0)
-    min_avg_dollar_volume: float = Field(1_000_000.0, ge=0.0)
-    min_stop_pct: float = Field(0.0, ge=0.0, le=5.0)  # 0 = original behavior (no minimum enforced)
-    # Stop distance floored at this % of the session's traded range so stops can't
-    # sit inside ordinary noise. 0 = disabled. Addresses "noise-tight stop" deaths
-    # measured in the 2026-08-24 post-mortem (stops of 0.2-0.9% on 3-5% range days).
-    min_stop_range_pct: float = Field(0.0, ge=0.0, le=50.0)
-    # Stop distance CEILING in units of intraday ATR14: an entry whose stop is
-    # farther than k noise-units away has no nearby invalidation point and
-    # historically resolves as a full-R donation on failed breakouts.
-    # 0 = disabled.
-    max_stop_atr_mult: float = Field(0.0, ge=0.0, le=50.0)
+    min_price: float = Field(0.0, ge=0.0)
+    min_avg_dollar_volume: float = Field(0.0, ge=0.0)
+    min_stop_pct: float = Field(0.0, ge=0.0)  # 0 = original behavior (no minimum enforced)
+    min_stop_range_pct: float = Field(0.0, ge=0.0)
+    max_stop_atr_mult: float = Field(0.0, ge=0.0)
 
     # --- ML Gate ---
-    ml_confidence_threshold: float = Field(0.55, ge=0.0, le=1.0)
+    ml_confidence_threshold: float = Field(0.52, ge=0.0, le=1.0)
 
     model_config = {"validate_assignment": True}
-
-    def model_post_init(self, __context) -> None:
-        """Clamp risk settings to standing policy ceilings (never-increase).
-
-        Tightening is always allowed; values above the caps are silently
-        lowered-with-warning so API updates, stored configs and tuning sweeps
-        can never exceed policy (restores the guardrail that was live on
-        2026-08-25 -- without it a mid-session UI edit could raise exposure
-        unchecked).
-        """
-        try:
-            from app.core.logging import applog
-
-            ceilings = risk_ceilings()
-            for field_name in (
-                "risk_per_trade_pct",
-                "max_position_pct",
-                "max_open_positions",
-                "max_daily_loss_pct",
-                "max_drawdown_pct",
-            ):
-                cap = ceilings.get(field_name)
-                if cap is None:
-                    continue
-                val = getattr(self, field_name)
-                if val > cap:
-                    applog.warning(
-                        "config",
-                        f"Risk ceilings applied (policy: minimal risk): "
-                        f"{field_name} {val} -> {cap}",
-                    )
-                    setattr(self, field_name, cap)
-        except Exception:  # noqa: BLE001 - bootstrap before Settings exists
-            pass
 
 
 # Bootstrap fallbacks used only when Settings is unavailable (first import);
