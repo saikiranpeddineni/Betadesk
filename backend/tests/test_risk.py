@@ -152,33 +152,3 @@ def test_rejects_illiquid_and_penny(rm: RiskManager, risk_config, bars):
     risk_config.min_price = 500.0
     decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=MID_SESSION)
     assert not decision.approved and "below minimum" in decision.reason
-
-
-def test_daily_profit_lock_arms_and_halts(rm: RiskManager):
-    rm.config.enable_daily_profit_lock = True
-    rm.config.daily_profit_lock_arm_pct = 2.0      # +$2,000 on $100k
-    rm.config.daily_profit_lock_giveback_pct = 25.0 # floor at 75% of peak
-
-    # Day 1: Equity reaches +$3,000 peak (Armed)
-    c1 = ctx(equity=103_000, day_pnl=3000.0, start_eq=100_000.0)
-    halt = rm.check_halts(c1, now=MID_SESSION)
-    assert halt is None
-    assert rm._session_peak_pnl == 3000.0
-
-    # Equity pulls back to +$2,400 (Floor is 3000 * 0.75 = 2250 -> not yet halted)
-    c2 = ctx(equity=102_400, day_pnl=2400.0, start_eq=100_000.0)
-    halt = rm.check_halts(c2, now=MID_SESSION)
-    assert halt is None
-
-    # Equity falls to +$2,200 (Below $2,250 floor -> Halt triggered!)
-    c3 = ctx(equity=102_200, day_pnl=2200.0, start_eq=100_000.0)
-    halt = rm.check_halts(c3, now=MID_SESSION)
-    assert halt == "profit_lock"
-    assert rm.daily_halted
-
-
-def test_daily_profit_lock_rolls_session(rm: RiskManager):
-    rm._session_peak_pnl = 3500.0
-    from datetime import date
-    rm.roll_session(date(2026, 1, 7))
-    assert rm._session_peak_pnl == 0.0

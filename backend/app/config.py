@@ -49,14 +49,8 @@ class RiskConfig(BaseModel):
     # --- Session Windows ---
     no_entry_minutes_before_close: int = Field(30, ge=0, le=390)
     flatten_minutes_before_close: int = Field(5, ge=0, le=390)
-    eod_decay_guard_minutes: int = Field(30, ge=0, le=120)  # flatten non-profitable positions at 15:30 ET
     # ET windows where new entries are blocked, e.g. "10:05-10:40,15:00-15:30"
     entry_block_windows: str = Field("", max_length=500)
-
-    # --- Daily Profit Lock (High-Watermark Floor) ---
-    enable_daily_profit_lock: bool = Field(True)
-    daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1, le=100.0)      # arm when session reaches +2.0%
-    daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0) # lock floor at peak - 25%
 
     # --- Instrument Quality ---
     min_price: float = Field(0.0, ge=0.0)

@@ -101,7 +101,6 @@ class RiskManager:
         # min_price / min_avg_dollar_volume entry floors (synced by engine)
         self.live_mover_symbols: set[str] = set()
         self.symbol_loss_streaks: dict[str, int] = {}
-        self._session_peak_pnl: float = 0.0
         self._pdt_warned = False
         self._blocked_windows: list[tuple[time, time]] | None = None
 
@@ -119,7 +118,6 @@ class RiskManager:
             "hard_halt_reason": self.hard_halt_reason,
             "daily_halted": self.daily_halted,
             "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
-            "session_peak_pnl": self._session_peak_pnl,
         }
 
     def restore_risk_state(self, data: dict) -> None:
@@ -153,7 +151,6 @@ class RiskManager:
                 self.daily_halt_date = date.fromisoformat(data["daily_halt_date"])
             except Exception:  # noqa: BLE001
                 pass
-        self._session_peak_pnl = float(data.get("session_peak_pnl", 0.0))
 
     # ---- lifecycle hooks ----
 
@@ -222,7 +219,6 @@ class RiskManager:
         self.strategy_cooldowns.clear()
         self.symbol_cooldowns.clear()
         self.symbol_loss_streaks.clear()
-        self._session_peak_pnl = 0.0
 
     def reset_hard_halt(self) -> None:
         self.hard_halted = False
@@ -232,7 +228,7 @@ class RiskManager:
     # ---- halt checks (engine calls every tick) ----
 
     def check_halts(self, ctx: AccountContext, now: datetime | None = None) -> str | None:
-        """Returns 'daily', 'hard', or 'profit_lock' when a halt newly trips this tick."""
+        """Returns 'daily' or 'hard' when a halt newly trips this tick."""
         if not self.hard_halted and ctx.peak_equity > 0:
             dd_pct = (ctx.peak_equity - ctx.equity) / ctx.peak_equity * 100.0
             if dd_pct >= self.config.max_drawdown_pct:
@@ -253,25 +249,6 @@ class RiskManager:
                     "-- flattening and stopping for the session",
                 )
                 return "daily"
-
-            # High-Watermark Daily Profit Lock (Guarantees banking 75%+ of peak green days)
-            if getattr(self.config, "enable_daily_profit_lock", True):
-                if ctx.day_pnl > self._session_peak_pnl:
-                    self._session_peak_pnl = ctx.day_pnl
-
-                arm_dollar = ctx.session_start_equity * (self.config.daily_profit_lock_arm_pct / 100.0)
-                if self._session_peak_pnl >= arm_dollar:
-                    giveback_mult = self.config.daily_profit_lock_giveback_pct / 100.0
-                    floor = self._session_peak_pnl * (1.0 - giveback_mult)
-                    if ctx.day_pnl <= floor:
-                        self.daily_halted = True
-                        self.daily_halt_date = self.clock.session_date(now)
-                        applog.warning(
-                            "risk",
-                            f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-                            f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-                        )
-                        return "profit_lock"
         return None
 
     def in_cooldown(self, now: datetime | None = None) -> bool:

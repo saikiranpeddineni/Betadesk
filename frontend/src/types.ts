@@ -34,10 +34,6 @@ export interface RiskConfig {
   max_daily_trades: number;
   no_entry_minutes_before_close: number;
   flatten_minutes_before_close: number;
-  eod_decay_guard_minutes?: number;
-  enable_daily_profit_lock?: boolean;
-  daily_profit_lock_arm_pct?: number;
-  daily_profit_lock_giveback_pct?: number;
   min_price: number;
   min_avg_dollar_volume: number;
   ml_confidence_threshold: number;
