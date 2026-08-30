@@ -1,4 +1,4 @@
-﻿"""Opening Range Breakout (ORB) - Event Driven.
+"""Opening Range Breakout (ORB) - Event Driven.
 
 Trades the EXPANSION event type when a stock breaks out of its opening range
 and price is accepted outside the range.
@@ -58,11 +58,13 @@ class OpeningRangeBreakout(Strategy):
         self._traded: set[tuple[str, object]] = set()
         self._targets: dict[str, float] = {}
         self._scaled_out: set[tuple[str, object]] = set()
+        self._vwap_fade_count: dict[str, int] = {}
 
     def reset(self) -> None:
         self._traded.clear()
         self._targets.clear()
         self._scaled_out.clear()
+        self._vwap_fade_count.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty or ctx.event_type is None or ctx.facts is None:
@@ -95,21 +97,29 @@ class OpeningRangeBreakout(Strategy):
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
                 )
 
-            # Thesis Broken: Momentum faded. Once scaled out, the runner is
-            # governed by its breakeven/trailing stop -- a dip back to VWAP no
-            # longer invalidates a banked-half breakout.
+            # Thesis Broken: Momentum faded with 5-minute incubation, 0.5 ATR buffer, and 2-bar confirmation.
+            # Once scaled out, the runner is governed by its breakeven/trailing stop.
             if not is_runner:
-                vwap = float(last.get("vwap", close))
-                if ctx.position.qty > 0 and close < vwap:
-                    return Signal(
-                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                        strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close
-                    )
-                elif ctx.position.qty < 0 and close > vwap:
-                    return Signal(
-                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                        strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
-                    )
+                opened_at = getattr(ctx.position, "opened_at", None)
+                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+
+                if trade_age_mins >= 5.0:
+                    vwap = float(last.get("vwap", close))
+                    atr_val = float(last.get("atr14", close * 0.01))
+                    if ctx.position.qty > 0 and close < (vwap - 0.5 * atr_val):
+                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                    elif ctx.position.qty < 0 and close > (vwap + 0.5 * atr_val):
+                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                    else:
+                        self._vwap_fade_count[symbol] = 0
+
+                    if self._vwap_fade_count.get(symbol, 0) >= 2:
+                        return Signal(
+                            symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                            strategy=self.name, reason="Momentum faded (Close < VWAP - 0.5 ATR)", price=close
+                        )
+                else:
+                    self._vwap_fade_count[symbol] = 0
             return None
 
         # --- Entry Logic ---

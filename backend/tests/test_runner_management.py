@@ -1,4 +1,4 @@
-﻿"""Runner-protection regression tests: bank half, never give the rest back."""
+"""Runner-protection regression tests: bank half, never give the rest back."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ def _mk_engine(broker: PaperBroker) -> TradingEngine:
     eng._trail_water = {}
     eng._peak_r = {}
     eng._banked_1r = set()
+    eng._exhaustion_harvested = set()
     eng._floor_requested = {}
     eng._last_exits = {}
     eng._trades_since_insight = 0
@@ -222,7 +223,7 @@ def _dip_below_vwap_df():
 
 def _pos_ctx(qty: float, initial: float | None, event_type=None, facts=None):
     pos = Position(symbol="TEST", qty=qty, avg_entry_price=100.5, market_price=98.0,
-                   strategy="orb", initial_qty=initial)
+                   strategy="orb", initial_qty=initial, opened_at=datetime(2026, 1, 6, 15, 0, tzinfo=UTC))
     return StrategyContext(position=pos, equity=100_000.0, regime=None,
                            now=datetime(2026, 1, 6, 16, 0, tzinfo=UTC),
                            event_type=event_type, facts=facts)
@@ -239,6 +240,9 @@ def test_orb_runner_not_killed_by_vwap_dip():
     runner_sig = strat.on_bar(_pos_ctx(5, 10, event_type=event, facts=facts), "TEST", df)
     assert runner_sig is None, "scaled-out runner must be governed by its BE/trail stop"
 
+    # First bar below VWAP buffers/incubates
+    strat.on_bar(_pos_ctx(10, None, event_type=event, facts=facts), "TEST", df)
+    # Second bar confirms thesis invalidation
     full_sig = strat.on_bar(_pos_ctx(10, None, event_type=event, facts=facts), "TEST", df)
     assert full_sig is not None and full_sig.action == SignalAction.EXIT
 

@@ -1,4 +1,4 @@
-﻿"""Gap & Go Strategy.
+"""Gap & Go Strategy.
 
 Exploits pre-market gap stocks with strong volume. Uses VWAP + EMA
 confirmation and requires a bullish/bearish candle close in the
@@ -48,6 +48,7 @@ class GapAndGo(Strategy):
         "start_time": "09:35",  # only trade after the first 5 minutes are established
         "end_time": "11:30",    # stop trading after the morning drive
         "reward_risk": 2.5,
+        "use_daily_drift_filter": True, # don't short stocks in strong daily uptrends
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -90,11 +91,21 @@ class GapAndGo(Strategy):
         if not (start_t <= now_time <= end_t):
             return None
 
-        # Requires scanner gap context â€” suppress gracefully if not available
-        if not ctx.mover_change_pct:
+        # Gap context: prioritize scanner mover % if available, otherwise compute from today's open vs yesterday's close
+        gap_pct = ctx.mover_change_pct
+        if not gap_pct:
+            today_df = df[et_dates == today]
+            if not today_df.empty:
+                prev_df = df[et_dates < today]
+                if not prev_df.empty:
+                    prev_close = float(prev_df["close"].iloc[-1])
+                    day_open = float(today_df["open"].iloc[0])
+                    if prev_close > 0:
+                        gap_pct = round((day_open - prev_close) / prev_close * 100.0, 2)
+
+        if not gap_pct:
             return None
 
-        gap_pct = ctx.mover_change_pct
         min_gap = p["min_gap_pct"]
         reward_risk = p["reward_risk"]
         is_gap_up = gap_pct >= min_gap
@@ -118,6 +129,13 @@ class GapAndGo(Strategy):
 
         if vol_z < p["vol_z_min"]:
             return None
+
+        # Anti-squeeze & Daily trend alignment: don't short stocks trading well above daily SMA20
+        if p.get("use_daily_drift_filter", True) and ctx.daily_sma20 is not None:
+            if is_gap_down and close_px > ctx.daily_sma20 * 1.02:
+                return None  # fighting a strong multi-day uptrend / short squeeze
+            if is_gap_up and close_px < ctx.daily_sma20 * 0.95:
+                return None  # buying into a dead daily downtrend
 
         # Anti-chase: skip gap-DOWN shorts stretched more than k * ATR below VWAP
         # (shorting an exhausted flush). Longs uncapped -- upside grinds persist;

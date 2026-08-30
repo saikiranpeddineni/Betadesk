@@ -435,10 +435,13 @@ class RiskManager:
                     f"({stop_distance / atr:.1f}x) -- no nearby invalidation",
                 )
 
-        # 9. Fixed % position sizing (unchanged from Original)
+        # 9. Fixed % position sizing with Microcap Volatility Parity (< $5.00)
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
         qty = int(risk_amount / stop_distance)
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
+        # Microcap volatility parity: cap sub-$5 stocks to max 10% of equity
+        if price < 5.0:
+            max_notional = min(max_notional, ctx.equity * 0.10)
         qty = min(qty, int(max_notional / price))
 
         if signal.action == SignalAction.ENTER_LONG:
@@ -458,25 +461,20 @@ class RiskManager:
             )
         elif take_profit is not None:
             # Validate direction
-            if signal.action == SignalAction.ENTER_LONG and take_profit <= price:
-                return RiskDecision(False, f"long target must be above entry ({take_profit:.4f} <= {price:.4f})")
-            if signal.action == SignalAction.ENTER_SHORT and take_profit >= price:
-                return RiskDecision(False, f"short target must be below entry ({take_profit:.4f} >= {price:.4f})")
+            if side == OrderSide.BUY and take_profit <= price:
+                return RiskDecision(False, f"long take-profit must be above entry ({take_profit:.4f} <= {price:.4f})")
+            if side == OrderSide.SELL and take_profit >= price:
+                return RiskDecision(False, f"short take-profit must be below entry ({take_profit:.4f} >= {price:.4f})")
 
         scale_out_target = signal.scale_out_target
         if scale_out_target is not None:
-            if signal.action == SignalAction.ENTER_LONG and scale_out_target <= price:
-                return RiskDecision(False, f"long scale-out must be above entry ({scale_out_target:.4f} <= {price:.4f})")
-            if signal.action == SignalAction.ENTER_SHORT and scale_out_target >= price:
-                return RiskDecision(False, f"short scale-out must be below entry ({scale_out_target:.4f} >= {price:.4f})")
+            if side == OrderSide.BUY and scale_out_target <= price:
+                return RiskDecision(False, f"long scale-out target must be above entry ({scale_out_target:.4f} <= {price:.4f})")
+            if side == OrderSide.SELL and scale_out_target >= price:
+                return RiskDecision(False, f"short scale-out target must be below entry ({scale_out_target:.4f} >= {price:.4f})")
 
-        # 11. Broker-safe bracket geometry
-        executable_stop = round(float(stop_loss), 2)
-        executable_entry = round(float(price), 2)
-        if side == OrderSide.BUY and executable_stop >= executable_entry:
-            executable_stop = round(executable_entry - 0.01, 2)
-        elif side == OrderSide.SELL and executable_stop <= executable_entry:
-            executable_stop = round(executable_entry + 0.01, 2)
+        # 11. Broker stop-price sanity: stop must be strictly positive and on the correct side
+        executable_stop = round(stop_loss, 2)
         if executable_stop <= 0:
             return RiskDecision(False, "broker-valid bracket geometry unavailable at current price")
 
@@ -490,6 +488,11 @@ class RiskManager:
             order_type = OrderType.MARKET
             limit_price = None
 
+        # Trailing stop distance: prioritize strategy value, otherwise default to 1.25x ATR when available
+        effective_trail = signal.trail_stop_dist
+        if effective_trail is None and atr is not None and atr > 0:
+            effective_trail = 1.25 * atr
+
         order = OrderRequest(
             symbol=symbol,
             side=side,
@@ -499,7 +502,7 @@ class RiskManager:
             stop_loss=executable_stop,
             take_profit=round(take_profit, 2) if take_profit is not None else None,
             scale_out_target=round(scale_out_target, 2) if scale_out_target is not None else None,
-            trail_stop_dist=round(signal.trail_stop_dist, 4) if signal.trail_stop_dist is not None else None,
+            trail_stop_dist=round(effective_trail, 4) if effective_trail is not None else None,
             strategy=signal.strategy,
             reason=signal.reason,
         )

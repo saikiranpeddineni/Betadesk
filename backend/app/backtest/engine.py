@@ -221,6 +221,8 @@ async def run_backtest(
 
     risk_cfg = params.risk or RiskConfig()
     engine.risk = RiskManager(risk_cfg, engine.clock)
+    # User-selected symbols in backtest are explicitly requested: exempt from static min_price/volume filters
+    engine.risk.live_mover_symbols = set([s.upper() for s in params.symbols])
     engine.pipeline = SignalPipeline(model, risk_cfg.ml_confidence_threshold if params.use_ml_gate else 0.0)
     engine.strategies = create_strategies(params.strategies)
 

@@ -1,4 +1,4 @@
-﻿"""News / Earnings Breakout Strategy - Event Driven.
+"""News / Earnings Breakout Strategy - Event Driven.
 
 Trades the SHOCK event type.
 Capitalizes on massive volatility and volume spikes caused by earnings or breaking news.
@@ -43,9 +43,11 @@ class NewsBreakout(Strategy):
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
         self._traded: set[tuple[str, object]] = set()
+        self._vwap_fade_count: dict[str, int] = {}
 
     def reset(self) -> None:
         self._traded.clear()
+        self._vwap_fade_count.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty or ctx.event_type is None or ctx.facts is None:
@@ -67,18 +69,26 @@ class NewsBreakout(Strategy):
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
                 )
 
-            atr_val = float(last_row.get("atr14", close_px * 0.01))
-            # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
-            if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close_px
-                )
-            elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close_px
-                )
+            opened_at = getattr(ctx.position, "opened_at", None)
+            trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+
+            # 5-minute incubation period before checking VWAP fade + 2-bar confirmation
+            if trade_age_mins >= 5.0:
+                atr_val = float(last_row.get("atr14", close_px * 0.01))
+                if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
+                    self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
+                    self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                else:
+                    self._vwap_fade_count[symbol] = 0
+
+                if self._vwap_fade_count.get(symbol, 0) >= 2:
+                    return Signal(
+                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                        strategy=self.name, reason="Momentum faded (Close < VWAP - 0.5 ATR)", price=close_px
+                    )
+            else:
+                self._vwap_fade_count[symbol] = 0
             return None
 
         # --- New Entry Logic ---

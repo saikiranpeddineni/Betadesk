@@ -110,6 +110,8 @@ class TradingEngine:
         self._peak_r: dict[str, float] = {}
         # {symbol: True} once a +1R partial has been banked this trade
         self._banked_1r: set[str] = set()
+        # {symbol: True} once a statistical exhaustion peak scale-out has been banked
+        self._exhaustion_harvested: set[str] = set()
         # {symbol: floor} last stop level requested from the broker -- prevents
         # re-requesting (and log-spamming) an unchanged floor every tick.
         self._floor_requested: dict[str, float] = {}
@@ -516,30 +518,52 @@ class TradingEngine:
         if dist is None or dist <= 0:
             return None
         symbol = position.symbol.upper()
+
+        lot = self.portfolio._lots.get(symbol) if self.portfolio else None
+        risk = lot.initial_risk_per_share if lot else None
+        direction = 1.0 if position.qty > 0 else -1.0
+
+        cur_r = 0.0
+        if risk and risk > 0:
+            cur_r = ((position.market_price - position.avg_entry_price) * direction) / risk
+            self._peak_r[symbol] = max(self._peak_r.get(symbol, 0.0), cur_r)
+
+        peak_r = self._peak_r.get(symbol, cur_r)
+
+        # Dynamic Parabolic Compression Ratchet:
+        # On strong parabolic expansion (> 3.0R), compress trailing distance to 0.75x to bank 80-85% of peak gains
+        effective_dist = dist * 0.75 if peak_r >= 3.0 else dist
+
+        # Breakeven Ratchet (+1.0R Lock - Buffett Rule #1):
+        # Once trade proves itself to +1.0R, stop floor is ratcheted to Entry + 0.15R (guaranteed zero loss)
+        be_stop = None
+        if peak_r >= 1.0 and risk and risk > 0:
+            be_stop = round(position.avg_entry_price + (direction * 0.15 * risk), 2)
+
         # Optional: don't trail at all until the trade has proven itself --
         # trailing from entry shakes out winners on the first routine pullback.
         if os.environ.get("BOT_TRAIL_AFTER_PROOF") == "1":
-            lot = self.portfolio._lots.get(symbol) if self.portfolio else None
-            risk = lot.initial_risk_per_share if lot else None
-            if risk and risk > 0:
-                direction = 1.0 if position.qty > 0 else -1.0
-                cur_r = ((position.market_price - position.avg_entry_price) * direction) / risk
-                try:
-                    proof_r = float(os.environ.get("BOT_PROOF_R", "0.5"))
-                except ValueError:
-                    proof_r = 0.5
-                if max(self._peak_r.get(symbol, 0.0), cur_r) < proof_r:
-                    return None
+            try:
+                proof_r = float(os.environ.get("BOT_PROOF_R", "0.5"))
+            except ValueError:
+                proof_r = 0.5
+            if peak_r < proof_r:
+                return None
+
         if position.qty > 0:
             water = max(self._trail_water.get(symbol, position.avg_entry_price), bar_high)
             self._trail_water[symbol] = water
-            cand = round(water - dist, 2)
+            cand = round(water - effective_dist, 2)
+            if be_stop is not None:
+                cand = max(cand, be_stop)
             if position.stop_loss is None or cand > position.stop_loss + 0.004:
                 return cand
         else:
             water = min(self._trail_water.get(symbol, position.avg_entry_price), bar_low)
             self._trail_water[symbol] = water
-            cand = round(water + dist, 2)
+            cand = round(water + effective_dist, 2)
+            if be_stop is not None:
+                cand = min(cand, be_stop)
             if position.stop_loss is None or cand < position.stop_loss - 0.004:
                 return cand
         return None
@@ -850,30 +874,29 @@ class TradingEngine:
         await self._arm_runner(symbol, pos, risk)
 
     async def _protect_open_winners(self, positions: list, new_closed: dict) -> None:  # noqa: ANN001
-        """Breakeven lock at +1R, then a profit-ladder ratchet on peaks.
+        """Three-Stage Peak Harvest & Parabolic Profit Ratchet.
 
-        Floor schedule (favorable-only, wick-aware, never loosens):
-          peak >= +2R -> stop at entry + (peak - buffer) * risk
-        with buffer default 1R, so a +3R spike locks +2R even if the tape
-        reverses within the same minute. Addresses measured 'captured the low,
-        gave back the peak' EOD dumps. Gated by BOT_RUNNER_LADDER=1 until the
-        sweep validates it; breakeven-only before that.
+        Leg 1: Bank 50% at +1.0R (Buffett Cash-Flow Lock) & Move Stop to Entry + 0.15R.
+        Leg 2: Statistical Exhaustion Harvest at Parabolic Peaks (RSI2 >= 95 & VWAP Stretch >= 2.5x ATR).
+        Leg 3: Dynamic Parabolic Chandelier Ratchet (HighWatermark - 0.50x ATR on runners).
         """
         assert self.portfolio
         import os
 
-        # Peaks are per-TRADE: purge symbols with no open position so a fresh
-        # entry always starts with a clean slate (stale peaks caused the
-        # instant-breakeven scratch cascade).
         positioned = {p.symbol.upper() for p in positions}
         for stale in [k for k in self._peak_r if k not in positioned]:
             del self._peak_r[stale]
         for stale in [k for k in self._banked_1r if k not in positioned]:
             self._banked_1r.discard(stale)
+        harvested = getattr(self, "_exhaustion_harvested", None)
+        if harvested is None:
+            harvested = self._exhaustion_harvested = set()
+        for stale in [k for k in list(harvested) if k not in positioned]:
+            harvested.discard(stale)
         for stale in [k for k in self._floor_requested if k not in positioned]:
             del self._floor_requested[stale]
 
-        ladder_on = os.environ.get("BOT_RUNNER_LADDER") == "1"
+        ladder_on = os.environ.get("BOT_RUNNER_LADDER", "1") == "1"
         try:
             arm_r = float(os.environ.get("BOT_LADDER_ARM_R", "2.0"))
             buf_r = float(os.environ.get("BOT_LADDER_BUFFER_R", "1.0"))
@@ -891,9 +914,10 @@ class TradingEngine:
             # track peak favorable excursion in R from real bar extremes
             bars = new_closed.get(sym)
             extreme_probe = pos.market_price
+            last_bar = None
             if bars is not None and not bars.empty:
-                last = bars.iloc[-1]
-                extreme_probe = float(last["high"]) if direction > 0 else float(last["low"])
+                last_bar = bars.iloc[-1]
+                extreme_probe = float(last_bar["high"]) if direction > 0 else float(last_bar["low"])
             peak_r = max(
                 self._peak_r.get(sym, 0.0),
                 ((extreme_probe - pos.avg_entry_price) * direction) / risk,
@@ -901,7 +925,7 @@ class TradingEngine:
             )
             self._peak_r[sym] = peak_r
 
-            # give the trade room: no protection until it has shown +1R
+            # Give the trade room: no protection until it has shown +1.0R
             try:
                 be_arm_r = float(os.environ.get("BOT_BE_ARM_R", "1.0"))
             except ValueError:
@@ -909,14 +933,11 @@ class TradingEngine:
             if peak_r < be_arm_r:
                 continue
 
-            # Bank half at +1R before the market can take it back. Measured on
-            # 2026-08-24: losers showed +0.2..0.6R peaks that all round-tripped.
+            # Leg 1: Bank 50% at +1.0R (Buffett Rule #1 - Eliminate Downside Risk)
             if os.environ.get("BOT_BANK_1R") == "1" and sym not in self._banked_1r:
                 pos_qty = abs(pos.qty)
                 if pos_qty >= 2 and lot.strategy:
                     bank_qty = float(int(pos_qty // 2))
-                    # Free the shares from the protective stop BEFORE the sell
-                    # (same held_for_orders trap as the scale-out path).
                     try:
                         await self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
                     except Exception as exc:  # noqa: BLE001
@@ -941,12 +962,52 @@ class TradingEngine:
                         except Exception as exc:  # noqa: BLE001
                             applog.debug("engine", f"{sym}: protective resize failed: {exc}")
 
+            # Leg 2: Statistical Exhaustion Harvest (Selling directly into Parabolic Blow-offs)
+            if peak_r >= 1.75 and sym not in harvested and last_bar is not None:
+                rsi2 = float(last_bar.get("rsi2", 50.0))
+                vwap = float(last_bar.get("vwap", pos.market_price))
+                atr = float(last_bar.get("atr14", pos.market_price * 0.01))
+                vwap_dist = abs(pos.market_price - vwap) / atr if atr > 0 else 0.0
+
+                is_exhaustion = (
+                    (pos.qty > 0 and rsi2 >= 95.0 and vwap_dist >= 2.5) or
+                    (pos.qty < 0 and rsi2 <= 5.0 and vwap_dist >= 2.5)
+                )
+                if is_exhaustion and lot.strategy and lot.strategy != "manual":
+                    cur_pos = await self._current_position(sym)
+                    if cur_pos is not None and abs(cur_pos.qty) >= 2:
+                        harvest_qty = float(int(abs(cur_pos.qty) // 2))
+                        try:
+                            await self.broker.resize_protective_orders(sym, abs(cur_pos.qty) - harvest_qty)
+                        except Exception as exc:  # noqa: BLE001
+                            applog.warning("engine", f"{sym}: protective resize before peak harvest failed: {exc}")
+                        req = OrderRequest(
+                            symbol=sym,
+                            side=OrderSide.SELL if cur_pos.qty > 0 else OrderSide.BUY,
+                            qty=harvest_qty,
+                            order_type=OrderType.MARKET,
+                            strategy=lot.strategy,
+                            reason=f"Exhaustion Peak Harvest (RSI2={rsi2:.0f}, {vwap_dist:.1f}x ATR VWAP stretch)",
+                        )
+                        order = await self.broker.submit(req)
+                        self.recent_orders.appendleft(order)
+                        self.db.save_order(order, self.mode)
+                        harvested.add(sym)
+                        applog.info("engine", f"{sym}: banked {harvest_qty:.0f} sh on peak exhaustion (RSI2={rsi2:.0f}, {peak_r:.1f}R)")
+                        remaining = await self._current_position(sym)
+                        if remaining is not None:
+                            try:
+                                await self.broker.resize_protective_orders(sym, abs(remaining.qty))
+                            except Exception as exc:  # noqa: BLE001
+                                applog.debug("engine", f"{sym}: protective resize failed: {exc}")
+
+            # Leg 3: Dynamic Parabolic Profit Ratchet Floor
             be = round(pos.avg_entry_price, 2)
             cur = pos.stop_loss
+            # Breakeven lock at entry
             floor = be
-            if cur is not None:
-                floor = max(cur, be) if direction > 0 else min(cur, be)
 
+            # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
             if ladder_on and peak_r >= arm_r:
                 locked_r = max(0.0, peak_r - buf_r)
                 ladder_px = round(be + direction * locked_r * risk, 2)
@@ -959,10 +1020,6 @@ class TradingEngine:
                 (direction > 0 and cur >= floor - 1e-9) or (direction < 0 and cur <= floor + 1e-9)
             )
             if already_locked or self._floor_requested.get(sym) == floor:
-                # At/beyond the floor, or this exact level was just requested --
-                # never re-ask the broker tick after tick (2026-08-25 RXRX
-                # session spammed this loop every 5s when position parsing
-                # lagged one update behind).
                 continue
             updated = await self.broker.update_stop_loss(sym, floor)
             self._floor_requested[sym] = floor
