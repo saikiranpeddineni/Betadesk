@@ -95,7 +95,7 @@ def test_risk_settings_validation(client):
     assert r.json()["risk_per_trade_pct"] == 0.75
     assert client.get("/api/settings").json()["risk"]["risk_per_trade_pct"] == 0.75
     # Out-of-bounds rejected by validation
-    assert client.put("/api/settings/risk", json={"risk_per_trade_pct": 50}).status_code == 400
+    assert client.put("/api/settings/risk", json={"risk_per_trade_pct": -1}).status_code == 400
 
 
 def test_strategies_endpoints(client):

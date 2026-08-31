@@ -449,6 +449,7 @@ class TradingEngine:
         ctx = AccountContext(
             equity=account.equity,
             cash=account.cash,
+            buying_power=account.buying_power,
             positions=positions,
             day_pnl=self.portfolio.day_pnl(account.equity),
             session_start_equity=self.portfolio.session_start_equity or account.equity,
@@ -596,6 +597,7 @@ class TradingEngine:
         return AccountContext(
             equity=account.equity,
             cash=account.cash,
+            buying_power=account.buying_power,
             positions=await self.broker.positions(),
             day_pnl=self.portfolio.day_pnl(account.equity),
             session_start_equity=self.portfolio.session_start_equity or account.equity,
@@ -719,9 +721,6 @@ class TradingEngine:
             self.recent_orders.appendleft(order)
             self.db.save_order(order, self.mode)
             await self._drain_fills(now)
-            remaining = await self._current_position(symbol)
-            if remaining is not None:
-                await self.broker.resize_protective_orders(symbol, abs(remaining.qty))
 
         if entries:
             await self._handle_entries(symbol, entries, df, regime, now)
@@ -933,7 +932,7 @@ class TradingEngine:
             if peak_r < be_arm_r:
                 continue
 
-            # Leg 1: Bank 50% at +1.0R (Buffett Rule #1 - Eliminate Downside Risk)
+            # Leg 1: Bank 50% at +1.0R (only if explicitly enabled via BOT_BANK_1R=1)
             if os.environ.get("BOT_BANK_1R") == "1" and sym not in self._banked_1r:
                 pos_qty = abs(pos.qty)
                 if pos_qty >= 2 and lot.strategy:
@@ -955,12 +954,6 @@ class TradingEngine:
                     self.db.save_order(order, self.mode)
                     self._banked_1r.add(sym)
                     applog.info("engine", f"{sym}: banked {bank_qty:.0f} sh at +{peak_r:.1f}R")
-                    remaining = await self._current_position(sym)
-                    if remaining is not None:
-                        try:
-                            await self.broker.resize_protective_orders(sym, abs(remaining.qty))
-                        except Exception as exc:  # noqa: BLE001
-                            applog.debug("engine", f"{sym}: protective resize failed: {exc}")
 
             # Leg 2: Statistical Exhaustion Harvest (Selling directly into Parabolic Blow-offs)
             if peak_r >= 1.75 and sym not in harvested and last_bar is not None:
@@ -994,12 +987,6 @@ class TradingEngine:
                         self.db.save_order(order, self.mode)
                         harvested.add(sym)
                         applog.info("engine", f"{sym}: banked {harvest_qty:.0f} sh on peak exhaustion (RSI2={rsi2:.0f}, {peak_r:.1f}R)")
-                        remaining = await self._current_position(sym)
-                        if remaining is not None:
-                            try:
-                                await self.broker.resize_protective_orders(sym, abs(remaining.qty))
-                            except Exception as exc:  # noqa: BLE001
-                                applog.debug("engine", f"{sym}: protective resize failed: {exc}")
 
             # Leg 3: Dynamic Parabolic Profit Ratchet Floor
             be = round(pos.avg_entry_price, 2)

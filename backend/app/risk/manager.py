@@ -73,6 +73,7 @@ class AccountContext:
     rolling_day_trades: int = 0          # rolling 5-day PDT window count
     is_paper: bool = False
     pending_entry_symbols: list[str] = field(default_factory=list)  # in-flight order symbols
+    buying_power: float = 0.0
 
 
 @dataclass
@@ -444,10 +445,14 @@ class RiskManager:
             max_notional = min(max_notional, ctx.equity * 0.10)
         qty = min(qty, int(max_notional / price))
 
-        if signal.action == SignalAction.ENTER_LONG:
+        # Enforce available buying power / cash limit
+        avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)
+        if avail_bp > 0:
+            qty = min(qty, int(avail_bp / price))
+        elif signal.action == SignalAction.ENTER_LONG:
             qty = min(qty, int(max(0.0, ctx.cash) / price))
         if qty < 1:
-            return RiskDecision(False, "computed size below 1 share (risk budget or cash too small)")
+            return RiskDecision(False, "computed size below 1 share (risk budget, cash, or buying power too small)")
 
         # 10. Take-profit synthesis and direction validation
         side = OrderSide.BUY if signal.action == SignalAction.ENTER_LONG else OrderSide.SELL

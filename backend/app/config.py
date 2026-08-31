@@ -56,7 +56,7 @@ class RiskConfig(BaseModel):
     min_price: float = Field(0.0, ge=0.0)
     min_avg_dollar_volume: float = Field(0.0, ge=0.0)
     min_stop_pct: float = Field(0.0, ge=0.0)  # 0 = original behavior (no minimum enforced)
-    min_stop_range_pct: float = Field(0.0, ge=0.0)
+    min_stop_range_pct: float = Field(25.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
 
     # --- ML Gate ---
@@ -129,6 +129,7 @@ class Settings(BaseSettings):
     no_entry_minutes_before_close: int = Field(30, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
     entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
+    min_stop_range_pct: float = Field(25.0, validation_alias="MIN_STOP_RANGE_PCT")
     max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")
     flatten_minutes_before_close: int = Field(5, validation_alias="FLATTEN_MINUTES_BEFORE_CLOSE")
 
