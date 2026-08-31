@@ -40,6 +40,13 @@ def test_watchlist_roundtrip(client):
     assert client.get("/api/watchlist").json()["symbols"] == ["NVDA", "SPY"]
     assert client.put("/api/watchlist", json={"symbols": []}).status_code == 400
 
+    # Ensure watchlist is not capped at 30 symbols
+    large_list = [f"SYM{i:02d}" for i in range(35)]
+    r_large = client.put("/api/watchlist", json={"symbols": large_list})
+    assert r_large.status_code == 200
+    assert len(r_large.json()["symbols"]) == 35
+    assert len(client.get("/api/watchlist").json()["symbols"]) == 35
+
 
 def test_bars_endpoint(client):
     r = client.get("/api/bars", params={"symbol": "SPY", "limit": 50})

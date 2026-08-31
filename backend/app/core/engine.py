@@ -1246,13 +1246,14 @@ class TradingEngine:
         cleaned = sorted({s.strip().upper() for s in symbols if s.strip()})
         if not cleaned:
             raise ValueError("Watchlist cannot be empty")
-        if len(cleaned) > 30:
-            raise ValueError("Watchlist is capped at 30 symbols")
         added = [s for s in cleaned if s not in self.watchlist]
         removed_base = [s for s in self._base_watchlist if s not in cleaned]
         self.watchlist = cleaned
         if removed_base:
             self._base_watchlist = [s for s in self._base_watchlist if s not in removed_base]
+        for s in added:
+            if s not in self._base_watchlist:
+                self._base_watchlist.append(s)
         self.db.set_setting("watchlist", cleaned, mode=self.mode)
         if self.data is not None and added:
             await self.data.warmup(added)
