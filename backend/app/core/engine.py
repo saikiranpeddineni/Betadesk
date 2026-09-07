@@ -656,12 +656,26 @@ class TradingEngine:
         sma20 = self._daily_sma20.get(symbol.upper())
         mover = self._mover_meta.get(symbol.upper(), {})
         change_pct = mover.get("change_pct", 0.0)
+
+        # Macro SPY Tape & Regime extraction
+        spy_reg = self._regimes.get("SPY")
+        spy_vwap_bias = None
+        spy_df = self.data.frame("SPY", "1Min", limit=10)
+        if not spy_df.empty:
+            last_spy = spy_df.iloc[-1]
+            spy_close = float(last_spy["close"])
+            spy_vwap = float(last_spy.get("vwap", spy_close))
+            if spy_vwap > 0:
+                spy_vwap_bias = "above" if spy_close >= spy_vwap else "below"
+
         sctx = StrategyContext(
             position=position,
             equity=equity,
             regime=regime,
             now=now,
             daily_sma20=sma20[1] if sma20 else None,
+            spy_regime=spy_reg,
+            spy_vwap_bias=spy_vwap_bias,
             trades_today_by_strategy=self._session_trade_map(session),
             last_trade_exit_at=self._last_exits,
             mover_change_pct=change_pct,
@@ -928,7 +942,7 @@ class TradingEngine:
             )
             self._peak_r[sym] = peak_r
 
-            # Give the trade room: no protection until it has shown +1.0R
+            # Give the trade room: no protection until it has shown +1.0R (configurable via BOT_BE_ARM_R)
             try:
                 be_arm_r = float(os.environ.get("BOT_BE_ARM_R", "1.0"))
             except ValueError:
@@ -995,13 +1009,17 @@ class TradingEngine:
             # Leg 3: Dynamic Parabolic Profit Ratchet Floor
             be = round(pos.avg_entry_price, 2)
             cur = pos.stop_loss
-            # Breakeven lock at entry
             floor = be
+
+            # Optional green floor when peak reaches >= 1.20R
+            green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", "0") or 0)
+            if green_r > 0 and peak_r >= 1.20:
+                floor = round(pos.avg_entry_price + direction * (green_r * risk), 2)
 
             # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
             if ladder_on and peak_r >= arm_r:
                 locked_r = max(0.0, peak_r - buf_r)
-                ladder_px = round(be + direction * locked_r * risk, 2)
+                ladder_px = round(pos.avg_entry_price + direction * locked_r * risk, 2)
                 if direction > 0:
                     floor = max(floor, ladder_px)
                 else:
@@ -1063,11 +1081,9 @@ class TradingEngine:
 
         A breakout/reversion entry that hasn't shown its required favorable
         excursion shortly after fill has failed its thesis; holding it donates
-        capital to noise (measured on the 2026-08-24 session: AMD flipped from
-        -$194 to +$29 with this rule alone). Env-gated:
-          BOT_TIME_STOP_MIN = minutes after entry (0/unset = disabled)
-          BOT_PROOF_R       = required favorable excursion in R (default 0.5)
-        Returns True if any position was closed.
+        capital to noise. Strategy-aware:
+          - bb_squeeze gets 45m compression breathing room
+          - momentum/orb/gap_and_go get 15m structural proof window
         """
         import os
 
@@ -1086,7 +1102,10 @@ class TradingEngine:
             if lot is None or lot.entry_ts is None:
                 continue
             age_min = (now - lot.entry_ts).total_seconds() / 60.0
-            if age_min < minutes:
+            
+            # Strategy-aware allowance: bb_squeeze gets 45m compression breathing room
+            req_minutes = 45.0 if lot.strategy == "bb_squeeze" else minutes
+            if age_min < req_minutes:
                 continue
             risk = lot.initial_risk_per_share
             if not risk or risk <= 0:
@@ -1095,7 +1114,7 @@ class TradingEngine:
             cur_r = ((pos.market_price - pos.avg_entry_price) * direction) / risk
             if max(self._peak_r.get(sym, 0.0), cur_r) >= proof_r:
                 continue
-            reason = f"Time stop ({minutes:.0f}m without {proof_r:.1f}R follow-through)"
+            reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
             applog.info("engine", f"{sym}: {reason}")
             await self.broker.close_position(sym, reason=reason)
             await self._drain_fills(now)

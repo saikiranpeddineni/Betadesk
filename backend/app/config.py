@@ -123,7 +123,7 @@ class Settings(BaseSettings):
     risk_per_trade_pct: float = Field(0.5, validation_alias="RISK_PER_TRADE_PCT")
     max_position_pct: float = Field(20.0, validation_alias="MAX_POSITION_PCT")
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
-    max_daily_loss_pct: float = Field(25.0, validation_alias="MAX_DAILY_LOSS_PCT")
+    max_daily_loss_pct: float = Field(0.80, validation_alias="MAX_DAILY_LOSS_PCT")
     max_drawdown_pct: float = Field(10.0, validation_alias="MAX_DRAWDOWN_PCT")
     consecutive_loss_limit: int = Field(3, validation_alias="CONSECUTIVE_LOSS_LIMIT")
     cooldown_minutes: int = Field(30, validation_alias="COOLDOWN_MINUTES")

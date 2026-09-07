@@ -38,6 +38,9 @@ class StrategyContext:
     rs_score: float | None = None
     # SMA20 of daily closes (multi-day context; None when unavailable)
     daily_sma20: float | None = None
+    # Macro SPY regime and VWAP direction for intelligent market alignment
+    spy_regime: Regime | None = None
+    spy_vwap_bias: str | None = None  # "above" | "below" | None
     # Net realized P&L per (strategy, symbol) traded THIS SESSION -- rebuilt
     # from persisted trades by the engine so gates survive restarts.
     trades_today_by_strategy: dict[str, dict[str, float]] = field(default_factory=dict)

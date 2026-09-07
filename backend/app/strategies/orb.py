@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from app.core.domain import Signal, SignalAction
+from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.events import EventType
 
@@ -22,7 +22,7 @@ class OpeningRangeBreakout(Strategy):
     name = "orb"
     description = "Trades accepted EXPANSION events out of the opening range."
     default_params = {
-        "entry_cutoff_time": "12:30",
+        "entry_cutoff_time": "10:30",
         "atr_stop_mult": 1.5,          # Calibrated stop multiplier
         "reward_risk": 1.5,            # Take profit / scale-out target
         "min_risk_atr": 0.75,          # skip when stop would sit unrealistically tight
@@ -127,7 +127,7 @@ class OpeningRangeBreakout(Strategy):
             return None
 
         cutoff_t = time.fromisoformat(self.params["entry_cutoff_time"])
-        if now_time > cutoff_t:
+        if now_time < time(9, 45) or now_time > cutoff_t:
             return None
 
         # Only process EXPANSION events
@@ -136,6 +136,12 @@ class OpeningRangeBreakout(Strategy):
 
         # Minimal Confirmation: We require acceptance
         if not ctx.facts.is_accepted:
+            return None
+
+        # Volume Expansion Intelligence: require institutional participation
+        vol_z = float(getattr(ctx.facts, "volume_z", 0.0) or 0.0)
+        min_vol_z = 2.0 if getattr(ctx, "spy_regime", None) == Regime.RANGE else 1.2
+        if vol_z < min_vol_z:
             return None
 
         # Get ATR for risk

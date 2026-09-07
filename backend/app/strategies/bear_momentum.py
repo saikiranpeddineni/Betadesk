@@ -1,4 +1,4 @@
-﻿"""EMA momentum crossover with trend and volume filters.
+"""EMA momentum crossover with trend and volume filters.
 
 Long on a fresh EMA9/EMA20 cross in the direction of VWAP with expanding
 MACD histogram; exit early when the cross reverses (in addition to the
@@ -113,22 +113,22 @@ class BearMomentum(Strategy):
                             strategy=self.name, reason="Breakeven Stop (Hit entry after +1.5R)", price=close
                         )
 
-            if ctx.position.qty > 0 and crossed_down:
+            if ctx.position.qty > 0 and crossed_down and close < vwap_val:
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=0.9,
                     strategy=self.name,
-                    reason="EMA9 crossed back below EMA20 -- momentum faded",
+                    reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
                     price=close,
                 )
-            if ctx.position.qty < 0 and crossed_up:
+            if ctx.position.qty < 0 and crossed_up and close > vwap_val:
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=0.9,
                     strategy=self.name,
-                    reason="EMA9 crossed back above EMA20 -- momentum faded",
+                    reason="EMA9 crossed above EMA20 and reclaimed VWAP -- momentum faded",
                     price=close,
                 )
 
@@ -232,6 +232,14 @@ class BearMomentum(Strategy):
             and is_short_structurally_sound
             and not is_bnf_panic
         ):
+            # Macro Market Trend Alignment Guard:
+            # Do not short if SPY is in a confirmed bull trend above VWAP,
+            # unless the stock shows severe relative weakness (rs_score < 0.35)
+            spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == self.Regime.TREND_UP
+            rs = getattr(ctx, "rs_score", None)
+            if spy_bullish and rs is not None and rs > 0.35:
+                return None
+
             stop = close + p["atr_stop_mult"] * effective_atr
 
             return Signal(
