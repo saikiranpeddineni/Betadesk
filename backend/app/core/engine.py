@@ -428,6 +428,10 @@ class TradingEngine:
         # regardless of strategy -- unrealized profit must never fully revert.
         await self._protect_open_winners(positions, new_closed)
 
+        # 1b2. In-memory synthetic stop guard: enforce stop_loss immediately if broker order lags/fails
+        if await self._check_synthetic_stops(positions, new_closed, now):
+            positions = await self.broker.positions()
+
         # 1c. Time stop: exit trades that never proved themselves (no follow-
         # through within N minutes). Disabled unless BOT_TIME_STOP_MIN is set.
         if await self._apply_time_stops(positions, now):
@@ -932,8 +936,8 @@ class TradingEngine:
             if peak_r < be_arm_r:
                 continue
 
-            # Leg 1: Bank 50% at +1.0R (only if explicitly enabled via BOT_BANK_1R=1)
-            if os.environ.get("BOT_BANK_1R") == "1" and sym not in self._banked_1r:
+            # Leg 1: Bank 50% at +1.0R (Cash-flow lock, opt-in via BOT_BANK_1R=1)
+            if os.environ.get("BOT_BANK_1R", "0") == "1" and sym not in self._banked_1r:
                 pos_qty = abs(pos.qty)
                 if pos_qty >= 2 and lot.strategy:
                     bank_qty = float(int(pos_qty // 2))
@@ -1014,6 +1018,45 @@ class TradingEngine:
                 pos.stop_loss = floor
             self._trail_water.setdefault(sym, be)
             applog.info("engine", f"{sym}: profit floor set ({floor:.2f}, peak {peak_r:.1f}R)")
+
+    async def _check_synthetic_stops(self, positions: list, new_closed: dict, now: datetime) -> bool:  # noqa: ANN001
+        """In-memory synthetic stop guard.
+
+        Monitors incoming bar extremes against pos.stop_loss. If the price
+        breaches the stop price and the broker stop order hasn't executed,
+        fire an emergency market exit to prevent runaway losses.
+        """
+        if not positions or self.broker is None:
+            return False
+        closed_any = False
+        for pos in list(positions):
+            sym = pos.symbol.upper()
+            bars = new_closed.get(sym)
+            if bars is None or bars.empty or pos.stop_loss is None or pos.stop_loss <= 0:
+                continue
+            last = bars.iloc[-1]
+            low = float(last["low"])
+            high = float(last["high"])
+            breached = False
+            if pos.qty > 0 and low <= pos.stop_loss:
+                breached = True
+            elif pos.qty < 0 and high >= pos.stop_loss:
+                breached = True
+
+            if breached:
+                applog.warning(
+                    "engine",
+                    f"{sym}: Synthetic Stop Guard breached (px=[{low:.2f}, {high:.2f}] vs stop={pos.stop_loss:.2f}) -- triggering immediate market exit",
+                )
+                try:
+                    await self.broker.close_position(sym, reason="stop_loss")
+                    closed_any = True
+                except Exception as exc:  # noqa: BLE001
+                    applog.error("engine", f"{sym}: Synthetic stop close failed: {exc}")
+
+        if closed_any:
+            await self._drain_fills(now)
+        return closed_any
 
     async def _apply_time_stops(self, positions: list, now: datetime) -> bool:  # noqa: ANN001
         """Time stop: exit trades that never reached PROOF_R within N minutes.

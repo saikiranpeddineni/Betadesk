@@ -17,7 +17,7 @@ $env:BOT_RUNNER_LADDER = "1"   # progressive multi-stage profit ratchet on runne
 $env:BOT_LADDER_ARM_R  = "1.5" # start initial green lock at +1.5R (Entry + 0.35R)
 $env:BOT_LADDER_BUFFER_R = "1.0" # trail runners at (Peak R - 1.0R) to never lose Max R
 $env:BOT_EXTRA_POOL    = "1"   # widen scanner candidate pool with 12 extra liquid names
-$env:BOT_BANK_1R       = "0"   # disable premature 1R dump in favor of progressive +2R/trailing ratchet
+$env:BOT_BANK_1R       = "1"   # bank 50% shares at 1R profit floor, trail remainder to +2R/trailing ratchet
 $env:BOT_RELOCK_MIN    = "20"  # allow strategy re-entry 20 min after exit (TSLA/MU trend re-capture)
 $env:BOT_REGIME_SLOPE  = "1"   # low-ER + decisive slope = TREND, not RANGE (flush-day blindness)
 $env:BOT_FULL_DISCOVERY = "1"   # snapshot-scan ALL tradable symbols for daily movers (pennies included)

@@ -99,10 +99,14 @@ async def get_bars(request: Request, symbol: str, timeframe: str = "1Min", limit
     df = data.frame(symbol, timeframe, limit=limit)
     if df.empty:
         try:
-            from datetime import timedelta as _td
-            end = utcnow()
-            start = end - _td(days=max(1, limit // 390 + 2))
-            df = await data.history(symbol, timeframe, start, end, prefer_cache=True)
+            if data.is_synthetic:
+                df = await data.provider.get_bars(symbol, timeframe, limit=limit)
+            else:
+                from datetime import timedelta as _td
+
+                end = utcnow()
+                start = end - _td(days=max(1, limit // 390 + 2))
+                df = await data.history(symbol, timeframe, start, end, prefer_cache=True)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"data fetch failed: {exc}") from exc
     bars = [

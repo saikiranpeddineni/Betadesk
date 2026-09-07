@@ -23,8 +23,8 @@ class OpeningRangeBreakout(Strategy):
     description = "Trades accepted EXPANSION events out of the opening range."
     default_params = {
         "entry_cutoff_time": "12:30",
-        "atr_stop_mult": 2.0,
-        "reward_risk": 2.0,
+        "atr_stop_mult": 1.5,          # Calibrated stop multiplier
+        "reward_risk": 1.5,            # Take profit / scale-out target
         "min_risk_atr": 0.75,          # skip when stop would sit unrealistically tight
         "use_daily_drift_filter": True, # fade-proofing: don't fight the 20-day trend
         "drift_buffer_pct": 1.0,       # +/- % around daily SMA20 that counts as neutral
@@ -189,7 +189,8 @@ class OpeningRangeBreakout(Strategy):
             if risk <= 0 or risk < self.params["min_risk_atr"] * atr:
                 return None
 
-            self._targets[symbol] = close + self.params["reward_risk"] * risk
+            target = close + self.params["reward_risk"] * risk
+            self._targets[symbol] = target
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -197,8 +198,10 @@ class OpeningRangeBreakout(Strategy):
                 strategy=self.name,
                 reason=f"Accepted Expansion Event: Broke above 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
-                stop_loss=stop,
-                omit_take_profit=True,
+                stop_loss=round(stop, 4),
+                take_profit=round(close + 2.0 * risk, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(risk, 4),
             )
 
         # Check Short Breakout
@@ -215,7 +218,8 @@ class OpeningRangeBreakout(Strategy):
             if risk <= 0 or risk < self.params["min_risk_atr"] * atr:
                 return None
 
-            self._targets[symbol] = close - self.params["reward_risk"] * risk
+            target = close - self.params["reward_risk"] * risk
+            self._targets[symbol] = target
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
@@ -223,8 +227,10 @@ class OpeningRangeBreakout(Strategy):
                 strategy=self.name,
                 reason=f"Accepted Expansion Event: Broke below 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
-                stop_loss=stop,
-                omit_take_profit=True,
+                stop_loss=round(stop, 4),
+                take_profit=round(close - 2.0 * risk, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(risk, 4),
             )
 
         return None

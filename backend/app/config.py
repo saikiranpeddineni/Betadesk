@@ -59,6 +59,11 @@ class RiskConfig(BaseModel):
     min_stop_range_pct: float = Field(25.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
 
+    # --- Profit Lock ---
+    enable_daily_profit_lock: bool = Field(True)
+    daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1)
+    daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0)
+
     # --- ML Gate ---
     ml_confidence_threshold: float = Field(0.52, ge=0.0, le=1.0)
 
@@ -132,6 +137,9 @@ class Settings(BaseSettings):
     min_stop_range_pct: float = Field(25.0, validation_alias="MIN_STOP_RANGE_PCT")
     max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")
     flatten_minutes_before_close: int = Field(5, validation_alias="FLATTEN_MINUTES_BEFORE_CLOSE")
+    enable_daily_profit_lock: bool = Field(True, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
+    daily_profit_lock_arm_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
+    daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")
@@ -211,7 +219,11 @@ class Settings(BaseSettings):
             no_entry_minutes_before_close=self.no_entry_minutes_before_close,
             flatten_minutes_before_close=self.flatten_minutes_before_close,
             min_stop_pct=self.min_stop_pct,
+            min_stop_range_pct=self.min_stop_range_pct,
             max_stop_atr_mult=self.max_stop_atr_mult,
+            enable_daily_profit_lock=self.enable_daily_profit_lock,
+            daily_profit_lock_arm_pct=self.daily_profit_lock_arm_pct,
+            daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
             ml_confidence_threshold=self.ml_confidence_threshold,
         )
 

@@ -34,7 +34,8 @@ class NewsBreakout(Strategy):
     }
 
     default_params = {
-        "atr_stop_mult": 2.0,       # Wider stop due to extreme volatility
+        "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
+        "reward_risk": 2.0,         # 2.0R profit target
         "entry_cutoff_time": "15:45",
         "start_time": "09:45",      # SHOCK gaps in the first minutes get faded (60d: 0% WR at open)
         "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
@@ -125,34 +126,42 @@ class NewsBreakout(Strategy):
             max_stretch_atr=self.params["max_stretch_atr"],
         )
 
+        rr = self.params.get("reward_risk", 2.0)
+
         # 2. Long Setup: Price above VWAP, Gap > 0
         if close_px > vwap and ctx.facts.gap_pct > 0 and long_ok:
             stop = close_px - self.params["atr_stop_mult"] * atr
+            target = close_px + (close_px - stop) * rr
 
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=0.9,
+                confidence=0.85,
                 strategy=self.name,
                 reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Gap Up",
                 price=close_px,
-                stop_loss=stop,
-                omit_take_profit=True,
+                stop_loss=round(stop, 4),
+                take_profit=round(target, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(close_px - stop, 4),
             )
 
         # 3. Short Setup: Price below VWAP, Gap < 0
         if close_px < vwap and ctx.facts.gap_pct < 0 and short_ok:
             stop = close_px + self.params["atr_stop_mult"] * atr
+            target = close_px - (stop - close_px) * rr
 
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=0.9,
+                confidence=0.85,
                 strategy=self.name,
                 reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down",
                 price=close_px,
-                stop_loss=stop,
-                omit_take_profit=True,
+                stop_loss=round(stop, 4),
+                take_profit=round(target, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(stop - close_px, 4),
             )
 
         return None

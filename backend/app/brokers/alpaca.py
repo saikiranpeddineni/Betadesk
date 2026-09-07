@@ -79,6 +79,7 @@ class AlpacaBroker(Broker):
         self._emitted_qty: dict[str, float] = {}  # order id -> qty already surfaced
         self._meta: dict[str, tuple[str, str]] = {}  # order id -> (strategy, reason)
         self._symbol_meta: dict[str, tuple[str, str]] = {}  # symbol -> last entry (strategy, reason)
+        self._trail_meta: dict[str, float] = {}  # symbol -> trail_stop_dist
 
     async def connect(self) -> None:
         last_exc: Exception | None = None
@@ -137,6 +138,7 @@ class AlpacaBroker(Broker):
                     avg_entry_price=float(p.avg_entry_price),
                     market_price=float(p.current_price or p.avg_entry_price),
                     strategy="alpaca",
+                    trail_stop_dist=self._trail_meta.get(p.symbol.upper()),
                 )
             )
         return out
@@ -248,6 +250,8 @@ class AlpacaBroker(Broker):
             )
         self._meta[str(raw.id)] = (req.strategy, req.reason)
         self._symbol_meta[req.symbol.upper()] = (req.strategy, req.reason)
+        if req.trail_stop_dist is not None:
+            self._trail_meta[req.symbol.upper()] = float(req.trail_stop_dist)
         order = self._to_order(raw, stop_loss=req.stop_loss, take_profit=req.take_profit)
         applog.trade("broker.alpaca", f"Submitted {req.side.upper()} {qty} {req.symbol} ({req.strategy})")
         return order
@@ -308,7 +312,11 @@ class AlpacaBroker(Broker):
             return strat, "stop_loss"
         if "limit" in otype:
             return strat, "take_profit"
-        return strat, last_reason or "exit"
+        # Only use last_reason if it is an explicit exit string, not an entry signal reason
+        is_entry = any(k in (last_reason or "").lower() for k in ("event", "broke", "breakout", "rip", "dump", "squeeze", "gap up", "gap down", "reversal", "lag"))
+        if last_reason and not is_entry:
+            return strat, last_reason
+        return strat, "exit"
 
     def drain_fills(self) -> list[Fill]:
         fills, self._fills = self._fills, []
@@ -403,27 +411,36 @@ class AlpacaBroker(Broker):
         except Exception as exc:  # noqa: BLE001
             applog.error("broker.alpaca", f"Failed to resize protective orders for {symbol}: {exc}")
 
-    async def _replace_leg_as_simple(self, o, symbol: str, qty: int, otype: str) -> None:  # noqa: ANN001
+    async def _replace_leg_as_simple(
+        self, o, symbol: str, qty: int, otype: str, override_price: float | None = None
+    ) -> None:  # noqa: ANN001
         from alpaca.trading.enums import OrderSide as ASide
         from alpaca.trading.enums import TimeInForce
         from alpaca.trading.requests import LimitOrderRequest, StopOrderRequest
 
         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
         side = ASide.BUY if _resolve_side(o.side) == "buy" else ASide.SELL
-        if "stop" in otype and getattr(o, "stop_price", None):
+        target_stop = override_price if override_price is not None else (float(o.stop_price) if getattr(o, "stop_price", None) else None)
+        target_limit = override_price if override_price is not None else (float(o.limit_price) if getattr(o, "limit_price", None) else None)
+        if "stop" in otype and target_stop is not None:
             new_req = StopOrderRequest(
                 symbol=symbol.upper(), qty=qty, side=side,
-                time_in_force=TimeInForce.DAY, stop_price=float(o.stop_price),
+                time_in_force=TimeInForce.DAY, stop_price=round(float(target_stop), 2),
             )
-        elif getattr(o, "limit_price", None):
+        elif target_limit is not None:
             new_req = LimitOrderRequest(
                 symbol=symbol.upper(), qty=qty, side=side,
-                time_in_force=TimeInForce.DAY, limit_price=float(o.limit_price),
+                time_in_force=TimeInForce.DAY, limit_price=round(float(target_limit), 2),
             )
         else:
             return
-        await asyncio.to_thread(self._client.submit_order, new_req)
-        applog.info("broker.alpaca", f"Replaced advanced leg {str(o.id)[:8]} with simple order for {qty} shares")
+        new_order = await asyncio.to_thread(self._client.submit_order, new_req)
+        self._meta[str(new_order.id)] = ("alpaca", "stop_loss" if "stop" in otype else "take_profit")
+        applog.info(
+            "broker.alpaca",
+            f"Replaced advanced leg {str(o.id)[:8]} with simple order {str(new_order.id)[:8]} "
+            f"for {qty} shares @ {round(float(target_stop if 'stop' in otype else target_limit), 2)}",
+        )
 
     async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
         """Ratchet the protective stop of an open position to a better price."""
@@ -456,7 +473,7 @@ class AlpacaBroker(Broker):
                 except Exception as e:  # noqa: BLE001
                     if "advanced orders" in str(e).lower() or "42210000" in str(e):
                         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
-                        await self._replace_leg_as_simple(o, symbol, int(float(o.qty or 1)), otype)
+                        await self._replace_leg_as_simple(o, symbol, int(float(o.qty or 1)), otype, override_price=stop_price)
                         updated = True
                     else:
                         raise
