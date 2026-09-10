@@ -151,10 +151,11 @@ class MarketScanner:
         use_screener: bool = True,
     ) -> None:
         self.data           = data_manager
-        self.core_watchlist = core_watchlist
+        self.core_watchlist = [s.upper() for s in core_watchlist] if core_watchlist else None
         # User symbols must be discoverable as movers even when absent from the
         # static pools -- AAOI/SNDK/SKHY were invisible to the 2026-08-24 scan.
-        self.fallback_universe = sorted(set(FALLBACK_UNIVERSE) | {s.upper() for s in core_watchlist})
+        user_symbols = set(self.core_watchlist) if self.core_watchlist else set()
+        self.fallback_universe = sorted(set(FALLBACK_UNIVERSE) | user_symbols)
         self.risk_config    = risk_config
         self.use_screener   = use_screener
         self._last_symbols: list[str] = []
