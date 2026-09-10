@@ -10,9 +10,10 @@ signals are suppressed gracefully if it is not available.
 
 from __future__ import annotations
 
-import pandas as pd
 from datetime import time
 from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
@@ -37,9 +38,17 @@ class GapAndGo(Strategy):
     default_params = {
         "min_gap_pct": 2.0,     # minimum gap percentage to qualify
         "vol_z_min": 2.0,       # minimum volume Z-score for conviction (standard institutional threshold)
+        "max_ext_vwap_atr": 1.5,  # anti-chase: max ATRs below VWAP on gap-DOWN shorts; 0 = off
+        # Location floor for longs: gap-UP continuation requires proximity to the
+        # session high. A close more than k * ATR below the high means the gap
+        # already failed intraday and the entry is catching the fade, not the
+        # drive (measured root cause of the 2026-08-25 MAIR-style loss).
+        # 0 = off.
+        "max_dist_high_atr": 0.0,
         "start_time": "09:35",  # only trade after the first 5 minutes are established
         "end_time": "11:30",    # stop trading after the morning drive
         "reward_risk": 2.5,
+        "use_daily_drift_filter": True, # don't short stocks in strong daily uptrends
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -72,7 +81,7 @@ class GapAndGo(Strategy):
             return None
 
         # Only trade once per symbol per day
-        if (symbol, today) in self._traded:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
 
         # Time gating (morning drive only)
@@ -82,11 +91,21 @@ class GapAndGo(Strategy):
         if not (start_t <= now_time <= end_t):
             return None
 
-        # Requires scanner gap context — suppress gracefully if not available
-        if not ctx.mover_change_pct:
+        # Gap context: prioritize scanner mover % if available, otherwise compute from today's open vs yesterday's close
+        gap_pct = ctx.mover_change_pct
+        if not gap_pct:
+            today_df = df[et_dates == today]
+            if not today_df.empty:
+                prev_df = df[et_dates < today]
+                if not prev_df.empty:
+                    prev_close = float(prev_df["close"].iloc[-1])
+                    day_open = float(today_df["open"].iloc[0])
+                    if prev_close > 0:
+                        gap_pct = round((day_open - prev_close) / prev_close * 100.0, 2)
+
+        if not gap_pct:
             return None
 
-        gap_pct = ctx.mover_change_pct
         min_gap = p["min_gap_pct"]
         reward_risk = p["reward_risk"]
         is_gap_up = gap_pct >= min_gap
@@ -111,13 +130,36 @@ class GapAndGo(Strategy):
         if vol_z < p["vol_z_min"]:
             return None
 
+        # Anti-squeeze & Daily trend alignment: don't short stocks trading well above daily SMA20
+        if p.get("use_daily_drift_filter", True) and ctx.daily_sma20 is not None:
+            if is_gap_down and close_px > ctx.daily_sma20 * 1.02:
+                return None  # fighting a strong multi-day uptrend / short squeeze
+            if is_gap_up and close_px < ctx.daily_sma20 * 0.95:
+                return None  # buying into a dead daily downtrend
+
+        # Anti-chase: skip gap-DOWN shorts stretched more than k * ATR below VWAP
+        # (shorting an exhausted flush). Longs uncapped -- upside grinds persist;
+        # late shorts into flushes are the documented loser pattern (2026-08-24).
+        max_ext = float(p.get("max_ext_vwap_atr") or 0.0)
+        if max_ext > 0 and atr > 0 and is_gap_down and (vwap - close_px) / atr > max_ext:
+            return None
+
+        # Long location floor: skip gap-UP continuations priced far off the
+        # session high (the drive already died; entry would be catching the fade).
+        max_dist_high = float(p.get("max_dist_high_atr") or 0.0)
+        if max_dist_high > 0 and atr > 0 and is_gap_up:
+            today_df = df[et_dates == today]
+            if len(today_df) >= 5:
+                day_high = float(today_df["high"].max())
+                if (day_high - close_px) / atr > max_dist_high:
+                    return None
+
         # Confidence scales with volume and EMA spread
         ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
         confidence = min(0.90, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)))
 
         if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
             stop = ema20 - atr
-            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -132,7 +174,6 @@ class GapAndGo(Strategy):
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
             stop = ema20 + atr
-            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

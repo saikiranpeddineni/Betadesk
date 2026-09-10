@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.core.domain import Signal, SignalAction
+from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 
 
@@ -20,135 +20,136 @@ class Rsi2Reversion(Strategy):
     description = "Buy RSI(2) panic dips inside an intact intraday uptrend"
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
-        Regime.TREND_UP: 1.20,
-        Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 1.20,
-        Regime.VOLATILE: 0.80,
+        Regime.TREND_UP: 1.00,
+        Regime.TREND_DOWN: 0.10,  # Do not dip-buy falling knives on trend-down days
+        Regime.RANGE: 1.30,       # Primary sweet spot for mean reversion
+        Regime.VOLATILE: 0.40,
     }
-    
+
     default_params = {
-        "rsi2_entry": 5.0,
-        "rsi2_exit": 70.0,
+        "rsi2_entry": 5.0,        # Extreme panic dip only (5.0 vs 10.0)
+        "rsi2_exit": 80.0,
         "ema_slope_lookback": 15,
-        "atr_stop_mult": 1.5,
-        "reward_risk": 1.5,
+        "atr_stop_mult": 1.2,     # Tight structural stop multiplier
+        "reward_risk": 2.0,       # Target 2.0R for positive asymmetry
+        "skip_volatile_regime": True,
+        "require_stabilization": True,
     }
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         p = self.params
         if len(df) < 70:
             return None
-            
-        from zoneinfo import ZoneInfo
-        from datetime import time
-        ET = ZoneInfo("America/New_York")
-        now_time = df.index[-1].astimezone(ET).time()
-        
-        # Block the noisy opening auction
-        mins_since_open = (now_time.hour - 9) * 60 + (now_time.minute - 30)
-        if mins_since_open < 15:
-            return None
-
         last = df.iloc[-1]
         if any(pd.isna(last.get(c)) for c in ("rsi2", "ema50", "atr14")):
             return None
         close = float(last["close"])
         rsi2 = float(last["rsi2"])
+        atr = float(last["atr14"])
 
-        if ctx.position is not None:
-            if ctx.position.strategy == self.name:
-                from zoneinfo import ZoneInfo
-                from datetime import time
-                ET = ZoneInfo("America/New_York")
-                now_time = df.index[-1].astimezone(ET).time()
-                if now_time >= time(15, 55):
-                    return Signal(
-                        symbol=symbol,
-                        action=SignalAction.EXIT,
-                        confidence=1.0,
-                        strategy=self.name,
-                        reason="End of day exit (15:55 ET)",
-                        price=close,
-                    )
-                if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"]:
-                    return Signal(
-                        symbol=symbol,
-                        action=SignalAction.EXIT,
-                        confidence=0.9,
-                        strategy=self.name,
-                        reason=f"RSI(2) normalized to {rsi2:.0f}",
-                        price=close,
-                    )
-                elif ctx.position.qty < 0 and rsi2 <= 100 - p["rsi2_exit"]:
+        # --- Position Management (Symmetric Profit Harvest) ---
+        if ctx.position is not None and ctx.position.strategy == self.name:
+            from datetime import time
+            from zoneinfo import ZoneInfo
+            ET = ZoneInfo("America/New_York")
+            now_time = df.index[-1].astimezone(ET).time()
+            if now_time >= time(15, 55):
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=1.0,
+                    strategy=self.name,
+                    reason="End of day exit (15:55 ET)",
+                    price=close,
+                )
+
+            # Avoid premature exit: Only exit on RSI normalization IF trade is in profit by at least 1.0 ATR
+            entry_px = ctx.position.avg_entry_price
+            if ctx.position.qty > 0:
+                profit_dist = close - entry_px
+                if rsi2 >= p["rsi2_exit"] and profit_dist >= 1.0 * atr:
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.EXIT,
                         confidence=0.9,
                         strategy=self.name,
-                        reason=f"RSI(2) normalized to {rsi2:.0f}",
+                        reason=f"RSI(2) profit normalization ({rsi2:.0f}, +{profit_dist/atr:.1f}R)",
+                        price=close,
+                    )
+            elif ctx.position.qty < 0:
+                profit_dist = entry_px - close
+                if rsi2 <= (100 - p["rsi2_exit"]) and profit_dist >= 1.0 * atr:
+                    return Signal(
+                        symbol=symbol,
+                        action=SignalAction.EXIT,
+                        confidence=0.9,
+                        strategy=self.name,
+                        reason=f"RSI(2) profit normalization ({rsi2:.0f}, +{profit_dist/atr:.1f}R)",
                         price=close,
                     )
             return None
 
         ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
+        ema50_now = float(last["ema50"]) if pd.notna(last.get("ema50")) else 0.0
         vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
-        
-        from zoneinfo import ZoneInfo
-        now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
-        mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
 
-
-        if mins_since_open > 30:
-            structural_uptrend = ema20_now > vwap_now
-            structural_downtrend = ema20_now < vwap_now
-        else:
-            # In the first 30 min, EMA20 vs session-VWAP is unreliable because the
-            # session VWAP starts fresh at the open.  Use the gap direction instead:
-            # if today opened ABOVE yesterday's EMA20, the tape is structurally bullish;
-            # if it opened BELOW, structurally bearish.  This prevents fading gap-up opens.
-            et_date = df.index[-1].tz_convert(ZoneInfo("America/New_York")).date()
-            session_open = float(df[df.index.tz_convert(ZoneInfo("America/New_York")).date == et_date].iloc[0]["open"])
-            structural_uptrend = session_open > ema20_now
-            structural_downtrend = session_open < ema20_now
-
-        atr = float(last["atr14"])
         bar_tr = float(last["high"]) - float(last["low"])
         effective_atr = max(atr, bar_tr)
         is_green = close > float(last["open"])
         is_red = close < float(last["open"])
-        
+
         if atr <= 0:
             return None
 
-        # Long Entry: RSI2 Oversold in an uptrend, with green reversal
-        if rsi2 <= p["rsi2_entry"] and close > vwap_now and not structural_downtrend and is_green:
+        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+            return None
+
+        prev_bar = df.iloc[-2]
+        prev_rsi2 = float(prev_bar.get("rsi2", 50.0))
+        stabilized_long = not self.params["require_stabilization"] or float(last["low"]) >= float(prev_bar["low"]) * 0.999
+        stabilized_short = not self.params["require_stabilization"] or float(last["high"]) <= float(prev_bar["high"]) * 1.001
+
+        # Macro Trend Filters: Must be above EMA50 for longs, below EMA50 for shorts
+        macro_uptrend = close > ema50_now and ema20_now > ema50_now and close > vwap_now
+        macro_downtrend = close < ema50_now and ema20_now < ema50_now and close < vwap_now
+
+        # Long Entry: Extreme RSI(2) panic dip (<= 5) inside an established macro uptrend
+        is_oversold_dip = (prev_rsi2 <= p["rsi2_entry"]) or (rsi2 <= p["rsi2_entry"])
+        if is_oversold_dip and macro_uptrend and is_green and stabilized_long:
             stop = close - p["atr_stop_mult"] * effective_atr
-            normal_risk = p["atr_stop_mult"] * atr
+            risk = close - stop
+            min_dip = min(prev_rsi2, rsi2)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=min(0.8, 0.55 + (p["rsi2_entry"] - rsi2) * 0.04),
+                confidence=min(0.85, 0.60 + max(0.0, p["rsi2_entry"] - min_dip) * 0.03),
                 strategy=self.name,
-                reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal)",
+                reason=f"Extreme RSI(2) {min_dip:.1f} dip in Uptrend (Green Reversal)",
                 price=close,
-                stop_loss=stop,
-                take_profit=close + p["reward_risk"] * normal_risk,
+                stop_loss=round(stop, 4),
+                take_profit=round(close + p["reward_risk"] * risk, 4),
+                scale_out_target=round(close + 1.2 * risk, 4),
+                trail_stop_dist=round(risk, 4),
             )
 
-        # Short Entry: RSI2 Overbought in a downtrend, with red reversal
+        # Short Entry: Extreme RSI(2) overbought spike (>= 95) inside an established macro downtrend
         short_entry_thresh = 100 - p["rsi2_entry"]
-        if rsi2 >= short_entry_thresh and close < vwap_now and not structural_uptrend and is_red:
+        is_overbought_spike = (prev_rsi2 >= short_entry_thresh) or (rsi2 >= short_entry_thresh)
+        if is_overbought_spike and macro_downtrend and is_red and stabilized_short:
             stop = close + p["atr_stop_mult"] * effective_atr
-            normal_risk = p["atr_stop_mult"] * atr
+            risk = stop - close
+            max_spike = max(prev_rsi2, rsi2)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=min(0.8, 0.55 + (rsi2 - short_entry_thresh) * 0.04),
+                confidence=min(0.85, 0.60 + max(0.0, max_spike - short_entry_thresh) * 0.03),
                 strategy=self.name,
-                reason=f"RSI(2) {rsi2:.1f} spike below VWAP (Red Reversal)",
+                reason=f"Extreme RSI(2) {max_spike:.1f} spike in Downtrend (Red Reversal)",
                 price=close,
-                stop_loss=stop,
-                take_profit=close - p["reward_risk"] * normal_risk,
+                stop_loss=round(stop, 4),
+                take_profit=round(close - p["reward_risk"] * risk, 4),
+                scale_out_target=round(close - 1.2 * risk, 4),
+                trail_stop_dist=round(risk, 4),
             )
 
         return None

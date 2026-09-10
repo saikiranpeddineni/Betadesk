@@ -1,0 +1,139 @@
+idx,session,symbol,side,strategy,entry_time,entry_px,orig_qty,orig_basis,orig_exit_px,orig_pnl,orig_reason,fix_qty,fix_basis,fix_exit_px,fix_pnl,fix_reason,fix_status,delta
+1,2026-08-27,CYPH,long,news_breakout,10:10:12,1.95,12411.0,24201.45,1.91,-496.44,Momentum faded (Close < VWAP),5128.0,9999.6,1.91,-205.12,Momentum faded (Close < VWAP),Capped Sizing / Dynamic Exit,291.32
+2,2026-08-27,META,long,orb,10:23:05,580.54,41.0,23802.14,578.89,-67.65,Momentum faded (Close < VWAP),17.0,9869.18,578.89,-28.05,Momentum faded (Close < VWAP),Capped Sizing / Dynamic Exit,39.6
+3,2026-08-27,SAIL,long,orb,10:26:06,20.75,1160.0,24070.0,20.63,-139.2,Momentum faded (Close < VWAP),481.0,9980.75,20.63,-57.72,Momentum faded (Close < VWAP),Capped Sizing / Dynamic Exit,81.48
+4,2026-08-27,FWDI,long,orb,10:30:11,6.72,3576.0,24030.72,6.71,-35.76,Momentum faded (Close < VWAP),1488.0,9999.36,6.71,-14.88,Momentum faded (Close < VWAP),Capped Sizing / Dynamic Exit,20.88
+5,2026-08-27,FWDI,long,gap_and_go,10:44:11,6.7809,1749.0,11859.79,6.78,-1.54,Banked +50% at +1R,0.0,0.0,6.7809,0.0,15m_cooldown_block,Skipped by 15m Cooldown (Revenge Trade Prevented),1.54
+6,2026-08-27,FWDI,long,gap_and_go,10:44:11,6.7809,1749.0,11859.79,6.72,-106.55,stop_loss,0.0,0.0,6.7809,0.0,15m_cooldown_block,Skipped by 15m Cooldown (Revenge Trade Prevented),106.55
+7,2026-08-27,AMZN,short,momentum,10:17:05,257.33,93.0,23931.69,257.25,7.44,EMA9 crossed back above EMA20 -- momentum faded,38.0,9778.54,257.25,3.04,EMA9 crossed back above EMA20 -- momentum faded,Capped Sizing / Dynamic Exit,-4.4
+8,2026-08-27,CYPH,long,orb,11:01:08,2.01,12009.0,24138.09,1.96,-600.45,Momentum faded (Close < VWAP),4975.0,9999.75,1.96,-248.75,Momentum faded (Close < VWAP),Capped Sizing / Dynamic Exit,351.7
+9,2026-08-27,PURR,long,gap_and_go,10:40:11,13.3734,898.0,12009.31,13.74,329.25,Banked +50% at +1R,747.0,9989.93,13.74,273.85,Banked +50% at +1R,Capped Sizing / Dynamic Exit,-55.4
+10,2026-08-27,FWDI,long,orb,11:10:13,6.76,1773.0,11985.48,6.85,159.57,Scaled out 50% at 2R,1479.0,9998.04,6.85,133.11,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,-26.46
+11,2026-08-27,FWDI,long,orb,11:10:13,6.76,886.0,5989.36,6.89,115.18,Banked +50% at +1R,886.0,5989.36,6.89,115.18,Banked +50% at +1R,Capped Sizing / Dynamic Exit,-0.0
+12,2026-08-27,PURR,long,gap_and_go,10:40:11,13.3734,898.0,12009.31,13.76,347.21,stop_loss,747.0,9989.93,13.7682,286.34,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,-60.87
+13,2026-08-27,BHVN,short,gap_and_go,10:42:08,15.69,1532.0,24037.08,16.0883,-610.23,stop_loss,637.0,9994.53,16.0694,-241.65,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),368.58
+14,2026-08-27,FWDI,long,orb,11:10:13,6.76,887.0,5996.12,6.81,44.35,Momentum faded (Close < VWAP),887.0,5996.12,6.8584,101.99,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,57.64
+15,2026-08-27,NVDA,long,bb_squeeze,13:25:07,230.4655,104.0,23968.41,227.9892,-257.53,stop_loss,43.0,9910.02,228.0378,-104.39,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),153.14
+16,2026-08-27,FIG,long,rsi2_reversion,14:18:09,30.73,778.0,23907.94,30.75,15.56,RSI(2) normalized to 77,325.0,9987.25,30.75,6.5,RSI(2) normalized to 77,Capped Sizing / Dynamic Exit,-9.06
+17,2026-08-31,HRL,short,engine,07:00:00,21.53,1120.0,24113.6,21.85,-358.4,exit,464.0,9989.92,21.7453,-99.9,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),258.5
+18,2026-08-31,OKTA,long,bb_squeeze,07:00:00,171.12,140.0,23956.8,168.4063,-379.92,exit,58.0,9924.96,169.4088,-99.25,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),280.67
+19,2026-08-31,NEOV,long,orb,09:46:06,4.19,2244.0,9402.36,4.1382,-116.22,stop_loss,2244.0,9402.36,4.12,-157.05,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),-40.83
+20,2026-08-31,NOW,long,orb,09:50:15,146.43,161.0,23575.23,144.6526,-286.16,stop_loss,68.0,9957.24,144.9657,-99.57,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),186.59
+21,2026-08-31,TQQQ,long,bear_momentum,09:54:10,71.6062,330.0,23630.05,71.217,-128.44,EMA9 crossed back below EMA20 -- momentum faded,139.0,9953.26,71.217,-54.1,EMA9 crossed back below EMA20 -- momentum faded,Capped Sizing / Dynamic Exit,74.34
+22,2026-08-31,INTC,short,momentum,10:00:12,90.4104,130.0,11753.35,89.6923,93.35,Banked +50% at +1R,110.0,9945.14,89.6923,77.84,Banked +50% at +1R,Capped Sizing / Dynamic Exit,-15.51
+23,2026-08-31,EPRX,short,relative_strength,10:21:09,6.48,3644.0,23613.12,6.53,-182.2,stop_loss,1543.0,9998.64,6.53,-77.15,stop_loss,Capped Sizing / Dynamic Exit,105.05
+24,2026-08-31,INTC,short,momentum,10:00:12,90.4104,131.0,11843.76,90.0966,41.12,EMA9 crossed back above EMA20 -- momentum faded,110.0,9945.14,90.0966,55.62,EMA9 crossed back above EMA20 -- momentum faded,Capped Sizing / Dynamic Exit,14.5
+25,2026-08-31,PYPL,long,bb_squeeze,10:37:10,52.91,223.0,11798.93,53.34,95.89,Banked +50% at +1R,189.0,9999.99,53.34,81.27,Banked +50% at +1R,Capped Sizing / Dynamic Exit,-14.62
+26,2026-08-31,SMCI,long,orb,10:24:11,37.1972,318.0,11828.71,37.5553,113.89,Banked +50% at +1R,268.0,9968.85,37.5553,95.98,Banked +50% at +1R,Capped Sizing / Dynamic Exit,-17.91
+27,2026-08-31,ASST,long,gap_and_go,11:07:09,23.37,1015.0,23720.55,22.96,-416.15,stop_loss,427.0,9978.99,23.0006,-157.72,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),258.43
+28,2026-08-31,NOW,long,orb,10:56:08,146.25,80.0,11700.0,147.12,69.6,Scaled out 50% at 2R,68.0,9945.0,147.12,59.16,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,-10.44
+29,2026-08-31,NEOV,short,bb_squeeze,11:15:10,3.93,2407.0,9459.51,4.01,-192.56,stop_loss,2407.0,9459.51,4.01,-192.56,stop_loss,Capped Sizing / Dynamic Exit,0.0
+30,2026-08-31,PCG,short,orb,11:03:09,13.43,884.0,11872.12,13.26,150.28,Banked +50% at +1R,744.0,9991.92,13.26,122.9,Banked +50% at +1R,Capped Sizing / Dynamic Exit,-27.38
+31,2026-08-31,SY,long,orb,11:13:07,2.88,1639.0,4720.32,2.99,180.29,Banked +50% at +1R,1639.0,4720.32,2.99,196.19,Banked +50% at +1R,Capped Sizing / Dynamic Exit,15.9
+32,2026-08-31,SY,long,orb,11:13:07,2.88,820.0,2361.6,2.99,90.2,Scaled out 50% at 2R,820.0,2361.6,2.99,98.16,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,7.96
+33,2026-08-31,PCG,short,orb,11:03:09,13.43,885.0,11885.55,13.4339,-3.42,stop_loss,744.0,9991.92,13.4339,-2.9,stop_loss,Capped Sizing / Dynamic Exit,0.52
+34,2026-08-31,NOW,long,orb,10:56:08,146.25,40.0,5850.0,147.75,60.0,Banked +50% at +1R,40.0,5850.0,147.75,63.71,Banked +50% at +1R,Capped Sizing / Dynamic Exit,3.71
+35,2026-08-31,SMCI,long,orb,10:24:11,37.1972,318.0,11828.71,37.2,0.88,stop_loss,268.0,9968.85,37.2,37.46,stop_loss,Capped Sizing / Dynamic Exit,36.58
+36,2026-08-31,SY,long,orb,11:13:07,2.88,820.0,2361.6,2.88,0.0,stop_loss,820.0,2361.6,2.9812,53.3,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,53.3
+37,2026-08-31,MARA,short,orb,12:36:48,10.55,2241.0,23642.55,10.68,-291.33,stop_loss,947.0,9990.85,10.6555,-99.91,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),191.42
+38,2026-08-31,CRWD,long,relative_strength,12:36:48,227.7931,103.0,23462.69,228.73,96.5,take_profit,43.0,9795.1,228.73,40.29,take_profit,Capped Sizing / Dynamic Exit,-56.21
+39,2026-08-31,AAPL,short,bb_squeeze,12:36:48,314.1,75.0,23557.5,315.8903,-134.27,stop_loss,31.0,9737.1,315.8903,-55.5,stop_loss,Capped Sizing / Dynamic Exit,78.77
+40,2026-08-31,PCG,short,relative_strength,12:38:11,13.44,1755.0,23587.2,13.33,193.05,take_profit,744.0,9999.36,13.33,81.84,take_profit,Capped Sizing / Dynamic Exit,-111.21
+41,2026-08-31,ASST,short,vwap_reversion,14:26:07,23.82,990.0,23581.8,24.39,-564.3,stop_loss,419.0,9980.58,24.3681,-229.64,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),334.66
+42,2026-08-31,CRM,long,bb_squeeze,12:36:48,261.33,90.0,23519.7,259.9,-128.7,stop_loss,38.0,9930.54,259.9,-54.34,stop_loss,Capped Sizing / Dynamic Exit,74.36
+43,2026-08-31,EIX,long,vwap_reversion,12:36:48,53.98,437.0,23589.26,54.34,157.32,Reversion achieved (hit VWAP),185.0,9986.3,53.4402,-99.86,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),-257.18
+44,2026-08-31,PYPL,long,bb_squeeze,12:36:48,52.91,223.0,11798.93,52.9,-2.23,stop_loss,189.0,9999.99,52.9,-1.89,stop_loss,Capped Sizing / Dynamic Exit,0.34
+45,2026-08-31,GPRK,long,news_breakout,13:45:07,11.09,2120.0,23510.8,11.04,-106.0,End of day exit (15:55 ET),901.0,9992.09,11.04,-45.05,End of day exit (15:55 ET),Capped Sizing / Dynamic Exit,60.95
+46,2026-08-31,MNSO,short,bb_squeeze,12:36:48,9.34,2526.0,23592.84,9.32,50.52,End of day exit (15:55 ET),1070.0,9993.8,9.32,21.4,End of day exit (15:55 ET),Capped Sizing / Dynamic Exit,-29.12
+47,2026-08-31,MSTR,long,bb_squeeze,12:36:48,129.8,182.0,23623.6,132.3092,456.68,End of day exit (15:55 ET),77.0,9994.6,132.3092,147.18,End of day exit (15:55 ET),Capped Sizing / Dynamic Exit,-309.5
+48,2026-08-31,NOW,long,orb,12:36:48,146.25,41.0,5996.25,148.2554,82.22,End of day exit (15:55 ET),41.0,5996.25,148.2554,71.36,End of day exit (15:55 ET),Capped Sizing / Dynamic Exit,-10.86
+49,2026-08-31,AMZN,short,orb,12:36:48,261.1776,90.0,23505.98,260.76,37.58,End of day exit (15:55 ET),38.0,9924.75,259.7918,75.95,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,38.37
+50,2026-09-01,JOBY,short,orb,09:35:48,6.67,1756.0,11712.52,6.64,52.68,Scaled out 50% at 2R,1499.0,9998.33,6.64,44.97,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,-7.71
+51,2026-09-01,LIDR,long,orb,09:34:14,1.62,6016.0,9745.92,1.47,-902.4,stop_loss,6016.0,9745.92,1.47,-902.4,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),0.0
+52,2026-09-01,JOBY,short,orb,09:35:48,6.67,1757.0,11719.19,6.67,0.0,stop_loss,1499.0,9998.33,6.67,0.0,stop_loss,Capped Sizing / Dynamic Exit,0.0
+53,2026-09-01,NIO,short,orb,09:34:27,4.0178,2339.0,9397.63,4.08,-145.52,stop_loss,2339.0,9397.63,4.08,-145.52,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),-0.0
+54,2026-09-01,SOFI,short,orb,09:58:09,17.43,1336.0,23286.48,17.54,-146.96,stop_loss,573.0,9987.39,17.53,-57.3,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),89.66
+55,2026-09-01,OPEN,short,gap_and_go,09:41:10,3.07,3037.0,9323.59,3.1,-91.11,stop_loss,3037.0,9323.59,3.1,-91.11,stop_loss,Capped Sizing / Dynamic Exit,-0.0
+56,2026-09-01,HOOD,short,bear_momentum,10:19:11,104.65,226.0,23650.9,105.64,-223.74,EMA9 crossed back above EMA20 -- momentum faded,95.0,9941.75,105.64,-94.05,EMA9 crossed back above EMA20 -- momentum faded,Capped Sizing / Dynamic Exit,129.69
+57,2026-09-01,ASST,long,orb,09:59:11,24.0,973.0,23352.0,24.126,122.62,stop_loss,416.0,9984.0,24.1575,87.36,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,-35.26
+58,2026-09-01,NBIS,short,bear_momentum,10:13:10,196.32,120.0,23558.4,197.4563,-136.35,EMA9 crossed back above EMA20 -- momentum faded,50.0,9816.0,197.9432,-81.16,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),55.19
+59,2026-09-01,AAPL,long,bear_momentum,09:38:11,318.11,73.0,23222.03,324.34,454.79,EMA9 crossed back below EMA20 -- momentum faded,31.0,9861.41,324.34,131.14,EMA9 crossed back below EMA20 -- momentum faded,Capped Sizing / Dynamic Exit,-323.65
+60,2026-09-01,AAPL,long,orb,11:05:06,323.25,36.0,11637.0,324.88,58.68,Scaled out 50% at 2R,30.0,9697.5,324.88,48.9,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,-9.78
+61,2026-09-01,ASST,short,news_breakout,11:15:10,24.01,982.0,23577.82,24.34,-324.06,stop_loss,416.0,9988.16,24.34,-137.28,stop_loss,Capped Sizing / Dynamic Exit,186.78
+62,2026-09-01,PYPL,short,bb_squeeze,11:04:08,52.5453,448.0,23540.29,52.6648,-53.52,stop_loss,190.0,9983.61,52.6501,-19.91,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),33.61
+63,2026-09-01,SOFI,short,bb_squeeze,10:51:10,17.38,1370.0,23810.6,17.29,123.3,stop_loss,575.0,9993.5,17.29,48.98,stop_loss,Capped Sizing / Dynamic Exit,-74.32
+64,2026-09-01,AAOI,short,gap_and_go,09:53:09,102.2,228.0,23301.6,103.73,-348.84,stop_loss,97.0,9913.4,103.73,-148.41,stop_loss,Capped Sizing / Dynamic Exit,200.43
+65,2026-09-01,ALMS,short,gap_and_go,09:59:09,10.24,2037.0,20858.88,9.2219,2073.95,stop_loss,976.0,9994.24,9.2107,707.6,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,-1366.35
+66,2026-09-01,SMCI,long,rsi2_reversion,11:55:10,36.93,649.0,23967.57,36.8722,-37.5,RSI(2) normalized to 75,270.0,9971.1,36.8722,-15.61,RSI(2) normalized to 75,Capped Sizing / Dynamic Exit,21.89
+67,2026-09-01,IE,short,bb_squeeze,11:29:06,10.14,2373.0,24062.22,10.27,-308.49,stop_loss,986.0,9998.04,10.27,-128.18,stop_loss,Capped Sizing / Dynamic Exit,180.31
+68,2026-09-01,NBIS,long,bb_squeeze,11:35:09,200.5,118.0,23659.0,201.55,123.9,stop_loss,49.0,9824.5,201.55,56.25,stop_loss,Capped Sizing / Dynamic Exit,-67.65
+69,2026-09-01,AMD,long,bb_squeeze,11:27:12,458.86,52.0,23860.72,458.5931,-13.88,stop_loss,21.0,9636.06,458.86,22.24,Breakeven Stop (after +1R Bank),"Banked 50% @ +1R, Remainder Exited at Breakeven",36.12
+70,2026-09-01,ASST,long,bb_squeeze,11:44:08,24.47,973.0,23809.31,24.1,-360.01,stop_loss,408.0,9983.76,24.1,-150.96,stop_loss,Capped Sizing / Dynamic Exit,209.05
+71,2026-09-01,NBIS,short,relative_strength,12:21:07,200.38,119.0,23845.22,199.28,130.9,take_profit,49.0,9818.62,199.28,53.9,take_profit,Capped Sizing / Dynamic Exit,-77.0
+72,2026-09-01,CNXC,long,gap_and_go,09:52:13,32.7099,712.0,23289.45,31.42,-918.4,stop_loss,305.0,9976.52,31.42,-393.42,stop_loss,Capped Sizing / Dynamic Exit,524.98
+73,2026-09-01,INTC,long,rsi2_reversion,14:07:07,88.54,267.0,23640.18,88.66,32.04,RSI(2) normalized to 87,112.0,9916.48,88.66,13.44,RSI(2) normalized to 87,Capped Sizing / Dynamic Exit,-18.6
+74,2026-09-01,EIX,long,bb_squeeze,10:59:10,54.41,435.0,23668.35,56.6019,953.48,stop_loss,183.0,9957.03,56.7358,270.32,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,-683.16
+75,2026-09-01,AXON,short,bb_squeeze,12:01:11,513.11,46.0,23603.06,523.78,-490.82,stop_loss,19.0,9749.09,523.5708,-198.75,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),292.07
+76,2026-09-01,ALMS,long,vwap_reversion,13:45:11,9.2,1705.0,15686.0,9.6009,683.48,Reversion achieved (hit VWAP),1086.0,9991.2,9.6009,435.38,Reversion achieved (hit VWAP),Capped Sizing / Dynamic Exit,-248.1
+77,2026-09-01,HOOD,short,bb_squeeze,14:29:10,103.43,231.0,23892.33,103.47,-9.24,stop_loss,96.0,9929.28,103.47,36.48,stop_loss,Capped Sizing / Dynamic Exit,45.72
+78,2026-09-01,TQQQ,short,bb_squeeze,14:15:10,68.98,345.0,23798.1,68.98,0.0,stop_loss,144.0,9933.12,68.98,49.67,Breakeven Stop (after +1R Bank),"Banked 50% @ +1R, Remainder Exited at Breakeven",49.67
+79,2026-09-01,AMD,short,bb_squeeze,13:50:08,455.151,52.0,23667.85,457.97,-146.59,stop_loss,21.0,9558.17,457.9148,-58.04,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),88.55
+80,2026-09-01,AAPL,long,orb,11:05:06,323.25,36.0,11637.0,325.37,76.32,Scaled out 50% at 2R,30.0,9697.5,325.37,75.97,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,-0.35
+81,2026-09-01,NEOV,short,bb_squeeze,11:37:07,3.86,2466.0,9518.76,3.74,295.92,BB Squeeze breakout down confirmed (vol z 0.3),2466.0,9518.76,3.74,295.92,BB Squeeze breakout down confirmed (vol z 0.3),Capped Sizing / Dynamic Exit,-0.0
+82,2026-09-01,EIX,short,vwap_reversion,15:25:11,58.65,412.0,24163.8,58.93,-115.36,Abnormal Upside Reversal Event (3.9% above VWAP),170.0,9970.5,58.93,-47.6,Abnormal Upside Reversal Event (3.9% above VWAP),Capped Sizing / Dynamic Exit,67.76
+83,2026-09-01,FRVO,long,gap_and_go,09:56:11,18.0343,1033.0,18629.43,19.69,1710.39,Gap up continuation breakout (vol z 2.5),554.0,9991.0,19.69,714.85,Gap up continuation breakout (vol z 2.5),Capped Sizing / Dynamic Exit,-995.54
+84,2026-09-01,CRWD,long,vwap_reversion,11:57:10,214.75,103.0,22119.25,214.12,-64.89,Abnormal Downside Reversal Event (-2.4% below VWAP),46.0,9878.5,214.12,-28.98,Abnormal Downside Reversal Event (-2.4% below VWAP),Capped Sizing / Dynamic Exit,35.91
+85,2026-09-01,ALMS,short,news_breakout,14:44:09,9.49,1730.0,16417.7,9.49,0.0,SHOCK Event: Massive volume dump (z 4.2) + Gap Down,1053.0,9992.97,9.5849,-99.93,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),-99.93
+86,2026-09-01,ZS,short,bb_squeeze,12:32:11,177.4,134.0,23771.6,178.49,-146.06,BB Squeeze breakout down confirmed (vol z -0.3),56.0,9934.4,178.49,-61.04,BB Squeeze breakout down confirmed (vol z -0.3),Capped Sizing / Dynamic Exit,85.02
+87,2026-09-02,MDB,short,gap_and_go,09:57:06,375.84,63.0,23677.92,382.01,-388.71,stop_loss,26.0,9771.84,381.6064,-149.93,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),238.78
+88,2026-09-02,GTLB,short,bear_momentum,10:03:07,51.31,467.0,23961.77,51.9751,-310.62,EMA9 crossed back above EMA20 -- momentum faded,194.0,9954.14,51.9751,-129.03,EMA9 crossed back above EMA20 -- momentum faded,Capped Sizing / Dynamic Exit,181.59
+89,2026-09-02,NBIS,short,bear_momentum,09:52:11,198.755,120.0,23850.6,199.9507,-143.48,EMA9 crossed back above EMA20 -- momentum faded,50.0,9937.75,199.9507,-59.79,EMA9 crossed back above EMA20 -- momentum faded,Capped Sizing / Dynamic Exit,83.69
+90,2026-09-02,MSTR,long,orb,10:06:10,124.1919,192.0,23844.84,123.11,-207.72,stop_loss,80.0,9935.35,123.1415,-84.03,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),123.69
+91,2026-09-02,EIX,short,bb_squeeze,10:02:08,53.93,443.0,23890.99,54.89,-425.28,stop_loss,185.0,9977.05,54.8189,-164.44,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),260.84
+92,2026-09-02,GTLB,short,bear_momentum,10:12:10,51.27,463.0,23738.01,51.557,-132.88,EMA9 crossed back above EMA20 -- momentum faded,0.0,0.0,51.27,0.0,15m_cooldown_block,Skipped by 15m Cooldown (Revenge Trade Prevented),132.88
+93,2026-09-02,CRWD,long,relative_strength,10:28:09,207.3289,114.0,23635.49,204.5,-322.5,stop_loss,48.0,9951.79,204.528,-134.45,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),188.05
+94,2026-09-02,EOSE,long,bear_momentum,10:56:12,3.48,2710.0,9430.8,3.45,-81.3,EMA9 crossed back below EMA20 -- momentum faded,2710.0,9430.8,3.45,-81.3,EMA9 crossed back below EMA20 -- momentum faded,Capped Sizing / Dynamic Exit,0.0
+95,2026-09-02,FRVO,short,orb,11:26:08,17.74,1321.0,23434.54,18.2601,-687.05,stop_loss,563.0,9987.62,18.2003,-259.13,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),427.92
+96,2026-09-02,GTLB,long,gap_and_go,11:01:09,52.26,450.0,23517.0,50.66,-720.02,stop_loss,191.0,9981.66,50.7066,-296.71,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),423.31
+97,2026-09-02,PCG,short,orb,10:53:12,12.89,1831.0,23601.59,13.15,-476.06,stop_loss,775.0,9989.75,13.15,-201.5,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),274.56
+98,2026-09-02,INTC,long,rsi2_reversion,13:12:11,90.02,103.0,9272.06,90.02,0.0,RSI(2) normalized to 83,103.0,9272.06,90.02,0.0,RSI(2) normalized to 83,Capped Sizing / Dynamic Exit,0.0
+99,2026-09-02,TQQQ,long,rsi2_reversion,14:03:11,69.29,134.0,9284.86,69.3378,6.41,RSI(2) normalized to 81,134.0,9284.86,69.3378,6.41,RSI(2) normalized to 81,Capped Sizing / Dynamic Exit,-0.0
+100,2026-09-02,FRVO,short,news_breakout,12:41:08,17.73,520.0,9219.6,18.1683,-227.91,stop_loss,520.0,9219.6,18.1514,-219.14,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),8.77
+101,2026-09-02,CRK,short,bb_squeeze,13:03:14,15.42,598.0,9221.16,15.56,-83.72,stop_loss,598.0,9221.16,15.5397,-71.56,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),12.16
+102,2026-09-02,HOOD,long,orb,11:11:08,105.49,111.0,11709.39,106.59,122.1,Scaled out 50% at 2R,94.0,9916.06,106.59,103.4,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,-18.7
+103,2026-09-02,OABI,short,bb_squeeze,15:06:10,5.12,1804.0,9236.48,5.14,-36.08,BB Squeeze breakout down confirmed (vol z -0.3),1804.0,9236.48,5.14,-36.08,BB Squeeze breakout down confirmed (vol z -0.3),Capped Sizing / Dynamic Exit,0.0
+104,2026-09-02,SOFI,long,bb_squeeze,10:54:10,17.83,1323.0,23589.09,17.92,119.07,BB Squeeze breakout up confirmed (vol z 1.1),560.0,9984.8,17.92,50.4,BB Squeeze breakout up confirmed (vol z 1.1),Capped Sizing / Dynamic Exit,-68.67
+105,2026-09-02,PYPL,long,bb_squeeze,12:54:09,54.2379,170.0,9220.44,54.21,-4.74,BB Squeeze breakout up confirmed (vol z 0.0),170.0,9220.44,54.21,-4.74,BB Squeeze breakout up confirmed (vol z 0.0),Capped Sizing / Dynamic Exit,-0.0
+106,2026-09-02,GTLB,short,bb_squeeze,12:40:08,50.54,182.0,9198.28,50.05,89.18,BB Squeeze breakout down confirmed (vol z 0.1),182.0,9198.28,50.05,89.18,BB Squeeze breakout down confirmed (vol z 0.1),Capped Sizing / Dynamic Exit,0.0
+107,2026-09-02,HOOD,long,orb,11:11:08,105.49,112.0,11814.88,106.52,115.36,Scaled out 50% at 2R,94.0,9916.06,106.52,96.82,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,-18.54
+108,2026-09-02,CRDO,short,bb_squeeze,12:24:09,168.2,55.0,9251.0,165.46,150.7,BB Squeeze breakout down confirmed (vol z 1.5),55.0,9251.0,165.46,234.12,BB Squeeze breakout down confirmed (vol z 1.5),Capped Sizing / Dynamic Exit,83.42
+109,2026-09-02,CRWD,short,bb_squeeze,11:29:08,203.85,114.0,23238.9,203.1799,76.39,BB Squeeze breakout down confirmed (vol z -1.3),49.0,9988.65,203.1799,83.76,BB Squeeze breakout down confirmed (vol z -1.3),Capped Sizing / Dynamic Exit,7.37
+110,2026-09-03,MARA,long,orb,09:35:43,10.697,864.0,9242.21,10.5795,-101.51,stop_loss,864.0,9242.21,10.5902,-92.28,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),9.23
+111,2026-09-03,MARA,long,gap_and_go,09:45:07,10.71,858.0,9189.18,10.78,60.06,stop_loss,0.0,0.0,10.71,0.0,15m_cooldown_block,Skipped by 15m Cooldown (Revenge Trade Prevented),-60.06
+112,2026-09-03,SMMT,long,gap_and_go,09:59:07,16.2,572.0,9266.4,15.87,-188.76,stop_loss,572.0,9266.4,15.8796,-183.26,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),5.5
+113,2026-09-03,SNOW,long,gap_and_go,10:05:07,377.49,24.0,9059.76,368.01,-227.52,stop_loss,24.0,9059.76,368.1039,-225.27,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),2.25
+114,2026-09-03,NVDA,long,gap_and_go,10:02:11,228.6428,40.0,9145.71,227.4195,-48.93,stop_loss,40.0,9145.71,227.4317,-48.45,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),0.48
+115,2026-09-03,NBIS,long,bear_momentum,10:13:05,201.71,45.0,9076.95,204.05,105.3,stop_loss,45.0,9076.95,204.3925,110.26,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,4.96
+116,2026-09-03,ASST,long,news_breakout,10:23:06,25.96,353.0,9163.88,25.92,-14.12,stop_loss,353.0,9163.88,25.96,58.67,Breakeven Stop (after +1R Bank),"Banked 50% @ +1R, Remainder Exited at Breakeven",72.79
+117,2026-09-03,ZS,short,rsi2_reversion,11:02:10,176.0,52.0,9152.0,177.5,-78.0,stop_loss,52.0,9152.0,177.5,-78.0,stop_loss,Capped Sizing / Dynamic Exit,0.0
+118,2026-09-03,RARE,short,gap_and_go,10:47:10,14.51,630.0,9141.3,14.813,-190.87,stop_loss,630.0,9141.3,14.813,-190.89,stop_loss,Capped Sizing / Dynamic Exit,-0.02
+119,2026-09-03,SMCI,long,orb,11:21:08,36.68,125.0,4585.0,37.0066,40.82,Scaled out 50% at 2R,125.0,4585.0,37.0066,39.86,Scaled out 50% at 2R,Capped Sizing / Dynamic Exit,-0.96
+120,2026-09-03,MARA,long,gap_and_go,10:16:07,11.02,838.0,9234.76,11.62,502.8,stop_loss,838.0,9234.76,11.6201,331.01,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,-171.79
+121,2026-09-03,SMCI,long,orb,11:21:08,36.68,126.0,4621.68,37.5337,107.56,stop_loss,126.0,4621.68,37.5746,75.91,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,-31.65
+122,2026-09-03,ZS,short,orb,11:19:06,176.38,52.0,9171.76,177.88,-78.0,stop_loss,0.0,0.0,176.38,0.0,15m_cooldown_block,Skipped by 15m Cooldown (Revenge Trade Prevented),78.0
+123,2026-09-03,BA,short,bb_squeeze,12:06:11,206.4,44.0,9081.6,207.76,-59.84,stop_loss,44.0,9081.6,207.6952,-56.99,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),2.85
+124,2026-09-03,MSTR,short,vwap_reversion,11:15:06,138.2,66.0,9121.2,141.03,-186.78,stop_loss,66.0,9121.2,141.03,-186.78,Stop Loss,Stop Loss Hit (Loss Capped by 10% Sizing),-0.0
+125,2026-09-03,RARE,short,relative_strength,13:08:09,14.67,624.0,9154.08,14.55,74.88,take_profit,624.0,9154.08,14.55,74.88,take_profit,Capped Sizing / Dynamic Exit,-0.0
+126,2026-09-03,NVDA,long,gap_and_go,11:30:16,227.7035,40.0,9108.14,229.26,62.26,stop_loss,40.0,9108.14,229.3092,51.33,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,-10.93
+127,2026-09-03,GOLD,short,news_breakout,10:43:10,39.94,229.0,9146.26,40.85,-208.39,stop_loss,229.0,9146.26,40.85,-208.39,stop_loss,Capped Sizing / Dynamic Exit,-0.0
+128,2026-09-03,MRVL,long,bb_squeeze,11:27:10,211.0995,43.0,9077.28,211.19,3.89,BB Squeeze breakout up confirmed (vol z 2.6),43.0,9077.28,211.19,3.89,BB Squeeze breakout up confirmed (vol z 2.6),Capped Sizing / Dynamic Exit,0.0
+129,2026-09-03,GLXY,short,vwap_reversion,11:20:07,26.85,343.0,9209.55,26.63,75.46,Abnormal Upside Reversal Event (2.9% above VWAP),343.0,9209.55,26.63,75.46,Abnormal Upside Reversal Event (2.9% above VWAP),Capped Sizing / Dynamic Exit,0.0
+130,2026-09-03,SMMT,long,bb_squeeze,13:07:09,16.8,545.0,9156.0,16.89,49.05,BB Squeeze breakout up confirmed (vol z 1.3),545.0,9156.0,16.89,49.05,BB Squeeze breakout up confirmed (vol z 1.3),Capped Sizing / Dynamic Exit,-0.0
+131,2026-09-03,AEHL,long,orb,09:32:18,7.59,1151.0,8736.09,7.32,-310.77,Accepted Expansion Event: Broke above 15m OR (vol_z 2.5),1151.0,8736.09,7.71,92.12,Profit Ladder Ratchet Exit,Protected by Profit Ratchet Ladder,402.89
+132,2026-09-03,MARA,long,orb,12:05:13,11.56,797.0,9213.32,11.54,-15.94,Accepted Expansion Event: Broke above 15m OR (vol_z 2.7),797.0,9213.32,11.54,-15.94,Accepted Expansion Event: Broke above 15m OR (vol_z 2.7),Capped Sizing / Dynamic Exit,-0.0
+133,2026-09-03,ASST,long,bb_squeeze,11:10:12,26.34,348.0,9166.32,26.85,177.48,BB Squeeze breakout up confirmed (vol z -0.3),348.0,9166.32,26.85,154.96,BB Squeeze breakout up confirmed (vol z -0.3),Capped Sizing / Dynamic Exit,-22.52
+134,2026-09-03,DDOG,long,news_breakout,10:12:08,215.18,43.0,9252.74,214.0,-50.74,SHOCK Event: Massive volume rip (z 3.9) + Gap Up,43.0,9252.74,214.0,-50.74,SHOCK Event: Massive volume rip (z 3.9) + Gap Up,Capped Sizing / Dynamic Exit,-0.0
+135,2026-09-03,METC,short,bb_squeeze,12:35:09,11.99,767.0,9196.33,12.23,-184.08,BB Squeeze breakout down confirmed (vol z -0.1),767.0,9196.33,12.23,-184.08,BB Squeeze breakout down confirmed (vol z -0.1),Capped Sizing / Dynamic Exit,-0.0
+136,2026-09-03,NBIS,long,bb_squeeze,11:05:10,206.69,44.0,9094.36,209.14,107.8,BB Squeeze breakout up confirmed (vol z 2.2),44.0,9094.36,209.14,112.49,BB Squeeze breakout up confirmed (vol z 2.2),Capped Sizing / Dynamic Exit,4.69
+137,2026-09-03,CIEN,short,orb,11:07:11,320.68,28.0,8979.04,320.29,10.92,Accepted Expansion Event: Broke below 15m OR (vol_z 2.7),28.0,8979.04,320.29,10.92,Accepted Expansion Event: Broke below 15m OR (vol_z 2.7),Capped Sizing / Dynamic Exit,-0.0
+138,2026-09-03,MEI,short,bb_squeeze,12:51:09,15.89,576.0,9152.64,15.78,63.36,BB Squeeze breakout down confirmed (vol z -0.8),576.0,9152.64,15.78,63.36,BB Squeeze breakout down confirmed (vol z -0.8),Capped Sizing / Dynamic Exit,0.0

@@ -6,12 +6,14 @@ Capitalizes on massive volatility and volume spikes caused by earnings or breaki
 
 from __future__ import annotations
 
-import pandas as pd
-from zoneinfo import ZoneInfo
 from datetime import time
+from zoneinfo import ZoneInfo
 
-from app.core.domain import Regime, Signal, SignalAction
+import pandas as pd
+
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 from app.strategies.events import EventType
 
 ET = ZoneInfo("America/New_York")
@@ -20,28 +22,34 @@ ET = ZoneInfo("America/New_York")
 class NewsBreakout(Strategy):
     name = "news_breakout"
     description = "Trades SHOCK events on massive volume spikes (News/Earnings)"
+    enabled_by_default = True
 
     is_breakout = True
     evaluation_horizons = ["60m", "close"]
-    
+
     regime_weights = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
         Regime.RANGE: 0.10,
         Regime.VOLATILE: 1.50,
     }
-    
+
     default_params = {
-        "atr_stop_mult": 2.0,       # Wider stop due to extreme volatility
-        "entry_cutoff_time": "15:45",
+        "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
+        "reward_risk": 2.0,         # 2.0R profit target
+        "entry_cutoff_time": "11:00",  # Morning catalyst drive window only (after 11:00 news shocks get faded)
+        "start_time": "09:45",      # SHOCK gaps in the first minutes get faded (60d: 0% WR at open)
+        "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
         self._traded: set[tuple[str, object]] = set()
+        self._vwap_fade_count: dict[str, int] = {}
 
     def reset(self) -> None:
         self._traded.clear()
+        self._vwap_fade_count.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty or ctx.event_type is None or ctx.facts is None:
@@ -52,7 +60,6 @@ class NewsBreakout(Strategy):
         last_row = df.iloc[-1]
         close_px = float(last_row["close"])
         vwap = float(last_row.get("vwap", close_px))
-        atr = float(last_row.get("atr14", close_px * 0.01))
         now_time = df.index[-1].astimezone(ET).time()
 
         # --- Active Position Management (Thesis Exit) ---
@@ -63,65 +70,102 @@ class NewsBreakout(Strategy):
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
                 )
-            
-            # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
-            if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr):
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close_px
-                )
-            elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr):
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close_px
-                )
+
+            opened_at = getattr(ctx.position, "opened_at", None)
+            trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+
+            # 5-minute incubation period before checking VWAP fade + 2-bar confirmation
+            if trade_age_mins >= 5.0:
+                atr_val = float(last_row.get("atr14", close_px * 0.01))
+                if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
+                    self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
+                    self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                else:
+                    self._vwap_fade_count[symbol] = 0
+
+                if self._vwap_fade_count.get(symbol, 0) >= 2:
+                    return Signal(
+                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                        strategy=self.name, reason="Momentum faded (Close < VWAP - 0.5 ATR)", price=close_px
+                    )
+            else:
+                self._vwap_fade_count[symbol] = 0
             return None
 
         # --- New Entry Logic ---
-        if (symbol, today) in self._traded:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
-            
+
         cutoff_t = time.fromisoformat(self.params["entry_cutoff_time"])
         if now_time > cutoff_t:
             return None
 
-        vol_z = ctx.facts.volume_z
-        
-        # Only process SHOCK events OR massive intraday volume spikes
-        if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+        start_t = time.fromisoformat(self.params.get("start_time", "09:45"))
+        if now_time < start_t:
             return None
 
         vol_z = ctx.facts.volume_z
-        # 2. Long Setup: Price above VWAP, Gap > 0
-        if close_px > vwap and ctx.facts.gap_pct > 0:
+        atr = float(last_row.get("atr14", close_px * 0.01))
+
+        # Only process high-conviction SHOCK events with volume confirmation
+        if ctx.event_type != EventType.SHOCK or vol_z < 2.0:
+            return None
+
+        # Shock bars that closed with wick-dominant rejection get faded next --
+        # require strong acceptance (body >= 40% of the bar).
+        if not ctx.facts.is_accepted:
+            return None
+
+        # Chasing an extended move inverts reward:risk; block by ATR-stretch.
+        long_ok, _ = _entry_location_assessment(
+            symbol, close_px, vwap, atr, OrderSide.BUY,
+            max_stretch_atr=self.params["max_stretch_atr"],
+        )
+        short_ok, _ = _entry_location_assessment(
+            symbol, close_px, vwap, atr, OrderSide.SELL,
+            max_stretch_atr=self.params["max_stretch_atr"],
+        )
+
+        rr = self.params.get("reward_risk", 2.0)
+        open_today = float(df[et_dates == today].iloc[0]["open"]) if any(et_dates == today) else close_px
+        is_green_bar = close_px >= float(last_row["open"])
+        is_red_bar = close_px <= float(last_row["open"])
+
+        # 2. Long Setup: Price above VWAP, Gap > 0, holding above open print, green trigger bar
+        if close_px > vwap and ctx.facts.gap_pct > 0 and long_ok and close_px >= open_today and is_green_bar:
             stop = close_px - self.params["atr_stop_mult"] * atr
-            self._traded.add((symbol, today))
-            
+            target = close_px + (close_px - stop) * rr
+
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=0.9,
+                confidence=0.85,
                 strategy=self.name,
                 reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Gap Up",
                 price=close_px,
-                stop_loss=stop,
-                omit_take_profit=True,
+                stop_loss=round(stop, 4),
+                take_profit=round(target, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(close_px - stop, 4),
             )
 
-        # 3. Short Setup: Price below VWAP, Gap < 0
-        if close_px < vwap and ctx.facts.gap_pct < 0:
+        # 3. Short Setup: Price below VWAP, Gap < 0, holding below open print, red trigger bar
+        if close_px < vwap and ctx.facts.gap_pct < 0 and short_ok and close_px <= open_today and is_red_bar:
             stop = close_px + self.params["atr_stop_mult"] * atr
-            self._traded.add((symbol, today))
-            
+            target = close_px - (stop - close_px) * rr
+
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=0.9,
+                confidence=0.85,
                 strategy=self.name,
                 reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down",
                 price=close_px,
-                stop_loss=stop,
-                omit_take_profit=True,
+                stop_loss=round(stop, 4),
+                take_profit=round(target, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(stop - close_px, 4),
             )
 
         return None

@@ -1,0 +1,6 @@
+Symbol,Side,Strat,Entry_Time,Entry_Px,Actual_Exit_Px,Prop_Exit_Px,Actual_PnL,Prop_PnL,Alpha_Gain,Actual_Reason,Prop_Reason
+MDB,short,gap_and_go,09:57:06,375.84,382.01,375.28,-388.71,35.28,423.99,stop_loss,5-Min Structural Trend Invalidation
+GTLB,short,bear_momentum,10:03:07,51.31,51.9751,50.895,-310.62,193.8,504.42,EMA9 crossed back above EMA20 -- momentum faded,Active Position (Holding in Trend)
+NBIS,short,bear_momentum,09:52:11,198.755,199.9507,199.86,-143.48,-132.6,10.88,EMA9 crossed back above EMA20 -- momentum faded,Active Position (Holding in Trend)
+MSTR,long,orb,10:06:10,124.1919,123.11,123.4,-207.72,-152.04,55.68,stop_loss,5-Min Structural Trend Invalidation
+EIX,short,bb_squeeze,10:02:08,53.93,54.89,54.435,-425.28,-223.72,201.56,stop_loss,5-Min Structural Trend Invalidation

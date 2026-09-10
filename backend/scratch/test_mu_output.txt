@@ -1,0 +1,2 @@
+﻿Running backtest for MU on July 2
+Error: run_backtest() missing 2 required positional arguments: 'model' and 'params'

@@ -1,0 +1,46 @@
+trade_num,symbol,strategy,side,entry_utc,exit_utc,leg_type,peak_r,a_qty,a_entry_px,a_exit_px,a_pnl,a_r,a_exit_reason,b_risk,b_r,b_pnl,b_action,delta_pnl
+1,RGTI,gap_and_go,long,13:37,13:53,standalone,0.0,541.0,16.8915,16.3,-320.02,-1.0,stop_loss,150.0,-1.0,-150.0,Standard Exit (-1.00R),170.01999999999998
+2,EOSE,orb,long,13:47,13:54,scale_out_50,1.0,1062.0,4.33,4.42,95.58,0.9,Banked +50% at +1R,75.0,0.9,67.5,Banked 50% at +0.90R,-28.08
+3,EOSE,orb,long,13:47,13:54,runner_50,1.0,1063.0,4.33,4.43,106.3,1.0,take_profit,75.0,1.0,75.0,Breakeven Floor Protected (+1.00R),-31.299999999999997
+4,SEI,news_breakout,long,13:50,13:55,standalone,0.0,142.0,64.48,63.21,-180.34,-1.12,stop_loss,0.0,0.0,0.0,BLOCKED: Unconfirmed News Breakout Filtered (Vol Z < 2.5),180.34
+5,ZS,orb,short,13:58,14:09,scale_out_50,1.1,28.0,160.82,159.6446,32.91,1.0,Banked +50% at +1R,75.0,1.0,75.0,Banked 50% at +1.00R,42.09
+6,ZS,orb,short,13:58,14:09,runner_50,1.1,28.0,160.82,159.5,36.96,1.13,take_profit,75.0,1.13,84.74999999999999,Breakeven Floor Protected (+1.13R),47.789999999999985
+7,MARA,orb,long,14:04,14:22,scale_out_50,1.0,396.0,11.555,11.66,41.59,0.84,Banked +50% at +1R,75.0,0.84,63.0,Banked 50% at +0.84R,21.409999999999997
+8,MARA,orb,long,14:04,14:47,runner_50,1.0,397.0,11.555,11.71,61.55,1.24,take_profit,75.0,1.24,93.0,Breakeven Floor Protected (+1.24R),31.450000000000003
+9,BNC,momentum,short,14:05,14:59,runner_50,1.1,937.0,4.88,4.8,74.96,0.26,EMA9 crossed back above EMA20 -- momentum faded,75.0,0.26,19.5,Breakeven Floor Protected (+0.26R),-55.459999999999994
+10,BNC,momentum,short,14:05,14:21,scale_out_50,1.1,937.0,4.88,4.549,310.14,1.07,Banked +50% at +1R,75.0,1.07,80.25,Banked 50% at +1.07R,-229.89
+11,AMD,gap_and_go,long,14:18,14:22,scale_out_50,1.1,9.0,494.42,497.36,26.46,1.06,Banked +50% at +1R,75.0,1.06,79.5,Banked 50% at +1.06R,53.04
+12,AMD,gap_and_go,long,14:18,19:35,scale_out_50,6.5,9.0,494.42,505.36,98.46,3.95,Banked +50% at +1R,75.0,3.95,296.25,Banked 50% at +3.95R,197.79000000000002
+13,ROIV,orb,long,14:18,14:21,standalone,1.1,225.0,40.85,41.23,85.5,0.68,take_profit,150.0,0.68,102.00000000000001,Standard Exit (0.68R),16.500000000000014
+14,ROIV,gap_and_go,long,14:22,15:37,runner_50,1.1,112.0,41.28,41.18,-11.2,-0.14,stop_loss,75.0,0.1,7.5,Breakeven Floor Protected (+0.10R),18.7
+15,ROIV,gap_and_go,long,14:22,15:22,scale_out_50,1.1,111.0,41.28,42.06,86.58,1.08,Banked +50% at +1R,75.0,1.08,81.0,Banked 50% at +1.08R,-5.579999999999998
+16,MSTR,bb_squeeze,long,14:22,14:26,standalone,0.0,66.0,138.9633,138.3302,-41.79,-0.72,stop_loss,150.0,-0.72,-108.0,Standard Exit (-0.72R),-66.21000000000001
+17,PHVS,news_breakout,long,14:29,14:30,standalone,0.0,226.0,41.0,40.418,-131.54,-0.99,stop_loss,0.0,0.0,0.0,BLOCKED: Unconfirmed News Breakout Filtered (Vol Z < 2.5),131.54
+18,INTC,gap_and_go,long,14:32,19:35,scale_out_50,4.2,45.0,102.9403,105.07,95.83,2.88,Banked +50% at +1R,75.0,2.88,216.0,Banked 50% at +2.88R,120.17
+19,INTC,gap_and_go,long,14:32,15:00,scale_out_50,1.0,44.0,102.9403,103.7011,33.48,1.03,Banked +50% at +1R,75.0,1.03,77.25,Banked 50% at +1.03R,43.77
+20,NOW,rsi2_reversion,short,14:36,14:41,standalone,0.0,68.0,133.8076,133.86,-3.56,-0.07,RSI(2) normalized to 22,150.0,-0.07,-10.500000000000002,Standard Exit (-0.07R),-6.940000000000001
+21,NBIS,gap_and_go,long,14:45,19:35,scale_out_50,8.0,19.0,240.1784,244.2584,77.52,2.26,Banked +50% at +1R,75.0,2.26,169.49999999999997,Banked 50% at +2.26R,91.97999999999998
+22,NBIS,gap_and_go,long,14:45,14:52,scale_out_50,1.1,19.0,240.1784,242.03,35.18,1.02,Banked +50% at +1R,75.0,1.02,76.5,Banked 50% at +1.02R,41.32
+23,MARA,bb_squeeze,long,14:49,14:55,standalone,0.0,787.0,11.72,11.7,-15.74,-0.2,stop_loss,150.0,-0.2,-30.0,Standard Exit (-0.20R),-14.26
+24,AAOI,gap_and_go,long,14:51,15:07,standalone,0.0,79.0,116.48,115.46,-80.58,-0.47,stop_loss,150.0,-0.47,-70.5,Standard Exit (-0.47R),10.079999999999998
+25,MARA,bb_squeeze,long,15:14,15:23,standalone,1.24,782.0,11.82,11.83,7.82,0.12,stop_loss,150.0,0.12,18.0,Standard Exit (0.12R),10.18
+26,MRVL,gap_and_go,long,15:16,15:36,standalone,0.0,40.0,230.3,229.9395,-14.42,-0.15,stop_loss,150.0,-0.15,-22.5,Standard Exit (-0.15R),-8.08
+27,BNC,gap_and_go,long,15:19,15:23,standalone,1.1,1798.0,5.173,5.2204,85.2,0.13,stop_loss,150.0,0.13,19.5,Standard Exit (0.13R),-65.7
+28,EOSE,bb_squeeze,long,15:40,15:49,standalone,0.0,2034.0,4.56,4.53,-61.02,-0.6,stop_loss,0.0,0.0,0.0,BLOCKED: Midday BB Squeeze Filtered (11:30-14:00 ET),61.02
+29,DYN,bb_squeeze,long,15:45,16:46,runner_50,2.9,231.0,20.1202,20.16,9.2,0.17,stop_loss,0.0,0.0,0.0,BLOCKED: Midday BB Squeeze Filtered (11:30-14:00 ET),-9.2
+30,DYN,bb_squeeze,long,15:45,15:52,scale_out_50,1.0,230.0,20.1202,20.36,55.16,1.0,Banked +50% at +1R,0.0,0.0,0.0,BLOCKED: Midday BB Squeeze Filtered (11:30-14:00 ET),-55.16
+31,EAF,bb_squeeze,short,15:58,15:59,standalone,0.0,1283.0,7.21,7.34,-166.79,-1.3,stop_loss,0.0,0.0,0.0,BLOCKED: Midday BB Squeeze Filtered (11:30-14:00 ET),166.79
+32,ASST,rsi2_reversion,long,16:13,16:15,standalone,0.27,343.0,26.92,26.98,20.58,0.27,RSI(2) normalized to 77,150.0,0.27,40.5,Standard Exit (0.27R),19.92
+33,CRWV,vwap_reversion,short,16:29,16:37,standalone,0.0,90.0,102.4,102.98,-52.2,-1.05,stop_loss,150.0,-1.05,-157.5,Standard Exit (-1.05R),-105.3
+34,MRVL,bb_squeeze,long,16:53,16:54,standalone,0.0,40.0,229.0188,228.96,-2.35,-0.15,stop_loss,0.0,0.0,0.0,BLOCKED: Midday BB Squeeze Filtered (11:30-14:00 ET),2.35
+35,MRVL,rsi2_reversion,long,16:59,17:01,runner_50,1.2,20.0,228.47,228.91,8.8,1.02,RSI(2) normalized to 80,75.0,1.02,76.5,Breakeven Floor Protected (+1.02R),67.7
+36,MRVL,rsi2_reversion,long,16:59,17:01,scale_out_50,1.2,20.0,228.47,228.933,9.26,1.08,Banked +50% at +1R,75.0,1.08,81.0,Banked 50% at +1.08R,71.74
+37,QCOM,rsi2_reversion,short,17:05,17:07,standalone,0.07,52.0,174.87,174.82,2.6,0.07,RSI(2) normalized to 20,150.0,0.07,10.500000000000002,Standard Exit (0.07R),7.900000000000002
+38,FRMI,bb_squeeze,long,17:08,17:09,standalone,0.0,1592.0,5.82,5.81,-15.92,-0.33,stop_loss,0.0,0.0,0.0,BLOCKED: Midday BB Squeeze Filtered (11:30-14:00 ET),15.92
+39,CRWV,vwap_reversion,short,17:18,19:35,scale_out_50,4.5,45.0,103.62,100.04,161.1,6.75,Banked +50% at +1R,75.0,6.75,506.25,Banked 50% at +6.75R,345.15
+40,CRWV,vwap_reversion,short,17:18,17:24,scale_out_50,1.1,44.0,103.62,103.08,23.76,1.02,Banked +50% at +1R,75.0,1.02,76.5,Banked 50% at +1.02R,52.739999999999995
+41,SEI,bb_squeeze,long,18:29,18:30,standalone,0.0,143.0,64.42,64.39,-4.29,-0.13,stop_loss,0.0,0.0,0.0,BLOCKED: Late Afternoon BB Chop Filtered,4.29
+42,DYN,bb_squeeze,long,18:33,18:34,standalone,0.0,447.0,20.71,20.67,-17.88,-0.27,stop_loss,0.0,0.0,0.0,BLOCKED: Late Afternoon BB Chop Filtered,17.88
+43,BNC,momentum,long,18:40,18:53,standalone,0.0,1762.0,5.25,5.14,-193.82,-0.44,EMA9 crossed back below EMA20 -- momentum faded,150.0,-0.44,-66.0,Standard Exit (-0.44R),127.82
+44,NUR,bb_squeeze,short,18:46,18:56,standalone,0.0,3208.0,2.88,2.8979,-57.28,-0.1,stop_loss,0.0,0.0,0.0,BLOCKED: Late Afternoon BB Chop Filtered,57.28
+45,MARA,rsi2_reversion,long,19:19,19:22,standalone,0.0,769.0,11.99,11.98,-7.69,-0.2,RSI(2) normalized to 74,150.0,-0.2,-30.0,Standard Exit (-0.20R),-22.31

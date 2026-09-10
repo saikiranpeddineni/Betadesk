@@ -1,0 +1,12 @@
+symbol,side,strat,entry_time,exit_time,mins,qty,entry_px,exit_px,pnl,mfe_per_sh,mae_per_sh,post_60m_best,post_exit_pot_pnl,reason
+MDB,short,gap_and_go,09:57:06,10:02:16,5,63.0,375.84,382.01,-388.71,-0.79,6.91,374.14,106.78,stop_loss
+GTLB,short,bear_momentum,10:03:07,10:07:10,4,467.0,51.31,51.9751,-310.62,-0.05,0.69,50.5,378.27,EMA9 crossed back above EMA20 -- momentum faded
+NBIS,short,bear_momentum,09:52:11,10:08:10,16,120.0,198.755,199.9507,-143.48,1.87,1.33,198.78,-3.0,EMA9 crossed back above EMA20 -- momentum faded
+MSTR,long,orb,10:06:10,10:31:10,25,192.0,124.1919,123.11,-207.72,0.23,1.08,123.9,-56.04,stop_loss
+EIX,short,bb_squeeze,10:02:08,10:39:02,37,443.0,53.93,54.89,-425.28,0.1,1.14,54.66,-323.39,stop_loss
+GTLB,short,bear_momentum,10:12:10,10:56:11,44,463.0,51.27,51.557,-132.88,0.77,0.54,50.87,185.2,EMA9 crossed back above EMA20 -- momentum faded
+CRWD,long,relative_strength,10:28:09,10:57:21,29,114.0,207.3289,204.5,-322.5,0.5,3.08,205.84,-169.73,stop_loss
+EOSE,long,bear_momentum,10:56:12,11:17:06,16,2710.0,3.48,3.45,-81.3,0.02,0.02,3.56,216.8,EMA9 crossed back below EMA20 -- momentum faded
+FRVO,short,orb,11:26:08,11:56:49,27,1321.0,17.74,18.2601,-687.05,0.06,0.57,17.54,264.2,stop_loss
+GTLB,long,gap_and_go,11:01:09,12:07:14,65,450.0,52.26,50.66,-720.02,0.97,1.53,51.04,-549.0,stop_loss
+PCG,short,orb,10:53:12,12:35:32,102,1831.0,12.89,13.15,-476.06,0.06,0.26,13.02,-247.18,stop_loss

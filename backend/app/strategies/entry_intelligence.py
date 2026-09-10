@@ -1,5 +1,6 @@
-from app.core.domain import OrderSide
 import logging
+
+from app.core.domain import OrderSide
 
 log = logging.getLogger(__name__)
 
@@ -14,14 +15,14 @@ def _entry_location_assessment(
     """
     Assess whether the proposed entry is structurally sound.
     Blocks entries that are too extended from the VWAP (mathematically exhausted).
-    
+
     Returns (approved, reason).
     """
     if vwap is None or effective_atr is None or effective_atr <= 0:
         return True, "Missing VWAP or ATR, allowing by default"
 
     distance_to_vwap = price - vwap
-    
+
     if side == OrderSide.BUY:
         # For a LONG breakout, if price is far ABOVE the VWAP, it's exhausted.
         stretch_atr = distance_to_vwap / effective_atr

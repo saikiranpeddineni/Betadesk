@@ -1,0 +1,232 @@
+idx,session,symbol,strategy,orig_pnl,new_pnl,status
+1,2026-08-21,NVDA,news_breakout,-73.92,-75.24,Momentum faded (Close < VWAP)
+3,2026-08-21,QQQ,orb,33.64,0.0,orb_invalid_window
+7,2026-08-21,QQQ,orb,8.51,0.0,orb_invalid_window
+2,2026-08-21,INTC,momentum,-2.68,-2.75,EMA9 crossed back below EMA20 -- momentum faded
+8,2026-08-21,META,news_breakout,-4.84,-4.95,Momentum faded (Close < VWAP)
+9,2026-08-21,AMZN,news_breakout,36.16,36.93,Momentum faded (Close < VWAP)
+11,2026-08-21,MU,orb,16.8,16.8,Momentum faded (Close > VWAP)
+6,2026-08-21,NVDA,orb,84.0,172.5,Scaled out 50% at 2R
+10,2026-08-21,NVDA,orb,13.11,26.45,Momentum faded (Close > VWAP)
+4,2026-08-21,SPY,orb,-15.66,-15.66,exit
+5,2026-08-21,AAPL,momentum,-43.12,-43.66,exit
+12,2026-08-21,AMZN,momentum,41.18,42.06,exit
+13,2026-08-21,NVDA,orb,-25.28,0.0,orb_invalid_window
+16,2026-08-24,AMD,orb,-194.4,-185.05,stop_or_ratchet
+15,2026-08-24,MU,orb,-208.03,-213.6,stop_or_ratchet
+14,2026-08-24,TSLA,rsi2_reversion,-13.8,-14.0,RSI(2) normalized to 21
+17,2026-08-24,NVDA,orb,-93.2,-90.28,stop_or_ratchet
+18,2026-08-24,AAPL,orb,-52.02,0.0,orb_invalid_window
+19,2026-08-24,MU,gap_and_go,-77.22,-76.46,stop_or_ratchet
+20,2026-08-24,LUNR,bb_squeeze,-72.55,-59.56,stop_or_ratchet
+21,2026-08-25,BMNR,orb,-294.9,0.0,orb_invalid_window
+24,2026-08-25,RXRX,orb,663.12,0.0,orb_invalid_window
+22,2026-08-25,XPEV,momentum,240.78,93.49,stop_or_ratchet
+23,2026-08-25,MAIR,gap_and_go,-579.36,-399.77,stop_or_ratchet
+25,2026-08-25,TENX,news_breakout,-444.92,-180.96,Momentum faded (Close < VWAP)
+28,2026-08-25,GEMI,orb,-307.56,0.0,orb_invalid_window
+27,2026-08-25,IMTX,gap_and_go,-432.65,-314.02,stop_or_ratchet
+30,2026-08-25,ARCT,orb,-799.77,0.0,orb_invalid_window
+26,2026-08-25,TENX,momentum,219.0,90.08,clean_scale
+29,2026-08-25,PRME,orb,-531.6,0.0,orb_invalid_window
+31,2026-08-25,CLYM,orb,-513.24,0.0,orb_invalid_window
+32,2026-08-25,MAIR,bb_squeeze,0.0,-0.0,exit
+33,2026-08-25,DKS,bb_squeeze,449.83,224.05,stop_or_ratchet
+34,2026-08-26,SMR,orb,-438.7,0.0,orb_invalid_window
+35,2026-08-26,MSFT,orb,45.54,0.0,orb_invalid_window
+36,2026-08-26,MSFT,orb,-10.13,0.0,orb_invalid_window
+37,2026-08-26,IBIT,momentum,-44.3,-46.33,stop_or_ratchet
+38,2026-08-26,QFIN,news_breakout,282.0,39.99,stop_or_ratchet
+41,2026-08-26,ANF,gap_and_go,399.32,39.64,stop_or_ratchet
+42,2026-08-26,ANF,gap_and_go,19.68,239.04,stop_or_ratchet
+43,2026-08-26,AVXL,gap_and_go,214.92,181.8,Banked +50% at +1R
+39,2026-08-26,SMTC,orb,-273.84,0.0,orb_invalid_window
+40,2026-08-26,SNDK,rsi2_reversion,61.13,61.13,RSI(2) normalized to 72
+45,2026-08-26,AVXL,gap_and_go,-35.83,-30.3,stop_loss
+46,2026-08-26,QFIN,news_breakout,822.5,749.84,take_profit_2r
+48,2026-08-26,BHVN,bb_squeeze,1210.77,749.65,take_profit_2r
+44,2026-08-26,SMTC,rsi2_reversion,-13.92,-8.0,RSI(2) normalized to 10
+47,2026-08-26,SMTC,bb_squeeze,-482.95,0.0,blocked_after_1400
+49,2026-08-27,CYPH,news_breakout,-496.44,-205.12,Momentum faded (Close < VWAP)
+55,2026-08-27,AMZN,momentum,7.44,7.76,EMA9 crossed back above EMA20 -- momentum faded
+50,2026-08-27,META,orb,-67.65,-70.95,Momentum faded (Close < VWAP)
+51,2026-08-27,SAIL,orb,-139.2,-96.0,Momentum faded (Close < VWAP)
+52,2026-08-27,FWDI,orb,-35.76,0.0,orb_invalid_window
+57,2026-08-27,PURR,gap_and_go,329.25,391.9,Banked +50% at +1R
+60,2026-08-27,PURR,gap_and_go,347.21,799.32,take_profit_2r
+61,2026-08-27,BHVN,gap_and_go,-610.23,-399.84,stop_or_ratchet
+53,2026-08-27,FWDI,gap_and_go,-1.54,-3.32,Banked +50% at +1R
+54,2026-08-27,FWDI,gap_and_go,-106.55,18.71,stop_or_ratchet
+56,2026-08-27,CYPH,orb,-600.45,0.0,orb_invalid_window
+58,2026-08-27,FWDI,orb,159.57,0.0,orb_invalid_window
+59,2026-08-27,FWDI,orb,115.18,0.0,orb_invalid_window
+62,2026-08-27,FWDI,orb,44.35,0.0,orb_invalid_window
+63,2026-08-27,NVDA,bb_squeeze,-257.53,-262.19,stop_or_ratchet
+64,2026-08-27,FIG,rsi2_reversion,15.56,0.0,blocked_after_1400
+65,2026-08-31,HRL,engine,-358.4,0.0,decommissioned_engine
+66,2026-08-31,OKTA,bb_squeeze,-379.92,-396.2,clean_scale
+67,2026-08-31,NEOV,orb,-116.22,-123.57,clean_scale
+68,2026-08-31,NOW,orb,-286.16,-302.16,stop_loss
+69,2026-08-31,TQQQ,bear_momentum,-128.44,0.0,decommissioned_bear_momentum
+70,2026-08-31,INTC,momentum,93.35,198.2,Banked +50% at +1R
+72,2026-08-31,INTC,momentum,41.12,86.61,EMA9 crossed back above EMA20 -- momentum faded
+71,2026-08-31,EPRX,relative_strength,-182.2,-192.9,clean_scale
+74,2026-08-31,SMCI,orb,113.89,240.64,Banked +50% at +1R
+83,2026-08-31,SMCI,orb,0.88,1.88,stop_loss
+73,2026-08-31,PYPL,bb_squeeze,95.89,202.96,Banked +50% at +1R
+76,2026-08-31,NOW,orb,69.6,0.0,orb_invalid_window
+82,2026-08-31,NOW,orb,60.0,0.0,orb_invalid_window
+78,2026-08-31,PCG,orb,150.28,0.0,orb_invalid_window
+81,2026-08-31,PCG,orb,-3.42,0.0,orb_invalid_window
+75,2026-08-31,ASST,gap_and_go,-416.15,-394.86,stop_or_ratchet
+79,2026-08-31,SY,orb,180.29,0.0,orb_invalid_window
+80,2026-08-31,SY,orb,90.2,0.0,orb_invalid_window
+84,2026-08-31,SY,orb,0.0,0.0,orb_invalid_window
+77,2026-08-31,NEOV,bb_squeeze,-192.56,-203.52,clean_scale
+85,2026-08-31,MARA,orb,-291.33,0.0,orb_invalid_window
+86,2026-08-31,CRWD,relative_strength,96.5,102.12,take_profit
+87,2026-08-31,AAPL,bb_squeeze,-134.27,-141.43,stop_loss
+90,2026-08-31,CRM,bb_squeeze,-128.7,-135.85,stop_loss
+91,2026-08-31,EIX,vwap_reversion,157.32,166.68,clean_scale
+92,2026-08-31,PYPL,bb_squeeze,-2.23,-4.72,stop_loss
+94,2026-08-31,MNSO,bb_squeeze,50.52,53.52,clean_scale
+95,2026-08-31,MSTR,bb_squeeze,456.68,481.77,End of day exit (15:55 ET)
+96,2026-08-31,NOW,orb,82.22,0.0,orb_invalid_window
+97,2026-08-31,AMZN,orb,37.58,0.0,orb_invalid_window
+88,2026-08-31,PCG,relative_strength,193.05,204.6,take_profit
+93,2026-08-31,GPRK,news_breakout,-106.0,-92.0,clean_scale
+89,2026-08-31,ASST,vwap_reversion,-564.3,0.0,blocked_after_1400
+99,2026-09-01,LIDR,orb,-902.4,0.0,orb_invalid_window
+101,2026-09-01,NIO,orb,-145.52,0.0,orb_invalid_window
+98,2026-09-01,JOBY,orb,52.68,0.0,orb_invalid_window
+100,2026-09-01,JOBY,orb,0.0,0.0,orb_invalid_window
+107,2026-09-01,AAPL,bear_momentum,454.79,0.0,decommissioned_bear_momentum
+103,2026-09-01,OPEN,gap_and_go,-91.11,-97.71,clean_scale
+120,2026-09-01,CNXC,gap_and_go,-918.4,-430.83,stop_loss
+112,2026-09-01,AAOI,gap_and_go,-348.84,-373.32,stop_loss
+131,2026-09-01,FRVO,gap_and_go,1710.39,715.28,clean_scale
+102,2026-09-01,SOFI,orb,-146.96,-143.4,stop_or_ratchet
+113,2026-09-01,ALMS,gap_and_go,2073.95,799.37,take_profit_2r
+105,2026-09-01,ASST,orb,122.62,163.99,stop_or_ratchet
+106,2026-09-01,NBIS,bear_momentum,-136.35,0.0,decommissioned_bear_momentum
+104,2026-09-01,HOOD,bear_momentum,-223.74,0.0,decommissioned_bear_momentum
+111,2026-09-01,SOFI,bb_squeeze,123.3,231.11,take_profit_2r
+122,2026-09-01,EIX,bb_squeeze,953.48,1006.09,clean_scale
+110,2026-09-01,PYPL,bb_squeeze,-53.52,-49.78,stop_or_ratchet
+108,2026-09-01,AAPL,orb,58.68,0.0,orb_invalid_window
+128,2026-09-01,AAPL,orb,76.32,0.0,orb_invalid_window
+109,2026-09-01,ASST,news_breakout,-324.06,-343.53,stop_loss
+117,2026-09-01,AMD,bb_squeeze,-13.88,12.01,stop_or_ratchet
+115,2026-09-01,IE,bb_squeeze,-308.49,-320.45,clean_scale
+116,2026-09-01,NBIS,bb_squeeze,123.9,130.2,stop_loss
+129,2026-09-01,NEOV,bb_squeeze,295.92,310.8,clean_scale
+118,2026-09-01,ASST,bb_squeeze,-360.01,-377.77,stop_loss
+114,2026-09-01,SMCI,rsi2_reversion,-37.5,-39.07,RSI(2) normalized to 75
+132,2026-09-01,CRWD,vwap_reversion,-64.89,-59.85,Abnormal Downside Reversal Event (-2.4% below VWAP)
+123,2026-09-01,AXON,bb_squeeze,-490.82,-405.46,clean_scale
+119,2026-09-01,NBIS,relative_strength,130.9,136.4,take_profit
+134,2026-09-01,ZS,bb_squeeze,-146.06,-152.6,BB Squeeze breakout down confirmed (vol z -0.3)
+124,2026-09-01,ALMS,vwap_reversion,683.48,279.83,Reversion achieved (hit VWAP)
+127,2026-09-01,AMD,bb_squeeze,-146.59,-149.24,stop_or_ratchet
+121,2026-09-01,INTC,rsi2_reversion,32.04,0.0,blocked_after_1400
+126,2026-09-01,TQQQ,bb_squeeze,0.0,0.0,blocked_after_1400
+125,2026-09-01,HOOD,bb_squeeze,-9.24,0.0,blocked_after_1400
+133,2026-09-01,ALMS,news_breakout,0.0,0.0,blocked_after_1400
+130,2026-09-01,EIX,vwap_reversion,-115.36,0.0,blocked_after_1400
+137,2026-09-02,NBIS,bear_momentum,-143.48,0.0,decommissioned_bear_momentum
+135,2026-09-02,MDB,gap_and_go,-388.71,-407.22,clean_scale
+139,2026-09-02,EIX,bb_squeeze,-425.28,-432.0,clean_scale
+136,2026-09-02,GTLB,bear_momentum,-310.62,0.0,decommissioned_bear_momentum
+138,2026-09-02,MSTR,orb,-207.72,-211.12,stop_or_ratchet
+140,2026-09-02,GTLB,bear_momentum,-132.88,0.0,decommissioned_bear_momentum
+141,2026-09-02,CRWD,relative_strength,-322.5,-336.11,stop_or_ratchet
+145,2026-09-02,PCG,orb,-476.06,0.0,orb_invalid_window
+152,2026-09-02,SOFI,bb_squeeze,119.07,126.18,BB Squeeze breakout up confirmed (vol z 1.1)
+142,2026-09-02,EOSE,bear_momentum,-81.3,0.0,decommissioned_bear_momentum
+144,2026-09-02,GTLB,gap_and_go,-720.02,-411.21,clean_scale
+150,2026-09-02,HOOD,orb,122.1,0.0,circuit_breaker_halt
+155,2026-09-02,HOOD,orb,115.36,0.0,circuit_breaker_halt
+143,2026-09-02,FRVO,orb,-687.05,0.0,circuit_breaker_halt
+157,2026-09-02,CRWD,bb_squeeze,76.39,0.0,circuit_breaker_halt
+156,2026-09-02,CRDO,bb_squeeze,150.7,0.0,circuit_breaker_halt
+154,2026-09-02,GTLB,bb_squeeze,89.18,0.0,circuit_breaker_halt
+148,2026-09-02,FRVO,news_breakout,-227.91,0.0,circuit_breaker_halt
+153,2026-09-02,PYPL,bb_squeeze,-4.74,0.0,circuit_breaker_halt
+149,2026-09-02,CRK,bb_squeeze,-83.72,0.0,circuit_breaker_halt
+146,2026-09-02,INTC,rsi2_reversion,0.0,0.0,circuit_breaker_halt
+147,2026-09-02,TQQQ,rsi2_reversion,6.41,0.0,circuit_breaker_halt
+151,2026-09-02,OABI,bb_squeeze,-36.08,0.0,circuit_breaker_halt
+179,2026-09-03,AEHL,orb,-310.77,0.0,orb_invalid_window
+158,2026-09-03,MARA,orb,-101.51,0.0,orb_invalid_window
+159,2026-09-03,MARA,gap_and_go,60.06,163.38,clean_scale
+160,2026-09-03,SMMT,gap_and_go,-188.76,-411.84,clean_scale
+162,2026-09-03,NVDA,gap_and_go,-48.93,-133.33,clean_scale
+161,2026-09-03,SNOW,gap_and_go,-227.52,-398.16,clean_scale
+182,2026-09-03,DDOG,news_breakout,-50.74,-136.88,clean_scale
+163,2026-09-03,NBIS,bear_momentum,105.3,0.0,decommissioned_bear_momentum
+168,2026-09-03,MARA,gap_and_go,502.8,1263.6,clean_scale
+164,2026-09-03,ASST,news_breakout,-14.12,32.1,stop_or_ratchet
+175,2026-09-03,GOLD,news_breakout,-208.39,-423.15,clean_scale
+166,2026-09-03,RARE,gap_and_go,-190.87,-415.98,clean_scale
+165,2026-09-03,ZS,rsi2_reversion,-78.0,-213.0,stop_loss
+184,2026-09-03,NBIS,bb_squeeze,107.8,31.96,stop_or_ratchet
+185,2026-09-03,CIEN,orb,10.92,0.0,orb_invalid_window
+181,2026-09-03,ASST,bb_squeeze,177.48,36.12,stop_or_ratchet
+172,2026-09-03,MSTR,vwap_reversion,-186.78,-399.03,stop_or_ratchet
+170,2026-09-03,ZS,orb,-78.0,0.0,orb_invalid_window
+177,2026-09-03,GLXY,vwap_reversion,75.46,132.0,clean_scale
+167,2026-09-03,SMCI,orb,40.82,0.0,orb_invalid_window
+169,2026-09-03,SMCI,orb,107.56,0.0,orb_invalid_window
+176,2026-09-03,MRVL,bb_squeeze,3.89,10.67,clean_scale
+174,2026-09-03,NVDA,gap_and_go,62.26,169.66,clean_scale
+180,2026-09-03,MARA,orb,-15.94,0.0,orb_invalid_window
+171,2026-09-03,BA,bb_squeeze,-59.84,-164.56,clean_scale
+183,2026-09-03,METC,bb_squeeze,-184.08,-199.92,clean_scale
+186,2026-09-03,MEI,bb_squeeze,63.36,83.93,clean_scale
+178,2026-09-03,SMMT,bb_squeeze,49.05,103.95,clean_scale
+173,2026-09-03,RARE,relative_strength,74.88,163.92,clean_scale
+187,2026-09-08,RGTI,gap_and_go,-320.02,-399.88,clean_scale
+188,2026-09-08,EOSE,orb,95.58,207.81,clean_scale
+189,2026-09-08,EOSE,orb,106.3,230.9,clean_scale
+190,2026-09-08,SEI,news_breakout,-180.34,-447.04,clean_scale
+191,2026-09-08,ZS,orb,32.91,182.18,clean_scale
+192,2026-09-08,ZS,orb,36.96,204.6,clean_scale
+195,2026-09-08,MARA,orb,41.59,227.17,clean_scale
+200,2026-09-08,MARA,orb,61.55,335.35,clean_scale
+194,2026-09-08,BNC,momentum,310.14,427.97,clean_scale
+203,2026-09-08,BNC,momentum,74.96,104.0,clean_scale
+196,2026-09-08,AMD,gap_and_go,26.46,147.0,clean_scale
+230,2026-09-08,AMD,gap_and_go,98.46,547.0,clean_scale
+193,2026-09-08,ROIV,orb,85.5,232.18,clean_scale
+206,2026-09-08,ROIV,gap_and_go,86.58,431.34,clean_scale
+210,2026-09-08,ROIV,gap_and_go,-11.2,-56.0,clean_scale
+197,2026-09-08,MSTR,bb_squeeze,-41.79,-113.34,clean_scale
+198,2026-09-08,PHVS,news_breakout,-131.54,-354.46,clean_scale
+204,2026-09-08,INTC,gap_and_go,33.48,184.14,clean_scale
+228,2026-09-08,INTC,gap_and_go,95.83,515.35,clean_scale
+199,2026-09-08,NOW,rsi2_reversion,-3.56,-9.74,clean_scale
+201,2026-09-08,NBIS,gap_and_go,35.18,192.56,clean_scale
+231,2026-09-08,NBIS,gap_and_go,77.52,424.32,clean_scale
+202,2026-09-08,MARA,bb_squeeze,-15.74,-42.66,clean_scale
+205,2026-09-08,AAOI,gap_and_go,-80.58,-187.68,stop_loss
+208,2026-09-08,MARA,bb_squeeze,7.82,21.15,clean_scale
+209,2026-09-08,MRVL,gap_and_go,-14.42,-38.93,clean_scale
+207,2026-09-08,BNC,gap_and_go,85.2,51.98,clean_scale
+211,2026-09-08,EOSE,bb_squeeze,-61.02,-65.76,clean_scale
+212,2026-09-08,DYN,bb_squeeze,55.16,297.86,clean_scale
+216,2026-09-08,DYN,bb_squeeze,9.2,49.46,clean_scale
+213,2026-09-08,EAF,bb_squeeze,-166.79,-450.71,clean_scale
+214,2026-09-08,ASST,rsi2_reversion,20.58,55.68,clean_scale
+215,2026-09-08,CRWV,vwap_reversion,-52.2,-141.52,clean_scale
+217,2026-09-08,MRVL,bb_squeeze,-2.35,-6.4,clean_scale
+218,2026-09-08,MRVL,rsi2_reversion,9.26,50.47,clean_scale
+219,2026-09-08,MRVL,rsi2_reversion,8.8,47.96,clean_scale
+220,2026-09-08,QCOM,rsi2_reversion,2.6,7.1,clean_scale
+221,2026-09-08,FRMI,bb_squeeze,-15.92,-42.95,clean_scale
+222,2026-09-08,CRWV,vwap_reversion,23.76,130.14,clean_scale
+229,2026-09-08,CRWV,vwap_reversion,161.1,862.78,clean_scale
+223,2026-09-08,SEI,bb_squeeze,-4.29,0.0,blocked_after_1400
+224,2026-09-08,DYN,bb_squeeze,-17.88,0.0,blocked_after_1400
+225,2026-09-08,BNC,momentum,-193.82,0.0,blocked_after_1400
+226,2026-09-08,NUR,bb_squeeze,-57.28,0.0,blocked_after_1400
+227,2026-09-08,MARA,rsi2_reversion,-7.69,0.0,blocked_after_1400

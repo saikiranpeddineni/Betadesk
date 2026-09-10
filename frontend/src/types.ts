@@ -26,10 +26,12 @@ export interface RiskConfig {
   max_open_positions: number;
   max_daily_loss_pct: number;
   max_drawdown_pct: number;
-  profit_sweep_pct: number;
-  derisk_capital_pct: number;
   consecutive_loss_limit: number;
   cooldown_minutes: number;
+  strategy_consecutive_loss_limit: number;
+  strategy_cooldown_minutes: number;
+  symbol_cooldown_minutes: number;
+  max_daily_trades: number;
   no_entry_minutes_before_close: number;
   flatten_minutes_before_close: number;
   min_price: number;
@@ -75,8 +77,10 @@ export interface QuoteRow {
   symbol: string;
   price: number;
   change_pct: number;
+  gap_pct?: number | null; // vs yesterday's close (scanner definition)
   volume: number;
   regime?: string | null;
+  mover?: "gainer" | "loser" | "gap" | null;
 }
 
 export interface PositionRow {
@@ -163,6 +167,7 @@ export interface SessionStats {
   gross_loss: number;
   profit_factor: number | null;
   realized_pnl: number;
+  day_realized_pnl: number;
   avg_win: number;
   avg_loss: number;
   day_trades_today: number;

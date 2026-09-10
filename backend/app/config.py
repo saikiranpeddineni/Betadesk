@@ -25,39 +25,84 @@ VALID_BROKERS = ("paper_sim", "alpaca")
 
 
 class RiskConfig(BaseModel):
-    """Runtime-tunable risk parameters. Defaults favor capital preservation."""
+    """Runtime-tunable risk parameters. All settings are fully user-configurable without hardcoded clamping."""
 
     # --- Order Execution ---
     entry_order_type: str = Field("market", pattern="^(market|limit)$")
 
     # --- Core Risk ---
-    risk_per_trade_pct: float = Field(0.5, ge=0.01, le=5.0)
-    max_position_pct: float = Field(100.0, ge=1.0, le=100.0)
-    max_open_positions: int = Field(4, ge=1, le=50)
-    max_daily_loss_pct: float = Field(2.0, ge=0.1, le=25.0)
-    max_drawdown_pct: float = Field(10.0, ge=1.0, le=50.0)
-    profit_sweep_pct: float = Field(1.0, ge=0.1, le=50.0)
-    derisk_capital_pct: float = Field(25.0, ge=1.0, le=100.0)
+    risk_per_trade_pct: float = Field(0.35, ge=0.001)
+    max_position_pct: float = Field(25.0, ge=0.01, le=500.0)
+    max_open_positions: int = Field(4, ge=1, le=10000)
+    max_daily_loss_pct: float = Field(1.5, ge=0.01, le=100.0)
+    max_drawdown_pct: float = Field(20.0, ge=0.01, le=100.0)
 
     # --- Cooldowns (global + per-symbol + per-strategy) ---
-    consecutive_loss_limit: int = Field(3, ge=1, le=20)
-    cooldown_minutes: int = Field(30, ge=1, le=390)
-    symbol_cooldown_minutes: int = Field(30, ge=0, le=390)       # per-ticker cooldown after a loss
-    strategy_consecutive_loss_limit: int = Field(3, ge=1, le=20) # per-strategy consecutive loss limit
-    strategy_cooldown_minutes: int = Field(30, ge=0, le=390)     # per-strategy pause duration
-    max_daily_trades: int = Field(6, ge=1, le=50)                # hard cap on total entries per session
+    consecutive_loss_limit: int = Field(5, ge=1, le=1000)
+    cooldown_minutes: int = Field(1, ge=0, le=1440)
+    symbol_cooldown_minutes: int = Field(1, ge=0, le=1440)       # per-ticker cooldown after a loss
+    symbol_cooldown_escalation: bool = Field(True)               # double cooldown per repeat loss
+    symbol_max_daily_losses: int = Field(2, ge=1, le=10)         # lockout ticker after N repeat losses in a session
+    symbol_quarantine_minutes: int = Field(180, ge=1, le=1440)   # duration of ticker lockout
+    strategy_consecutive_loss_limit: int = Field(3, ge=1, le=1000) # per-strategy consecutive loss limit
+    strategy_cooldown_minutes: int = Field(1, ge=0, le=1440)     # per-strategy pause duration
+    max_daily_trades: int = Field(50, ge=1, le=100000)           # hard cap on total entries per session
+    midday_liquidity_gate: bool = Field(True)                    # filter low-conviction signals during 11:30-13:00 ET
+    midday_min_confidence: float = Field(0.70, ge=0.0, le=1.0)
 
     # --- Session Windows ---
-    no_entry_minutes_before_close: int = Field(30, ge=0, le=180)
-    flatten_minutes_before_close: int = Field(5, ge=0, le=60)
+    no_entry_minutes_before_close: int = Field(30, ge=0, le=390)
+    flatten_minutes_before_close: int = Field(5, ge=0, le=390)
+    # ET windows where new entries are blocked, e.g. "10:05-10:40,15:00-15:30"
+    entry_block_windows: str = Field(
+        "15:00-16:00",
+        description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+        max_length=500,
+    )
 
     # --- Instrument Quality ---
-    min_price: float = Field(5.0, ge=0.0)
-    min_avg_dollar_volume: float = Field(1_000_000.0, ge=0.0)
-    min_stop_pct: float = Field(0.0, ge=0.0, le=5.0)  # 0 = original behavior (no minimum enforced)
+    min_price: float = Field(3.0, ge=0.0)
+    min_avg_dollar_volume: float = Field(0.0, ge=0.0)
+    min_stop_pct: float = Field(0.0, ge=0.0)  # 0 = original behavior (no minimum enforced)
+    max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled (calibrated to 1.8% in production/paper config)
+    min_stop_range_pct: float = Field(25.0, ge=0.0)
+    max_stop_atr_mult: float = Field(0.0, ge=0.0)
+
+    # --- Profit Lock ---
+    enable_daily_profit_lock: bool = Field(True)
+    daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1)
+    daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0)
 
     # --- ML Gate ---
-    ml_confidence_threshold: float = Field(0.55, ge=0.0, le=1.0)
+    ml_confidence_threshold: float = Field(0.52, ge=0.0, le=1.0)
+
+    model_config = {"validate_assignment": True}
+
+
+# Bootstrap fallbacks used only when Settings is unavailable (first import);
+# live values always come from Settings / .env -- never edit these to raise risk.
+DEFAULT_RISK_CEILINGS: dict = {
+    "risk_per_trade_pct": 1.0,
+    "max_position_pct": 25.0,
+    "max_open_positions": 4,
+    "max_daily_loss_pct": 1.0,
+    "max_drawdown_pct": 20.0,
+}
+
+
+def risk_ceilings() -> dict:
+    """Policy ceilings for risk values, configurable via RISK_CEILING_* env vars."""
+    try:
+        s = get_settings()
+        return {
+            "risk_per_trade_pct": s.risk_ceiling_per_trade_pct,
+            "max_position_pct": s.risk_ceiling_max_position_pct,
+            "max_open_positions": s.risk_ceiling_max_open_positions,
+            "max_daily_loss_pct": s.risk_ceiling_max_daily_loss_pct,
+            "max_drawdown_pct": s.risk_ceiling_max_drawdown_pct,
+        }
+    except Exception:  # noqa: BLE001 - bootstrap before Settings exists
+        return dict(DEFAULT_RISK_CEILINGS)
 
 
 class Settings(BaseSettings):
@@ -86,21 +131,24 @@ class Settings(BaseSettings):
     # Risk defaults (seed RiskConfig)
     risk_per_trade_pct: float = Field(0.5, validation_alias="RISK_PER_TRADE_PCT")
     max_position_pct: float = Field(20.0, validation_alias="MAX_POSITION_PCT")
-    max_open_positions: int = Field(4, validation_alias="MAX_OPEN_POSITIONS")
-    max_daily_loss_pct: float = Field(2.0, validation_alias="MAX_DAILY_LOSS_PCT")
+    max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
+    max_daily_loss_pct: float = Field(0.80, validation_alias="MAX_DAILY_LOSS_PCT")
     max_drawdown_pct: float = Field(10.0, validation_alias="MAX_DRAWDOWN_PCT")
-    profit_sweep_pct: float = Field(1.0, validation_alias="PROFIT_SWEEP_PCT")
-    derisk_capital_pct: float = Field(25.0, validation_alias="DERISK_CAPITAL_PCT")
     consecutive_loss_limit: int = Field(3, validation_alias="CONSECUTIVE_LOSS_LIMIT")
     cooldown_minutes: int = Field(30, validation_alias="COOLDOWN_MINUTES")
     symbol_cooldown_minutes: int = Field(30, validation_alias="SYMBOL_COOLDOWN_MINUTES")
     strategy_consecutive_loss_limit: int = Field(3, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
     strategy_cooldown_minutes: int = Field(30, validation_alias="STRATEGY_COOLDOWN_MINUTES")
-    max_daily_trades: int = Field(6, validation_alias="MAX_DAILY_TRADES")
+    max_daily_trades: int = Field(50, validation_alias="MAX_DAILY_TRADES")
     no_entry_minutes_before_close: int = Field(30, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
     entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
+    min_stop_range_pct: float = Field(25.0, validation_alias="MIN_STOP_RANGE_PCT")
+    max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")
     flatten_minutes_before_close: int = Field(5, validation_alias="FLATTEN_MINUTES_BEFORE_CLOSE")
+    enable_daily_profit_lock: bool = Field(True, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
+    daily_profit_lock_arm_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
+    daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")
@@ -114,6 +162,16 @@ class Settings(BaseSettings):
         "SPY,QQQ,AAPL,NVDA,TSLA,MSFT,AMD,META", validation_alias="DEFAULT_WATCHLIST"
     )
     scanner_refresh_minutes: int = Field(15, validation_alias="SCANNER_REFRESH_MINUTES")
+    # Live top-mover injection into the watchlist. Disable for closer
+    # backtest/live parity (backtests never see screener-driven symbols).
+    enable_mover_screener: bool = Field(True, validation_alias="ENABLE_MOVER_SCREENER")
+
+    # ---- Risk policy ceilings (never-increase guardrail, tunable via .env) ----
+    risk_ceiling_per_trade_pct: float = Field(1.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
+    risk_ceiling_max_position_pct: float = Field(25.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
+    risk_ceiling_max_open_positions: int = Field(4, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
+    risk_ceiling_max_daily_loss_pct: float = Field(1.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    risk_ceiling_max_drawdown_pct: float = Field(20.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
 
 
     # AI
@@ -170,6 +228,11 @@ class Settings(BaseSettings):
             no_entry_minutes_before_close=self.no_entry_minutes_before_close,
             flatten_minutes_before_close=self.flatten_minutes_before_close,
             min_stop_pct=self.min_stop_pct,
+            min_stop_range_pct=self.min_stop_range_pct,
+            max_stop_atr_mult=self.max_stop_atr_mult,
+            enable_daily_profit_lock=self.enable_daily_profit_lock,
+            daily_profit_lock_arm_pct=self.daily_profit_lock_arm_pct,
+            daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
             ml_confidence_threshold=self.ml_confidence_threshold,
         )
 

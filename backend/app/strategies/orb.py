@@ -1,16 +1,17 @@
 """Opening Range Breakout (ORB) - Event Driven.
 
-Trades the EXPANSION event type when a stock breaks out of its opening range 
+Trades the EXPANSION event type when a stock breaks out of its opening range
 and price is accepted outside the range.
 """
 
 from __future__ import annotations
 
-import pandas as pd
-from zoneinfo import ZoneInfo
 from datetime import time
+from zoneinfo import ZoneInfo
 
-from app.core.domain import Signal, SignalAction
+import pandas as pd
+
+from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.events import EventType
 
@@ -21,9 +22,27 @@ class OpeningRangeBreakout(Strategy):
     name = "orb"
     description = "Trades accepted EXPANSION events out of the opening range."
     default_params = {
-        "entry_cutoff_time": "12:30",
-        "atr_stop_mult": 2.0,
-        "reward_risk": 2.0,
+        "entry_cutoff_time": "10:30",
+        "atr_stop_mult": 1.5,          # Calibrated stop multiplier
+        "reward_risk": 1.5,            # Take profit / scale-out target
+        "min_risk_atr": 0.75,          # skip when stop would sit unrealistically tight
+        "use_daily_drift_filter": True, # fade-proofing: don't fight the 20-day trend
+        "drift_buffer_pct": 1.0,       # +/- % around daily SMA20 that counts as neutral
+        # Anti-chase guard: refuse SHORT entries extended more than this many
+        # ATRs beyond VWAP (selling an exhausted flush). Measured root cause of
+        # the 2026-08-24 cluster. Applies to shorts only -- long extensions are
+        # how breakout runners pay for the system.
+        # 0 = disabled.
+        "max_ext_vwap_atr": 1.5,
+        # Long-side mirror (0 = off): refuse LONG breakouts already extended
+        # more than this many ATRs above VWAP at signal time. Paying > k noise
+        # units for an opening-range breakout means buying a blowoff, not a
+        # range exit; measured root cause of the 2026-08-25 loss cluster
+        # (ARCT/PRME/CLYM all entered > 5 ATR over VWAP and resolved full-R).
+        # Validated 2026-08-19..25 A/B replay: cap 3.0 improves every session
+        # (+$1,096 aggregate) while leaving the 2026-08-21 TSLA runner intact;
+        # a 2.0 cap was rejected -- it blocked that runner (-$328).
+        "max_ext_vwap_atr_long": 3.0,
     }
 
     from app.core.domain import Regime
@@ -39,11 +58,13 @@ class OpeningRangeBreakout(Strategy):
         self._traded: set[tuple[str, object]] = set()
         self._targets: dict[str, float] = {}
         self._scaled_out: set[tuple[str, object]] = set()
+        self._vwap_fade_count: dict[str, int] = {}
 
     def reset(self) -> None:
         self._traded.clear()
         self._targets.clear()
         self._scaled_out.clear()
+        self._vwap_fade_count.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty or ctx.event_type is None or ctx.facts is None:
@@ -57,6 +78,9 @@ class OpeningRangeBreakout(Strategy):
 
         # --- Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
+            initial = ctx.position.initial_qty
+            is_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+
             target = self._targets.get(symbol)
             if target and (symbol, today) not in self._scaled_out:
                 if (ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target):
@@ -65,69 +89,116 @@ class OpeningRangeBreakout(Strategy):
                         symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
                         strategy=self.name, reason="Scaled out 50% at 2R", price=close
                     )
-            
+
             # EOD Exit
             if now_time >= time(15, 55):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
                 )
-                
-            # Thesis Broken: Momentum faded
-            vwap = float(last.get("vwap", close))
-            if ctx.position.qty > 0 and close < vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close
-                )
-            elif ctx.position.qty < 0 and close > vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
-                )
+
+            # Thesis Broken: Momentum faded with 5-minute incubation, 0.5 ATR buffer, and 2-bar confirmation.
+            # Once scaled out, the runner is governed by its breakeven/trailing stop.
+            if not is_runner:
+                opened_at = getattr(ctx.position, "opened_at", None)
+                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+
+                if trade_age_mins >= 5.0:
+                    vwap = float(last.get("vwap", close))
+                    atr_val = float(last.get("atr14", close * 0.01))
+                    if ctx.position.qty > 0 and close < (vwap - 0.5 * atr_val):
+                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                    elif ctx.position.qty < 0 and close > (vwap + 0.5 * atr_val):
+                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                    else:
+                        self._vwap_fade_count[symbol] = 0
+
+                    if self._vwap_fade_count.get(symbol, 0) >= 2:
+                        return Signal(
+                            symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                            strategy=self.name, reason="Momentum faded (Close < VWAP - 0.5 ATR)", price=close
+                        )
+                else:
+                    self._vwap_fade_count[symbol] = 0
             return None
 
         # --- Entry Logic ---
-        if (symbol, today) in self._traded:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
-            
+
         cutoff_t = time.fromisoformat(self.params["entry_cutoff_time"])
-        if now_time > cutoff_t:
+        if now_time < time(9, 45) or now_time > cutoff_t:
             return None
 
         # Only process EXPANSION events
         if ctx.event_type != EventType.EXPANSION:
             return None
-            
+
         # Minimal Confirmation: We require acceptance
         if not ctx.facts.is_accepted:
             return None
 
+        # Volume Expansion Intelligence: require institutional participation
+        vol_z = float(getattr(ctx.facts, "volume_z", 0.0) or 0.0)
+        min_vol_z = 2.0 if getattr(ctx, "spy_regime", None) == Regime.RANGE else 1.2
+        if vol_z < min_vol_z:
+            return None
+
         # Get ATR for risk
         atr = float(last.get("atr14", close * 0.01))
-        
+
+        # Anti-chase extension measured once here, applied per-direction below:
+        # ATRs beyond VWAP in the trade direction (selling an exhausted flush /
+        # buying a blowoff). Measured root cause of the 2026-08-24 loss cluster.
+        vwap_now = last.get("vwap")
+        ext_atr = (
+            (close - float(vwap_now)) / atr
+            if vwap_now is not None and pd.notna(vwap_now) and atr > 0
+            else 0.0
+        )
+        max_ext = float(self.params.get("max_ext_vwap_atr") or 0.0)
+        max_ext_long = float(self.params.get("max_ext_vwap_atr_long") or 0.0)
+
         # We need the ORB high/low to set a structural stop
         today_df = df[et_dates == today]
         if len(today_df) < 15:
             return None
-            
+
         or_high = float(today_df["high"].iloc[:15].max())
         or_low = float(today_df["low"].iloc[:15].min())
-        
+
         dist_orb = ctx.facts.distance_from_orb_pct
-        
+
+        # Daily drift filter: breakout shorts above the 20-day mean and breakout
+        # longs below it fight persistent order flow -- historically the single
+        # biggest source of ORB losses. Neutral band keeps range days tradable.
+        daily_sma = float(ctx.daily_sma20) if ctx.daily_sma20 else 0.0
+        drift_long_ok = drift_short_ok = True
+        if self.params["use_daily_drift_filter"] and daily_sma > 0:
+            buffer = daily_sma * (self.params["drift_buffer_pct"] / 100.0)
+            drift_long_ok = close > daily_sma - buffer
+            drift_short_ok = close < daily_sma + buffer
+
         # Check Long Breakout
         if dist_orb is not None and dist_orb > 0:
-            structural_stop = or_low
+            if not drift_long_ok:
+                return None
+            # Long anti-chase: skip blowoff entries already far above VWAP --
+            # the breakout happened without us; chasing it buys exhaustion.
+            if max_ext_long > 0 and ext_atr > max_ext_long:
+                return None
+            # Midpoint invalidation: breaking back below 50% of the opening range invalidates the breakout
+            or_mid = (or_high + or_low) / 2.0
+            structural_stop = max(or_mid, or_low)
             safety_stop = close - self.params["atr_stop_mult"] * atr
             stop = max(structural_stop, safety_stop)
-            
+
             risk = close - stop
-            if risk <= 0:
+            if risk <= 0 or risk < self.params["min_risk_atr"] * atr:
                 return None
-                
-            self._traded.add((symbol, today))
-            self._targets[symbol] = close + self.params["reward_risk"] * risk
+
+            target = close + self.params["reward_risk"] * risk
+            self._targets[symbol] = target
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -135,22 +206,29 @@ class OpeningRangeBreakout(Strategy):
                 strategy=self.name,
                 reason=f"Accepted Expansion Event: Broke above 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
-                stop_loss=stop,
-                omit_take_profit=True,
+                stop_loss=round(stop, 4),
+                take_profit=round(close + 2.0 * risk, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(risk, 4),
             )
-            
+
         # Check Short Breakout
         if dist_orb is not None and dist_orb < 0:
-            structural_stop = or_high
+            if not drift_short_ok:
+                return None
+            if max_ext > 0 and -ext_atr > max_ext:
+                return None
+            or_mid = (or_high + or_low) / 2.0
+            structural_stop = min(or_mid, or_high)
             safety_stop = close + self.params["atr_stop_mult"] * atr
             stop = min(structural_stop, safety_stop)
-            
+
             risk = stop - close
-            if risk <= 0:
+            if risk <= 0 or risk < self.params["min_risk_atr"] * atr:
                 return None
-                
-            self._traded.add((symbol, today))
-            self._targets[symbol] = close - self.params["reward_risk"] * risk
+
+            target = close - self.params["reward_risk"] * risk
+            self._targets[symbol] = target
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
@@ -158,8 +236,10 @@ class OpeningRangeBreakout(Strategy):
                 strategy=self.name,
                 reason=f"Accepted Expansion Event: Broke below 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
-                stop_loss=stop,
-                omit_take_profit=True,
+                stop_loss=round(stop, 4),
+                take_profit=round(close - 2.0 * risk, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(risk, 4),
             )
 
         return None

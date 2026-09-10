@@ -76,9 +76,11 @@ class InsightEngine:
 
     def on_performance(self, stats: dict, day_pnl: float) -> InsightItem:
         pf = stats.get("profit_factor")
+        total_trades = stats.get("total_trades", 0)
+        win_rate = stats.get("win_rate", 0.0)
         detail = (
-            f"Session P&L {day_pnl:+,.2f}. {stats['total_trades']} trades, "
-            f"win rate {stats['win_rate']}%"
+            f"Session P&L {day_pnl:+,.2f}. {total_trades} trades, "
+            f"win rate {win_rate}%"
         )
         if pf is not None:
             detail += f", profit factor {pf}"
@@ -88,9 +90,10 @@ class InsightEngine:
 
     def on_model_status(self, info: dict) -> InsightItem:
         if info.get("trained"):
+            trained_at = str(info.get("trained_at") or "?")
             title = "ML model active"
             detail = (
-                f"Gradient boosting model trained {info.get('trained_at', '?')[:10]} on "
+                f"Gradient boosting model trained {trained_at[:10]} on "
                 f"{info.get('samples', '?')} samples (validation AUC {info.get('validation_auc')})."
             )
             severity = "success"

@@ -43,7 +43,9 @@ async def engine_start(body: StartBody, request: Request) -> dict:
     engine = _engine(request)
     try:
         await engine.start(body.mode, confirm=body.confirm)
-    except (PermissionError, RuntimeError, ValueError) as exc:
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return engine.status()
 
@@ -97,7 +99,14 @@ async def get_bars(request: Request, symbol: str, timeframe: str = "1Min", limit
     df = data.frame(symbol, timeframe, limit=limit)
     if df.empty:
         try:
-            df = await data.provider.get_bars(symbol, timeframe, limit=limit)
+            if data.is_synthetic:
+                df = await data.provider.get_bars(symbol, timeframe, limit=limit)
+            else:
+                from datetime import timedelta as _td
+
+                end = utcnow()
+                start = end - _td(days=max(1, limit // 390 + 2))
+                df = await data.history(symbol, timeframe, start, end, prefer_cache=True)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"data fetch failed: {exc}") from exc
     bars = [
@@ -234,6 +243,7 @@ async def get_settings_route(request: Request) -> dict:
         "has_alpaca_keys": s.has_alpaca_keys,
         "poll_interval_sec": s.poll_interval_sec,
         "paper_starting_cash": s.paper_starting_cash,
+        "enable_mover_screener": s.enable_mover_screener,
     }
 
 
@@ -278,10 +288,14 @@ class TrainBody(BaseModel):
 
 @router.post("/ai/train")
 async def train_model(body: TrainBody, request: Request) -> dict:
-    try:
-        return await _engine(request).train_model(body.symbols, body.days)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    lock = request.app.state.train_lock
+    if lock.locked():
+        raise HTTPException(status_code=409, detail="A training run is already in progress")
+    async with lock:
+        try:
+            return await _engine(request).train_model(body.symbols, body.days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # -------------------------------------------------------------- backtest --
@@ -306,13 +320,17 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
         raise HTTPException(status_code=409, detail="A backtest is already running")
     async with lock:
         data = await engine.ensure_data()
-        
+
         if body.start_date and body.end_date:
             from zoneinfo import ZoneInfo
             ET = ZoneInfo("America/New_York")
             try:
-                start = datetime.fromisoformat(body.start_date).replace(tzinfo=ET)
-                end = datetime.fromisoformat(body.end_date).replace(tzinfo=ET)
+                start = datetime.fromisoformat(body.start_date)
+                end = datetime.fromisoformat(body.end_date)
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=ET)
+                if end.tzinfo is None:
+                    end = end.replace(tzinfo=ET)
                 if "T" not in body.start_date:
                     start = start.replace(hour=9, minute=30, second=0, microsecond=0)
                 if "T" not in body.end_date:
@@ -322,7 +340,7 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
         else:
             end = utcnow()
             start = end - timedelta(days=body.days or 5)
-            
+
         params = BacktestParams(
             symbols=[s.upper() for s in body.symbols],
             start=start,
@@ -341,7 +359,12 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
                 on_progress=lambda frac: hub.publish("backtest_progress", {"progress": round(frac, 3)}),
             )
         except ValueError as exc:
+            hub.publish("backtest_progress", {"progress": -1.0, "error": str(exc)})
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            hub.publish("backtest_progress", {"progress": -1.0, "error": str(exc)})
+            applog.error("backtest", f"Backtest failed: {exc}")
+            raise HTTPException(status_code=500, detail=f"Backtest failed: {exc}") from exc
         payload = result.model_dump(mode="json")
         summary = {
             "symbols": params.symbols,

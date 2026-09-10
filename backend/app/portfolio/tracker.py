@@ -85,6 +85,11 @@ class PortfolioTracker:
 
     # ---- fills ----
 
+    def has_lot(self, symbol: str) -> bool:
+        """True when the ledger holds an open position in `symbol`."""
+        lot = self._lots.get(symbol.upper())
+        return lot is not None and abs(lot.qty) > 1e-9
+
     def on_fill(self, fill: Fill) -> TradeRecord | None:
         """Apply a fill to the ledger; returns a TradeRecord when a round trip closes."""
         symbol = fill.symbol.upper()
@@ -165,6 +170,7 @@ class PortfolioTracker:
             "gross_loss": round(gross_loss, 2),
             "profit_factor": round(gross_win / gross_loss, 2) if gross_loss > 0 else None,
             "realized_pnl": round(self.realized_pnl, 2),
+            "day_realized_pnl": round(self.day_realized_pnl, 2),
             "avg_win": round(gross_win / len(wins), 2) if wins else 0.0,
             "avg_loss": round(-gross_loss / len(losses), 2) if losses else 0.0,
             "day_trades_today": self.day_trades_today,

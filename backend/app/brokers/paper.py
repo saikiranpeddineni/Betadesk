@@ -194,6 +194,7 @@ class PaperBroker(Broker):
                 qty=signed_qty,
                 avg_entry_price=price,
                 market_price=price,
+                initial_qty=signed_qty,
                 stop_loss=order.stop_loss,
                 take_profit=order.take_profit,
                 scale_out_target=order.scale_out_target,
@@ -209,6 +210,8 @@ class PaperBroker(Broker):
             total = pos.qty + signed_qty
             pos.avg_entry_price = (pos.avg_entry_price * pos.qty + price * signed_qty) / total
             pos.qty = total
+            if pos.initial_qty is None:
+                pos.initial_qty = total
             if order.stop_loss is not None:
                 pos.stop_loss = order.stop_loss
             if order.take_profit is not None:
@@ -230,9 +233,11 @@ class PaperBroker(Broker):
                     qty=remaining,
                     avg_entry_price=price,
                     market_price=price,
+                    initial_qty=remaining,
                     stop_loss=order.stop_loss,
                     take_profit=order.take_profit,
                     scale_out_target=order.scale_out_target,
+                    trail_stop_dist=order.trail_stop_dist,
                     strategy=order.strategy,
                     opened_at=self._now,
                 )
@@ -292,6 +297,22 @@ class PaperBroker(Broker):
     async def resize_protective_orders(self, symbol: str, new_qty: float) -> None:
         """Paper broker manages stops internally via Position, so no explicit order resizing is needed."""
         pass
+
+    async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+        """Move a position's stop ONLY in the position's favor (breakeven/trailing)."""
+        symbol = symbol.upper()
+        pos = self._positions.get(symbol)
+        if pos is None or abs(pos.qty) < 1e-9:
+            return False
+        price = round(float(stop_price), 2)
+        if pos.qty > 0:
+            if pos.stop_loss is not None and price <= pos.stop_loss:
+                return False
+        else:
+            if pos.stop_loss is not None and price >= pos.stop_loss:
+                return False
+        pos.stop_loss = price
+        return True
 
     # ---- market simulation ----
 
@@ -385,9 +406,9 @@ class PaperBroker(Broker):
         side = OrderSide.SELL if pos.qty > 0 else OrderSide.BUY
         if slip_side is not None:  # stops get adverse slippage; targets fill at the limit
             price = self._slip(price, slip_side)
-            
+
         exit_qty = abs(pos.qty) * scale_factor
-        
+
         order = Order(
             symbol=pos.symbol,
             side=side,

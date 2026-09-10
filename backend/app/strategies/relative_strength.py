@@ -6,9 +6,10 @@ Looks for an asset that is lagging the market but starting to catch up.
 
 from __future__ import annotations
 
-import pandas as pd
 from datetime import time
 from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
@@ -26,11 +27,13 @@ class RelativeStrength(Strategy):
     regime_weights = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 0.80,
-        Regime.RANGE: 0.10,
+        Regime.RANGE: 0.50,
         Regime.VOLATILE: 0.90,
     }
     default_params = {
         "reward_risk": 2.5,
+        "vol_z_min": 1.0,               # lag catching up needs participation
+        "skip_volatile_regime": True,   # divergence fades in panic tapes
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -62,47 +65,61 @@ class RelativeStrength(Strategy):
             return None
 
         # --- Entry Logic ---
-        if (symbol, today) in self._traded:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
 
         if ctx.event_type != EventType.RELATIVE_LAG:
             return None
 
-        vol_z = ctx.facts.volume_z
+        # 60-day ledger: PF 0.51 at 20.8% WR -- entries without volume
+        # participation or during panic regimes almost never caught up.
+        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+            return None
+        if ctx.facts.volume_z < self.params["vol_z_min"]:
+            return None
+
         dist_vwap = ctx.facts.distance_from_vwap_pct
         atr = float(last_row.get("atr14", close_px * 0.015))
-        
+
         # Local 30-bar high/low for breakout confirmation
         local_df = df.iloc[-30:-1]
         if local_df.empty:
             return None
-            
+
         local_high = float(local_df["high"].max())
         local_low = float(local_df["low"].min())
 
-        # Long setup (Sector strong, stock lagged but is breaking out)
-        if ctx.rs_score is not None and ctx.rs_score > 0.8 and dist_vwap < 0 and close_px > local_high:
-            self._traded.add((symbol, today))
+        # Long setup: High RS stock breaking local high (above VWAP leader or below VWAP catchup)
+        if ctx.rs_score is not None and ctx.rs_score > 0.8 and close_px > local_high:
+            reason = (
+                f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} > 0.8, breaking local high"
+                if dist_vwap >= 0
+                else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} > 0.8, breaking local high below VWAP"
+            )
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=0.8,
                 strategy=self.name,
-                reason=f"RELATIVE_LAG Event: RS {ctx.rs_score:.2f} > 0.8, breaking local high",
+                reason=reason,
                 price=close_px,
                 stop_loss=round(close_px - 1.5 * atr, 4),
                 take_profit=round(close_px + 1.5 * atr * self.params["reward_risk"], 4),
             )
 
-        # Short setup (Sector weak, stock lagged but is breaking down)
-        if ctx.rs_score is not None and ctx.rs_score < 0.2 and dist_vwap > 0 and close_px < local_low:
-            self._traded.add((symbol, today))
+        # Short setup: Low RS stock breaking local low (below VWAP leader breakdown or above VWAP failure)
+        if ctx.rs_score is not None and ctx.rs_score < 0.2 and close_px < local_low:
+            reason = (
+                f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low"
+                if dist_vwap <= 0
+                else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low above VWAP"
+            )
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=0.8,
                 strategy=self.name,
-                reason=f"RELATIVE_LAG Event: RS {ctx.rs_score:.2f} < 0.2, breaking local low",
+                reason=reason,
                 price=close_px,
                 stop_loss=round(close_px + 1.5 * atr, 4),
                 take_profit=round(close_px - 1.5 * atr * self.params["reward_risk"], 4),

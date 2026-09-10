@@ -53,8 +53,8 @@ def test_position_sizing_from_stop_distance(rm: RiskManager, bars):
     stop = price - 2.0
     decision = rm.evaluate_entry(long_signal(price=price, stop=stop), ctx(), bars, now=MID_SESSION)
     assert decision.approved, decision.reason
-    # 1% of 100k = $1000 risk / $2 stop distance = 500 shares (cash-capped ok)
-    assert decision.order.qty == 500
+    notional_cap = int(100_000 * rm.config.max_position_pct / 100.0 / price)
+    assert decision.order.qty == min(500, notional_cap)
     assert decision.order.stop_loss == pytest.approx(stop, abs=0.01)
     assert decision.order.take_profit > price
 
@@ -152,3 +152,16 @@ def test_rejects_illiquid_and_penny(rm: RiskManager, risk_config, bars):
     risk_config.min_price = 500.0
     decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=MID_SESSION)
     assert not decision.approved and "below minimum" in decision.reason
+
+
+def test_max_stop_pct_clamping(bars, open_clock):
+    from app.config import RiskConfig
+    cfg = RiskConfig(max_stop_pct=1.8)
+    rm = RiskManager(cfg, open_clock)
+    price = 100.0
+    stop = 95.0  # 5% stop
+    decision = rm.evaluate_entry(long_signal(price=price, stop=stop), ctx(), bars, now=MID_SESSION)
+    assert decision.approved
+    # Clamped to 1.8% floor: 100.0 * (1 - 0.018) = 98.20
+    assert decision.order.stop_loss == pytest.approx(98.20, abs=0.01)
+

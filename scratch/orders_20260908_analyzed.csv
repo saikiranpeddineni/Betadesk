@@ -1,0 +1,48 @@
+ts,symbol,side,qty,order_type,filled_avg_price,stop_loss,take_profit,strategy,reason,leg,planned_risk_per_share,planned_total_risk,position_value
+2026-09-08 13:36:09.066730,RGTI,buy,541.0,market,16.891534,16.3,,gap_and_go,Gap up continuation breakout (vol z 2.0),entry,0.5915339999999993,320.0198939999996,9138.319894
+2026-09-08 13:47:11.552560,EOSE,buy,2125.0,market,4.33,4.23,4.43,orb,Accepted Expansion Event: Broke above 15m OR (vol_z 2.3),entry,0.09999999999999964,212.49999999999923,9201.25
+2026-09-08 13:50:07.121704,SEI,buy,142.0,market,64.48,63.35,65.67,news_breakout,SHOCK Event: Massive volume rip (z 3.4) + Gap Up,entry,1.1300000000000026,160.46000000000038,9156.16
+2026-09-08 13:54:01.387899,EOSE,sell,1062.0,market,4.42,,,orb,Banked +50% at +1R,entry,,,4694.04
+2026-09-08 13:54:06.745102,EOSE,sell,531.0,market,,,,orb,"Scaled out 50% at 2R | rejected: {""available"":""0"",""code"":40310000,""existing_qty"":""1063"",""held_for_orders"":""1063"",""message"":""insufficient qty available for order (requested: 531, available: 0)"",""related_orders"":[""4308c579-1d70-4a22-b4d9-37dc90df37e7""],""symbol"":""EOSE""}",entry,,,
+2026-09-08 13:58:06.526235,ZS,sell,56.0,market,160.82,161.99,159.58,orb,Accepted Expansion Event: Broke below 15m OR (vol_z 1.7),entry,1.170000000000016,65.52000000000089,9005.92
+2026-09-08 14:04:07.489782,MARA,buy,793.0,market,11.554968,11.43,11.71,orb,Accepted Expansion Event: Broke above 15m OR (vol_z 1.5),entry,0.12496800000000086,99.09962400000067,9163.089624
+2026-09-08 14:05:07.999742,BNC,sell,1874.0,market,4.88,5.19,4.42,momentum,"EMA9<EMA20 cross below VWAP, MACD falling, RSI 36",entry,0.3100000000000005,580.940000000001,9145.119999999999
+2026-09-08 14:09:10.051623,ZS,buy,28.0,market,159.644643,,,orb,Banked +50% at +1R,entry,,,4470.050004
+2026-09-08 14:18:08.023583,ROIV,buy,225.0,market,40.85,40.29,41.23,orb,Accepted Expansion Event: Broke above 15m OR (vol_z 2.1),entry,0.5600000000000023,126.00000000000051,9191.25
+2026-09-08 14:18:09.434796,AMD,buy,18.0,market,494.42,491.65,,gap_and_go,Gap up continuation breakout (vol z 2.8),entry,2.7700000000000387,49.860000000000696,8899.56
+2026-09-08 14:21:47.959225,BNC,buy,937.0,market,4.549007,,,momentum,Banked +50% at +1R,entry,,,4262.419559
+2026-09-08 14:22:03.400019,MARA,sell,396.0,market,11.66,,,orb,Banked +50% at +1R,entry,,,4617.36
+2026-09-08 14:22:09.403243,ROIV,buy,223.0,market,41.28,40.56,,gap_and_go,Gap up continuation breakout (vol z 4.0),entry,0.7199999999999989,160.55999999999975,9205.44
+2026-09-08 14:22:10.656121,MSTR,buy,66.0,market,138.963333,138.08,,bb_squeeze,BB Squeeze breakout up confirmed (vol z -1.0),entry,0.8833329999999933,58.299977999999555,9171.579978
+2026-09-08 14:22:11.754027,MARA,sell,198.0,market,,,,orb,"Scaled out 50% at 2R | rejected: {""available"":""0"",""code"":40310000,""existing_qty"":""397"",""held_for_orders"":""397"",""message"":""insufficient qty available for order (requested: 198, available: 0)"",""related_orders"":[""622bbc4a-c3d1-468e-ae17-f3728f377090""],""symbol"":""MARA""}",entry,,,
+2026-09-08 14:22:35.137732,AMD,sell,9.0,market,497.36,,,gap_and_go,Banked +50% at +1R,entry,,,4476.24
+2026-09-08 14:29:07.151523,PHVS,buy,226.0,market,41.0,40.41,41.32,news_breakout,SHOCK Event: Massive volume rip (z 3.8) + Gap Up,entry,0.5900000000000034,133.34000000000077,9266.0
+2026-09-08 14:32:08.008343,INTC,buy,89.0,market,102.940337,102.2,,gap_and_go,Gap up continuation breakout (vol z 2.5),entry,0.7403369999999967,65.8899929999997,9161.689993
+2026-09-08 14:36:09.423601,NOW,sell,68.0,market,133.807647,134.51,133.38,rsi2_reversion,RSI(2) 91.5 spike below VWAP (Red Reversal),entry,0.702352999999988,47.760003999999185,9098.919996
+2026-09-08 14:45:08.534328,NBIS,buy,38.0,market,240.178421,238.37,,gap_and_go,Gap up continuation breakout (vol z 2.8),entry,1.8084209999999814,68.7199979999993,9126.779998
+2026-09-08 14:49:09.662162,MARA,buy,787.0,market,11.72,11.62,,bb_squeeze,BB Squeeze breakout up confirmed (vol z -0.2),entry,0.10000000000000142,78.70000000000113,9223.640000000001
+2026-09-08 14:51:11.139535,AAOI,buy,79.0,market,116.48,114.31,,gap_and_go,Gap up continuation breakout (vol z 3.1),entry,2.1700000000000017,171.43000000000012,9201.92
+2026-09-08 14:52:00.544033,NBIS,sell,19.0,market,242.03,,,gap_and_go,Banked +50% at +1R,entry,,,4598.57
+2026-09-08 15:00:26.076202,INTC,sell,44.0,market,103.701136,,,gap_and_go,Banked +50% at +1R,entry,,,4562.849984
+2026-09-08 15:14:26.671724,MARA,buy,782.0,market,11.82,11.74,,bb_squeeze,BB Squeeze breakout up confirmed (vol z -0.4),entry,0.08000000000000007,62.56000000000006,9243.24
+2026-09-08 15:16:08.249005,MRVL,buy,40.0,market,230.3,227.88,,gap_and_go,Gap up continuation breakout (vol z 3.3),entry,2.420000000000016,96.80000000000064,9212.0
+2026-09-08 15:19:10.269626,BNC,buy,1798.0,market,5.17302,4.81,,gap_and_go,Gap up continuation breakout (vol z 2.1),entry,0.36302000000000056,652.709960000001,9301.089960000001
+2026-09-08 15:22:06.694846,ROIV,sell,111.0,market,42.06,,,gap_and_go,Banked +50% at +1R,entry,,,4668.66
+2026-09-08 15:40:12.318705,EOSE,buy,2034.0,market,4.56,4.51,,bb_squeeze,BB Squeeze breakout up confirmed (vol z -0.9),entry,0.04999999999999982,101.69999999999963,9275.039999999999
+2026-09-08 15:45:06.893619,DYN,buy,461.0,market,20.120174,19.88,,bb_squeeze,BB Squeeze breakout up confirmed (vol z -0.4),entry,0.24017399999999967,110.72021399999984,9275.400214
+2026-09-08 15:52:48.414801,DYN,sell,230.0,market,20.36,,,bb_squeeze,Banked +50% at +1R,entry,,,4682.8
+2026-09-08 15:58:08.711999,EAF,sell,1283.0,market,7.21,7.31,,bb_squeeze,BB Squeeze breakout down confirmed (vol z -0.4),entry,0.09999999999999964,128.29999999999956,9250.43
+2026-09-08 16:13:09.844441,ASST,buy,343.0,market,26.92,26.7,27.16,rsi2_reversion,RSI(2) 0.4 dip above VWAP (Green Reversal),entry,0.22000000000000242,75.46000000000083,9233.560000000001
+2026-09-08 16:29:13.006396,CRWV,sell,90.0,market,102.4,102.95,98.52,vwap_reversion,Abnormal Upside Reversal Event (4.0% above VWAP),entry,0.5499999999999972,49.499999999999744,9216.0
+2026-09-08 16:53:07.721568,MRVL,buy,40.0,market,229.018751,228.63,,bb_squeeze,BB Squeeze breakout up confirmed (vol z 0.8),entry,0.3887510000000134,15.550040000000536,9160.75004
+2026-09-08 16:59:07.564981,MRVL,buy,40.0,market,228.47,228.04,229.11,rsi2_reversion,RSI(2) 5.7 dip above VWAP (Green Reversal),entry,0.4300000000000068,17.200000000000273,9138.8
+2026-09-08 17:00:57.831861,MRVL,sell,20.0,market,228.933,,,rsi2_reversion,Banked +50% at +1R,entry,,,4578.66
+2026-09-08 17:05:10.003360,QCOM,sell,52.0,market,174.87,175.62,174.19,rsi2_reversion,RSI(2) 99.3 spike below VWAP (Red Reversal),entry,0.75,39.0,9093.24
+2026-09-08 17:08:06.394170,FRMI,buy,1592.0,market,5.82,5.79,,bb_squeeze,BB Squeeze breakout up confirmed (vol z -0.7),entry,0.03000000000000025,47.760000000000396,9265.44
+2026-09-08 17:18:08.621381,CRWV,sell,89.0,market,103.62,104.15,99.16,vwap_reversion,Abnormal Upside Reversal Event (4.5% above VWAP),entry,0.5300000000000011,47.1700000000001,9222.18
+2026-09-08 17:24:19.484823,CRWV,buy,44.0,market,103.08,,,vwap_reversion,Banked +50% at +1R,entry,,,4535.5199999999995
+2026-09-08 18:29:06.579566,SEI,buy,143.0,market,64.42,64.19,,bb_squeeze,BB Squeeze breakout up confirmed (vol z -1.3),entry,0.23000000000000398,32.89000000000057,9212.06
+2026-09-08 18:33:08.720634,DYN,buy,447.0,market,20.71,20.56,,bb_squeeze,BB Squeeze breakout up confirmed (vol z 2.4),entry,0.15000000000000213,67.05000000000095,9257.37
+2026-09-08 18:40:07.777009,BNC,buy,1762.0,market,5.25,5.0,5.36,momentum,"EMA9>EMA20 cross above VWAP, MACD rising, RSI 71",entry,0.25,440.5,9250.5
+2026-09-08 18:46:10.922969,NUR,sell,3208.0,market,2.88,3.06,,bb_squeeze,BB Squeeze breakout down confirmed (vol z 1.1),entry,0.18000000000000016,577.4400000000005,9239.039999999999
+2026-09-08 19:19:11.290208,MARA,buy,769.0,market,11.99,11.94,12.05,rsi2_reversion,RSI(2) 2.8 dip above VWAP (Green Reversal),entry,0.05000000000000071,38.45000000000054,9220.31

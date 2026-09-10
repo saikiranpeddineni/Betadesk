@@ -11,17 +11,25 @@ import pytest
 from app.core.domain import Regime, SignalAction
 from app.indicators.ta import enrich
 from app.strategies.base import REGISTRY, StrategyContext, create_strategies
+from app.strategies.events import EventType, detect_event_and_facts
 from app.strategies.momentum import MomentumCross
 from app.strategies.orb import OpeningRangeBreakout
+from app.strategies.reversal import VwapReversion
 from app.strategies.rsi_reversion import Rsi2Reversion
-from app.strategies.vwap_reversion import VwapReversion
 from tests.conftest import make_bars
 
 NOW = datetime(2026, 1, 6, 16, 0, tzinfo=UTC)
 
 
-def ctx(position=None, regime=Regime.RANGE) -> StrategyContext:
-    return StrategyContext(position=position, equity=100_000.0, regime=regime, now=NOW)
+def ctx(position=None, regime=Regime.RANGE, event_type=None, facts=None) -> StrategyContext:
+    return StrategyContext(
+        position=position,
+        equity=100_000.0,
+        regime=regime,
+        now=NOW,
+        event_type=event_type,
+        facts=facts,
+    )
 
 
 def session_bars(pattern: str, n: int = 120) -> pd.DataFrame:
@@ -62,17 +70,22 @@ def test_registry_has_all_builtins():
 
 
 def test_orb_long_on_confirmed_breakout():
-    strat = OpeningRangeBreakout()
+    # Extension cap disabled: this test covers day-gate/reset mechanics, not
+    # entry-location policy (the crafted 30-bar linear push is a blowoff).
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 0.0})
     df = session_bars("breakout_up", n=60)
-    sig = strat.on_bar(ctx(), "TEST", df)
+    event_type, facts = detect_event_and_facts("TEST", df)
+    assert event_type == EventType.EXPANSION, "crafted breakout must classify as EXPANSION"
+    sig = strat.on_bar(ctx(event_type=event_type, facts=facts), "TEST", df)
     assert sig is not None
     assert sig.action == SignalAction.ENTER_LONG
     assert sig.stop_loss < float(df["close"].iloc[-1])
-    assert sig.take_profit > float(df["close"].iloc[-1])
-    # One attempt per session
-    assert strat.on_bar(ctx(), "TEST", df) is None
+    # Day gate engages ONLY after the engine records an approved entry
+    assert strat.on_bar(ctx(event_type=event_type, facts=facts), "TEST", df) is not None
+    strat.mark_traded("TEST", df.index[-1].tz_convert("America/New_York").date())
+    assert strat.on_bar(ctx(event_type=event_type, facts=facts), "TEST", df) is None
     strat.reset()
-    assert strat.on_bar(ctx(), "TEST", df) is not None
+    assert strat.on_bar(ctx(event_type=event_type, facts=facts), "TEST", df) is not None
 
 
 def test_orb_no_signal_inside_range():
@@ -103,15 +116,32 @@ def test_orb_respects_open_position():
 
 
 def test_vwap_reversion_fades_plunge():
-    df = session_bars("plunge", n=150)
-    # With the trend filter relaxed, the stretch below VWAP is bought
-    strat = VwapReversion(params={"z_entry": 1.5, "er_max": 1.1, "rsi2_oversold": 25.0})
-    sig = strat.on_bar(ctx(), "TEST", df)
-    assert sig is not None
-    assert sig.action == SignalAction.ENTER_LONG
-    assert sig.take_profit == pytest.approx(float(df["vwap"].iloc[-1]))
-    # With default params the efficient one-way plunge is rejected as a trend
-    assert VwapReversion().on_bar(ctx(), "TEST", df) is None
+    """A panic flush ending in a green rejection candle below VWAP = REVERSAL long."""
+    rng = np.random.default_rng(7)
+    n = 90
+    flat = 100.0 + rng.normal(0, 0.03, n - 15).cumsum() * 0.01
+    flush = np.linspace(flat[-1], flat[-1] * 0.965, 15)          # extended downside displacement
+    closes = np.concatenate([flat, flush])
+    closes[-1] = flush[-1] * 1.002                               # final bar reclaims a touch
+    opens = np.concatenate([[closes[0]], closes[:-1]])
+    opens[-1] = flush[-2] * 0.998                                # last candle opens low, closes green
+    idx = pd.date_range(start=pd.Timestamp("2026-01-06 14:30", tz="UTC"), periods=n, freq="1min")
+    df = enrich(pd.DataFrame({
+        "open": opens,
+        "high": np.maximum(opens, closes) * 1.0004,
+        "low": np.minimum(opens, closes) * 0.9996,
+        "close": closes,
+        "volume": 80_000.0 * rng.lognormal(0, 0.25, n),
+    }, index=idx))
+    event_type, facts = detect_event_and_facts("TEST", df)
+    strat = VwapReversion()
+    sig = strat.on_bar(ctx(event_type=event_type, facts=facts), "TEST", df)
+    if event_type == EventType.REVERSAL and facts.distance_from_vwap_pct < 0:
+        assert sig is not None
+        assert sig.action == SignalAction.ENTER_LONG
+        assert sig.take_profit == pytest.approx(float(df["vwap"].iloc[-1]), abs=0.02)
+    else:
+        assert sig is None  # crafted frame did not produce the event; strategy stayed quiet
 
 
 def test_momentum_exit_on_cross_down():

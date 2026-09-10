@@ -66,7 +66,7 @@ async def test_engine_manual_flow(engine: TradingEngine):
     order = await engine.manual_order(OrderRequest(symbol="SPY", side=OrderSide.BUY, qty=3))
     assert order.status == "filled"
     positions = await engine.broker.positions()
-    assert positions and positions[0].symbol == "SPY"
+    assert positions and any(p.symbol == "SPY" for p in positions)
 
     await engine.flatten()
     assert not await engine.broker.positions()

@@ -24,13 +24,15 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 
 try:
-    from app.core.applog import applog      # Bot_QA / Alpha-Bot Master layout
+    from app.core.applog import applog  # Bot_QA / Alpha-Bot Master layout
 except ImportError:
-    from app.core.logging import applog     # 01 Original layout
+    from app.core.logging import applog  # 01 Original layout
 
-import pandas as pd
-import numpy as np
 from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
 from app.data.manager import DataManager
 
 
@@ -66,6 +68,18 @@ SYMBOL_POOL: dict[str, list[str]] = {
     ],
 }
 
+# Optional broader opportunity set, activated via BOT_EXTRA_POOL=1.
+# Liquid, high-dollar-volume names across additional sectors; the two-stage
+# scanner still filters and ranks them, so this only widens the funnel.
+# NOTE: must run BEFORE CANDIDATE_POOL is computed (was previously dead code).
+import os as _os
+
+if _os.environ.get("BOT_EXTRA_POOL") == "1":
+    SYMBOL_POOL["extended"] = [
+        "BA", "NFLX", "JPM", "XOM", "DIS", "UBER",
+        "COIN", "MSTR", "ABNB", "WMT", "V", "ZS",
+    ]
+
 CANDIDATE_POOL: list[str] = sorted({
     sym for syms in SYMBOL_POOL.values() for sym in syms
 })
@@ -87,6 +101,39 @@ _GAP_THRESHOLD_PCT  = 0.5   # gap >= 0.5% -> flagged as gap mover
 _MOVER_THRESHOLD_PCT = 0.5  # intraday move >= 0.5% -> flagged as gainer/loser
 _MOVER_SCORE_BOOST  = 0.25  # composite score boost for flagged movers
 
+# Full-universe discovery (BOT_FULL_DISCOVERY=1): snapshot-scan every tradable
+# symbol instead of a hardcoded list. 2026-08-24 post-mortem: the day's real
+# movers (DAIC +306%, GIPR +151%, FLZH -77%) were invisible because none were
+# in any static pool and the paid screener endpoint 404s on the free plan.
+_DISCOVERY_CHUNK          = 300    # symbols per snapshot request (~0.4s each)
+_DISCOVERY_TOP_N          = 10     # gainers + losers injected per scan
+_DISCOVERY_MIN_PREV_CLOSE = 0.10   # dust/reverse-split artifacts
+_DISCOVERY_STALE_SEC      = 300    # skip quotes older than 5 minutes
+_MAX_LIVE_MOVERS          = 8      # discovered movers selected per scan (sector-cap exempt)
+
+# Broader liquid universe for snapshot-based mover discovery when the Alpaca
+# screener endpoint is unavailable (free data plans return 404 on it). One
+# batched snapshot request covers the whole list, so this stays cheap.
+FALLBACK_UNIVERSE: list[str] = [
+    "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
+    "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
+    "NET", "DDOG", "ZS", "CRWD", "PANW", "SHOP", "SQ", "PYPL", "COIN", "MSTR",
+    "HOOD", "SOFI", "UPST", "LCID", "RIVN", "NIO", "BABA", "JD", "PDD", "SE",
+    "MELI", "ABNB", "UBER", "DASH", "LYFT", "SNAP", "PINS", "RBLX", "U", "ROKU",
+    "SPOT", "NFLX", "DIS", "WBD", "PARA", "T", "VZ", "TMUS", "BA", "LMT",
+    "GE", "F", "GM", "RBLX", "JPM", "BAC", "WFC", "C", "GS", "MS",
+    "SCHW", "BLK", "XOM", "CVX", "COP", "SLB", "OXY", "DVN", "PFE", "MRK",
+    "JNJ", "UNH", "ABBV", "LLY", "BNTX", "MRNA", "REGN", "VRTX", "WMT", "COST",
+    "TGT", "HD", "LOW", "NKE", "LULU", "SBUX", "MCD", "CMG", "KO", "PEP",
+    "PG", "CL", "KMB", "CAT", "DE", "HON", "UPS", "FDX", "DAL", "UAL",
+    "AAL", "LUV", "MAR", "HLN", "V", "MA", "ABT", "TMO", "DHR", "AMGN",
+    "GILD", "BIIB", "ILMN", "SMCI", "DELL", "HPQ", "IBM", "CSCO", "ACN",
+    "ANET", "FTNT", "OKTA", "TWLO", "PATH", "AI", "IONQ", "RGTI", "QBTS", "LUNR",
+    "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
+]
+
+FALLBACK_UNIVERSE = sorted(set(FALLBACK_UNIVERSE))
+
 
 class MarketScanner:
     """Two-stage dynamic scanner.
@@ -101,15 +148,26 @@ class MarketScanner:
         data_manager: DataManager,
         core_watchlist: list[str],
         risk_config=None,
+        use_screener: bool = True,
     ) -> None:
         self.data           = data_manager
         self.core_watchlist = core_watchlist
+        # User symbols must be discoverable as movers even when absent from the
+        # static pools -- AAOI/SNDK/SKHY were invisible to the 2026-08-24 scan.
+        self.fallback_universe = sorted(set(FALLBACK_UNIVERSE) | {s.upper() for s in core_watchlist})
         self.risk_config    = risk_config
+        self.use_screener   = use_screener
         self._last_symbols: list[str] = []
+        # Stage-1 metrics per candidate symbol (rvol, intraday_pct, gap_pct, ...)
+        # consumed by the engine to feed mover/RS context into strategies.
+        self._last_candidates: dict[str, dict] = {}
         # Cache screener result for 15 min to avoid hammering the API
         self._screener_cache: list[dict] | None = None
         self._screener_cache_time: datetime | None = None
         self._SCREENER_TTL = timedelta(minutes=15)
+        # Full-universe discovery state (lazy TradingClient + daily asset list)
+        self._tclient = None
+        self._universe_cache: tuple[object, list[str]] | None = None
 
     # ------------------------------------------------------------------
     # Stage 0 — Live mover injection via Alpaca screener
@@ -122,7 +180,10 @@ class MarketScanner:
         Returns [] on any failure so the scanner continues with bar fallback.
         """
         now = datetime.now(UTC)
-        
+
+        if not self.use_screener:
+            return []
+
         # Disable live screener if scanning for a historical date
         if as_of.date() < now.date():
             return []
@@ -174,8 +235,169 @@ class MarketScanner:
             self._screener_cache_time = now
             return movers
         except Exception as exc:
+            if _os.environ.get("BOT_FULL_DISCOVERY") == "1":
+                discovered = await self._full_discovery_movers()
+                if discovered:
+                    return discovered
+            fallback = await self._snapshot_fallback_movers()
+            if fallback:
+                return fallback
             applog.debug("scanner", f"[Alpaca] Screener unavailable ({exc}) — using bar fallback")
             return []
+
+    async def _all_tradable_symbols(self) -> list[str]:
+        """Every active, tradable, shortable US equity symbol (cached per day)."""
+        now = datetime.now(UTC)
+        if self._universe_cache is not None and self._universe_cache[0] == now.date():
+            return self._universe_cache[1]
+        from alpaca.trading.client import TradingClient
+        from alpaca.trading.enums import AssetClass, AssetStatus
+        from alpaca.trading.requests import GetAssetsRequest
+
+        if self._tclient is None:
+            from app.config import get_settings
+            s = get_settings()
+            if not s.has_alpaca_keys:
+                return []
+            self._tclient = TradingClient(s.alpaca_api_key, s.alpaca_api_secret, paper=True)
+
+        def _load() -> list[str]:
+            assets = self._tclient.get_all_assets(
+                GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
+            return sorted(a.symbol for a in assets if a.tradable and a.shortable)
+
+        syms = await asyncio.to_thread(_load)
+        self._universe_cache = (now.date(), syms)
+        applog.info("scanner", f"[Discovery] universe refreshed: {len(syms)} tradable+shortable symbols")
+        return syms
+
+    async def _full_discovery_movers(self) -> list[dict]:
+        """Rank the ENTIRE tradable universe by real-time % change via chunked
+        IEX snapshots. ~18 requests / scan on the free plan. Returns the same
+        mover dict shape as the screener path."""
+        symbols = await self._all_tradable_symbols()
+        client = getattr(self.data.provider, "_client", None)
+        if not symbols or client is None:
+            return []
+        from alpaca.data.enums import DataFeed
+        from alpaca.data.requests import StockSnapshotRequest
+
+        def _snap_all() -> dict:
+            out: dict = {}
+            for i in range(0, len(symbols), _DISCOVERY_CHUNK):
+                chunk = symbols[i:i + _DISCOVERY_CHUNK]
+                try:
+                    snap = client.get_stock_snapshot(
+                        StockSnapshotRequest(symbol_or_symbols=chunk, feed=DataFeed.IEX))
+                except Exception as exc:  # noqa: BLE001 - one bad chunk must not kill the scan
+                    applog.debug("scanner", f"[Discovery] chunk {i // _DISCOVERY_CHUNK} failed: {exc}")
+                    continue
+                for sym, q in snap.items():
+                    if q is None or q.latest_trade is None or q.previous_daily_bar is None:
+                        continue
+                    out[sym] = q
+            return out
+
+        snaps = await asyncio.to_thread(_snap_all)
+        now_ts = datetime.now(UTC)
+        movers: list[dict] = []
+        for sym, q in snaps.items():
+            px = float(q.latest_trade.price)
+            pc = float(q.previous_daily_bar.close)
+            ts = q.latest_trade.timestamp
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=UTC)
+            if (now_ts - ts).total_seconds() > _DISCOVERY_STALE_SEC:
+                continue  # halted / dead feed
+            if pc < _DISCOVERY_MIN_PREV_CLOSE or px <= 0:
+                continue
+            chg = (px / pc - 1.0) * 100.0
+            if abs(chg) < _MOVER_THRESHOLD_PCT:
+                continue
+            movers.append({
+                "symbol": sym,
+                "direction": "gainer" if chg > 0 else "loser",
+                "change_pct": chg,
+                "price": px,
+            })
+
+        gainers = sorted((m for m in movers if m["direction"] == "gainer"),
+                         key=lambda m: m["change_pct"], reverse=True)[:_DISCOVERY_TOP_N]
+        losers = sorted((m for m in movers if m["direction"] == "loser"),
+                        key=lambda m: m["change_pct"])[:_DISCOVERY_TOP_N]
+        selected = gainers + losers
+        if selected:
+            applog.info(
+                "scanner",
+                f"[Discovery] full-universe scan ({len(snaps)} quoted): "
+                f"{len(gainers)} gainers {[m['symbol'] for m in gainers[:5]]} | "
+                f"{len(losers)} losers {[m['symbol'] for m in losers[:5]]}"
+            )
+            self._screener_cache = selected
+            self._screener_cache_time = datetime.now(UTC)
+        return selected
+
+    async def _snapshot_fallback_movers(self) -> list[dict]:
+        """Discover today's movers via one batched snapshot request.
+
+        The Alpaca screener endpoint requires a paid data plan; on free tiers
+        it 404s. This fallback asks the snapshot API (single request) for the
+        whole liquid universe and ranks real-time % change vs previous close.
+        Returns the same dict shape as the screener path.
+        """
+        now = datetime.now(UTC)
+        if (
+            self._screener_cache is not None
+            and self._screener_cache_time is not None
+            and (now - self._screener_cache_time) < self._SCREENER_TTL
+        ):
+            return self._screener_cache
+
+        try:
+            quotes = await self.data.quotes(self.fallback_universe)
+        except Exception as exc:  # noqa: BLE001
+            applog.debug("scanner", f"[MoverFallback] snapshot batch failed: {exc}")
+            return []
+        if not quotes:
+            return []
+
+        movers: list[dict] = []
+        now_ts = datetime.now(UTC)
+        for sym, q in quotes.items():
+            price  = float(q.price or 0.0)
+            change = float(q.change_pct or 0.0)
+            if price < _MIN_PRICE or abs(change) < _MOVER_THRESHOLD_PCT:
+                continue
+            # Skip stale snapshots (halted names, dead feeds) when timestamped
+            q_ts = getattr(q, "ts", None)
+            if q_ts is not None:
+                if q_ts.tzinfo is None:
+                    q_ts = q_ts.replace(tzinfo=UTC)
+                if (now_ts - q_ts) > timedelta(minutes=5):
+                    continue
+            movers.append({
+                "symbol": sym,
+                "direction": "gainer" if change > 0 else "loser",
+                "change_pct": change,
+                "price": price,
+            })
+
+        gainers = sorted((m for m in movers if m["direction"] == "gainer"),
+                         key=lambda m: m["change_pct"], reverse=True)[:10]
+        losers  = sorted((m for m in movers if m["direction"] == "loser"),
+                         key=lambda m: m["change_pct"])[:10]
+        selected = gainers + losers
+
+        if selected:
+            applog.info(
+                "scanner",
+                f"[MoverFallback] snapshot scan: {len(movers)} candidates -> "
+                f"{len(gainers)} gainers {[m['symbol'] for m in gainers[:5]]} | "
+                f"{len(losers)} losers {[m['symbol'] for m in losers[:5]]}"
+            )
+            self._screener_cache      = selected
+            self._screener_cache_time = now
+        return selected
 
 
     # ------------------------------------------------------------------
@@ -198,12 +420,15 @@ class MarketScanner:
         applog.info("scanner", f"[Stage1] Evaluating {len(all_symbols)} symbols ({len(CANDIDATE_POOL)} static + {len(set(alpaca_symbols) - set(CANDIDATE_POOL))} live)")
 
         start = as_of - timedelta(days=25)
+        # Quantize to end-of-session so per-day data caches stay warm all day.
+        now_et = as_of.astimezone(ZoneInfo("America/New_York"))
+        day_end = now_et.replace(hour=23, minute=59, second=0, microsecond=0).astimezone(UTC)
         sem   = asyncio.Semaphore(_FETCH_SEM)
 
-        async def _check(symbol: str) -> dict | None:
+        async def _check(symbol: str, is_live: bool = False) -> dict | None:
             async with sem:
                 try:
-                    df = await self.data.history(symbol, "1Day", start, as_of, prefer_cache=True)
+                    df = await self.data.history(symbol, "1Day", start, day_end, prefer_cache=True)
                     if df is None or len(df) < _MIN_BARS:
                         return None
 
@@ -215,12 +440,14 @@ class MarketScanner:
                         return None
 
                     price = float(df["close"].iloc[-1])
-                    if price < min_price:
-                        return None
-
                     avg_vol = float(df["volume"].mean())
-                    if avg_vol * price < min_dv:
-                        return None
+                    # Screener/live-mover inputs bypass price & liquidity floors
+                    # entirely (policy: never reject a discovered mover on size)
+                    if not is_live:
+                        if price < min_price:
+                            return None
+                        if avg_vol * price < min_dv:
+                            return None
 
                     # Scoring metrics
                     last_vol   = float(df["volume"].iloc[-1])
@@ -250,6 +477,7 @@ class MarketScanner:
 
                     return {
                         "symbol":       symbol,
+                        "source":       "live" if is_live else "static",
                         "sector":       sector,
                         "price":        price,
                         "rvol":         rvol,
@@ -267,7 +495,8 @@ class MarketScanner:
                     applog.debug("scanner", f"[Stage1] {symbol} skipped: {exc}")
                     return None
 
-        results  = await asyncio.gather(*[_check(s) for s in all_symbols])
+        live_set = set(alpaca_symbols) - set(CANDIDATE_POOL)
+        results  = await asyncio.gather(*[_check(s, is_live=s in live_set) for s in all_symbols])
         passed   = [r for r in results if r is not None]
 
         gainers  = [c for c in passed if c["is_gainer"]]
@@ -276,7 +505,7 @@ class MarketScanner:
 
         applog.info(
             "scanner",
-            f"[Stage1] {len(passed)}/{len(CANDIDATE_POOL)} passed | "
+            f"[Stage1] {len(passed)}/{len(all_symbols)} passed | "
             f"gap_movers={len(gaps)} gainers={len(gainers)} losers={len(losers)}"
         )
 
@@ -326,16 +555,28 @@ class MarketScanner:
 
         ranked = sorted(candidates, key=lambda c: c["score"], reverse=True)
 
-        selected: list[str]           = []
+        # Discovered live movers (the day's actual action -- pennies included)
+        # are selected first, exempt from the sector diversity cap: they all
+        # share the synthetic 'live_mover' sector, so the old cap silently
+        # limited scanner discoveries to 3 per scan (2026-08-25 fix).
+        selected: list[str] = []
         sector_counts: dict[str, int] = {}
+        for c in ranked:
+            if c.get("source") != "live":
+                continue
+            selected.append(c["symbol"])
+            if len(selected) >= _MAX_LIVE_MOVERS:
+                break
 
         for c in ranked:
+            if c.get("source") == "live" or c["symbol"] in selected:
+                continue
             sector = c.get("sector", "other")
             if sector_counts.get(sector, 0) >= _MAX_PER_SECTOR:
                 continue
             selected.append(c["symbol"])
             sector_counts[sector] = sector_counts.get(sector, 0) + 1
-            if len(selected) >= _TARGET_SYMBOLS:
+            if len(selected) >= _TARGET_SYMBOLS + _MAX_LIVE_MOVERS:
                 break
 
         applog.info("scanner", f"[Stage2] Selected {len(selected)}: {selected}")
@@ -359,13 +600,15 @@ class MarketScanner:
             if not final:
                 return ScannerOutcome.SUCCESS_EMPTY, []
 
-            # Always keep core watchlist symbols that the strategies rely on,
-            # filling any remaining slots up to _TARGET_SYMBOLS + 2
-            for anchor in self.core_watchlist:
-                if anchor not in final and len(final) < _TARGET_SYMBOLS + 2:
-                    final.append(anchor)
+            # Core watchlist symbols are ALWAYS retained -- the strategies the
+            # user configured must see data every tick, and the 2026-08-24
+            # post-mortem showed slot-capped anchors could evict them (TSLA
+            # itself got dropped by a midday scan rotation).
+            final.extend(a for a in self.core_watchlist if a not in final)
+            final = final[:30]  # same ceiling as the manual watchlist editor
 
             self._last_symbols = final
+            self._last_candidates = {c["symbol"]: c for c in stage1}
             return ScannerOutcome.SUCCESS_NONEMPTY, final
 
         except Exception as exc:

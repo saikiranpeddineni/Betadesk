@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.core.domain import Signal, SignalAction, OrderSide
+from app.core.domain import OrderSide, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
 
@@ -27,14 +27,6 @@ class MomentumCross(Strategy):
         "entry_cutoff_time": "15:45",
     }
 
-    from app.core.domain import Regime
-    regime_weights: dict[Regime, float] = {
-        Regime.TREND_UP: 1.20,
-        Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.10,
-        Regime.VOLATILE: 0.80,
-    }
-
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
         self._traded: set[tuple[str, object]] = set()
@@ -46,6 +38,14 @@ class MomentumCross(Strategy):
         self._targets.clear()
         self._scaled_out.clear()
 
+    from app.core.domain import Regime
+    regime_weights: dict[Regime, float] = {
+        Regime.TREND_UP: 1.20,
+        Regime.TREND_DOWN: 1.20,
+        Regime.RANGE: 0.60,
+        Regime.VOLATILE: 0.80,
+    }
+
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         p = self.params
         if len(df) < 30:
@@ -55,13 +55,10 @@ class MomentumCross(Strategy):
         if any(pd.isna(last.get(c)) for c in needed) or any(pd.isna(prev.get(c)) for c in ("ema9", "ema20")):
             return None
 
-        from zoneinfo import ZoneInfo
         from datetime import time
+        from zoneinfo import ZoneInfo
         ET = ZoneInfo("America/New_York")
         now_time = df.index[-1].astimezone(ET).time()
-        et_dates = df.index.tz_convert(ET).date
-        today = et_dates[-1]
-        
         cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
 
         close = float(last["close"])
@@ -77,19 +74,14 @@ class MomentumCross(Strategy):
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
                 return None
-                
+
             vwap_val = float(last.get("vwap", close))
-            
-            # Scale out 50% at target
-            target = self._targets.get(symbol)
-            if target and (symbol, today) not in self._scaled_out:
-                if (ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target):
-                    self._scaled_out.add((symbol, today))
-                    return Signal(
-                        symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
-                        strategy=self.name, reason="Scaled out 50% at 2R", price=close
-                    )
-                    
+
+            # (Scale out logic removed, peak run used hard take profit)
+            from datetime import time
+            from zoneinfo import ZoneInfo
+            ET = ZoneInfo("America/New_York")
+            now_time = df.index[-1].astimezone(ET).time()
             if now_time >= time(15, 55):
                 return Signal(
                     symbol=symbol,
@@ -99,7 +91,26 @@ class MomentumCross(Strategy):
                     reason="End of day exit (15:55 ET)",
                     price=close,
                 )
-                
+
+            if ctx.position.qty > 0 and crossed_down:
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=0.9,
+                    strategy=self.name,
+                    reason="EMA9 crossed back below EMA20 -- momentum faded",
+                    price=close,
+                )
+            if ctx.position.qty < 0 and crossed_up:
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=0.9,
+                    strategy=self.name,
+                    reason="EMA9 crossed back above EMA20 -- momentum faded",
+                    price=close,
+                )
+
             # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
             if ctx.position.qty > 0 and close < (vwap_val - 0.5 * effective_atr):
                 return Signal(
@@ -111,17 +122,14 @@ class MomentumCross(Strategy):
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
                 )
-                
+
             return None
 
-        # Entry logic: Only trade once per day per symbol to avoid overtrading whipsaws
-        if (symbol, today) in self._traded:
-            return None
+        # (Removed once-per-day block that was added later)
 
         if atr <= 0 or vol_z < p["vol_z_min"]:
             return None
-            
-        cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
+
         if now_time > cutoff_t:
             return None
         confidence = min(0.85, 0.55 + 0.05 * max(0.0, vol_z) + 0.1 * (float(last["er20"]) if pd.notna(last.get("er20")) else 0.0))
@@ -133,12 +141,8 @@ class MomentumCross(Strategy):
         # relative to the VWAP reset, so we ignore structural checks before 10:00 AM ET.
         ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
         vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
-        
+
         minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
-        
-        # Settle the indicators: Ignore first 15 mins of open chop
-        if minutes_from_open < 15:
-            return None
 
 
         if minutes_from_open > 30:
@@ -162,61 +166,91 @@ class MomentumCross(Strategy):
         )
 
         # BNF Panic Blocker: Don't short if the stock is deeply oversold on the multi-day chart
-        daily_sma = float(last.get("daily_sma20", 0.0))
-        if daily_sma <= 0 and "sma_7800" in last and pd.notna(last["sma_7800"]):
-            daily_sma = float(last["sma_7800"])
-        
+        daily_sma = float(ctx.daily_sma20) if ctx.daily_sma20 else 0.0
+
         is_bnf_panic = False
         if daily_sma > 0:
             stretch_pct = ((daily_sma - close) / daily_sma) * 100.0
             if stretch_pct > 15.0:
                 is_bnf_panic = True
 
+        open_px = float(last["open"])
+        low_px = float(last["low"])
+        high_px = float(last["high"])
+        ema9_val = float(last["ema9"])
+        ema20_val = float(last["ema20"])
+
+        # Trend continuation: in an intact trend, price tests EMA9 and confirms support
+        continuation_long = (
+            ema9_val > ema20_val
+            and low_px <= ema9_val * 1.002
+            and close > open_px
+            and close >= ema9_val
+            and float(last["macd_hist"]) > 0
+        )
+        continuation_short = (
+            ema9_val < ema20_val
+            and high_px >= ema9_val * 0.998
+            and close < open_px
+            and close <= ema9_val
+            and float(last["macd_hist"]) < 0
+        )
+
+        long_trigger = crossed_up or continuation_long
+        short_trigger = crossed_down or continuation_short
+
         if (
-            crossed_up
+            long_trigger
             and close > vwap_now
-            and float(last["macd_hist"]) > float(prev["macd_hist"])
+            and (float(last["macd_hist"]) > float(prev["macd_hist"]) or continuation_long)
             and p["rsi_min"] <= rsi <= p["rsi_max"]
             and not structural_downtrend  # Don't buy if EMA20 is still below VWAP (bearish regime)
             and is_long_structurally_sound
         ):
             stop = close - p["atr_stop_mult"] * effective_atr
-            risk = close - stop
-            self._traded.add((symbol, today))
-            self._targets[symbol] = close + p["reward_risk"] * risk
-            
+            normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
+            reason = (
+                f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}"
+                if crossed_up
+                else f"EMA9 trend continuation pullback above VWAP, RSI {rsi:.0f}"
+            )
+
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}",
+                reason=reason,
                 price=close,
                 stop_loss=stop,
-                omit_take_profit=True,
+                take_profit=close + p["reward_risk"] * normal_risk,
             )
         if (
-            crossed_down
+            short_trigger
             and close < vwap_now
-            and float(last["macd_hist"]) < float(prev["macd_hist"])
+            and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
             and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
             and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
             and is_short_structurally_sound
             and not is_bnf_panic
         ):
             stop = close + p["atr_stop_mult"] * effective_atr
-            risk = stop - close
-            self._traded.add((symbol, today))
-            self._targets[symbol] = close - p["reward_risk"] * risk
-            
+            normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
+            reason = (
+                f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}"
+                if crossed_down
+                else f"EMA9 trend continuation pullback below VWAP, RSI {rsi:.0f}"
+            )
+
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}",
+                reason=reason,
                 price=close,
                 stop_loss=stop,
-                omit_take_profit=True,
+                take_profit=close - p["reward_risk"] * normal_risk,
             )
         return None
+

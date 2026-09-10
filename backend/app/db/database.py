@@ -168,14 +168,20 @@ class Database:
 
     # ---- settings ----
 
-    def get_setting(self, key: str, default=None):  # noqa: ANN001, ANN201
+    def get_setting(self, key: str, default=None, mode: str | None = None):  # noqa: ANN001, ANN201
+        """Read a setting. Mode-scoped keys fall back to the legacy bare key."""
         with self._session() as s:
+            if mode:
+                row = s.get(SettingRow, f"{mode}:{key}")
+                if row:
+                    return json.loads(row.value)
             row = s.get(SettingRow, key)
             return json.loads(row.value) if row else default
 
-    def set_setting(self, key: str, value) -> None:  # noqa: ANN001
+    def set_setting(self, key: str, value, mode: str | None = None) -> None:  # noqa: ANN001
         with self._session() as s:
-            s.merge(SettingRow(key=key, value=json.dumps(value, default=str)))
+            k = f"{mode}:{key}" if mode else key
+            s.merge(SettingRow(key=k, value=json.dumps(value, default=str)))
             s.commit()
 
     def close(self) -> None:

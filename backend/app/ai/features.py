@@ -7,9 +7,10 @@ train/serve skew.
 
 from __future__ import annotations
 
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
-from zoneinfo import ZoneInfo
 
 from app.indicators.ta import enrich, is_enriched
 
@@ -96,13 +97,13 @@ def build_training_set(
 
     target_up = threshold_pct / 100.0
     target_down = -threshold_pct / 100.0
-    
+
     # 1.5 * atr_pct is the stop loss distance
     stop_dist = 1.5 * (feats["atr_pct"] / 100.0)
 
     # Long success: hits upside target, and min_ret never drops below the stop distance
     long_success = (max_ret >= target_up) & (min_ret > -stop_dist)
-    
+
     # Short success: hits downside target, and max_ret never exceeds the upside stop distance
     short_success = (min_ret <= target_down) & (max_ret < stop_dist)
 

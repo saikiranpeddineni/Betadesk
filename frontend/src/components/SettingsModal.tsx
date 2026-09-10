@@ -5,22 +5,26 @@ import type { RiskConfig } from "../types";
 import { Modal } from "./Modal";
 
 const FIELDS: { key: keyof RiskConfig; label: string; hint: string; step?: number }[] = [
-  { key: "risk_per_trade_pct", label: "Risk per trade %", hint: "of equity risked between entry and stop", step: 0.1 },
-  { key: "max_position_pct", label: "Max position %", hint: "cap on any single position vs equity", step: 1 },
-  { key: "max_open_positions", label: "Max open positions", hint: "concurrent positions across all symbols" },
-  { key: "max_daily_loss_pct", label: "Max daily loss %", hint: "halts trading for the session", step: 0.5 },
-  { key: "max_drawdown_pct", label: "Max drawdown % (kill switch)", hint: "halts until manually reset", step: 1 },
-  { key: "profit_sweep_pct", label: "Profit sweep %", hint: "triggers harvest and de-risk", step: 0.1 },
-  { key: "derisk_capital_pct", label: "De-risk capital %", hint: "future capital size post-sweep", step: 1 },
-  { key: "consecutive_loss_limit", label: "Loss streak limit", hint: "losses in a row before cooldown" },
-  { key: "cooldown_minutes", label: "Cooldown minutes", hint: "pause after a loss streak" },
-  { key: "no_entry_minutes_before_close", label: "No entries before close (min)", hint: "stop opening new trades" },
-  { key: "flatten_minutes_before_close", label: "Flatten before close (min)", hint: "close everything for the day" },
-  { key: "ml_confidence_threshold", label: "AI confidence threshold", hint: "min ML probability to trade (0-1)", step: 0.05 },
+  { key: "risk_per_trade_pct", label: "Risk per trade %", hint: "Suggested: 0.5% – 2.0% | % of equity risked between entry and stop loss (No limit)", step: 0.1 },
+  { key: "max_position_pct", label: "Max position %", hint: "Suggested: 20% – 50% | Maximum position capital ceiling vs account equity", step: 1 },
+  { key: "max_open_positions", label: "Max open positions", hint: "Suggested: 4 – 12 | Maximum concurrent active trades across all symbols" },
+  { key: "max_daily_loss_pct", label: "Max daily loss % (Session halt)", hint: "Suggested: 2.0% – 5.0% | Session circuit breaker halts trading for the day", step: 0.5 },
+  { key: "max_drawdown_pct", label: "Max drawdown % (Kill switch)", hint: "Suggested: 10% – 25% | Global emergency halt until manually reset", step: 1 },
+  { key: "consecutive_loss_limit", label: "Loss streak limit", hint: "Suggested: 3 – 5 | Consecutive account losses before triggering cooldown" },
+  { key: "cooldown_minutes", label: "Cooldown minutes", hint: "Suggested: 15 – 60 min | Global pause duration after a streak limit (0 to disable)" },
+  { key: "strategy_consecutive_loss_limit", label: "Strategy loss streak limit", hint: "Suggested: 2 – 4 | Losses in a row on a single strategy before it pauses" },
+  { key: "strategy_cooldown_minutes", label: "Strategy cooldown minutes", hint: "Suggested: 15 – 45 min | How long a strategy stays paused (0 to disable)" },
+  { key: "symbol_cooldown_minutes", label: "Symbol cooldown minutes", hint: "Suggested: 15 – 60 min | Per-ticker lockout after a loss on that symbol (0 to disable)" },
+  { key: "no_entry_minutes_before_close", label: "No entries before close (min)", hint: "Suggested: 30 min (15:30 ET) | Stop opening new trade positions before close" },
+  { key: "flatten_minutes_before_close", label: "Flatten before close (min)", hint: "Suggested: 5 min (15:55 ET) | Automatically close all open positions for EOD" },
+  { key: "max_daily_trades", label: "Max daily trades", hint: "Suggested: 25 – 100 | Hard cap on total entries permitted per session" },
+  { key: "ml_confidence_threshold", label: "AI confidence threshold", hint: "Suggested: 0.50 – 0.60 | Minimum ML model probability required to trade (0-1)", step: 0.01 },
 ];
 
 export function SettingsModal(props: { onClose: () => void }) {
   const status = useStore((s) => s.status);
+  const strategies = useStore((s) => s.strategies);
+  const setStrategies = useStore((s) => s.setStrategies);
   const showToast = useStore((s) => s.showToast);
   const initial = status?.risk?.config;
   const [draft, setDraft] = useState<Record<string, string>>(() => {
@@ -31,6 +35,15 @@ export function SettingsModal(props: { onClose: () => void }) {
     return d;
   });
   const [saving, setSaving] = useState(false);
+
+  async function toggleStrategy(name: string, enabled: boolean) {
+    try {
+      await api.updateStrategy(name, { enabled });
+      setStrategies(await api.strategies());
+    } catch (e) {
+      showToast("error", (e as Error).message);
+    }
+  }
 
   async function save() {
     const payload: Record<string, number> = {};
@@ -47,7 +60,7 @@ export function SettingsModal(props: { onClose: () => void }) {
       await api.updateRisk(payload);
       const s = await api.status();
       useStore.getState().setStatus(s);
-      showToast("info", "Risk settings saved");
+      showToast("info", "Settings saved successfully");
       props.onClose();
     } catch (e) {
       showToast("error", (e as Error).message);
@@ -73,6 +86,28 @@ export function SettingsModal(props: { onClose: () => void }) {
               <span className="hint">{f.hint}</span>
             </div>
           ))}
+        </div>
+
+        <div style={{ marginTop: 18, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+          <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+            <b>Strategies</b> — changes apply immediately
+          </div>
+          <div>
+            {strategies.map((s) => (
+              <div className="strat-row" key={s.name}>
+                <div className="info">
+                  <div className="name">{s.name}</div>
+                  <div className="desc" title={s.description}>{s.description}</div>
+                </div>
+                <button
+                  className={`switch ${s.enabled ? "on" : ""}`}
+                  onClick={() => toggleStrategy(s.name, !s.enabled)}
+                  title={s.enabled ? "Disable" : "Enable"}
+                />
+              </div>
+            ))}
+            {strategies.length === 0 && <div className="empty-state">Strategies unavailable</div>}
+          </div>
         </div>
 
         <div style={{ marginTop: 18, borderTop: "1px solid var(--border)", paddingTop: 12 }}>

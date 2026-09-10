@@ -34,7 +34,9 @@ class AppLog:
         self._lock = Lock()
 
     def subscribe(self, sink: Callable[[LogEntry], None]) -> None:
-        self._sinks.append(sink)
+        with self._lock:
+            if sink not in self._sinks:
+                self._sinks.append(sink)
 
     def log(self, level: str, source: str, message: str) -> LogEntry:
         entry = LogEntry(ts=datetime.now(UTC), level=level, source=source, message=message)
@@ -76,6 +78,24 @@ def configure_std_logging(level: int = logging.INFO) -> None:
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+    # Persist to file -- the in-memory ring buffer dies on restart, which made
+    # post-mortems (e.g. 2026-08-24) depend on reconstruction from trades.
+    try:
+        from logging.handlers import RotatingFileHandler
+
+        if any(isinstance(h, RotatingFileHandler) for h in _std.handlers):
+            return  # idempotent: uvicorn --reload re-imports the app
+        from app.config import DATA_DIR
+
+        log_dir = DATA_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(
+            log_dir / "alphadesk.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8"
+        )
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
+        _std.addHandler(fh)
+    except Exception:  # noqa: BLE001 - logging must never crash the app
+        pass
     # Quiet noisy third-party loggers
     for noisy in ("httpx", "urllib3", "yfinance", "peewee", "websockets"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

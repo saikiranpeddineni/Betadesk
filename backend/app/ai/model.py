@@ -50,8 +50,21 @@ class SignalModel:
             try:
                 import joblib
 
-                self._model = joblib.load(model_path)
-                self.meta = json.loads(meta_path.read_text())
+                candidate = joblib.load(model_path)
+                meta = json.loads(meta_path.read_text())
+                expected = list(meta.get("features") or [])
+                if expected and expected != FEATURE_COLUMNS:
+                    applog.error(
+                        "ai.model",
+                        f"Stored model was trained on {len(expected)} features but this build "
+                        f"computes {len(FEATURE_COLUMNS)} -- ignoring it until retrained "
+                        f"(heuristic gate stays active)",
+                    )
+                    self.meta = {"stale": True, "reason": "feature-set mismatch", **{
+                        k: v for k, v in meta.items() if k != "features"}}
+                    return
+                self._model = candidate
+                self.meta = meta
                 applog.info("ai.model", f"Loaded trained model ({self.meta.get('trained_at', '?')})")
             except Exception as exc:  # noqa: BLE001
                 applog.error("ai.model", f"Failed to load model: {exc}")
@@ -69,6 +82,16 @@ class SignalModel:
             **self.meta,
         }
 
+    def _proba(self, features: pd.Series) -> np.ndarray | None:
+        """Model probabilities with a hard feature-contract check."""
+        x = features[FEATURE_COLUMNS].to_numpy(dtype=float).reshape(1, -1)
+        try:
+            return self._model.predict_proba(x)[0]
+        except Exception as exc:  # noqa: BLE001
+            applog.error("ai.model", f"Inference failed -- falling back to heuristic: {exc}")
+            self._model = None
+            return None
+
     # ---- inference ----
 
     @staticmethod
@@ -77,7 +100,7 @@ class SignalModel:
         import math
         def _sigmoid(x: float) -> float:
             return 1.0 / (1.0 + math.exp(-x))
-            
+
         z = (
             0.9 * math.tanh(float(f["ret_5"]) * 300.0)
             + 0.7 * math.tanh(float(f["ret_15"]) * 200.0)
@@ -85,7 +108,7 @@ class SignalModel:
             + 0.4 * max(-1.0, min(1.0, (float(f["rsi14"]) - 50.0) / 30.0))
             + 0.3 * max(-1.0, min(1.0, float(f["vwap_dist_pct"]) / 0.5))
         )
-        
+
         # Add structural trend bias using VWAP distance to survive extended hours chop
         vwap_dist = float(f.get("vwap_dist_pct", 0.0))
         if vwap_dist > 0.025:
@@ -96,23 +119,28 @@ class SignalModel:
             z -= 2.0  # Strongly dampen counter-trend longs
 
         return _sigmoid(z)
-
     def p_up(self, features: pd.Series) -> float:
         """Probability of a favorable upward move for the latest bar."""
         if self.is_trained:
-            x = features[FEATURE_COLUMNS].to_numpy(dtype=float).reshape(1, -1)
-            return float(self._model.predict_proba(x)[0, 1])
+            probas = self._proba(features)
+            if probas is not None:
+                classes = list(self._model.classes_)
+                if 1 in classes:
+                    return float(probas[classes.index(1)])
+                return 0.0
         return self._heuristic_p_up(features)
+
     def score_action(self, features: pd.Series | None, action: SignalAction) -> float:
         """Probability the move is favorable for the proposed action."""
         if features is None or features[FEATURE_COLUMNS].isna().any():
             return 0.5  # warmup: neutral, neither boosts nor blocks
-        
+
         if self.is_trained:
-            x = features[FEATURE_COLUMNS].to_numpy(dtype=float).reshape(1, -1)
-            probas = self._model.predict_proba(x)[0]
+            probas = self._proba(features)
+            if probas is None:
+                return self._heuristic_score(features, action)
             classes = list(self._model.classes_)
-            
+
             if -1 not in classes:
                 # Backward compatibility with legacy binary models
                 p_up = float(probas[classes.index(1)]) if 1 in classes else 0.0
@@ -121,7 +149,7 @@ class SignalModel:
                 elif action == SignalAction.ENTER_SHORT:
                     return 1.0 - p_up
                 return 0.0
-            
+
             # New 3-class model logic
             if action == SignalAction.ENTER_LONG:
                 p_success = float(probas[classes.index(1)]) if 1 in classes else 0.0
@@ -132,7 +160,10 @@ class SignalModel:
                 p_fail = float(probas[classes.index(0)]) if 0 in classes else 1.0
                 return p_success / (p_success + p_fail) if (p_success + p_fail) > 0 else 0.0
             return 0.0
-            
+
+        return self._heuristic_score(features, action)
+
+    def _heuristic_score(self, features: pd.Series, action: SignalAction) -> float:
         p = self._heuristic_p_up(features)
         if action == SignalAction.ENTER_SHORT:
             # We assume a completely flat market gives p=0.5.
@@ -188,7 +219,7 @@ class SignalModel:
             auc = float(roc_auc_score(y_val, proba, multi_class="ovr")) if y_val.nunique() > 1 else float("nan")
         except Exception:
             auc = float("nan")
-            
+
         preds = model.predict(X_val.to_numpy())
         acc = float(accuracy_score(y_val, preds))
 

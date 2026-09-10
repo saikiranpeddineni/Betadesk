@@ -6,11 +6,12 @@ that show signs of rejection (exhaustion).
 
 from __future__ import annotations
 
-import pandas as pd
-from zoneinfo import ZoneInfo
 from datetime import time
+from zoneinfo import ZoneInfo
 
-from app.core.domain import Signal, SignalAction
+import pandas as pd
+
+from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.events import EventType
 
@@ -23,14 +24,17 @@ class VwapReversion(Strategy):
     default_params = {
         "atr_stop_mult": 1.5,
         "min_target_atr": 0.5,
+        "skip_volatile_regime": True,   # knife-catch protection
+        "require_stabilization": True,  # higher-low (long) / lower-high (short)
+        "max_entry_vol_z": 6.0,         # volume climax = falling blade; stand aside
     }
 
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
-        Regime.TREND_UP: 0.10,
-        Regime.TREND_DOWN: 0.10,
-        Regime.RANGE: 1.20,
-        Regime.VOLATILE: 1.00,
+        Regime.TREND_UP: 0.0,    # Strictly forbid counter-trend fading on trend-up days
+        Regime.TREND_DOWN: 0.0,  # Strictly forbid counter-trend fading on trend-down days
+        Regime.RANGE: 1.30,      # Mean reversion thrives in range-bound chop
+        Regime.VOLATILE: 0.50,   # Selective in volatile market conditions
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -45,87 +49,103 @@ class VwapReversion(Strategy):
 
         last = df.iloc[-1]
         close = float(last["close"])
+        open_px = float(last["open"])
+        high_px = float(last["high"])
+        low_px = float(last["low"])
+        candle_range = max(high_px - low_px, 1e-6)
         now_time = df.index[-1].astimezone(ET).time()
 
         # --- Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
-            # Thesis: We are trading a reversion to the mean.
-            # If the displacement normalizes (e.g., we cross back to VWAP), thesis is complete.
             vwap = float(last.get("vwap", close))
-            
-            ema9 = float(last.get("ema9", close))
+
             # EOD Exit
             if now_time >= time(15, 55):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
                 )
-                
-            if ctx.position.qty > 0 and close >= vwap:
+
+            if ctx.position.qty > 0 and close >= vwap or ctx.position.qty < 0 and close <= vwap:
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
                 )
-            elif ctx.position.qty < 0 and close <= vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
-                )
-                
-            # Thesis Broken: Displacement is getting worse again
-            # We rely on trailing stops (set on entry) for this
+
             return None
 
         # --- Entry Logic ---
-        
-        # Block the noisy opening auction
-        mins_since_open = (now_time.hour - 9) * 60 + now_time.minute - 30
-        if mins_since_open < 15:
-            return None
-        
+
         # Only process REVERSAL events
         if ctx.event_type != EventType.REVERSAL:
             return None
-            
+
+        # Strictly forbid counter-trend fading on active trend days
+        if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+            return None
+
+        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+            return None
+        vol_z = float(last.get("vol_z", 0.0))
+        if self.params["max_entry_vol_z"] is not None and vol_z > self.params["max_entry_vol_z"]:
+            return None
+
         atr = float(last.get("atr14", close * 0.01))
         vwap = float(last.get("vwap", close))
         dist_vwap = ctx.facts.distance_from_vwap_pct
-        
-        # Ensure we have enough room to target
-        if abs(close - vwap) < self.params["min_target_atr"] * atr:
+
+        # Ensure we have enough room to target (at least 1.5 ATR from VWAP)
+        if abs(close - vwap) < 1.5 * atr:
             return None
 
-        confidence = 0.8
-        
-        is_green = close > float(last["open"])
-        is_red = close < float(last["open"])
+        prev = df.iloc[-2]
+        confidence = 0.75
 
-        # Long Entry: Downside displacement + exhaustion + reclaiming local level
-        if dist_vwap < 0 and is_green:
-            stop = close - self.params["atr_stop_mult"] * atr
+        is_green = close > open_px
+        is_red = close < open_px
+
+        lower_wick = min(open_px, close) - low_px
+        lower_wick_ratio = lower_wick / candle_range
+
+        upper_wick = high_px - max(open_px, close)
+        upper_wick_ratio = upper_wick / candle_range
+
+        # Long Entry: Downside displacement + exhaustion wick + green rejection candle
+        if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.25:
+            stop = low_px - 0.25 * atr
+            risk = close - stop
+            if risk <= 0:
+                return None
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"Abnormal Downside Reversal Event ({dist_vwap:.1f}% below VWAP)",
+                reason=f"Exhaustion Downside Reversal ({dist_vwap:.1f}% below VWAP, wick {lower_wick_ratio:.2f})",
                 price=close,
-                stop_loss=stop,
-                take_profit=vwap,
+                stop_loss=round(stop, 4),
+                take_profit=round(vwap, 4),
+                scale_out_target=round(close + 1.0 * risk, 4),
+                trail_stop_dist=round(risk, 4),
             )
-            
-        # Short Entry: Upside displacement + exhaustion + losing local level
-        if dist_vwap > 0 and is_red:
-            stop = close + self.params["atr_stop_mult"] * atr
+
+        # Short Entry: Upside displacement + exhaustion wick + red rejection candle
+        if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.25:
+            stop = high_px + 0.25 * atr
+            risk = stop - close
+            if risk <= 0:
+                return None
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"Abnormal Upside Reversal Event ({dist_vwap:.1f}% above VWAP)",
+                reason=f"Exhaustion Upside Reversal ({dist_vwap:.1f}% above VWAP, wick {upper_wick_ratio:.2f})",
                 price=close,
-                stop_loss=stop,
-                take_profit=vwap,
+                stop_loss=round(stop, 4),
+                take_profit=round(vwap, 4),
+                scale_out_target=round(close - 1.0 * risk, 4),
+                trail_stop_dist=round(risk, 4),
             )
 
         return None

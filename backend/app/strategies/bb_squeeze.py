@@ -7,8 +7,9 @@ during a squeeze, then confirms the move on the next bar.
 
 from __future__ import annotations
 
-import pandas as pd
 from datetime import datetime
+
+import pandas as pd
 
 from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
@@ -20,6 +21,7 @@ EVENT_WINDOW_BARS = 3  # bars to confirm after the initial breakout
 class BollingerBandSqueeze(Strategy):
     name = "bb_squeeze"
     description = "Volume-confirmed breakout from a Bollinger Band squeeze"
+    enabled_by_default = True
 
     is_breakout = True
     ml_threshold = 0.53
@@ -38,35 +40,43 @@ class BollingerBandSqueeze(Strategy):
         "reward_risk": 2.0,
         "use_trend_filter": True,
         "min_minutes_since_open": 5,
+        "block_lunch": True,
         "event_window_bars": EVENT_WINDOW_BARS,
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
-        # {symbol: {"long": {"time": datetime, "emitted": bool, "bar_idx": int}, ...}}
+        # {symbol: {"long": {"ts": Timestamp, "emitted": bool}, ...}}
         self._events: dict[str, dict[str, dict]] = {}
 
     def reset(self) -> None:
         self._events.clear()
 
-    def _set_event(self, symbol: str, side: str, event_time: datetime, bar_idx: int) -> None:
+    def _set_event(self, symbol: str, side: str, event_ts, bar_idx: int) -> None:
         if symbol not in self._events:
             self._events[symbol] = {}
-        self._events[symbol][side] = {"time": event_time, "emitted": False, "bar_idx": bar_idx}
+        self._events[symbol][side] = {"ts": event_ts, "emitted": False}
 
-    def _check_and_consume_event(self, symbol: str, side: str, current_bar_idx: int, window: int) -> bool:
+    def _check_and_consume_event(self, symbol: str, side: str, current_ts, window: int) -> bool:
+        """Timestamp-based confirmation: works with any window length.
+
+        The old bar-index version compared against len(df), which is constant
+        on the engine's rolling window -- elapsed was always 0 and the
+        strategy could never confirm a breakout.
+        """
         if symbol not in self._events or side not in self._events[symbol]:
             return False
         event = self._events[symbol][side]
         if event["emitted"]:
             return False
-        bars_elapsed = current_bar_idx - event["bar_idx"]
-        # Must be within window and > 0 (wait for confirmation, don't fire immediately)
-        if 0 < bars_elapsed <= window:
+        try:
+            elapsed = int((pd.Timestamp(current_ts) - pd.Timestamp(event["ts"])).total_seconds() // 60)
+        except Exception:
+            return False
+        if 0 < elapsed <= window:
             event["emitted"] = True
             return True
-        # Expired — clean up
-        if bars_elapsed > window:
+        if elapsed > window:
             self._events[symbol].pop(side, None)
         return False
 
@@ -75,14 +85,14 @@ class BollingerBandSqueeze(Strategy):
             return None
         last = df.iloc[-1]
         p = self.params
-        
+
         # Early exit management for open positions (VWAP Trailing Runner)
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
                 return None
-                
-            from zoneinfo import ZoneInfo
+
             from datetime import time
+            from zoneinfo import ZoneInfo
             ET = ZoneInfo("America/New_York")
             now_time = df.index[-1].astimezone(ET).time()
             if now_time >= time(15, 55):
@@ -94,11 +104,13 @@ class BollingerBandSqueeze(Strategy):
                     reason="End of day exit (15:55 ET)",
                     price=float(last["close"]),
                 )
-                
+
             vwap = float(last["vwap"]) if pd.notna(last.get("vwap")) else None
             if vwap is not None:
                 # If we scaled out 50% (runner), use VWAP to exit the rest
-                if ctx.position.qty > 0 and abs(ctx.position.qty) < getattr(ctx.position, "initial_qty", abs(ctx.position.qty)):
+                initial = ctx.position.initial_qty
+                has_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+                if ctx.position.qty > 0 and has_runner:
                     if float(last["close"]) < vwap:
                         return Signal(
                             symbol=symbol,
@@ -108,7 +120,7 @@ class BollingerBandSqueeze(Strategy):
                             reason="Runner momentum faded (Close < VWAP)",
                             price=float(last["close"]),
                         )
-                if ctx.position.qty < 0 and abs(ctx.position.qty) < getattr(ctx.position, "initial_qty", abs(ctx.position.qty)):
+                if ctx.position.qty < 0 and has_runner:
                     if float(last["close"]) > vwap:
                         return Signal(
                             symbol=symbol,
@@ -127,6 +139,11 @@ class BollingerBandSqueeze(Strategy):
         if mins_since_open < p.get("min_minutes_since_open", 5):
             return None
 
+        # Block midday dead-volume chop (11:45 to 12:45 ET) while allowing 13:00-14:00 breakouts (e.g. BHVN)
+        minute_of_day = now_et.hour * 60 + now_et.minute
+        if p.get("block_lunch", True) and (11 * 60 + 45) <= minute_of_day < (12 * 60 + 45):
+            return None
+
         lb = int(p["width_percentile_lookback"])
         if len(df) < lb + 5:
             return None
@@ -142,32 +159,26 @@ class BollingerBandSqueeze(Strategy):
         if atr <= 0:
             return None
 
-        current_bar_idx = len(df)
+        current_ts = df.index[-1]
         window = int(p.get("event_window_bars", EVENT_WINDOW_BARS))
 
-        # Check if squeezed within the last 5 bars (consolidation phase)
+        # Vectorized squeeze detection: percentile rank of each bar's width within
+        # the trailing lookback (rolling.rank is C-speed; replaces the per-bar loop).
         width_series = df["bb_width"]
-        squeeze_active = False
-        for i in range(-5, 0):
-            window_df = width_series.iloc[i - lb:i].dropna()
-            if len(window_df) < lb // 2:
-                continue
-            val = width_series.iloc[i]
-            pct = (window_df <= val).mean()
-            if pct <= p["width_percentile_threshold"]:
-                squeeze_active = True
-                break
+        lb_eff = min(lb, max(len(width_series) - 6, 1))
+        pct_rank = width_series.rolling(lb_eff + 1).rank(pct=True)
+        squeeze_recent = bool((pct_rank.iloc[-5:] <= p["width_percentile_threshold"] + 0.01).any())
 
-        if squeeze_active:
+        if squeeze_recent:
             crossed_up = prev["close"] <= prev["bb_upper"] and close > last["bb_upper"]
             crossed_down = prev["close"] >= prev["bb_lower"] and close < last["bb_lower"]
             if crossed_up and vol_z >= p["vol_z_min"]:
-                self._set_event(symbol, "long", ctx.now, current_bar_idx)
+                self._set_event(symbol, "long", current_ts, None)
             if crossed_down and vol_z >= p["vol_z_min"]:
-                self._set_event(symbol, "short", ctx.now, current_bar_idx)
+                self._set_event(symbol, "short", current_ts, None)
 
-        confirmed_long = self._check_and_consume_event(symbol, "long", current_bar_idx, window)
-        confirmed_short = self._check_and_consume_event(symbol, "short", current_bar_idx, window)
+        confirmed_long = self._check_and_consume_event(symbol, "long", current_ts, window)
+        confirmed_short = self._check_and_consume_event(symbol, "short", current_ts, window)
 
         if not confirmed_long and not confirmed_short:
             return None
@@ -186,12 +197,12 @@ class BollingerBandSqueeze(Strategy):
                 if mins_since_open > 30:
                     structural_uptrend = ema20 > vwap
                     structural_downtrend = ema20 < vwap
-                    
+
                     if confirmed_long and structural_downtrend:
                         return None
                     if confirmed_short and structural_uptrend:
                         return None
-            
+
             # Skip volatile regime (high false-positive rate for breakouts)
             if ctx.regime == Regime.VOLATILE:
                 return None

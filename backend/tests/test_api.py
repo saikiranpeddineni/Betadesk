@@ -40,6 +40,13 @@ def test_watchlist_roundtrip(client):
     assert client.get("/api/watchlist").json()["symbols"] == ["NVDA", "SPY"]
     assert client.put("/api/watchlist", json={"symbols": []}).status_code == 400
 
+    # Ensure watchlist is not capped at 30 symbols
+    large_list = [f"SYM{i:02d}" for i in range(35)]
+    r_large = client.put("/api/watchlist", json={"symbols": large_list})
+    assert r_large.status_code == 200
+    assert len(r_large.json()["symbols"]) == 35
+    assert len(client.get("/api/watchlist").json()["symbols"]) == 35
+
 
 def test_bars_endpoint(client):
     r = client.get("/api/bars", params={"symbol": "SPY", "limit": 50})
@@ -78,7 +85,7 @@ def test_engine_start_stop_demo(client):
 
 def test_live_mode_is_gated(client):
     r = client.post("/api/engine/start", json={"mode": "live", "confirm": "LIVE"})
-    assert r.status_code == 400
+    assert r.status_code == 403
     assert "disabled" in r.json()["detail"].lower()
 
 
@@ -88,7 +95,7 @@ def test_risk_settings_validation(client):
     assert r.json()["risk_per_trade_pct"] == 0.75
     assert client.get("/api/settings").json()["risk"]["risk_per_trade_pct"] == 0.75
     # Out-of-bounds rejected by validation
-    assert client.put("/api/settings/risk", json={"risk_per_trade_pct": 50}).status_code == 400
+    assert client.put("/api/settings/risk", json={"risk_per_trade_pct": -1}).status_code == 400
 
 
 def test_strategies_endpoints(client):

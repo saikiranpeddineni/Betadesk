@@ -17,6 +17,7 @@ data/
 *.db
 *.sqlite3
 *.log
+*.parquet
 
 # OS / editors
 .DS_Store

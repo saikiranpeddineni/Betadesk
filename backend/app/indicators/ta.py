@@ -10,9 +10,10 @@ AI feature pipeline. It is idempotent and safe on short frames (NaN warmup).
 
 from __future__ import annotations
 
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
-from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
 
@@ -82,8 +83,11 @@ def bollinger(series: pd.Series, period: int = 20, num_std: float = 2.0) -> pd.D
 
 def session_vwap(df: pd.DataFrame) -> pd.Series:
     """Volume-weighted average price anchored to each U.S. trading session (ET date)."""
-    typical = (df["high"] + df["low"] + df["close"]) / 3.0
-    vol = df["volume"].astype(float)
+    high = pd.to_numeric(df["high"], errors="coerce")
+    low = pd.to_numeric(df["low"], errors="coerce")
+    close = pd.to_numeric(df["close"], errors="coerce")
+    typical = (high + low + close) / 3.0
+    vol = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
     session = df.index.tz_convert(ET).date
     pv_cum = (typical * vol).groupby(session).cumsum()
     v_cum = vol.groupby(session).cumsum().replace(0.0, np.nan)
@@ -104,9 +108,14 @@ def efficiency_ratio(series: pd.Series, period: int = 20) -> pd.Series:
 
 
 def enrich(df: pd.DataFrame) -> pd.DataFrame:
-    """Append the standard indicator column set. Returns a new DataFrame."""
+    """Append the standard indicator column set. Returns a frame ready for reads.
+
+    Already-enriched frames are returned AS-IS (no copy) -- callers treat the
+    result as read-only. This is the hot path for replays (once per symbol per
+    tick); skipping the copy removes a large share of replay runtime.
+    """
     if df.empty or is_enriched(df):
-        return df.copy()
+        return df
     out = df.copy()
     close = out["close"]
 

@@ -10,6 +10,12 @@ const REGIME_ICONS: Record<string, string> = {
   volatile: "⚡",
 };
 
+const MOVER_TAGS: Record<string, { label: string; cls: string; title: string }> = {
+  gainer: { label: "▲ G", cls: "mover-gainer", title: "Scanner: top intraday gainer" },
+  loser:  { label: "▼ L", cls: "mover-loser", title: "Scanner: top intraday loser" },
+  gap:    { label: "⇪ GAP", cls: "mover-gap", title: "Scanner: gap mover" },
+};
+
 export function Watchlist() {
   const quotes = useStore((s) => s.quotes);
   const status = useStore((s) => s.status);
@@ -63,6 +69,11 @@ export function Watchlist() {
                     {REGIME_ICONS[q.regime] ?? ""}
                   </span>
                 )}
+                {q?.mover && MOVER_TAGS[q.mover] && (
+                  <span className={`mover-tag ${MOVER_TAGS[q.mover].cls}`} title={MOVER_TAGS[q.mover].title}>
+                    {MOVER_TAGS[q.mover].label}
+                  </span>
+                )}
               </span>
               <span className="px num">{q ? q.price.toFixed(2) : "—"}</span>
               <span className="sub">
@@ -78,7 +89,15 @@ export function Watchlist() {
                   ✕
                 </button>
               </span>
-              <span className={`chg num ${pnlClass(q?.change_pct)}`}>{fmtPct(q?.change_pct)}</span>
+              <span
+                className={`num faint ${pnlClass(q?.gap_pct)}`}
+                title="Gap% — vs yesterday's close (scanner/log definition)"
+              >
+                {fmtPct(q?.gap_pct ?? null)}
+              </span>
+              <span className={`chg num ${pnlClass(q?.change_pct)}`} title="Day% — since today's open">
+                {fmtPct(q?.change_pct)}
+              </span>
             </div>
           );
         })}

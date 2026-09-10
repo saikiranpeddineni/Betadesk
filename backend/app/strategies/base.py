@@ -36,7 +36,31 @@ class StrategyContext:
     mover_change_pct: float = 0.0
     # Relative strength score vs SPY (0.0 to 1.0, populated when available)
     rs_score: float | None = None
-    
+    # SMA20 of daily closes (multi-day context; None when unavailable)
+    daily_sma20: float | None = None
+    # Macro SPY regime and VWAP direction for intelligent market alignment
+    spy_regime: Regime | None = None
+    spy_vwap_bias: str | None = None  # "above" | "below" | None
+    # Net realized P&L per (strategy, symbol) traded THIS SESSION -- rebuilt
+    # from persisted trades by the engine so gates survive restarts.
+    trades_today_by_strategy: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Exit timestamps keyed (strategy, symbol) for time-based re-entry unlocks.
+    last_trade_exit_at: dict[tuple[str, str], datetime] = field(default_factory=dict)
+
+    def strategy_traded_today(self, strategy_name: str, symbol: str) -> bool:
+        return symbol.upper() in self.trades_today_by_strategy.get(strategy_name, {})
+
+    def strategy_blocked_today(self, strategy_name: str, symbol: str) -> bool:
+        """Once-per-day gate. With BOT_ADAPTIVE_REENTRY=1 a symbol unlocks for
+        re-entry after a NET-PROFITABLE earlier trade; losses stay locked out."""
+        pnl = self.trades_today_by_strategy.get(strategy_name, {}).get(symbol.upper())
+        if pnl is None:
+            return False
+        import os
+        if os.environ.get("BOT_ADAPTIVE_REENTRY") == "1":
+            return pnl <= 0
+        return True
+
     # Event-Driven Architecture facts
     event_type: EventType | None = None
     facts: MarketFacts | None = None
@@ -52,7 +76,7 @@ class Strategy(ABC):
     # --- Self-describing strategy traits (read by the pipeline and engine) ---
     is_breakout: bool = False                   # True for breakout-style entries
     ml_threshold: float = 0.53                  # per-strategy ML gate override
-    evaluation_horizons: list[str] = field(default_factory=lambda: ["15m", "close"])  # type: ignore[assignment]
+    evaluation_horizons: list[str] = ["15m", "close"]
     max_allocation: float = 50_000.0            # max notional per trade (informational)
     regime_weights: dict[Regime, float] = {     # how much to weight this strategy per regime
         Regime.TREND_UP: 1.0,
@@ -69,8 +93,49 @@ class Strategy(ABC):
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         """Called once per newly closed bar with the enriched frame (oldest->newest)."""
 
-    def reset(self) -> None:
+    def reset(self) -> None:  # noqa: B027
         """Clear per-session state (fresh backtest / engine restart)."""
+
+    def note_entry_result(self, symbol: str, session_date: object, approved: bool) -> None:
+        """Engine callback after an entry decision for a once-per-day strategy.
+
+        Strategies that gate entries with a per-(symbol, day) set should record
+        here ONLY when approved=True so rejected orders don't burn the day.
+        """
+        if approved:
+            self.mark_traded(symbol, session_date)
+
+    def mark_traded(self, symbol: str, session_date: object) -> None:
+        """Record a symbol/day as consumed. Override in strategies that track it."""
+        traded = getattr(self, "_traded", None)
+        if isinstance(traded, set):
+            traded.add((symbol, session_date))
+
+    def _entry_allowed(self, ctx: StrategyContext, symbol: str, session_date: object) -> bool:
+        """Once-per-day gate with optional time-based unlock (BOT_RELOCK_MIN).
+
+        A consumed (symbol, day) pair blocks re-entry until RELOCK minutes have
+        passed since that trade's exit -- then a fresh signal may try again.
+        Without the env var this is exactly the old once-per-day behavior.
+        """
+        key = (symbol.upper(), session_date)
+        blocked = key in getattr(self, "_traded", set()) or ctx.strategy_blocked_today(self.name, symbol)
+        if not blocked:
+            return True
+        import os
+        try:
+            relock_min = float(os.environ.get("BOT_RELOCK_MIN", "0") or 0)
+        except ValueError:
+            relock_min = 0.0
+        if relock_min <= 0:
+            return False
+        exit_at = ctx.last_trade_exit_at.get((self.name, symbol.upper()))
+        if exit_at is not None and (ctx.now - exit_at).total_seconds() >= relock_min * 60.0:
+            traded = getattr(self, "_traded", None)
+            if isinstance(traded, set):
+                traded.discard(key)
+            return True
+        return False
 
     def describe(self) -> dict:
         return {
@@ -97,5 +162,6 @@ def create_strategies(overrides: dict[str, dict] | None = None) -> list[Strategy
     out: list[Strategy] = []
     for name, cls in REGISTRY.items():
         cfg = overrides.get(name, {})
-        out.append(cls(params=cfg.get("params"), enabled=cfg.get("enabled", True)))
+        default_on = getattr(cls, "enabled_by_default", True)
+        out.append(cls(params=cfg.get("params"), enabled=cfg.get("enabled", default_on)))
     return out

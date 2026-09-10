@@ -1,0 +1,255 @@
+"""EMA momentum crossover with trend and volume filters.
+
+Long on a fresh EMA9/EMA20 cross in the direction of VWAP with expanding
+MACD histogram; exit early when the cross reverses (in addition to the
+protective bracket). Shorts mirror the setup below VWAP.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+
+from app.core.domain import OrderSide, Signal, SignalAction
+from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
+
+
+@register
+class BearMomentum(Strategy):
+    enabled_by_default = False  # experimental sibling of momentum; enable per-config
+    name = "bear_momentum"
+    description = "Bear-side EMA momentum variant: wider stops, breakeven logic, no hard TP"
+    default_params = {
+        "rsi_min": 50.0,
+        "rsi_max": 78.0,
+        "vol_z_min": 0.0,
+        "atr_stop_mult": 2.5,
+        "reward_risk": 1.8,
+        "entry_cutoff_time": "15:45",
+    }
+
+    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
+        super().__init__(params, enabled)
+        self._traded: set[tuple[str, object]] = set()
+        self._targets: dict[str, float] = {}
+        self._scaled_out: set[tuple[str, object]] = set()
+        self._breakeven: set[tuple[str, object]] = set()
+
+    def reset(self) -> None:
+        self._traded.clear()
+        self._targets.clear()
+        self._scaled_out.clear()
+        self._breakeven.clear()
+
+    from app.core.domain import Regime
+    regime_weights: dict[Regime, float] = {
+        Regime.TREND_UP: 1.20,
+        Regime.TREND_DOWN: 1.20,
+        Regime.RANGE: 0.10,
+        Regime.VOLATILE: 0.80,
+    }
+
+    def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
+        p = self.params
+        if len(df) < 30:
+            return None
+        last, prev = df.iloc[-1], df.iloc[-2]
+        needed = ("ema9", "ema20", "vwap", "macd_hist", "rsi14", "atr14", "vol_z")
+        if any(pd.isna(last.get(c)) for c in needed) or any(pd.isna(prev.get(c)) for c in ("ema9", "ema20")):
+            return None
+
+        from datetime import time
+        from zoneinfo import ZoneInfo
+        ET = ZoneInfo("America/New_York")
+        now_time = df.index[-1].astimezone(ET).time()
+        et_dates = df.index.tz_convert(ET).date
+        today = et_dates[-1]
+
+        close = float(last["close"])
+        atr = float(last["atr14"])
+        bar_tr = float(last["high"]) - float(last["low"])
+        effective_atr = max(atr, bar_tr)
+        rsi = float(last["rsi14"])
+        vol_z = float(last["vol_z"])
+        crossed_up = prev["ema9"] <= prev["ema20"] and last["ema9"] > last["ema20"]
+        crossed_down = prev["ema9"] >= prev["ema20"] and last["ema9"] < last["ema20"]
+
+        # Early exit management for an open momentum position
+        if ctx.position is not None:
+            if ctx.position.strategy != self.name:
+                return None
+
+            vwap_val = float(last.get("vwap", close))
+
+            # (Scale out logic removed, peak run used hard take profit)
+            from datetime import time
+            from zoneinfo import ZoneInfo
+            ET = ZoneInfo("America/New_York")
+            now_time = df.index[-1].astimezone(ET).time()
+            if now_time >= time(15, 55):
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=1.0,
+                    strategy=self.name,
+                    reason="End of day exit (15:55 ET)",
+                    price=close,
+                )
+
+            # Breakeven Stop Logic
+            if ctx.position.stop_loss:
+                risk = abs(ctx.position.avg_entry_price - ctx.position.stop_loss)
+                today = df.index[-1].astimezone(ET).date()
+                if (symbol, today) not in self._breakeven:
+                    if (ctx.position.qty > 0 and close >= ctx.position.avg_entry_price + 1.5 * risk) or \
+                       (ctx.position.qty < 0 and close <= ctx.position.avg_entry_price - 1.5 * risk):
+                        self._breakeven.add((symbol, today))
+
+                if (symbol, today) in self._breakeven:
+                    if (ctx.position.qty > 0 and close <= ctx.position.avg_entry_price) or \
+                       (ctx.position.qty < 0 and close >= ctx.position.avg_entry_price):
+                        return Signal(
+                            symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                            strategy=self.name, reason="Breakeven Stop (Hit entry after +1.5R)", price=close
+                        )
+
+            if ctx.position.qty > 0 and crossed_down and close < vwap_val:
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=0.9,
+                    strategy=self.name,
+                    reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
+                    price=close,
+                )
+            if ctx.position.qty < 0 and crossed_up and close > vwap_val:
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=0.9,
+                    strategy=self.name,
+                    reason="EMA9 crossed above EMA20 and reclaimed VWAP -- momentum faded",
+                    price=close,
+                )
+
+            # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below VWAP)
+            if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
+                return Signal(
+                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                    strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close
+                )
+            elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
+                return Signal(
+                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                    strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
+                )
+
+            return None
+
+        # (Removed once-per-day block that was added later)
+
+        if atr <= 0 or vol_z < p["vol_z_min"]:
+            return None
+
+        cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
+        if now_time > cutoff_t:
+            return None
+
+        # Afternoon Chop Filter
+        if now_time >= time(12, 30):
+            er20 = float(last.get("er20", 0.0))
+            if vol_z <= 1.5 and er20 <= 0.6:
+                return None
+
+        confidence = min(0.85, 0.55 + 0.05 * max(0.0, vol_z) + 0.1 * (float(last["er20"]) if pd.notna(last.get("er20")) else 0.0))
+
+        # Structural regime check: Prevent VWAP traps
+        # If ema20 is above VWAP, the structural trend is UP. Don't take momentum shorts.
+        # If ema20 is below VWAP, the structural trend is DOWN. Don't take momentum longs.
+        # EXCEPTION: In the first 30 minutes, EMAs are still catching up to the overnight gap
+        # relative to the VWAP reset, so we ignore structural checks before 10:00 AM ET.
+        ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
+        vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
+
+        minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
+
+
+        if minutes_from_open > 30:
+            structural_uptrend = ema20_now > vwap_now
+            structural_downtrend = ema20_now < vwap_now
+        else:
+            # In the first 30 min, EMA20 vs session-VWAP is unreliable (VWAP resets at open).
+            # Use gap direction â€” today's open vs yesterday's EMA20 â€” as structural bias.
+            from zoneinfo import ZoneInfo as _ZI
+            _ET = _ZI("America/New_York")
+            et_date = df.index[-1].tz_convert(_ET).date()
+            session_open = float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
+            structural_uptrend = session_open > ema20_now
+            structural_downtrend = session_open < ema20_now
+
+        is_long_structurally_sound, long_block_reason = _entry_location_assessment(
+            symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=2.5
+        )
+        is_short_structurally_sound, short_block_reason = _entry_location_assessment(
+            symbol, close, vwap_now, effective_atr, OrderSide.SELL, max_stretch_atr=2.5
+        )
+
+        # BNF Panic Blocker: Don't short if the stock is deeply oversold on the multi-day chart
+        daily_sma = float(ctx.daily_sma20) if ctx.daily_sma20 else 0.0
+
+        is_bnf_panic = False
+        if daily_sma > 0:
+            stretch_pct = ((daily_sma - close) / daily_sma) * 100.0
+            if stretch_pct > 15.0:
+                is_bnf_panic = True
+
+        if (
+            crossed_up
+            and close > vwap_now
+            and float(last["macd_hist"]) > float(prev["macd_hist"])
+            and p["rsi_min"] <= rsi <= p["rsi_max"]
+            and not structural_downtrend  # Don't buy if EMA20 is still below VWAP (bearish regime)
+            and is_long_structurally_sound
+        ):
+            stop = close - p["atr_stop_mult"] * effective_atr
+
+            return Signal(
+                symbol=symbol,
+                action=SignalAction.ENTER_LONG,
+                confidence=confidence,
+                strategy=self.name,
+                reason=f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}",
+                price=close,
+                stop_loss=stop,
+                omit_take_profit=True,
+            )
+        if (
+            crossed_down
+            and close < vwap_now
+            and float(last["macd_hist"]) < float(prev["macd_hist"])
+            and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
+            and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
+            and is_short_structurally_sound
+            and not is_bnf_panic
+        ):
+            # Macro Market Trend Alignment Guard:
+            # Do not short if SPY is in a confirmed bull trend above VWAP,
+            # unless the stock shows severe relative weakness (rs_score < 0.35)
+            spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == self.Regime.TREND_UP
+            rs = getattr(ctx, "rs_score", None)
+            if spy_bullish and rs is not None and rs > 0.35:
+                return None
+
+            stop = close + p["atr_stop_mult"] * effective_atr
+
+            return Signal(
+                symbol=symbol,
+                action=SignalAction.ENTER_SHORT,
+                confidence=confidence,
+                strategy=self.name,
+                reason=f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}",
+                price=close,
+                stop_loss=stop,
+                omit_take_profit=True,
+            )
+        return None

@@ -7,8 +7,10 @@ guaranteeing 100% execution parity with production.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from typing import Any
 
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -17,6 +19,7 @@ from app.ai.features import compute_features
 from app.backtest.metrics import compute_metrics
 from app.brokers.paper import PaperBroker
 from app.config import RiskConfig, Settings
+from app.core.clock import MarketClock
 from app.core.domain import TradeRecord, new_id, utcnow
 from app.core.engine import TradingEngine
 from app.core.logging import applog
@@ -35,6 +38,8 @@ class BacktestParams(BaseModel):
     disable_scanner: bool = False
     strategies: dict[str, dict] | None = None
     risk: RiskConfig | None = None
+    # Scanner anchors (the user's configured watchlist); defaults to `symbols`.
+    core_watchlist: list[str] | None = None
 
 
 class BacktestResult(BaseModel):
@@ -56,8 +61,6 @@ def _downsample_curve(curve: list[tuple[datetime, float]]) -> list[tuple[datetim
     if sampled[-1] != curve[-1]:
         sampled.append(curve[-1])
     return sampled
-
-from app.core.clock import MarketClock
 
 class DummyProvider:
     name = "replay"
@@ -91,13 +94,11 @@ class ReplayDataManager:
         df = self.frames.get(symbol.upper())
         if df is None or df.empty or self.current_ts is None:
             return pd.DataFrame()
-        
-        # In a real system, we'd maintain a rolling slice. This boolean mask is safe.
-        df_up_to = df[df.index <= self.current_ts]
-        if timeframe != "1Min":
-            # Just naive support if they ever ask for it, 
-            # though engine only asks for 1Min currently.
-            pass
+
+        # Resolution-safe cutoff: searchsorted handles ns/us index dtypes and
+        # tz-aware comparisons natively (asi8/value mixes break on us-indexes).
+        pos = int(df.index.searchsorted(self.current_ts, side="right"))
+        df_up_to = df.iloc[:pos]
         if limit:
             return df_up_to.iloc[-limit:]
         return df_up_to
@@ -148,13 +149,17 @@ async def run_backtest(
     # can freely switch symbols mid-backtest.
     from app.core.scanner import CANDIDATE_POOL
     frames: dict[str, pd.DataFrame] = {}
-    
+
     # We load data for the requested symbols AND all scanner candidates
     all_symbols = set([s.upper() for s in params.symbols] + CANDIDATE_POOL)
-    
-    # Fetch with a 2-day buffer so that at exactly params.start we already have history
-    fetch_start = params.start - timedelta(days=2)
-    
+
+    # Fetch with a multi-day buffer so that at exactly params.start we already
+    # have history. Must survive weekends (a Monday start minus 2 days lands on
+    # Saturday -> zero warmup bars -> strategies indicator-blind at the open).
+    # 5 days mirrors the live engine's warmup lookback.
+    fetch_start = params.start - timedelta(days=5)
+
+    t_load = time.time()
     for symbol in sorted(all_symbols):
         raw = await data.history(symbol, "1Min", fetch_start, params.end)
         if raw.empty or len(raw) < 60:
@@ -163,28 +168,39 @@ async def run_backtest(
                 applog.warning("backtest", warnings[-1])
             continue
         frames[symbol] = compute_features(raw)
-        
+    print(
+        f"[load] {len(frames)} symbols, {sum(len(f) for f in frames.values()):,} bars, "
+        f"{time.time() - t_load:.1f}s",
+        flush=True,
+    )
+
     if not frames:
         raise ValueError("No usable data for any requested symbol/date range")
 
     replay_data = ReplayDataManager(frames, data)
+
+    # The fetch window intentionally includes a warmup buffer before
+    # params.start; make sure the requested range itself contains tradable bars.
+    if not any(ts >= params.start for ts in replay_data.all_ts):
+        raise ValueError("No bars fall inside the requested start/end range")
     total_ticks = len(replay_data.all_ts)
 
     # 2. Wire up the EXACT live Trading Engine
-    from app.db.database import Database
     from pathlib import Path
+
+    from app.db.database import Database
     # We create a dummy DB and settings just to init the engine
     settings = Settings(mode="paper", enable_live_trading=False)
     db = Database(Path(":memory:"))
-    
+
     # Optional strategies overriding
     if params.strategies:
         db.set_setting("strategies", params.strategies)
     if params.risk:
         db.set_setting("risk_config", params.risk.model_dump())
-        
+
     engine = TradingEngine(settings, db)
-    
+
     # 3. Inject our Mocks
     engine.mode = "paper"
     engine.watchlist = [s.upper() for s in params.symbols]
@@ -198,65 +214,72 @@ async def run_backtest(
     engine.model = model
     from app.portfolio.tracker import PortfolioTracker
     engine.portfolio = PortfolioTracker()
-    
+
     # Re-initialize the pipeline & strategies since we overwrote dependencies
-    from app.strategies import SignalPipeline, create_strategies
     from app.risk.manager import RiskManager
-    
+    from app.strategies import SignalPipeline, create_strategies
+
     risk_cfg = params.risk or RiskConfig()
     engine.risk = RiskManager(risk_cfg, engine.clock)
+    # User-selected symbols in backtest are explicitly requested: exempt from static min_price/volume filters
+    engine.risk.live_mover_symbols = set([s.upper() for s in params.symbols])
     engine.pipeline = SignalPipeline(model, risk_cfg.ml_confidence_threshold if params.use_ml_gate else 0.0)
     engine.strategies = create_strategies(params.strategies)
-    
+
     from app.core.scanner import MarketScanner
+    if params.core_watchlist:
+        engine._base_watchlist = [s.upper() for s in params.core_watchlist]
     if not params.disable_scanner:
         engine.scanner = MarketScanner(
             data_manager=engine.data,
             core_watchlist=engine._base_watchlist,
             risk_config=risk_cfg,
+            use_screener=False,  # replays can never reproduce screener-driven symbols
         )
     else:
         engine.scanner = None
-        
+
     engine.state = "running"
-    
+    engine.silent = True  # replay must not build broadcast payloads per tick
+
     # 4. Tick through time
     bars_processed = 0
-    
+
     # Pre-roll the first session
     engine.portfolio.roll_session(engine.clock.session_date(params.start), params.starting_cash)
     engine.portfolio.peak_equity = params.starting_cash
-    
+
     for step in range(total_ticks):
         # We look into the future by 1 minute, just like TradingEngine does
         ts = replay_data.all_ts[step]
-        
+
         # Only simulate ticks that are actually within the requested range
         if ts < params.start:
             replay_data.current_idx += 1
             replay_data.current_ts = ts
             continue
-            
+
         engine.clock.now = (ts + timedelta(minutes=1)).to_pydatetime()
-        
+
         await engine._tick(now=engine.clock.now)
-        bars_processed += len(engine.watchlist)
-        
+        bars_processed += 1
+
         if on_progress and total_ticks and step % 200 == 0:
             on_progress(step / total_ticks)
+            await asyncio.sleep(0)  # Yield control to the event loop so WebSocket messages are sent
 
     # Wrap up
     final_now = engine.clock.now + timedelta(minutes=2)
     await engine.broker.flatten_all(reason="backtest end")
-    
+
     # Drain final fills
     while engine.broker.drain_fills():
         await engine._drain_fills(final_now)
-        
+
     engine.portfolio.mark_equity(engine.broker.equity(), final_now)
 
     metrics = compute_metrics(engine.portfolio.equity_curve, engine.portfolio.trades, params.starting_cash)
-    
+
     result = BacktestResult(
         params=params.model_dump(mode="json"),
         metrics=metrics,
