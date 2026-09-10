@@ -168,6 +168,7 @@ class MarketScanner:
         # Full-universe discovery state (lazy TradingClient + daily asset list)
         self._tclient = None
         self._universe_cache: tuple[object, list[str]] | None = None
+        self._daily_cache: dict[tuple[str, object], pd.DataFrame] = {}
 
     # ------------------------------------------------------------------
     # Stage 0 — Live mover injection via Alpaca screener
@@ -416,8 +417,9 @@ class MarketScanner:
         alpaca_symbols  = list(alpaca_by_sym.keys())
 
         # Combine static pool + Alpaca live symbols (deduplicated)
-        all_symbols = sorted(set(CANDIDATE_POOL) | set(alpaca_symbols))
-        applog.info("scanner", f"[Stage1] Evaluating {len(all_symbols)} symbols ({len(CANDIDATE_POOL)} static + {len(set(alpaca_symbols) - set(CANDIDATE_POOL))} live)")
+        base_pool = self.core_watchlist if self.core_watchlist is not None else CANDIDATE_POOL
+        all_symbols = sorted(set(base_pool) | set(alpaca_symbols))
+        applog.info("scanner", f"[Stage1] Evaluating {len(all_symbols)} symbols ({len(base_pool)} base + {len(set(alpaca_symbols) - set(base_pool))} live)")
 
         start = as_of - timedelta(days=25)
         # Quantize to end-of-session so per-day data caches stay warm all day.
@@ -428,7 +430,14 @@ class MarketScanner:
         async def _check(symbol: str, is_live: bool = False) -> dict | None:
             async with sem:
                 try:
-                    df = await self.data.history(symbol, "1Day", start, day_end, prefer_cache=True)
+                    cache_key = (symbol, now_et.date())
+                    if cache_key in self._daily_cache:
+                        df = self._daily_cache[cache_key]
+                    else:
+                        df = await self.data.history(symbol, "1Day", start, day_end, prefer_cache=True)
+                        if df is not None and len(df) >= _MIN_BARS:
+                            self._daily_cache[cache_key] = df
+
                     if df is None or len(df) < _MIN_BARS:
                         return None
 

@@ -855,6 +855,34 @@ class TradingEngine:
                 elif isinstance(self.broker, PaperBroker):
                     pos = self.broker._positions.get(fill.symbol)
                     stop = pos.stop_loss if pos is not None else None
+
+                if stop is not None:
+                    is_long = fill.side == OrderSide.BUY
+                    if is_long and stop >= fill.price:
+                        planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else round(0.015 * fill.price, 2)
+                        stop = round(fill.price - max(planned_risk, 0.01), 2)
+                        applog.warning(
+                            "engine",
+                            f"{fill.symbol}: fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f}",
+                        )
+                        if self.broker is not None:
+                            try:
+                                await self.broker.update_stop_loss(fill.symbol, stop)
+                            except Exception:
+                                pass
+                    elif not is_long and stop <= fill.price:
+                        planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else round(0.015 * fill.price, 2)
+                        stop = round(fill.price + max(planned_risk, 0.01), 2)
+                        applog.warning(
+                            "engine",
+                            f"{fill.symbol}: short fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f}",
+                        )
+                        if self.broker is not None:
+                            try:
+                                await self.broker.update_stop_loss(fill.symbol, stop)
+                            except Exception:
+                                pass
+
                 self.portfolio.note_stop(fill.symbol, stop)
         self.publish("orders", self.orders_payload())
 
@@ -1052,21 +1080,20 @@ class TradingEngine:
             if already_locked:
                 continue
 
-            # Always register floor into canonical authoritative in-memory active stops
-            active_stops[sym] = floor
-            pos.stop_loss = floor
-
             if self._floor_requested.get(sym) == floor:
                 continue
 
             updated = await self.broker.update_stop_loss(sym, floor)
             if updated:
+                pos.stop_loss = floor
+                active_stops[sym] = floor
                 self._floor_requested[sym] = floor
                 applog.info(
                     "engine",
                     f"{sym}: profit floor confirmed ({floor:.2f}, peak {peak_r:.1f}R)",
                 )
             else:
+                active_stops[sym] = floor
                 applog.warning(
                     "engine",
                     f"{sym}: broker stop update failed -- in-memory synthetic stop guard armed at {floor:.2f} (peak {peak_r:.1f}R)",
@@ -1076,7 +1103,7 @@ class TradingEngine:
     async def _check_synthetic_stops(self, positions: list, new_closed: dict, now: datetime) -> bool:  # noqa: ANN001
         """In-memory synthetic stop guard.
 
-        Monitors incoming bar extremes against pos.stop_loss / self._active_stops.
+        Monitors live market price and bar closes against pos.stop_loss / self._active_stops.
         If the price breaches the stop price and the broker stop order hasn't executed,
         fire an emergency market exit to prevent runaway losses.
         """
@@ -1090,28 +1117,29 @@ class TradingEngine:
             if stop_loss is None or stop_loss <= 0:
                 continue
 
+            curr_px = pos.market_price
             bars = new_closed.get(sym)
-            low = pos.market_price
-            high = pos.market_price
-            if bars is not None and not bars.empty:
-                last = bars.iloc[-1]
-                low = min(low, float(last["low"]))
-                high = max(high, float(last["high"]))
+            bar_close = float(bars.iloc[-1]["close"]) if bars is not None and not bars.empty else curr_px
 
             breached = False
-            if pos.qty > 0 and low <= stop_loss:
-                breached = True
-            elif pos.qty < 0 and high >= stop_loss:
-                breached = True
+            if pos.qty > 0:
+                # Long: breached if current price or latest bar close is at/below stop
+                if curr_px <= stop_loss or bar_close <= stop_loss:
+                    breached = True
+            elif pos.qty < 0:
+                # Short: breached if current price or latest bar close is at/above stop
+                if curr_px >= stop_loss or bar_close >= stop_loss:
+                    breached = True
 
             if breached:
                 applog.warning(
                     "engine",
-                    f"{sym}: Synthetic Stop Guard breached (px=[{low:.2f}, {high:.2f}] vs stop={stop_loss:.2f}) -- triggering immediate market exit",
+                    f"{sym}: Synthetic Stop Guard breached (curr_px={curr_px:.2f}, close={bar_close:.2f} vs stop={stop_loss:.2f}) -- triggering immediate market exit",
                 )
                 try:
                     await self.broker.close_position(sym, reason="stop_loss")
                     active_stops.pop(sym, None)
+                    self._floor_requested.pop(sym, None)
                     closed_any = True
                 except Exception as exc:  # noqa: BLE001
                     applog.error("engine", f"{sym}: Synthetic stop close failed: {exc}")

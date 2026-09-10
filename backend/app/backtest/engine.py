@@ -227,8 +227,7 @@ async def run_backtest(
     engine.strategies = create_strategies(params.strategies)
 
     from app.core.scanner import MarketScanner
-    if params.core_watchlist:
-        engine._base_watchlist = [s.upper() for s in params.core_watchlist]
+    engine._base_watchlist = [s.upper() for s in (params.core_watchlist or params.symbols)]
     if not params.disable_scanner:
         engine.scanner = MarketScanner(
             data_manager=engine.data,

@@ -109,9 +109,9 @@ class Rsi2Reversion(Strategy):
         stabilized_long = not self.params["require_stabilization"] or float(last["low"]) >= float(prev_bar["low"]) * 0.999
         stabilized_short = not self.params["require_stabilization"] or float(last["high"]) <= float(prev_bar["high"]) * 1.001
 
-        # Macro Trend Filters: Must be above EMA50 for longs, below EMA50 for shorts
-        macro_uptrend = close > ema50_now and ema20_now > ema50_now and close > vwap_now
-        macro_downtrend = close < ema50_now and ema20_now < ema50_now and close < vwap_now
+        # Macro Trend Filters: Bullish trend structure (EMA20 >= EMA50 or holding above EMA50) and near/above VWAP or EMA50 support
+        macro_uptrend = (ema20_now >= ema50_now or close >= ema50_now) and (close >= vwap_now or close >= ema50_now - 0.5 * effective_atr)
+        macro_downtrend = (ema20_now <= ema50_now or close <= ema50_now) and (close <= vwap_now or close <= ema50_now + 0.5 * effective_atr)
 
         # Long Entry: Extreme RSI(2) panic dip (<= 5) inside an established macro uptrend
         is_oversold_dip = (prev_rsi2 <= p["rsi2_entry"]) or (rsi2 <= p["rsi2_entry"])
