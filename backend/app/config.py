@@ -31,10 +31,10 @@ class RiskConfig(BaseModel):
     entry_order_type: str = Field("market", pattern="^(market|limit)$")
 
     # --- Core Risk ---
-    risk_per_trade_pct: float = Field(0.5, ge=0.001)
+    risk_per_trade_pct: float = Field(0.35, ge=0.001)
     max_position_pct: float = Field(25.0, ge=0.01, le=500.0)
     max_open_positions: int = Field(4, ge=1, le=10000)
-    max_daily_loss_pct: float = Field(3.0, ge=0.01, le=100.0)
+    max_daily_loss_pct: float = Field(1.5, ge=0.01, le=100.0)
     max_drawdown_pct: float = Field(20.0, ge=0.01, le=100.0)
 
     # --- Cooldowns (global + per-symbol + per-strategy) ---
@@ -42,20 +42,29 @@ class RiskConfig(BaseModel):
     cooldown_minutes: int = Field(1, ge=0, le=1440)
     symbol_cooldown_minutes: int = Field(1, ge=0, le=1440)       # per-ticker cooldown after a loss
     symbol_cooldown_escalation: bool = Field(True)               # double cooldown per repeat loss
+    symbol_max_daily_losses: int = Field(2, ge=1, le=10)         # lockout ticker after N repeat losses in a session
+    symbol_quarantine_minutes: int = Field(180, ge=1, le=1440)   # duration of ticker lockout
     strategy_consecutive_loss_limit: int = Field(3, ge=1, le=1000) # per-strategy consecutive loss limit
     strategy_cooldown_minutes: int = Field(1, ge=0, le=1440)     # per-strategy pause duration
     max_daily_trades: int = Field(50, ge=1, le=100000)           # hard cap on total entries per session
+    midday_liquidity_gate: bool = Field(True)                    # filter low-conviction signals during 11:30-13:00 ET
+    midday_min_confidence: float = Field(0.70, ge=0.0, le=1.0)
 
     # --- Session Windows ---
     no_entry_minutes_before_close: int = Field(30, ge=0, le=390)
     flatten_minutes_before_close: int = Field(5, ge=0, le=390)
     # ET windows where new entries are blocked, e.g. "10:05-10:40,15:00-15:30"
-    entry_block_windows: str = Field("", max_length=500)
+    entry_block_windows: str = Field(
+        "15:00-16:00",
+        description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+        max_length=500,
+    )
 
     # --- Instrument Quality ---
-    min_price: float = Field(0.0, ge=0.0)
+    min_price: float = Field(3.0, ge=0.0)
     min_avg_dollar_volume: float = Field(0.0, ge=0.0)
     min_stop_pct: float = Field(0.0, ge=0.0)  # 0 = original behavior (no minimum enforced)
+    max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled (calibrated to 1.8% in production/paper config)
     min_stop_range_pct: float = Field(25.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
 

@@ -1,0 +1,232 @@
+idx,session,symbol,side,strategy,entry_time,entry_px,orig_qty,orig_pnl,orig_reason,new_qty,new_exit_px,new_pnl,new_reason,new_status,delta
+1,2026-08-21,NVDA,long,news_breakout,09:33:30,218.46,112.0,-73.92,Momentum faded (Close < VWAP),0.0,218.46,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,73.92
+3,2026-08-21,QQQ,short,orb,09:37:15,711.84,17.0,33.64,Scaled out 50% at 2R,0.0,711.84,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-33.64
+7,2026-08-21,QQQ,short,orb,09:37:15,711.84,17.0,8.51,Momentum faded (Close > VWAP),0.0,711.84,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-8.51
+2,2026-08-21,INTC,long,momentum,09:50:14,91.74,266.0,-2.68,EMA9 crossed back below EMA20 -- momentum faded,272.0,91.73,-2.75,EMA9 crossed back below EMA20 -- momentum faded,EMA9 crossed back below EMA20 -- momentum faded,-0.07
+8,2026-08-21,META,long,news_breakout,09:56:13,549.79,44.0,-4.84,Momentum faded (Close < VWAP),0.0,549.79,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,4.84
+9,2026-08-21,AMZN,long,news_breakout,09:56:14,258.5653,94.0,36.16,Momentum faded (Close < VWAP),0.0,258.5653,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,-36.16
+11,2026-08-21,MU,short,orb,10:07:13,971.612,25.0,16.8,Momentum faded (Close > VWAP),25.0,970.94,16.8,Momentum faded (Close > VWAP),Momentum faded (Close > VWAP),0.0
+6,2026-08-21,NVDA,short,orb,10:08:10,216.3,56.0,84.0,Scaled out 50% at 2R,115.0,215.29,115.58,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),31.58
+10,2026-08-21,NVDA,short,orb,10:08:10,216.3,57.0,13.11,Momentum faded (Close > VWAP),115.0,215.29,115.58,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),102.47
+4,2026-08-21,SPY,short,orb,10:20:14,764.6622,32.0,-15.66,exit,32.0,765.15,-15.66,exit,exit,0.0
+5,2026-08-21,AAPL,short,momentum,10:22:20,307.5141,80.0,-43.12,exit,81.0,308.05,-43.66,exit,exit,-0.54
+12,2026-08-21,AMZN,long,momentum,11:40:18,259.6541,94.0,41.18,exit,0.0,259.6541,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-41.18
+13,2026-08-21,NVDA,short,orb,13:22:15,214.88,114.0,-25.28,exit,0.0,214.88,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),25.28
+16,2026-08-24,AMD,short,orb,09:53:15,452.85,54.0,-194.4,stop_loss,55.0,453.49,-34.92,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),159.48
+15,2026-08-24,MU,short,orb,10:03:16,890.2452,27.0,-208.03,stop_loss,28.0,893.35,-86.93,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),121.1
+14,2026-08-24,TSLA,short,rsi2_reversion,10:09:05,353.91,69.0,-13.8,RSI(2) normalized to 21,70.0,354.11,-14.0,RSI(2) normalized to 21,RSI(2) normalized to 21,-0.2
+17,2026-08-24,NVDA,short,orb,10:17:16,208.9598,117.0,-93.2,stop_loss,119.0,209.72,-90.28,Stop Loss (-1.0R),Stop Loss (-1.0R),2.92
+18,2026-08-24,AAPL,long,orb,10:46:48,312.65,78.0,-52.02,Momentum faded (Close < VWAP),0.0,312.65,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),52.02
+19,2026-08-24,MU,short,gap_and_go,11:22:14,896.51,27.0,-77.22,stop_loss,27.0,899.34,-76.46,Stop Loss (-1.0R),Stop Loss (-1.0R),0.76
+20,2026-08-24,LUNR,short,bb_squeeze,13:56:11,16.78,1451.0,-72.55,stop_loss,0.0,16.78,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),72.55
+21,2026-08-25,BMNR,long,orb,09:36:08,24.77,983.0,-294.9,stop_loss,0.0,24.77,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),294.9
+24,2026-08-25,RXRX,long,orb,09:36:09,3.33,7368.0,663.12,stop_loss,0.0,3.33,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-663.12
+22,2026-08-25,XPEV,long,momentum,09:47:11,11.2,2183.0,240.78,take_profit,2232.0,11.24,93.49,Dynamic Ratchet (+0.6R Locked),Dynamic Ratchet (+0.6R Locked),-147.29
+23,2026-08-25,MAIR,long,gap_and_go,09:53:09,28.55,852.0,-579.36,stop_loss,729.0,28.0,-399.77,Stop Loss (-1.0R),Stop Loss (-1.0R),179.59
+25,2026-08-25,TENX,long,news_breakout,10:26:09,2.21,11123.0,-444.92,Momentum faded (Close < VWAP),0.0,2.21,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,444.92
+28,2026-08-25,GEMI,long,orb,10:38:10,4.72,5126.0,-307.56,Momentum faded (Close < VWAP),0.0,4.72,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),307.56
+27,2026-08-25,IMTX,long,gap_and_go,10:40:10,9.53,2545.0,-432.65,stop_loss,2623.0,9.41,-314.02,Stop Loss (-1.0R),Stop Loss (-1.0R),118.63
+30,2026-08-25,ARCT,long,orb,10:51:05,16.03,1509.0,-799.77,stop_loss,0.0,16.03,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),799.77
+26,2026-08-25,TENX,long,momentum,11:03:06,2.22,10950.0,219.0,take_profit,4504.0,2.24,90.08,take_profit,Standard Clean Exit (Proportional Sizing),-128.92
+29,2026-08-25,PRME,long,orb,11:26:07,3.62,6645.0,-531.6,stop_loss,0.0,3.62,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),531.6
+31,2026-08-25,CLYM,long,orb,12:17:48,18.11,1316.0,-513.24,stop_loss,0.0,18.11,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),513.24
+32,2026-08-25,MAIR,short,bb_squeeze,12:17:48,27.49,877.0,0.0,exit,0.0,27.49,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),0.0
+33,2026-08-25,DKS,short,bb_squeeze,12:17:48,129.66,185.0,449.83,exit,0.0,129.66,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-449.83
+34,2026-08-26,SMR,long,orb,09:35:43,10.258,2334.0,-438.7,stop_loss,0.0,10.258,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),438.7
+35,2026-08-26,MSFT,long,orb,09:43:09,494.99,23.0,45.54,Banked +50% at +1R,0.0,494.99,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-45.54
+36,2026-08-26,MSFT,long,orb,09:43:09,494.99,24.0,-10.13,stop_loss,0.0,494.99,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),10.13
+37,2026-08-26,IBIT,long,momentum,09:59:06,44.4323,532.0,-44.3,stop_loss,562.0,44.35,-46.33,Stop Loss (-1.0R),Stop Loss (-1.0R),-2.03
+38,2026-08-26,QFIN,short,news_breakout,10:00:14,10.03,1175.0,282.0,Banked +50% at +1R,0.0,10.03,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,-282.0
+41,2026-08-26,ANF,long,gap_and_go,10:05:12,145.21,81.0,399.32,Banked +50% at +1R,78.0,143.28,-150.93,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-550.25
+42,2026-08-26,ANF,long,gap_and_go,10:05:12,145.21,82.0,19.68,stop_loss,83.0,143.28,-160.61,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-180.29
+43,2026-08-26,AVXL,short,gap_and_go,10:17:09,3.3,3582.0,214.92,Banked +50% at +1R,3030.0,3.29,15.15,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-199.77
+39,2026-08-26,SMTC,long,orb,10:31:07,140.83,168.0,-273.84,Momentum faded (Close < VWAP),0.0,140.83,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),273.84
+40,2026-08-26,SNDK,long,rsi2_reversion,11:16:09,1486.6194,16.0,61.13,RSI(2) normalized to 72,16.0,1490.44,61.13,RSI(2) normalized to 72,RSI(2) normalized to 72,0.0
+45,2026-08-26,AVXL,short,gap_and_go,13:21:55,3.3,3583.0,-35.83,stop_loss,0.0,3.3,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),35.83
+46,2026-08-26,QFIN,short,news_breakout,13:21:55,10.03,1175.0,822.5,End of day exit (15:55 ET),0.0,10.03,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-822.5
+48,2026-08-26,BHVN,long,bb_squeeze,13:21:55,16.08,1223.0,1210.77,End of day exit (15:55 ET),0.0,16.08,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-1210.77
+44,2026-08-26,SMTC,short,rsi2_reversion,13:27:11,138.5,174.0,-13.92,RSI(2) normalized to 10,0.0,138.5,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),13.92
+47,2026-08-26,SMTC,short,bb_squeeze,15:19:10,137.3868,178.0,-482.95,End of day exit (15:55 ET),0.0,137.3868,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),482.95
+49,2026-08-27,CYPH,long,news_breakout,10:10:12,1.95,12411.0,-496.44,Momentum faded (Close < VWAP),0.0,1.95,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,496.44
+55,2026-08-27,AMZN,short,momentum,10:17:05,257.33,93.0,7.44,EMA9 crossed back above EMA20 -- momentum faded,97.0,257.25,7.76,EMA9 crossed back above EMA20 -- momentum faded,EMA9 crossed back above EMA20 -- momentum faded,0.32
+50,2026-08-27,META,long,orb,10:23:05,580.54,41.0,-67.65,Momentum faded (Close < VWAP),43.0,578.89,-70.95,Momentum faded (Close < VWAP),Momentum faded (Close < VWAP),-3.3
+51,2026-08-27,SAIL,long,orb,10:26:06,20.75,1160.0,-139.2,Momentum faded (Close < VWAP),800.0,20.63,-96.0,Momentum faded (Close < VWAP),Momentum faded (Close < VWAP),43.2
+52,2026-08-27,FWDI,long,orb,10:30:11,6.72,3576.0,-35.76,Momentum faded (Close < VWAP),0.0,6.72,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),35.76
+57,2026-08-27,PURR,long,gap_and_go,10:40:11,13.3734,898.0,329.25,Banked +50% at +1R,1069.0,13.74,391.9,Banked +50% at +1R,Banked +50% at +1R,62.65
+60,2026-08-27,PURR,long,gap_and_go,10:40:11,13.3734,898.0,347.21,stop_loss,1075.0,14.12,799.32,Take Profit (+2.0R Full Target),Take Profit (+2.0R Full Target),452.11
+61,2026-08-27,BHVN,short,gap_and_go,10:42:08,15.69,1532.0,-610.23,stop_loss,1054.0,15.96,-289.85,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),320.38
+53,2026-08-27,FWDI,long,gap_and_go,10:44:11,6.7809,1749.0,-1.54,Banked +50% at +1R,3686.0,6.78,-3.32,Banked +50% at +1R,Banked +50% at +1R,-1.78
+54,2026-08-27,FWDI,long,gap_and_go,10:44:11,6.7809,1749.0,-106.55,stop_loss,3686.0,6.79,18.71,Breakeven Guard (+0.1R Locked),Breakeven Guard (+0.1R Locked),125.26
+56,2026-08-27,CYPH,long,orb,11:01:08,2.01,12009.0,-600.45,Momentum faded (Close < VWAP),0.0,2.01,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),600.45
+58,2026-08-27,FWDI,long,orb,11:10:13,6.76,1773.0,159.57,Scaled out 50% at 2R,0.0,6.76,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-159.57
+59,2026-08-27,FWDI,long,orb,11:10:13,6.76,886.0,115.18,Banked +50% at +1R,0.0,6.76,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-115.18
+62,2026-08-27,FWDI,long,orb,11:10:13,6.76,887.0,44.35,Momentum faded (Close < VWAP),0.0,6.76,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-44.35
+63,2026-08-27,NVDA,long,bb_squeeze,13:25:07,230.4655,104.0,-257.53,stop_loss,0.0,230.4655,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),257.53
+64,2026-08-27,FIG,long,rsi2_reversion,14:18:09,30.73,778.0,15.56,RSI(2) normalized to 77,0.0,30.73,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-15.56
+65,2026-08-31,HRL,short,engine,07:00:00,21.53,1120.0,-358.4,exit,0.0,21.53,0.0,decommissioned_strategy,Decommissioned Strategy: engine,358.4
+66,2026-08-31,OKTA,long,bb_squeeze,07:00:00,171.12,140.0,-379.92,exit,0.0,171.12,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,379.92
+67,2026-08-31,NEOV,long,orb,09:46:06,4.19,2244.0,-116.22,stop_loss,2386.0,4.12,-166.99,Stop Loss (-1.0R),Stop Loss (-1.0R),-50.77
+68,2026-08-31,NOW,long,orb,09:50:15,146.43,161.0,-286.16,stop_loss,170.0,144.65,-302.16,stop_loss,stop_loss,-16.0
+69,2026-08-31,TQQQ,long,bear_momentum,09:54:10,71.6062,330.0,-128.44,EMA9 crossed back below EMA20 -- momentum faded,0.0,71.6062,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,128.44
+70,2026-08-31,INTC,short,momentum,10:00:12,90.4104,130.0,93.35,Banked +50% at +1R,276.0,89.69,198.2,Banked +50% at +1R,Banked +50% at +1R,104.85
+72,2026-08-31,INTC,short,momentum,10:00:12,90.4104,131.0,41.12,EMA9 crossed back above EMA20 -- momentum faded,276.0,90.1,86.61,EMA9 crossed back above EMA20 -- momentum faded,EMA9 crossed back above EMA20 -- momentum faded,45.49
+71,2026-08-31,EPRX,short,relative_strength,10:21:09,6.48,3644.0,-182.2,stop_loss,3858.0,6.53,-192.9,stop_loss,stop_loss,-10.7
+74,2026-08-31,SMCI,long,orb,10:24:11,37.1972,318.0,113.89,Banked +50% at +1R,672.0,37.21,8.6,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-105.29
+83,2026-08-31,SMCI,long,orb,10:24:11,37.1972,318.0,0.88,stop_loss,672.0,37.21,8.6,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),7.72
+73,2026-08-31,PYPL,long,bb_squeeze,10:37:10,52.91,223.0,95.89,Banked +50% at +1R,0.0,52.91,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-95.89
+76,2026-08-31,NOW,long,orb,10:56:08,146.25,80.0,69.6,Scaled out 50% at 2R,0.0,146.25,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-69.6
+82,2026-08-31,NOW,long,orb,10:56:08,146.25,40.0,60.0,Banked +50% at +1R,0.0,146.25,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-60.0
+78,2026-08-31,PCG,short,orb,11:03:09,13.43,884.0,150.28,Banked +50% at +1R,0.0,13.43,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-150.28
+81,2026-08-31,PCG,short,orb,11:03:09,13.43,885.0,-3.42,stop_loss,0.0,13.43,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),3.42
+75,2026-08-31,ASST,long,gap_and_go,11:07:09,23.37,1015.0,-416.15,stop_loss,1069.0,23.0,-394.86,Stop Loss (-1.0R),Stop Loss (-1.0R),21.29
+79,2026-08-31,SY,long,orb,11:13:07,2.88,1639.0,180.29,Banked +50% at +1R,0.0,2.88,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-180.29
+80,2026-08-31,SY,long,orb,11:13:07,2.88,820.0,90.2,Scaled out 50% at 2R,0.0,2.88,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-90.2
+84,2026-08-31,SY,long,orb,11:13:07,2.88,820.0,0.0,stop_loss,0.0,2.88,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),0.0
+77,2026-08-31,NEOV,short,bb_squeeze,11:15:10,3.93,2407.0,-192.56,stop_loss,0.0,3.93,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,192.56
+85,2026-08-31,MARA,short,orb,12:36:48,10.55,2241.0,-291.33,stop_loss,0.0,10.55,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),291.33
+86,2026-08-31,CRWD,long,relative_strength,12:36:48,227.7931,103.0,96.5,take_profit,0.0,227.7931,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-96.5
+87,2026-08-31,AAPL,short,bb_squeeze,12:36:48,314.1,75.0,-134.27,stop_loss,0.0,314.1,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),134.27
+90,2026-08-31,CRM,long,bb_squeeze,12:36:48,261.33,90.0,-128.7,stop_loss,0.0,261.33,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),128.7
+91,2026-08-31,EIX,long,vwap_reversion,12:36:48,53.98,437.0,157.32,Reversion achieved (hit VWAP),0.0,53.98,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-157.32
+92,2026-08-31,PYPL,long,bb_squeeze,12:36:48,52.91,223.0,-2.23,stop_loss,0.0,52.91,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),2.23
+94,2026-08-31,MNSO,short,bb_squeeze,12:36:48,9.34,2526.0,50.52,End of day exit (15:55 ET),0.0,9.34,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-50.52
+95,2026-08-31,MSTR,long,bb_squeeze,12:36:48,129.8,182.0,456.68,End of day exit (15:55 ET),0.0,129.8,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-456.68
+96,2026-08-31,NOW,long,orb,12:36:48,146.25,41.0,82.22,End of day exit (15:55 ET),0.0,146.25,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-82.22
+97,2026-08-31,AMZN,short,orb,12:36:48,261.1776,90.0,37.58,End of day exit (15:55 ET),0.0,261.1776,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-37.58
+88,2026-08-31,PCG,short,relative_strength,12:38:11,13.44,1755.0,193.05,take_profit,0.0,13.44,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-193.05
+93,2026-08-31,GPRK,long,news_breakout,13:45:07,11.09,2120.0,-106.0,End of day exit (15:55 ET),0.0,11.09,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),106.0
+89,2026-08-31,ASST,short,vwap_reversion,14:26:07,23.82,990.0,-564.3,stop_loss,0.0,23.82,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),564.3
+99,2026-09-01,LIDR,long,orb,09:34:14,1.62,6016.0,-902.4,stop_loss,0.0,1.62,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),902.4
+101,2026-09-01,NIO,short,orb,09:34:27,4.0178,2339.0,-145.52,stop_loss,0.0,4.0178,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),145.52
+98,2026-09-01,JOBY,short,orb,09:35:48,6.67,1756.0,52.68,Scaled out 50% at 2R,0.0,6.67,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-52.68
+100,2026-09-01,JOBY,short,orb,09:35:48,6.67,1757.0,0.0,stop_loss,0.0,6.67,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),0.0
+107,2026-09-01,AAPL,long,bear_momentum,09:38:11,318.11,73.0,454.79,EMA9 crossed back below EMA20 -- momentum faded,0.0,318.11,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,-454.79
+103,2026-09-01,OPEN,short,gap_and_go,09:41:10,3.07,3037.0,-91.11,stop_loss,3257.0,3.1,-97.71,stop_loss,stop_loss,-6.6
+120,2026-09-01,CNXC,long,gap_and_go,09:52:13,32.7099,712.0,-918.4,stop_loss,334.0,32.78,23.41,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),941.81
+112,2026-09-01,AAOI,short,gap_and_go,09:53:09,102.2,228.0,-348.84,stop_loss,244.0,103.73,-373.32,stop_loss,stop_loss,-24.48
+131,2026-09-01,FRVO,long,gap_and_go,09:56:11,18.0343,1033.0,1710.39,Gap up continuation breakout (vol z 2.5),432.0,19.88,799.2,Take Profit (+2.0R Full Target),Take Profit (+2.0R Full Target),-911.19
+102,2026-09-01,SOFI,short,orb,09:58:09,17.43,1336.0,-146.96,stop_loss,1434.0,17.53,-143.4,Stop Loss (-1.0R),Stop Loss (-1.0R),3.56
+113,2026-09-01,ALMS,short,gap_and_go,09:59:09,10.24,2037.0,2073.95,stop_loss,950.0,9.4,799.37,Take Profit (+2.0R Full Target),Take Profit (+2.0R Full Target),-1274.58
+105,2026-09-01,ASST,long,orb,09:59:11,24.0,973.0,122.62,stop_loss,1041.0,24.16,163.99,Dynamic Ratchet (+0.6R Locked),Dynamic Ratchet (+0.6R Locked),41.37
+106,2026-09-01,NBIS,short,bear_momentum,10:13:10,196.32,120.0,-136.35,EMA9 crossed back above EMA20 -- momentum faded,0.0,196.32,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,136.35
+104,2026-09-01,HOOD,short,bear_momentum,10:19:11,104.65,226.0,-223.74,EMA9 crossed back above EMA20 -- momentum faded,0.0,104.65,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,223.74
+111,2026-09-01,SOFI,short,bb_squeeze,10:51:10,17.38,1370.0,123.3,stop_loss,0.0,17.38,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-123.3
+122,2026-09-01,EIX,long,bb_squeeze,10:59:10,54.41,435.0,953.48,stop_loss,0.0,54.41,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-953.48
+110,2026-09-01,PYPL,short,bb_squeeze,11:04:08,52.5453,448.0,-53.52,stop_loss,0.0,52.5453,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,53.52
+108,2026-09-01,AAPL,long,orb,11:05:06,323.25,36.0,58.68,Scaled out 50% at 2R,0.0,323.25,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-58.68
+128,2026-09-01,AAPL,long,orb,11:05:06,323.25,36.0,76.32,Scaled out 50% at 2R,0.0,323.25,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-76.32
+109,2026-09-01,ASST,short,news_breakout,11:15:10,24.01,982.0,-324.06,stop_loss,0.0,24.01,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,324.06
+117,2026-09-01,AMD,long,bb_squeeze,11:27:12,458.86,52.0,-13.88,stop_loss,0.0,458.86,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,13.88
+115,2026-09-01,IE,short,bb_squeeze,11:29:06,10.14,2373.0,-308.49,stop_loss,0.0,10.14,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,308.49
+116,2026-09-01,NBIS,long,bb_squeeze,11:35:09,200.5,118.0,123.9,stop_loss,0.0,200.5,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-123.9
+129,2026-09-01,NEOV,short,bb_squeeze,11:37:07,3.86,2466.0,295.92,BB Squeeze breakout down confirmed (vol z 0.3),0.0,3.86,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-295.92
+118,2026-09-01,ASST,long,bb_squeeze,11:44:08,24.47,973.0,-360.01,stop_loss,0.0,24.47,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),360.01
+114,2026-09-01,SMCI,long,rsi2_reversion,11:55:10,36.93,649.0,-37.5,RSI(2) normalized to 75,0.0,36.93,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),37.5
+132,2026-09-01,CRWD,long,vwap_reversion,11:57:10,214.75,103.0,-64.89,Abnormal Downside Reversal Event (-2.4% below VWAP),0.0,214.75,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),64.89
+123,2026-09-01,AXON,short,bb_squeeze,12:01:11,513.11,46.0,-490.82,stop_loss,0.0,513.11,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),490.82
+119,2026-09-01,NBIS,short,relative_strength,12:21:07,200.38,119.0,130.9,take_profit,0.0,200.38,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-130.9
+134,2026-09-01,ZS,short,bb_squeeze,12:32:11,177.4,134.0,-146.06,BB Squeeze breakout down confirmed (vol z -0.3),0.0,177.4,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),146.06
+124,2026-09-01,ALMS,long,vwap_reversion,13:45:11,9.2,1705.0,683.48,Reversion achieved (hit VWAP),0.0,9.2,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-683.48
+127,2026-09-01,AMD,short,bb_squeeze,13:50:08,455.151,52.0,-146.59,stop_loss,0.0,455.151,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),146.59
+121,2026-09-01,INTC,long,rsi2_reversion,14:07:07,88.54,267.0,32.04,RSI(2) normalized to 87,0.0,88.54,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-32.04
+126,2026-09-01,TQQQ,short,bb_squeeze,14:15:10,68.98,345.0,0.0,stop_loss,0.0,68.98,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),0.0
+125,2026-09-01,HOOD,short,bb_squeeze,14:29:10,103.43,231.0,-9.24,stop_loss,0.0,103.43,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),9.24
+133,2026-09-01,ALMS,short,news_breakout,14:44:09,9.49,1730.0,0.0,SHOCK Event: Massive volume dump (z 4.2) + Gap Down,0.0,9.49,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),0.0
+130,2026-09-01,EIX,short,vwap_reversion,15:25:11,58.65,412.0,-115.36,Abnormal Upside Reversal Event (3.9% above VWAP),0.0,58.65,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),115.36
+137,2026-09-02,NBIS,short,bear_momentum,09:52:11,198.755,120.0,-143.48,EMA9 crossed back above EMA20 -- momentum faded,0.0,198.755,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,143.48
+135,2026-09-02,MDB,short,gap_and_go,09:57:06,375.84,63.0,-388.71,stop_loss,66.0,381.61,-380.58,Stop Loss (-1.0R),Stop Loss (-1.0R),8.13
+139,2026-09-02,EIX,short,bb_squeeze,10:02:08,53.93,443.0,-425.28,stop_loss,0.0,53.93,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,425.28
+136,2026-09-02,GTLB,short,bear_momentum,10:03:07,51.31,467.0,-310.62,EMA9 crossed back above EMA20 -- momentum faded,0.0,51.31,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,310.62
+138,2026-09-02,MSTR,long,orb,10:06:10,124.1919,192.0,-207.72,stop_loss,201.0,124.37,35.8,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),243.52
+140,2026-09-02,GTLB,short,bear_momentum,10:12:10,51.27,463.0,-132.88,EMA9 crossed back above EMA20 -- momentum faded,0.0,51.27,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,132.88
+141,2026-09-02,CRWD,long,relative_strength,10:28:09,207.3289,114.0,-322.5,stop_loss,120.0,206.33,-119.87,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),202.63
+145,2026-09-02,PCG,short,orb,10:53:12,12.89,1831.0,-476.06,stop_loss,0.0,12.89,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),476.06
+152,2026-09-02,SOFI,long,bb_squeeze,10:54:10,17.83,1323.0,119.07,BB Squeeze breakout up confirmed (vol z 1.1),0.0,17.83,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-119.07
+142,2026-09-02,EOSE,long,bear_momentum,10:56:12,3.48,2710.0,-81.3,EMA9 crossed back below EMA20 -- momentum faded,0.0,3.48,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,81.3
+144,2026-09-02,GTLB,long,gap_and_go,11:01:09,52.26,450.0,-720.02,stop_loss,257.0,50.71,-399.23,Stop Loss (-1.0R),Stop Loss (-1.0R),320.79
+150,2026-09-02,HOOD,long,orb,11:11:08,105.49,111.0,122.1,Scaled out 50% at 2R,0.0,105.49,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-122.1
+155,2026-09-02,HOOD,long,orb,11:11:08,105.49,112.0,115.36,Scaled out 50% at 2R,0.0,105.49,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-115.36
+143,2026-09-02,FRVO,short,orb,11:26:08,17.74,1321.0,-687.05,stop_loss,0.0,17.74,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),687.05
+157,2026-09-02,CRWD,short,bb_squeeze,11:29:08,203.85,114.0,76.39,BB Squeeze breakout down confirmed (vol z -1.3),0.0,203.85,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-76.39
+156,2026-09-02,CRDO,short,bb_squeeze,12:24:09,168.2,55.0,150.7,BB Squeeze breakout down confirmed (vol z 1.5),0.0,168.2,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-150.7
+154,2026-09-02,GTLB,short,bb_squeeze,12:40:08,50.54,182.0,89.18,BB Squeeze breakout down confirmed (vol z 0.1),0.0,50.54,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-89.18
+148,2026-09-02,FRVO,short,news_breakout,12:41:08,17.73,520.0,-227.91,stop_loss,0.0,17.73,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),227.91
+153,2026-09-02,PYPL,long,bb_squeeze,12:54:09,54.2379,170.0,-4.74,BB Squeeze breakout up confirmed (vol z 0.0),0.0,54.2379,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),4.74
+149,2026-09-02,CRK,short,bb_squeeze,13:03:14,15.42,598.0,-83.72,stop_loss,0.0,15.42,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),83.72
+146,2026-09-02,INTC,long,rsi2_reversion,13:12:11,90.02,103.0,0.0,RSI(2) normalized to 83,0.0,90.02,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),0.0
+147,2026-09-02,TQQQ,long,rsi2_reversion,14:03:11,69.29,134.0,6.41,RSI(2) normalized to 81,0.0,69.29,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-6.41
+151,2026-09-02,OABI,short,bb_squeeze,15:06:10,5.12,1804.0,-36.08,BB Squeeze breakout down confirmed (vol z -0.3),0.0,5.12,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),36.08
+179,2026-09-03,AEHL,long,orb,09:32:18,7.59,1151.0,-310.77,Accepted Expansion Event: Broke above 15m OR (vol_z 2.5),0.0,7.59,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),310.77
+158,2026-09-03,MARA,long,orb,09:35:43,10.697,864.0,-101.51,stop_loss,0.0,10.697,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),101.51
+159,2026-09-03,MARA,long,gap_and_go,09:45:07,10.71,858.0,60.06,stop_loss,2334.0,10.78,153.17,Dynamic Ratchet (+0.6R Locked),Dynamic Ratchet (+0.6R Locked),93.11
+160,2026-09-03,SMMT,long,gap_and_go,09:59:07,16.2,572.0,-188.76,stop_loss,1248.0,15.99,-262.08,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-73.32
+162,2026-09-03,NVDA,long,gap_and_go,10:02:11,228.6428,40.0,-48.93,stop_loss,109.0,228.44,-22.65,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),26.28
+161,2026-09-03,SNOW,long,gap_and_go,10:05:07,377.49,24.0,-227.52,stop_loss,42.0,372.72,-200.34,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),27.18
+182,2026-09-03,DDOG,long,news_breakout,10:12:08,215.18,43.0,-50.74,SHOCK Event: Massive volume rip (z 3.9) + Gap Up,0.0,215.18,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,50.74
+163,2026-09-03,NBIS,long,bear_momentum,10:13:05,201.71,45.0,105.3,stop_loss,0.0,201.71,0.0,decommissioned_strategy,Decommissioned Strategy: bear_momentum,-105.3
+168,2026-09-03,MARA,long,gap_and_go,10:16:07,11.02,838.0,502.8,stop_loss,2106.0,11.4,799.75,Take Profit (+2.0R Full Target),Take Profit (+2.0R Full Target),296.95
+164,2026-09-03,ASST,long,news_breakout,10:23:06,25.96,353.0,-14.12,stop_loss,0.0,25.96,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,14.12
+175,2026-09-03,GOLD,short,news_breakout,10:43:10,39.94,229.0,-208.39,stop_loss,0.0,39.94,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,208.39
+166,2026-09-03,RARE,short,gap_and_go,10:47:10,14.51,630.0,-190.87,stop_loss,1373.0,14.81,-416.02,stop_loss,stop_loss,-225.15
+165,2026-09-03,ZS,short,rsi2_reversion,11:02:10,176.0,52.0,-78.0,stop_loss,142.0,177.5,-213.0,stop_loss,stop_loss,-135.0
+184,2026-09-03,NBIS,long,bb_squeeze,11:05:10,206.69,44.0,107.8,BB Squeeze breakout up confirmed (vol z 2.2),0.0,206.69,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-107.8
+185,2026-09-03,CIEN,short,orb,11:07:11,320.68,28.0,10.92,Accepted Expansion Event: Broke below 15m OR (vol_z 2.7),0.0,320.68,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-10.92
+181,2026-09-03,ASST,long,bb_squeeze,11:10:12,26.34,348.0,177.48,BB Squeeze breakout up confirmed (vol z -0.3),0.0,26.34,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-177.48
+172,2026-09-03,MSTR,short,vwap_reversion,11:15:06,138.2,66.0,-186.78,stop_loss,141.0,138.93,-102.93,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),83.85
+170,2026-09-03,ZS,short,orb,11:19:06,176.38,52.0,-78.0,stop_loss,0.0,176.38,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),78.0
+177,2026-09-03,GLXY,short,vwap_reversion,11:20:07,26.85,343.0,75.46,Abnormal Upside Reversal Event (2.9% above VWAP),600.0,26.82,18.0,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-57.46
+167,2026-09-03,SMCI,long,orb,11:21:08,36.68,125.0,40.82,Scaled out 50% at 2R,0.0,36.68,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-40.82
+169,2026-09-03,SMCI,long,orb,11:21:08,36.68,126.0,107.56,stop_loss,0.0,36.68,0.0,orb_window_block,ORB Timing Block (Outside 9:45-10:30 ET),-107.56
+176,2026-09-03,MRVL,long,bb_squeeze,11:27:10,211.0995,43.0,3.89,BB Squeeze breakout up confirmed (vol z 2.6),0.0,211.0995,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-3.89
+174,2026-09-03,NVDA,long,gap_and_go,11:30:16,227.7035,40.0,62.26,stop_loss,0.0,227.7035,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-62.26
+180,2026-09-03,MARA,long,orb,12:05:13,11.56,797.0,-15.94,Accepted Expansion Event: Broke above 15m OR (vol_z 2.7),0.0,11.56,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),15.94
+171,2026-09-03,BA,short,bb_squeeze,12:06:11,206.4,44.0,-59.84,stop_loss,0.0,206.4,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),59.84
+183,2026-09-03,METC,short,bb_squeeze,12:35:09,11.99,767.0,-184.08,BB Squeeze breakout down confirmed (vol z -0.1),0.0,11.99,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),184.08
+186,2026-09-03,MEI,short,bb_squeeze,12:51:09,15.89,576.0,63.36,BB Squeeze breakout down confirmed (vol z -0.8),0.0,15.89,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-63.36
+178,2026-09-03,SMMT,long,bb_squeeze,13:07:09,16.8,545.0,49.05,BB Squeeze breakout up confirmed (vol z 1.3),0.0,16.8,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-49.05
+173,2026-09-03,RARE,short,relative_strength,13:08:09,14.67,624.0,74.88,take_profit,0.0,14.67,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-74.88
+187,2026-09-08,RGTI,long,gap_and_go,09:37:58,16.8915,541.0,-320.02,stop_loss,676.0,16.41,-322.11,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-2.09
+188,2026-09-08,EOSE,long,orb,09:47:11,4.33,1062.0,95.58,Banked +50% at +1R,2309.0,4.42,207.81,Banked +50% at +1R,Banked +50% at +1R,112.23
+189,2026-09-08,EOSE,long,orb,09:47:11,4.33,1063.0,106.3,take_profit,2309.0,4.43,230.9,take_profit,take_profit,124.6
+190,2026-09-08,SEI,long,news_breakout,09:50:10,64.48,142.0,-180.34,stop_loss,0.0,64.48,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,180.34
+191,2026-09-08,ZS,short,orb,09:58:08,160.82,28.0,32.91,Banked +50% at +1R,155.0,159.64,182.19,Banked +50% at +1R,Banked +50% at +1R,149.28
+192,2026-09-08,ZS,short,orb,09:58:08,160.82,28.0,36.96,take_profit,155.0,159.5,204.6,take_profit,take_profit,167.64
+195,2026-09-08,MARA,long,orb,10:04:09,11.555,396.0,41.59,Banked +50% at +1R,2163.0,11.66,227.12,Banked +50% at +1R,Banked +50% at +1R,185.53
+200,2026-09-08,MARA,long,orb,10:04:09,11.555,397.0,61.55,take_profit,2163.0,11.57,27.04,Breakeven Guard (+0.1R Locked),Breakeven Guard (+0.1R Locked),-34.51
+194,2026-09-08,BNC,short,momentum,10:05:08,4.88,937.0,310.14,Banked +50% at +1R,1293.0,4.55,427.98,Banked +50% at +1R,Banked +50% at +1R,117.84
+203,2026-09-08,BNC,short,momentum,10:05:08,4.88,937.0,74.96,EMA9 crossed back above EMA20 -- momentum faded,1300.0,4.85,40.0,Breakeven Guard (+0.1R Locked),Breakeven Guard (+0.1R Locked),-34.96
+196,2026-09-08,AMD,long,gap_and_go,10:18:09,494.42,9.0,26.46,Banked +50% at +1R,50.0,497.36,147.0,Banked +50% at +1R,Banked +50% at +1R,120.54
+230,2026-09-08,AMD,long,gap_and_go,10:18:09,494.42,9.0,98.46,Banked +50% at +1R,50.0,499.96,276.96,Take Profit (+2.0R Full Target),Take Profit (+2.0R Full Target),178.5
+193,2026-09-08,ROIV,long,orb,10:18:10,40.85,225.0,85.5,take_profit,611.0,41.23,232.18,take_profit,take_profit,146.68
+206,2026-09-08,ROIV,long,gap_and_go,10:22:10,41.28,111.0,86.58,Banked +50% at +1R,553.0,41.0,-154.84,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-241.42
+210,2026-09-08,ROIV,long,gap_and_go,10:22:10,41.28,112.0,-11.2,stop_loss,560.0,41.0,-156.8,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-145.6
+197,2026-09-08,MSTR,long,bb_squeeze,10:22:12,138.9633,66.0,-41.79,stop_loss,0.0,138.9633,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,41.79
+198,2026-09-08,PHVS,long,news_breakout,10:29:09,41.0,226.0,-131.54,stop_loss,0.0,41.0,0.0,decommissioned_strategy,Decommissioned Strategy: news_breakout,131.54
+204,2026-09-08,INTC,long,gap_and_go,10:32:09,102.9403,44.0,33.48,Banked +50% at +1R,242.0,103.7,184.11,Banked +50% at +1R,Banked +50% at +1R,150.63
+228,2026-09-08,INTC,long,gap_and_go,10:32:09,102.9403,45.0,95.83,Banked +50% at +1R,242.0,104.42,357.88,Take Profit (+2.0R Full Target),Take Profit (+2.0R Full Target),262.05
+199,2026-09-08,NOW,short,rsi2_reversion,10:36:10,133.8076,68.0,-3.56,RSI(2) normalized to 22,186.0,133.86,-9.75,RSI(2) normalized to 22,RSI(2) normalized to 22,-6.19
+201,2026-09-08,NBIS,long,gap_and_go,10:45:11,240.1784,19.0,35.18,Banked +50% at +1R,104.0,242.03,192.57,Banked +50% at +1R,Banked +50% at +1R,157.39
+231,2026-09-08,NBIS,long,gap_and_go,10:45:11,240.1784,19.0,77.52,Banked +50% at +1R,104.0,243.79,375.5,Take Profit (+2.0R Full Target),Take Profit (+2.0R Full Target),297.98
+202,2026-09-08,MARA,long,bb_squeeze,10:49:12,11.72,787.0,-15.74,stop_loss,0.0,11.72,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,15.74
+205,2026-09-08,AAOI,long,gap_and_go,10:51:12,116.48,79.0,-80.58,stop_loss,184.0,115.94,-99.36,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),-18.78
+208,2026-09-08,MARA,long,bb_squeeze,11:14:29,11.82,782.0,7.82,stop_loss,0.0,11.82,0.0,decommissioned_strategy,Decommissioned Strategy: bb_squeeze,-7.82
+209,2026-09-08,MRVL,long,gap_and_go,11:16:08,230.3,40.0,-14.42,stop_loss,108.0,230.48,19.44,Structural Invalidation Cut (15m < 0.5R),Structural Invalidation Cut (15m < 0.5R),33.86
+207,2026-09-08,BNC,long,gap_and_go,11:19:12,5.173,1798.0,85.2,stop_loss,1097.0,5.22,52.0,stop_loss,stop_loss,-33.2
+211,2026-09-08,EOSE,long,bb_squeeze,11:40:15,4.56,2034.0,-61.02,stop_loss,0.0,4.56,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),61.02
+212,2026-09-08,DYN,long,bb_squeeze,11:45:11,20.1202,230.0,55.16,Banked +50% at +1R,0.0,20.1202,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-55.16
+216,2026-09-08,DYN,long,bb_squeeze,11:45:11,20.1202,231.0,9.2,stop_loss,0.0,20.1202,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-9.2
+213,2026-09-08,EAF,short,bb_squeeze,11:58:10,7.21,1283.0,-166.79,stop_loss,0.0,7.21,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),166.79
+214,2026-09-08,ASST,long,rsi2_reversion,12:13:12,26.92,343.0,20.58,RSI(2) normalized to 77,0.0,26.92,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-20.58
+215,2026-09-08,CRWV,short,vwap_reversion,12:29:13,102.4,90.0,-52.2,stop_loss,0.0,102.4,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),52.2
+217,2026-09-08,MRVL,long,bb_squeeze,12:53:11,229.0188,40.0,-2.35,stop_loss,0.0,229.0188,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),2.35
+218,2026-09-08,MRVL,long,rsi2_reversion,12:59:09,228.47,20.0,9.26,Banked +50% at +1R,0.0,228.47,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-9.26
+219,2026-09-08,MRVL,long,rsi2_reversion,12:59:09,228.47,20.0,8.8,RSI(2) normalized to 80,0.0,228.47,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-8.8
+220,2026-09-08,QCOM,short,rsi2_reversion,13:05:10,174.87,52.0,2.6,RSI(2) normalized to 20,0.0,174.87,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-2.6
+221,2026-09-08,FRMI,long,bb_squeeze,13:08:09,5.82,1592.0,-15.92,stop_loss,0.0,5.82,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),15.92
+222,2026-09-08,CRWV,short,vwap_reversion,13:18:10,103.62,44.0,23.76,Banked +50% at +1R,0.0,103.62,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-23.76
+229,2026-09-08,CRWV,short,vwap_reversion,13:18:10,103.62,45.0,161.1,Banked +50% at +1R,0.0,103.62,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),-161.1
+223,2026-09-08,SEI,long,bb_squeeze,14:29:09,64.42,143.0,-4.29,stop_loss,0.0,64.42,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),4.29
+224,2026-09-08,DYN,long,bb_squeeze,14:33:10,20.71,447.0,-17.88,stop_loss,0.0,20.71,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),17.88
+225,2026-09-08,BNC,long,momentum,14:40:13,5.25,1762.0,-193.82,EMA9 crossed back below EMA20 -- momentum faded,0.0,5.25,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),193.82
+226,2026-09-08,NUR,short,bb_squeeze,14:46:16,2.88,3208.0,-57.28,stop_loss,0.0,2.88,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),57.28
+227,2026-09-08,MARA,long,rsi2_reversion,15:19:12,11.99,769.0,-7.69,RSI(2) normalized to 74,0.0,11.99,0.0,morning_sniper_cutoff,Blocked: Morning Sniper Rule (> 11:30 AM ET),7.69

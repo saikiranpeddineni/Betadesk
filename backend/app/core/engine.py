@@ -115,6 +115,8 @@ class TradingEngine:
         # {symbol: floor} last stop level requested from the broker -- prevents
         # re-requesting (and log-spamming) an unchanged floor every tick.
         self._floor_requested: dict[str, float] = {}
+        # {symbol: stop_price} canonical authoritative active stop price per symbol
+        self._active_stops: dict[str, float] = {}
         # {(strategy, symbol): last exit ts} this session, for re-entry unlocks
         self._last_exits: dict[tuple[str, str], datetime] = {}
         # {symbol: {change_pct, rs_score}} refreshed on each successful scan
@@ -423,6 +425,12 @@ class TradingEngine:
 
         account = await self.broker.account()
         positions = await self.broker.positions()
+        for pos in positions:
+            sym_key = pos.symbol.upper()
+            if pos.stop_loss is not None and pos.stop_loss > 0:
+                self._active_stops.setdefault(sym_key, pos.stop_loss)
+            elif sym_key in self._active_stops:
+                pos.stop_loss = self._active_stops[sym_key]
 
         # 1b. Arm breakeven/trailing on any winner that has banked >= +1R,
         # regardless of strategy -- unrealized profit must never fully revert.
@@ -431,6 +439,10 @@ class TradingEngine:
         # 1b2. In-memory synthetic stop guard: enforce stop_loss immediately if broker order lags/fails
         if await self._check_synthetic_stops(positions, new_closed, now):
             positions = await self.broker.positions()
+            for pos in positions:
+                sym_key = pos.symbol.upper()
+                if sym_key in self._active_stops:
+                    pos.stop_loss = self._active_stops[sym_key]
 
         # 1c. Time stop: exit trades that never proved themselves (no follow-
         # through within N minutes). Disabled unless BOT_TIME_STOP_MIN is set.
@@ -912,6 +924,11 @@ class TradingEngine:
             harvested.discard(stale)
         for stale in [k for k in self._floor_requested if k not in positioned]:
             del self._floor_requested[stale]
+        active_stops = getattr(self, "_active_stops", None)
+        if active_stops is None:
+            active_stops = self._active_stops = {}
+        for stale in [k for k in list(active_stops) if k not in positioned]:
+            del active_stops[stale]
 
         ladder_on = os.environ.get("BOT_RUNNER_LADDER", "1") == "1"
         try:
@@ -981,8 +998,8 @@ class TradingEngine:
                 vwap_dist = abs(pos.market_price - vwap) / atr if atr > 0 else 0.0
 
                 is_exhaustion = (
-                    (pos.qty > 0 and rsi2 >= 95.0 and vwap_dist >= 2.5) or
-                    (pos.qty < 0 and rsi2 <= 5.0 and vwap_dist >= 2.5)
+                    (pos.qty > 0 and rsi2 >= 90.0 and vwap_dist >= 2.0) or
+                    (pos.qty < 0 and rsi2 <= 10.0 and vwap_dist >= 2.0)
                 )
                 if is_exhaustion and lot.strategy and lot.strategy != "manual":
                     cur_pos = await self._current_position(sym)
@@ -1008,7 +1025,7 @@ class TradingEngine:
 
             # Leg 3: Dynamic Parabolic Profit Ratchet Floor
             be = round(pos.avg_entry_price, 2)
-            cur = pos.stop_loss
+            cur = pos.stop_loss or active_stops.get(sym)
             floor = be
 
             # Optional green floor when peak reaches >= 1.20R
@@ -1019,55 +1036,82 @@ class TradingEngine:
             # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
             if ladder_on and peak_r >= arm_r:
                 locked_r = max(0.0, peak_r - buf_r)
+                # Never give back more than 35% of peak gains on super-expanded runners (peak_r >= 3.0R)
+                if peak_r >= 3.0:
+                    locked_r = max(locked_r, peak_r * 0.65)
                 ladder_px = round(pos.avg_entry_price + direction * locked_r * risk, 2)
                 if direction > 0:
                     floor = max(floor, ladder_px)
                 else:
                     floor = min(floor, ladder_px)
 
+            # Check if current stop already satisfies or exceeds the calculated floor
             already_locked = cur is not None and (
                 (direction > 0 and cur >= floor - 1e-9) or (direction < 0 and cur <= floor + 1e-9)
             )
-            if already_locked or self._floor_requested.get(sym) == floor:
+            if already_locked:
                 continue
+
+            # Always register floor into canonical authoritative in-memory active stops
+            active_stops[sym] = floor
+            pos.stop_loss = floor
+
+            if self._floor_requested.get(sym) == floor:
+                continue
+
             updated = await self.broker.update_stop_loss(sym, floor)
-            self._floor_requested[sym] = floor
-            if updated or cur is None:
-                pos.stop_loss = floor
+            if updated:
+                self._floor_requested[sym] = floor
+                applog.info(
+                    "engine",
+                    f"{sym}: profit floor confirmed ({floor:.2f}, peak {peak_r:.1f}R)",
+                )
+            else:
+                applog.warning(
+                    "engine",
+                    f"{sym}: broker stop update failed -- in-memory synthetic stop guard armed at {floor:.2f} (peak {peak_r:.1f}R)",
+                )
             self._trail_water.setdefault(sym, be)
-            applog.info("engine", f"{sym}: profit floor set ({floor:.2f}, peak {peak_r:.1f}R)")
 
     async def _check_synthetic_stops(self, positions: list, new_closed: dict, now: datetime) -> bool:  # noqa: ANN001
         """In-memory synthetic stop guard.
 
-        Monitors incoming bar extremes against pos.stop_loss. If the price
-        breaches the stop price and the broker stop order hasn't executed,
+        Monitors incoming bar extremes against pos.stop_loss / self._active_stops.
+        If the price breaches the stop price and the broker stop order hasn't executed,
         fire an emergency market exit to prevent runaway losses.
         """
         if not positions or self.broker is None:
             return False
         closed_any = False
+        active_stops = getattr(self, "_active_stops", {})
         for pos in list(positions):
             sym = pos.symbol.upper()
-            bars = new_closed.get(sym)
-            if bars is None or bars.empty or pos.stop_loss is None or pos.stop_loss <= 0:
+            stop_loss = pos.stop_loss or active_stops.get(sym)
+            if stop_loss is None or stop_loss <= 0:
                 continue
-            last = bars.iloc[-1]
-            low = float(last["low"])
-            high = float(last["high"])
+
+            bars = new_closed.get(sym)
+            low = pos.market_price
+            high = pos.market_price
+            if bars is not None and not bars.empty:
+                last = bars.iloc[-1]
+                low = min(low, float(last["low"]))
+                high = max(high, float(last["high"]))
+
             breached = False
-            if pos.qty > 0 and low <= pos.stop_loss:
+            if pos.qty > 0 and low <= stop_loss:
                 breached = True
-            elif pos.qty < 0 and high >= pos.stop_loss:
+            elif pos.qty < 0 and high >= stop_loss:
                 breached = True
 
             if breached:
                 applog.warning(
                     "engine",
-                    f"{sym}: Synthetic Stop Guard breached (px=[{low:.2f}, {high:.2f}] vs stop={pos.stop_loss:.2f}) -- triggering immediate market exit",
+                    f"{sym}: Synthetic Stop Guard breached (px=[{low:.2f}, {high:.2f}] vs stop={stop_loss:.2f}) -- triggering immediate market exit",
                 )
                 try:
                     await self.broker.close_position(sym, reason="stop_loss")
+                    active_stops.pop(sym, None)
                     closed_any = True
                 except Exception as exc:  # noqa: BLE001
                     applog.error("engine", f"{sym}: Synthetic stop close failed: {exc}")

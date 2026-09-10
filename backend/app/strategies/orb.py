@@ -187,7 +187,9 @@ class OpeningRangeBreakout(Strategy):
             # the breakout happened without us; chasing it buys exhaustion.
             if max_ext_long > 0 and ext_atr > max_ext_long:
                 return None
-            structural_stop = or_low
+            # Midpoint invalidation: breaking back below 50% of the opening range invalidates the breakout
+            or_mid = (or_high + or_low) / 2.0
+            structural_stop = max(or_mid, or_low)
             safety_stop = close - self.params["atr_stop_mult"] * atr
             stop = max(structural_stop, safety_stop)
 
@@ -216,7 +218,8 @@ class OpeningRangeBreakout(Strategy):
                 return None
             if max_ext > 0 and -ext_atr > max_ext:
                 return None
-            structural_stop = or_high
+            or_mid = (or_high + or_low) / 2.0
+            structural_stop = min(or_mid, or_high)
             safety_stop = close + self.params["atr_stop_mult"] * atr
             stop = min(structural_stop, safety_stop)
 

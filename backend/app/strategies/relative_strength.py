@@ -1,4 +1,4 @@
-﻿"""Relative Strength Strategy - Event Driven.
+"""Relative Strength Strategy - Event Driven.
 
 Trades the RELATIVE_LAG event type.
 Looks for an asset that is lagging the market but starting to catch up.
@@ -27,7 +27,7 @@ class RelativeStrength(Strategy):
     regime_weights = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 0.80,
-        Regime.RANGE: 0.10,
+        Regime.RANGE: 0.50,
         Regime.VOLATILE: 0.90,
     }
     default_params = {
@@ -89,27 +89,37 @@ class RelativeStrength(Strategy):
         local_high = float(local_df["high"].max())
         local_low = float(local_df["low"].min())
 
-        # Long setup (Sector strong, stock lagged but is breaking out)
-        if ctx.rs_score is not None and ctx.rs_score > 0.8 and dist_vwap < 0 and close_px > local_high:
+        # Long setup: High RS stock breaking local high (above VWAP leader or below VWAP catchup)
+        if ctx.rs_score is not None and ctx.rs_score > 0.8 and close_px > local_high:
+            reason = (
+                f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} > 0.8, breaking local high"
+                if dist_vwap >= 0
+                else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} > 0.8, breaking local high below VWAP"
+            )
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=0.8,
                 strategy=self.name,
-                reason=f"RELATIVE_LAG Event: RS {ctx.rs_score:.2f} > 0.8, breaking local high",
+                reason=reason,
                 price=close_px,
                 stop_loss=round(close_px - 1.5 * atr, 4),
                 take_profit=round(close_px + 1.5 * atr * self.params["reward_risk"], 4),
             )
 
-        # Short setup (Sector weak, stock lagged but is breaking down)
-        if ctx.rs_score is not None and ctx.rs_score < 0.2 and dist_vwap > 0 and close_px < local_low:
+        # Short setup: Low RS stock breaking local low (below VWAP leader breakdown or above VWAP failure)
+        if ctx.rs_score is not None and ctx.rs_score < 0.2 and close_px < local_low:
+            reason = (
+                f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low"
+                if dist_vwap <= 0
+                else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low above VWAP"
+            )
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=0.8,
                 strategy=self.name,
-                reason=f"RELATIVE_LAG Event: RS {ctx.rs_score:.2f} < 0.2, breaking local low",
+                reason=reason,
                 price=close_px,
                 stop_loss=round(close_px + 1.5 * atr, 4),
                 take_profit=round(close_px - 1.5 * atr * self.params["reward_risk"], 4),

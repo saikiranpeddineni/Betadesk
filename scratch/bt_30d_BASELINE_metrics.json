@@ -1,0 +1,18 @@
+{
+  "starting_equity": 100000.0,
+  "final_equity": 101445.61,
+  "total_return_pct": 1.45,
+  "cagr_pct": 13.55,
+  "sharpe": 0.78,
+  "sortino": 0.99,
+  "max_drawdown_pct": 1.87,
+  "total_trades": 335,
+  "win_rate": 57.9,
+  "profit_factor": 1.14,
+  "expectancy": 4.32,
+  "avg_r": 0.55,
+  "avg_win": 61.89,
+  "avg_loss": -74.9,
+  "best_trade": 383.31,
+  "worst_trade": -305.86
+}

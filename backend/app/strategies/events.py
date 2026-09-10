@@ -107,17 +107,17 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
         return EventType.SHOCK, facts
 
     # 2. REVERSAL (Abnormal Panic/Euphoria)
-    # Price is extremely extended, and selling/buying is starting to get rejected
-    if is_extended and is_rejected and abs(dist_vwap) > max(2.0, atr_pct * 2.0):
+    # Price is extended from VWAP and showing rejection wick
+    if is_extended and is_rejected and abs(dist_vwap) > max(1.25, atr_pct * 1.25):
         return EventType.REVERSAL, facts
 
     # 3. EXPANSION (Genuine Breakout)
     if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 1.0:
         return EventType.EXPANSION, facts
 
-    # 4. RELATIVE LAG
+    # 4. RELATIVE LAG / LEADER
     if rs_score is not None:
-        if (rs_score > 0.8 and dist_vwap < 0) or (rs_score < 0.2 and dist_vwap > 0):
+        if rs_score > 0.8 or rs_score < 0.2:
             return EventType.RELATIVE_LAG, facts
 
     return EventType.NONE, facts

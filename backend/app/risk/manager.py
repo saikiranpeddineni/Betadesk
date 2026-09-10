@@ -174,14 +174,24 @@ class RiskManager:
             if self.config.symbol_cooldown_minutes > 0:
                 streak = self.symbol_loss_streaks.get(symbol, 0) + 1
                 self.symbol_loss_streaks[symbol] = streak
-                factor = 2 ** min(streak - 1, 3) if self.config.symbol_cooldown_escalation else 1
-                minutes = min(self.config.symbol_cooldown_minutes * factor, 390)
+                max_symbol_losses = getattr(self.config, "symbol_max_daily_losses", 2)
+                if streak >= max_symbol_losses:
+                    quarantine_mins = getattr(self.config, "symbol_quarantine_minutes", 180)
+                    minutes = quarantine_mins
+                    applog.warning(
+                        "risk",
+                        f"TICKER QUARANTINE: {symbol} has {streak} repeat losses (limit {max_symbol_losses}) "
+                        f"-- locking out ticker for {minutes} minutes to eliminate chop",
+                    )
+                else:
+                    factor = 2 ** min(streak - 1, 3) if self.config.symbol_cooldown_escalation else 1
+                    minutes = min(self.config.symbol_cooldown_minutes * factor, 390)
+                    applog.warning(
+                        "risk",
+                        f"Loss on {symbol} (streak {streak}) -- cooling down this ticker for "
+                        f"{minutes} minutes",
+                    )
                 self.symbol_cooldowns[symbol] = now_dt + timedelta(minutes=minutes)
-                applog.warning(
-                    "risk",
-                    f"Loss on {symbol} (streak {streak}) -- cooling down this ticker for "
-                    f"{minutes} minutes",
-                )
             # Global consecutive loss tracking
             self.consecutive_losses += 1
             if self.consecutive_losses >= self.config.consecutive_loss_limit:
@@ -339,6 +349,17 @@ class RiskManager:
         for start_t, end_t in self._blocked_entry_windows():
             if start_t <= local_t <= end_t:
                 return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+
+        # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
+        if getattr(cfg, "midday_liquidity_gate", True):
+            if time(11, 30) <= local_t <= time(13, 0):
+                min_conf = getattr(cfg, "midday_min_confidence", 0.70)
+                if signal.confidence < min_conf:
+                    return RiskDecision(
+                        False,
+                        f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
+                    )
+
         if not self.clock.in_entry_window(cfg.no_entry_minutes_before_close, now):
             return RiskDecision(False, "outside entry window (market closed or too near close)")
         return RiskDecision(True, "permitted")
@@ -447,6 +468,16 @@ class RiskManager:
         if signal.action == SignalAction.ENTER_SHORT and stop_loss <= price:
             return RiskDecision(False, f"short stop must be above entry ({stop_loss:.4f} <= {price:.4f})")
 
+        # Calibrated Max Price Stop Cap: min(-1.0R, -1.8% price move)
+        max_stop_pct = getattr(cfg, "max_stop_pct", 0.0) or 0.0
+        if max_stop_pct > 0:
+            if signal.action == SignalAction.ENTER_LONG:
+                stop_floor = round(price * (1.0 - max_stop_pct / 100.0), 4)
+                stop_loss = max(stop_loss, stop_floor)
+            elif signal.action == SignalAction.ENTER_SHORT:
+                stop_cap = round(price * (1.0 + max_stop_pct / 100.0), 4)
+                stop_loss = min(stop_loss, stop_cap)
+
         stop_distance = abs(price - stop_loss)
         min_distance = max(price * 0.0005, 0.01)
         if stop_distance < min_distance:
@@ -464,13 +495,17 @@ class RiskManager:
                     f"({stop_distance / atr:.1f}x) -- no nearby invalidation",
                 )
 
-        # 9. Fixed % position sizing with Microcap Volatility Parity (< $5.00)
+        # 9. Fixed Dollar 1R Risk Parity with Microcap Volatility Parity
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
+        # For sub-$5 microcaps, clamp maximum dollar risk to at most 0.5% equity to prevent outsized losses
+        if price < 5.0:
+            risk_amount = min(risk_amount, ctx.equity * 0.005)
         qty = int(risk_amount / stop_distance)
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
         # Microcap volatility parity: cap sub-$5 stocks to max 10% of equity
         if price < 5.0:
             max_notional = min(max_notional, ctx.equity * 0.10)
+
         qty = min(qty, int(max_notional / price))
 
         # Enforce available buying power / cash limit

@@ -83,8 +83,11 @@ def bollinger(series: pd.Series, period: int = 20, num_std: float = 2.0) -> pd.D
 
 def session_vwap(df: pd.DataFrame) -> pd.Series:
     """Volume-weighted average price anchored to each U.S. trading session (ET date)."""
-    typical = (df["high"] + df["low"] + df["close"]) / 3.0
-    vol = df["volume"].astype(float)
+    high = pd.to_numeric(df["high"], errors="coerce")
+    low = pd.to_numeric(df["low"], errors="coerce")
+    close = pd.to_numeric(df["close"], errors="coerce")
+    typical = (high + low + close) / 3.0
+    vol = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
     session = df.index.tz_convert(ET).date
     pv_cum = (typical * vol).groupby(session).cumsum()
     v_cum = vol.groupby(session).cumsum().replace(0.0, np.nan)

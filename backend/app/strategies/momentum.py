@@ -42,7 +42,7 @@ class MomentumCross(Strategy):
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.10,
+        Regime.RANGE: 0.60,
         Regime.VOLATILE: 0.80,
     }
 
@@ -174,31 +174,61 @@ class MomentumCross(Strategy):
             if stretch_pct > 15.0:
                 is_bnf_panic = True
 
+        open_px = float(last["open"])
+        low_px = float(last["low"])
+        high_px = float(last["high"])
+        ema9_val = float(last["ema9"])
+        ema20_val = float(last["ema20"])
+
+        # Trend continuation: in an intact trend, price tests EMA9 and confirms support
+        continuation_long = (
+            ema9_val > ema20_val
+            and low_px <= ema9_val * 1.002
+            and close > open_px
+            and close >= ema9_val
+            and float(last["macd_hist"]) > 0
+        )
+        continuation_short = (
+            ema9_val < ema20_val
+            and high_px >= ema9_val * 0.998
+            and close < open_px
+            and close <= ema9_val
+            and float(last["macd_hist"]) < 0
+        )
+
+        long_trigger = crossed_up or continuation_long
+        short_trigger = crossed_down or continuation_short
+
         if (
-            crossed_up
+            long_trigger
             and close > vwap_now
-            and float(last["macd_hist"]) > float(prev["macd_hist"])
+            and (float(last["macd_hist"]) > float(prev["macd_hist"]) or continuation_long)
             and p["rsi_min"] <= rsi <= p["rsi_max"]
             and not structural_downtrend  # Don't buy if EMA20 is still below VWAP (bearish regime)
             and is_long_structurally_sound
         ):
             stop = close - p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
+            reason = (
+                f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}"
+                if crossed_up
+                else f"EMA9 trend continuation pullback above VWAP, RSI {rsi:.0f}"
+            )
 
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}",
+                reason=reason,
                 price=close,
                 stop_loss=stop,
                 take_profit=close + p["reward_risk"] * normal_risk,
             )
         if (
-            crossed_down
+            short_trigger
             and close < vwap_now
-            and float(last["macd_hist"]) < float(prev["macd_hist"])
+            and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
             and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
             and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
             and is_short_structurally_sound
@@ -206,15 +236,21 @@ class MomentumCross(Strategy):
         ):
             stop = close + p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
+            reason = (
+                f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}"
+                if crossed_down
+                else f"EMA9 trend continuation pullback below VWAP, RSI {rsi:.0f}"
+            )
 
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}",
+                reason=reason,
                 price=close,
                 stop_loss=stop,
                 take_profit=close - p["reward_risk"] * normal_risk,
             )
         return None
+

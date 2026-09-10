@@ -22,6 +22,7 @@ ET = ZoneInfo("America/New_York")
 class NewsBreakout(Strategy):
     name = "news_breakout"
     description = "Trades SHOCK events on massive volume spikes (News/Earnings)"
+    enabled_by_default = True
 
     is_breakout = True
     evaluation_horizons = ["60m", "close"]
@@ -36,7 +37,7 @@ class NewsBreakout(Strategy):
     default_params = {
         "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
         "reward_risk": 2.0,         # 2.0R profit target
-        "entry_cutoff_time": "11:30",  # Morning catalyst drive window only (afternoon shocks lack follow-through)
+        "entry_cutoff_time": "11:00",  # Morning catalyst drive window only (after 11:00 news shocks get faded)
         "start_time": "09:45",      # SHOCK gaps in the first minutes get faded (60d: 0% WR at open)
         "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
     }
@@ -107,12 +108,12 @@ class NewsBreakout(Strategy):
         vol_z = ctx.facts.volume_z
         atr = float(last_row.get("atr14", close_px * 0.01))
 
-        # Only process SHOCK events
-        if ctx.event_type != EventType.SHOCK:
+        # Only process high-conviction SHOCK events with volume confirmation
+        if ctx.event_type != EventType.SHOCK or vol_z < 2.0:
             return None
 
         # Shock bars that closed with wick-dominant rejection get faded next --
-        # require acceptance (body >= 30% of the bar).
+        # require strong acceptance (body >= 40% of the bar).
         if not ctx.facts.is_accepted:
             return None
 
@@ -127,9 +128,12 @@ class NewsBreakout(Strategy):
         )
 
         rr = self.params.get("reward_risk", 2.0)
+        open_today = float(df[et_dates == today].iloc[0]["open"]) if any(et_dates == today) else close_px
+        is_green_bar = close_px >= float(last_row["open"])
+        is_red_bar = close_px <= float(last_row["open"])
 
-        # 2. Long Setup: Price above VWAP, Gap > 0
-        if close_px > vwap and ctx.facts.gap_pct > 0 and long_ok:
+        # 2. Long Setup: Price above VWAP, Gap > 0, holding above open print, green trigger bar
+        if close_px > vwap and ctx.facts.gap_pct > 0 and long_ok and close_px >= open_today and is_green_bar:
             stop = close_px - self.params["atr_stop_mult"] * atr
             target = close_px + (close_px - stop) * rr
 
@@ -146,8 +150,8 @@ class NewsBreakout(Strategy):
                 trail_stop_dist=round(close_px - stop, 4),
             )
 
-        # 3. Short Setup: Price below VWAP, Gap < 0
-        if close_px < vwap and ctx.facts.gap_pct < 0 and short_ok:
+        # 3. Short Setup: Price below VWAP, Gap < 0, holding below open print, red trigger bar
+        if close_px < vwap and ctx.facts.gap_pct < 0 and short_ok and close_px <= open_today and is_red_bar:
             stop = close_px + self.params["atr_stop_mult"] * atr
             target = close_px - (stop - close_px) * rr
 
