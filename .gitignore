@@ -13,7 +13,9 @@ frontend/dist/
 
 # Local state
 .env
-data/
+/data/
+backend/data/
+!backend/app/data/
 *.db
 *.sqlite3
 *.log
