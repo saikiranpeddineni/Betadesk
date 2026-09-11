@@ -114,3 +114,56 @@ async def test_scanner_stage1_scoping():
     results = await scanner._stage1(datetime.now(UTC))
     assert len(results) >= 0  # Executes cleanly without UnboundLocalError
 
+
+@pytest.mark.asyncio
+async def test_protect_open_winners_exits_on_floor_breach():
+    """Verify that if live market price is already below the profit floor, immediate market exit fires."""
+    eng = object.__new__(TradingEngine)
+    eng._peak_r = {"SOFI": 2.5}
+    eng._banked_1r = set()
+    eng._exhaustion_harvested = set()
+    eng._floor_requested = {}
+    eng._active_stops = {}
+    eng._trail_water = {}
+
+    pos = Position(
+        symbol="SOFI",
+        qty=1304,
+        avg_entry_price=17.40,
+        market_price=17.44,  # Live price has already slipped below the 17.46 floor
+        stop_loss=17.40,
+    )
+    lot = SimpleNamespace(initial_risk_per_share=0.04, strategy="rsi2_reversion")
+    eng.portfolio = SimpleNamespace(_lots={"SOFI": lot})
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock(return_value=None)
+    eng.broker.update_stop_loss = AsyncMock(return_value=True)
+
+    # Floor will be locked at: avg_entry (17.40) + locked_r (1.5) * risk (0.04) = 17.46
+    await eng._protect_open_winners([pos], {})
+    # Since market_price (17.44) <= floor (17.46), broker.close_position must be triggered immediately
+    eng.broker.close_position.assert_awaited_once_with("SOFI", reason="profit_floor_breached")
+
+
+@pytest.mark.asyncio
+async def test_check_synthetic_stops_picks_tightest_stop():
+    """Verify that synthetic stop guard evaluates the higher/safer floor between pos.stop_loss and active_stops."""
+    eng = object.__new__(TradingEngine)
+    eng._active_stops = {"SOFI": 17.46}  # Higher floor
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock(return_value=None)
+    eng._drain_fills = AsyncMock(return_value=None)
+
+    # pos.stop_loss is at initial 17.40, live price is 17.44 (breached 17.46, but above 17.40)
+    pos = Position(
+        symbol="SOFI",
+        qty=1304,
+        avg_entry_price=17.40,
+        market_price=17.44,
+        stop_loss=17.40,
+    )
+    breached = await eng._check_synthetic_stops([pos], {}, datetime.now(UTC))
+    assert breached is True
+    eng.broker.close_position.assert_awaited_once_with("SOFI", reason="stop_loss")
+
+

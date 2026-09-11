@@ -479,7 +479,7 @@ class AlpacaBroker(Broker):
             pos = None
             try:
                 pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
-                qty = int(abs(float(pos.qty)))
+                qty = int(float(stop_orders[0].qty)) if stop_orders else int(abs(float(pos.qty)))
                 is_long = float(pos.qty) > 0
                 exit_side = ASide.SELL if is_long else ASide.BUY
                 current_price = float(pos.current_price) if getattr(pos, "current_price", None) else None

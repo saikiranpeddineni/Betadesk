@@ -910,6 +910,13 @@ class TradingEngine:
         if cur is not None:
             floor = max(cur, be) if long_pos else min(cur, be)
 
+        # Pre-flight market price check: stop must be on valid side of current price
+        if pos.market_price is not None and pos.market_price > 0:
+            if long_pos and floor >= pos.market_price:
+                return False
+            if not long_pos and floor <= pos.market_price:
+                return False
+
         updated = await self.broker.update_stop_loss(symbol, floor)
         if updated or cur is None:
             pos.stop_loss = floor
@@ -1088,11 +1095,29 @@ class TradingEngine:
             if self._floor_requested.get(sym) == floor:
                 continue
 
+            self._floor_requested[sym] = floor
+
+            # If market price has already breached the profit floor:
+            # A stop order cannot be placed through market price. Trigger immediate market exit!
+            curr_px = pos.market_price
+            if curr_px is not None and curr_px > 0:
+                is_breached = (direction > 0 and curr_px <= floor) or (direction < 0 and curr_px >= floor)
+                if is_breached:
+                    applog.warning(
+                        "engine",
+                        f"{sym}: profit floor {floor:.2f} already breached by market price {curr_px:.2f} (peak {peak_r:.1f}R) -- triggering immediate market exit",
+                    )
+                    try:
+                        await self.broker.close_position(sym, reason="profit_floor_breached")
+                        active_stops.pop(sym, None)
+                    except Exception as exc:  # noqa: BLE001
+                        applog.error("engine", f"{sym}: profit floor close failed: {exc}")
+                    continue
+
             updated = await self.broker.update_stop_loss(sym, floor)
             if updated:
                 pos.stop_loss = floor
                 active_stops[sym] = floor
-                self._floor_requested[sym] = floor
                 applog.info(
                     "engine",
                     f"{sym}: profit floor confirmed ({floor:.2f}, peak {peak_r:.1f}R)",
@@ -1118,9 +1143,10 @@ class TradingEngine:
         active_stops = getattr(self, "_active_stops", {})
         for pos in list(positions):
             sym = pos.symbol.upper()
-            stop_loss = pos.stop_loss or active_stops.get(sym)
-            if stop_loss is None or stop_loss <= 0:
+            stops = [s for s in (pos.stop_loss, active_stops.get(sym)) if s is not None and s > 0]
+            if not stops:
                 continue
+            stop_loss = max(stops) if pos.qty > 0 else min(stops)
 
             curr_px = pos.market_price
             bars = new_closed.get(sym)
@@ -1144,7 +1170,8 @@ class TradingEngine:
                 try:
                     await self.broker.close_position(sym, reason="stop_loss")
                     active_stops.pop(sym, None)
-                    self._floor_requested.pop(sym, None)
+                    if getattr(self, "_floor_requested", None) is not None:
+                        self._floor_requested.pop(sym, None)
                     closed_any = True
                 except Exception as exc:  # noqa: BLE001
                     applog.error("engine", f"{sym}: Synthetic stop close failed: {exc}")
