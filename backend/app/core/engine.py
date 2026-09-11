@@ -536,7 +536,8 @@ class TradingEngine:
             return None
         symbol = position.symbol.upper()
 
-        lot = self.portfolio._lots.get(symbol) if self.portfolio else None
+        portfolio = getattr(self, "portfolio", None)
+        lot = portfolio._lots.get(symbol) if portfolio else None
         risk = lot.initial_risk_per_share if lot else None
         direction = 1.0 if position.qty > 0 else -1.0
 
@@ -573,6 +574,8 @@ class TradingEngine:
             cand = round(water - effective_dist, 2)
             if be_stop is not None:
                 cand = max(cand, be_stop)
+            if position.market_price is not None and position.market_price > 0 and cand >= position.market_price:
+                return None
             if position.stop_loss is None or cand > position.stop_loss + 0.004:
                 return cand
         else:
@@ -581,6 +584,8 @@ class TradingEngine:
             cand = round(water + effective_dist, 2)
             if be_stop is not None:
                 cand = min(cand, be_stop)
+            if position.market_price is not None and position.market_price > 0 and cand <= position.market_price:
+                return None
             if position.stop_loss is None or cand < position.stop_loss - 0.004:
                 return cand
         return None

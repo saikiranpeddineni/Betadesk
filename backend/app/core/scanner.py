@@ -444,7 +444,6 @@ class MarketScanner:
 
                     # Staleness check
                     latest = df.index[-1]
-                    now_et = as_of.astimezone(ZoneInfo("America/New_York"))
                     lag    = now_et - pd.Timestamp(latest).tz_convert(ZoneInfo("America/New_York"))
                     if lag > timedelta(days=_MAX_LAG_DAYS):
                         return None
