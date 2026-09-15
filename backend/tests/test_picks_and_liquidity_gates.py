@@ -1,0 +1,170 @@
+"""Tests for liquidity gates, volume participation caps, and noise-proof stop cushions on live picks."""
+
+from datetime import UTC, datetime
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.config import RiskConfig
+from app.core.clock import MarketClock
+from app.core.domain import Signal, SignalAction
+from app.risk.manager import AccountContext, RiskManager
+from app.strategies.base import StrategyContext
+from app.strategies.rsi_reversion import Rsi2Reversion
+
+NOW = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
+
+
+def _make_bars(n=40, base_px=100.0, volume=10_000.0, atr=1.0, vwap=100.0):
+    idx = pd.date_range(start="2026-09-15 14:00", periods=n, freq="1min", tz="UTC")
+    df = pd.DataFrame(
+        {
+            "open": [base_px] * n,
+            "high": [base_px + 0.5] * n,
+            "low": [base_px - 0.5] * n,
+            "close": [base_px] * n,
+            "volume": [volume] * n,
+            "vwap": [vwap] * n,
+            "atr14": [atr] * n,
+            "rsi2": [4.0] * n,
+            "ema20": [base_px + 0.1] * n,
+            "ema50": [base_px - 0.2] * n,
+        },
+        index=idx,
+    )
+    return df
+
+
+def test_live_mover_illiquid_volume_rejected():
+    """Verify that even screener-discovered live movers are rejected if dollar volume is < $20k/min."""
+    cfg = RiskConfig()
+    rm = RiskManager(cfg, MarketClock(always_open=True))
+    rm.live_mover_symbols.add("ASST")
+
+    ctx = AccountContext(
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=100_000.0,
+        positions=[],
+        day_pnl=0.0,
+        session_start_equity=100_000.0,
+        peak_equity=100_000.0,
+        day_trades_today=0,
+    )
+
+    sig = Signal(
+        symbol="ASST",
+        action=SignalAction.ENTER_LONG,
+        price=10.00,
+        stop_loss=9.50,
+        confidence=0.8,
+        strategy="rsi2_reversion",
+    )
+
+    # 1. Illiquid mover: 500 shares/min * $10 = $5,000/min dollar volume (< $20k floor) -> REJECTED
+    bars_illiquid = _make_bars(n=40, base_px=10.0, volume=500.0)
+    dec_illiquid = rm.evaluate_entry(sig, ctx, bars_illiquid)
+    assert dec_illiquid.approved is False
+    assert "illiquid" in dec_illiquid.reason
+
+    # 2. Liquid mover: 3,000 shares/min * $10 = $30,000/min dollar volume (>= $20k floor) -> APPROVED
+    bars_liquid = _make_bars(n=40, base_px=10.0, volume=3000.0)
+    dec_liquid = rm.evaluate_entry(sig, ctx, bars_liquid)
+    assert dec_liquid.approved is True
+
+
+def test_volume_participation_cap():
+    """Verify that order qty is capped to at most 50% of the median 1-minute volume."""
+    cfg = RiskConfig(
+        risk_per_trade_pct=0.35,  # $350 on $100k
+        max_order_shares=1500,
+        max_volume_participation_pct=50.0,
+    )
+    rm = RiskManager(cfg, MarketClock(always_open=True))
+
+    ctx = AccountContext(
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=100_000.0,
+        positions=[],
+        day_pnl=0.0,
+        session_start_equity=100_000.0,
+        peak_equity=100_000.0,
+        day_trades_today=0,
+    )
+
+    # Stock at $50.00 with 0.50 stop distance (planned risk = $350 / 0.50 = 700 shares)
+    sig = Signal(
+        symbol="CRWD",
+        action=SignalAction.ENTER_LONG,
+        price=50.00,
+        stop_loss=49.50,
+        confidence=0.8,
+        strategy="trend_pullback",
+    )
+    # Median 1-min volume is 600 shares (50% = 300 shares)
+    bars = _make_bars(n=40, base_px=50.0, volume=600.0)
+    decision = rm.evaluate_entry(sig, ctx, bars)
+    assert decision.approved is True
+    # 700 shares must be clamped down to 300 shares (50% participation)
+    assert decision.order.qty == 300
+
+
+def test_min_stop_pct_cushion_prevents_micro_stops():
+    """Verify that min_stop_pct (0.50%) forces at least 50 bps stop cushion on large caps."""
+    cfg = RiskConfig(min_stop_pct=0.50)
+    rm = RiskManager(cfg, MarketClock(always_open=True))
+
+    ctx = AccountContext(
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=100_000.0,
+        positions=[],
+        day_pnl=0.0,
+        session_start_equity=100_000.0,
+        peak_equity=100_000.0,
+        day_trades_today=0,
+    )
+
+    # $200 stock with microscopic 10-cent stop (0.05% stop)
+    sig = Signal(
+        symbol="CRWD",
+        action=SignalAction.ENTER_LONG,
+        price=200.00,
+        stop_loss=199.90,  # 0.05% stop
+        confidence=0.8,
+        strategy="rsi2_reversion",
+    )
+    bars = _make_bars(n=40, base_px=200.0, volume=5000.0)
+    decision = rm.evaluate_entry(sig, ctx, bars)
+    assert decision.approved is True
+    # Stop loss must be adjusted to at least 0.50% ($1.00 cushion) -> 199.00
+    assert decision.order.stop_loss <= 199.00
+
+
+def test_rsi2_reversion_breathing_room_and_vwap_alignment():
+    """Verify that RSI2 reversion enforces 2.0x ATR / 0.60% stop and strict VWAP alignment."""
+    strat = Rsi2Reversion()
+    ctx = StrategyContext(position=None, equity=100_000.0, regime=None, now=NOW)
+
+    # Case 1: Oversold dip in Uptrend (Above VWAP) -> Generates Long with >= 2.0 ATR stop
+    # Close = 101.0, Open = 100.8 (Green bar), VWAP = 100.0, ATR = 1.0
+    bars_bull = _make_bars(n=80, base_px=101.0, atr=1.0, vwap=100.0)
+    bars_bull.loc[bars_bull.index[-1], "open"] = 100.8
+    bars_bull.loc[bars_bull.index[-1], "close"] = 101.0
+    bars_bull.loc[bars_bull.index[-1], "rsi2"] = 3.0
+    bars_bull.loc[bars_bull.index[-2], "rsi2"] = 4.0
+
+    sig_bull = strat.on_bar(ctx, "CRWD", bars_bull)
+    assert sig_bull is not None
+    assert sig_bull.action == SignalAction.ENTER_LONG
+    # Stop distance must be at least 2.0 * ATR = 2.0 -> stop <= 99.00
+    assert sig_bull.stop_loss <= 99.00
+
+    # Case 2: Falling knife below VWAP (Close = 99.0 < VWAP 100.0) -> Must NOT generate Long!
+    bars_bear = _make_bars(n=80, base_px=99.0, atr=1.0, vwap=100.0)
+    bars_bear.loc[bars_bear.index[-1], "open"] = 98.8
+    bars_bear.loc[bars_bear.index[-1], "close"] = 99.0
+    bars_bear.loc[bars_bear.index[-1], "rsi2"] = 3.0
+    sig_bear = strat.on_bar(ctx, "CRWD", bars_bear)
+    assert sig_bear is None, "RSI2 dip-buy must be rejected when price is below VWAP"

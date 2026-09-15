@@ -62,13 +62,14 @@ class RiskConfig(BaseModel):
     )
 
     # --- Instrument Quality ---
-    min_price: float = Field(3.0, ge=0.0)
-    min_avg_dollar_volume: float = Field(0.0, ge=0.0)
-    min_stop_pct: float = Field(0.0, ge=0.0)  # 0 = original behavior (no minimum enforced)
+    min_price: float = Field(5.0, ge=0.0)
+    min_avg_dollar_volume: float = Field(25000.0, ge=0.0)
+    min_stop_pct: float = Field(0.50, ge=0.0)  # 0.50% minimum stop cushion to prevent noise choking
     max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled (calibrated to 1.8% in production/paper config)
     min_stop_range_pct: float = Field(25.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
     max_order_shares: int = Field(1500, ge=1, le=100000)         # hard ceiling on shares per single order to cap low-dollar volatility
+    max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0) # max % of median 1-min volume per clip
 
     # --- Profit Lock ---
     enable_daily_profit_lock: bool = Field(True)

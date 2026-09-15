@@ -402,19 +402,22 @@ class RiskManager:
         if ctx.day_trades_today >= cfg.max_daily_trades:
             return RiskDecision(False, f"daily trade cap ({cfg.max_daily_trades}) reached")
 
-        # 4. Market data quality
+        # 4. Market data quality & instrument liquidity
         if bars.empty:
             return RiskDecision(False, "no market data")
         price = signal.price or float(bars["close"].iloc[-1])
-        # Screener-discovered live movers bypass instrument-quality floors
-        # (policy: never reject a scanner/screener symbol on size or liquidity)
-        if symbol not in self.live_mover_symbols:
-            if price < cfg.min_price:
-                return RiskDecision(False, f"price {price:.2f} below minimum {cfg.min_price}")
+        # Live movers have a relaxed price floor ($3.00) and relaxed dollar-volume floor ($20k/min),
+        # but are NEVER permitted to trade on zero liquidity or sub-penny manipulation.
+        price_floor = 3.0 if symbol in self.live_mover_symbols else cfg.min_price
+        if price < price_floor:
+            return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
+
+        dvol_floor = 20_000.0 if symbol in self.live_mover_symbols else cfg.min_avg_dollar_volume
+        if dvol_floor > 0:
             recent = bars.tail(30)
-            avg_dollar_vol = float((recent["close"] * recent["volume"]).mean())
-            if avg_dollar_vol < cfg.min_avg_dollar_volume:
-                return RiskDecision(False, f"illiquid: avg ${avg_dollar_vol:,.0f}/min below minimum")
+            avg_dollar_vol = float((recent["close"] * recent["volume"]).mean()) if not recent.empty else 0.0
+            if avg_dollar_vol < dvol_floor:
+                return RiskDecision(False, f"illiquid: avg ${avg_dollar_vol:,.0f}/min below minimum ${dvol_floor:,.0f}")
 
         # 5. PDT protection (rolling window)
         pdt_count = ctx.rolling_day_trades if ctx.rolling_day_trades > 0 else ctx.day_trades_today
@@ -518,6 +521,21 @@ class RiskManager:
         max_shares = getattr(cfg, "max_order_shares", 1500)
         if max_shares > 0:
             qty = min(qty, max_shares)
+
+        # Volume participation cap: order size should not exceed max_volume_participation_pct of median 1-min volume
+        recent_vol = bars["volume"].tail(15)
+        if not recent_vol.empty:
+            med_vol = float(recent_vol.median())
+            if med_vol > 0:
+                part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
+                vol_cap = max(50, int(med_vol * part_pct))
+                if qty > vol_cap:
+                    applog.info(
+                        "risk",
+                        f"{symbol}: order qty {qty} capped to {vol_cap} by volume participation "
+                        f"({part_pct*100:.0f}% of {med_vol:.0f} median 1m vol)",
+                    )
+                    qty = float(vol_cap)
 
         # Enforce available buying power / cash limit
         avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)

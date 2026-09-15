@@ -31,7 +31,8 @@ class Rsi2Reversion(Strategy):
         "rsi2_exit": 80.0,
         "rsi2_profit_r": 1.75,    # Target at least 1.75R before normalization exit to preserve runners
         "ema_slope_lookback": 15,
-        "atr_stop_mult": 1.2,     # Tight structural stop multiplier
+        "atr_stop_mult": 2.0,     # 2.0x ATR breathing room to prevent 1-minute noise suffocation
+        "min_stop_pct": 0.006,    # 0.60% minimum stop cushion
         "reward_risk": 2.0,       # Target 2.0R for positive asymmetry
         "skip_volatile_regime": True,
         "require_stabilization": True,
@@ -130,15 +131,16 @@ class Rsi2Reversion(Strategy):
         stabilized_long = not self.params["require_stabilization"] or float(last["low"]) >= float(prev_bar["low"]) * 0.999
         stabilized_short = not self.params["require_stabilization"] or float(last["high"]) <= float(prev_bar["high"]) * 1.001
 
-        # Macro Trend Filters: Bullish trend structure (EMA20 >= EMA50 or holding above EMA50) and near/above VWAP or EMA50 support
-        macro_uptrend = (ema20_now >= ema50_now or close >= ema50_now) and (close >= vwap_now or close >= ema50_now - 0.5 * effective_atr)
-        macro_downtrend = (ema20_now <= ema50_now or close <= ema50_now) and (close <= vwap_now or close <= ema50_now + 0.5 * effective_atr)
+        # Macro Trend Filters: Strict VWAP alignment prevents fading runaway bull trends or longing falling knives
+        macro_uptrend = (close >= vwap_now) and (ema20_now >= ema50_now or close >= ema50_now)
+        macro_downtrend = (close <= vwap_now) and (ema20_now <= ema50_now or close <= ema50_now)
 
         # Long Entry: Extreme RSI(2) panic dip (<= 5) inside an established macro uptrend
         is_oversold_dip = (prev_rsi2 <= p["rsi2_entry"]) or (rsi2 <= p["rsi2_entry"])
         if is_oversold_dip and macro_uptrend and is_green and stabilized_long:
-            stop = close - p["atr_stop_mult"] * effective_atr
-            risk = close - stop
+            stop_dist = max(close * p.get("min_stop_pct", 0.006), p["atr_stop_mult"] * effective_atr)
+            stop = close - stop_dist
+            risk = stop_dist
             min_dip = min(prev_rsi2, rsi2)
             return Signal(
                 symbol=symbol,
@@ -157,8 +159,9 @@ class Rsi2Reversion(Strategy):
         short_entry_thresh = 100 - p["rsi2_entry"]
         is_overbought_spike = (prev_rsi2 >= short_entry_thresh) or (rsi2 >= short_entry_thresh)
         if is_overbought_spike and macro_downtrend and is_red and stabilized_short:
-            stop = close + p["atr_stop_mult"] * effective_atr
-            risk = stop - close
+            stop_dist = max(close * p.get("min_stop_pct", 0.006), p["atr_stop_mult"] * effective_atr)
+            stop = close + stop_dist
+            risk = stop_dist
             max_spike = max(prev_rsi2, rsi2)
             return Signal(
                 symbol=symbol,
