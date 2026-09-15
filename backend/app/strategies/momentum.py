@@ -75,9 +75,6 @@ class MomentumCross(Strategy):
             if ctx.position.strategy != self.name:
                 return None
 
-            vwap_val = float(last.get("vwap", close))
-
-            # (Scale out logic removed, peak run used hard take profit)
             from datetime import time
             from zoneinfo import ZoneInfo
             ET = ZoneInfo("America/New_York")
@@ -92,6 +89,27 @@ class MomentumCross(Strategy):
                     price=close,
                 )
 
+            initial = ctx.position.initial_qty
+            has_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+            vwap_val = float(last.get("vwap", close))
+
+            # If the trade has scaled out into a runner:
+            # Do NOT kill on 1-min EMA cross -- let the runner run with the profit ladder!
+            # Only exit runner if structural thesis breaks below VWAP - 0.5 ATR
+            if has_runner:
+                if ctx.position.qty > 0 and close < (vwap_val - 0.5 * effective_atr):
+                    return Signal(
+                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                        strategy=self.name, reason="Runner momentum thesis broken (Close < VWAP - 0.5 ATR)", price=close
+                    )
+                elif ctx.position.qty < 0 and close > (vwap_val + 0.5 * effective_atr):
+                    return Signal(
+                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                        strategy=self.name, reason="Runner momentum thesis broken (Close > VWAP + 0.5 ATR)", price=close
+                    )
+                return None
+
+            # Non-runner initial position: standard momentum exit on EMA cross
             if ctx.position.qty > 0 and crossed_down:
                 return Signal(
                     symbol=symbol,

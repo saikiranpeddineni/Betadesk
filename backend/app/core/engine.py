@@ -1079,6 +1079,9 @@ class TradingEngine:
                 # Never give back more than 35% of peak gains on super-expanded runners (peak_r >= 3.0R)
                 if peak_r >= 3.0:
                     locked_r = max(locked_r, peak_r * 0.65)
+                # On massive runners (peak_r >= 5.0R), protect at least 75% of peak gains
+                if peak_r >= 5.0:
+                    locked_r = max(locked_r, peak_r * 0.75)
                 ladder_px = round(pos.avg_entry_price + direction * locked_r * risk, 2)
                 if direction > 0:
                     floor = max(floor, ladder_px)

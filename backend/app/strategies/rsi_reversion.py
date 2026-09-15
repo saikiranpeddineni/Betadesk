@@ -67,6 +67,25 @@ class Rsi2Reversion(Strategy):
             # Avoid premature exit: Only exit on RSI normalization IF trade has achieved structural profit target (>= 1.75R)
             entry_px = ctx.position.avg_entry_price
             min_profit_r = p.get("rsi2_profit_r", 1.75)
+            initial = ctx.position.initial_qty
+            is_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+
+            # Active runners: Let them run with the progressive profit ladder!
+            # Only exit runner if extreme exhaustion spike (RSI >= 95 or <= 5) or EOD (15:55 ET)
+            if is_runner:
+                if (ctx.position.qty > 0 and rsi2 >= 95.0 and (close - entry_px) >= 2.5 * atr) or \
+                   (ctx.position.qty < 0 and rsi2 <= 5.0 and (entry_px - close) >= 2.5 * atr):
+                    profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
+                    return Signal(
+                        symbol=symbol,
+                        action=SignalAction.EXIT,
+                        confidence=1.0,
+                        strategy=self.name,
+                        reason=f"Exhaustion peak harvest on runner (RSI2 {rsi2:.0f}, +{profit_dist/atr:.1f}R)",
+                        price=close,
+                    )
+                return None
+
             if ctx.position.qty > 0:
                 profit_dist = close - entry_px
                 if rsi2 >= p["rsi2_exit"] and profit_dist >= min_profit_r * atr:
