@@ -161,6 +161,7 @@ class RiskManager:
     def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None) -> None:
         strategy = trade.strategy or "manual"
         now_dt = now or datetime.now(UTC)
+        symbol = trade.symbol.upper()
 
         # Scratches (breakeven stops / trail exits near entry) are neither wins
         # nor losses for streak purposes -- punishing them would pause trading
@@ -169,7 +170,6 @@ class RiskManager:
         is_scratch = r is not None and -0.35 < float(r) < 0.35
 
         if trade.pnl <= 0 and not is_scratch:
-            symbol = trade.symbol.upper()
             # Per-symbol cooldown, escalating on repeat losses of the same ticker
             if self.config.symbol_cooldown_minutes > 0:
                 streak = self.symbol_loss_streaks.get(symbol, 0) + 1
@@ -216,6 +216,12 @@ class RiskManager:
             if not is_scratch:
                 self.consecutive_losses = 0
                 self.strategy_consecutive_losses[strategy] = 0
+                # Post-win cooldown: prevent immediately re-entering and churning the exact same ticker after banking profits
+                win_cooldown = getattr(self.config, "symbol_win_cooldown_minutes", 15)
+                if win_cooldown > 0 and trade.pnl > 0:
+                    existing_cd = self.symbol_cooldowns.get(symbol)
+                    target_cd = now_dt + timedelta(minutes=win_cooldown)
+                    self.symbol_cooldowns[symbol] = max(existing_cd, target_cd) if existing_cd else target_cd
             self.symbol_loss_streaks.pop(trade.symbol.upper(), None)
             # Clear expired strategy cooldowns
             now_dt2 = now_dt
@@ -507,6 +513,11 @@ class RiskManager:
             max_notional = min(max_notional, ctx.equity * 0.10)
 
         qty = min(qty, int(max_notional / price))
+
+        # Enforce maximum order shares ceiling to prevent liquidity slippage on lower-priced stocks
+        max_shares = getattr(cfg, "max_order_shares", 1500)
+        if max_shares > 0:
+            qty = min(qty, max_shares)
 
         # Enforce available buying power / cash limit
         avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)

@@ -1101,7 +1101,7 @@ class TradingEngine:
             # A stop order cannot be placed through market price. Trigger immediate market exit!
             curr_px = pos.market_price
             if curr_px is not None and curr_px > 0:
-                is_breached = (direction > 0 and curr_px <= floor) or (direction < 0 and curr_px >= floor)
+                is_breached = (direction > 0 and curr_px < floor - 0.005) or (direction < 0 and curr_px > floor + 0.005)
                 if is_breached:
                     applog.warning(
                         "engine",

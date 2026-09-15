@@ -29,6 +29,7 @@ class Rsi2Reversion(Strategy):
     default_params = {
         "rsi2_entry": 5.0,        # Extreme panic dip only (5.0 vs 10.0)
         "rsi2_exit": 80.0,
+        "rsi2_profit_r": 1.75,    # Target at least 1.75R before normalization exit to preserve runners
         "ema_slope_lookback": 15,
         "atr_stop_mult": 1.2,     # Tight structural stop multiplier
         "reward_risk": 2.0,       # Target 2.0R for positive asymmetry
@@ -63,11 +64,12 @@ class Rsi2Reversion(Strategy):
                     price=close,
                 )
 
-            # Avoid premature exit: Only exit on RSI normalization IF trade is in profit by at least 1.0 ATR
+            # Avoid premature exit: Only exit on RSI normalization IF trade has achieved structural profit target (>= 1.75R)
             entry_px = ctx.position.avg_entry_price
+            min_profit_r = p.get("rsi2_profit_r", 1.75)
             if ctx.position.qty > 0:
                 profit_dist = close - entry_px
-                if rsi2 >= p["rsi2_exit"] and profit_dist >= 1.0 * atr:
+                if rsi2 >= p["rsi2_exit"] and profit_dist >= min_profit_r * atr:
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.EXIT,
@@ -78,7 +80,7 @@ class Rsi2Reversion(Strategy):
                     )
             elif ctx.position.qty < 0:
                 profit_dist = entry_px - close
-                if rsi2 <= (100 - p["rsi2_exit"]) and profit_dist >= 1.0 * atr:
+                if rsi2 <= (100 - p["rsi2_exit"]) and profit_dist >= min_profit_r * atr:
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.EXIT,
