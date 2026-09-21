@@ -165,9 +165,13 @@ class RiskManager:
 
         # Scratches (breakeven stops / trail exits near entry) are neither wins
         # nor losses for streak purposes -- punishing them would pause trading
-        # after routine runner-protection exits.
+        # after routine runner-protection exits. Real losses must not bypass cooldowns.
         r = trade.r_multiple
-        is_scratch = r is not None and -0.35 < float(r) < 0.35
+        is_scratch = trade.pnl == 0.0 or (
+            trade.pnl_pct is not None
+            and abs(trade.pnl_pct) <= 0.08
+            and (r is not None and abs(float(r)) <= 0.15)
+        )
 
         if trade.pnl <= 0 and not is_scratch:
             # Per-symbol cooldown, escalating on repeat losses of the same ticker
@@ -406,13 +410,13 @@ class RiskManager:
         if bars.empty:
             return RiskDecision(False, "no market data")
         price = signal.price or float(bars["close"].iloc[-1])
-        # Live movers have a relaxed price floor ($3.00) and relaxed dollar-volume floor ($20k/min),
+        # Live movers have a relaxed price floor ($1.50) and relaxed dollar-volume floor ($10k/min),
         # but are NEVER permitted to trade on zero liquidity or sub-penny manipulation.
-        price_floor = 3.0 if symbol in self.live_mover_symbols else cfg.min_price
+        price_floor = min(1.50, cfg.min_price) if symbol in self.live_mover_symbols else cfg.min_price
         if price < price_floor:
             return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
 
-        dvol_floor = 20_000.0 if symbol in self.live_mover_symbols else cfg.min_avg_dollar_volume
+        dvol_floor = min(10_000.0, cfg.min_avg_dollar_volume) if symbol in self.live_mover_symbols else cfg.min_avg_dollar_volume
         if dvol_floor > 0:
             recent = bars.tail(30)
             avg_dollar_vol = float((recent["close"] * recent["volume"]).mean()) if not recent.empty else 0.0

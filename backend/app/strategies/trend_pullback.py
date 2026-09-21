@@ -32,9 +32,9 @@ class TrendPullback(Strategy):
         Regime.VOLATILE: 0.80,
     }
     default_params = {
-        "min_er20": 0.25,       # Efficiency Ratio -- trend strength gate
+        "min_er20": 0.45,       # Efficiency Ratio -- filter out sideways midday noise
         "max_vol_z": 1.5,       # allow institutional support volume on the bounce
-        "min_wick_ratio": 0.20, # rejection wick must be >= 20% of candle range
+        "min_wick_ratio": 0.25, # rejection wick must be >= 25% of candle range
         "reward_risk": 2.5,
         "stop_atr_buffer": 0.75, # breathing room below swing low to eliminate 1-min noise shakeouts
     }
@@ -166,8 +166,8 @@ class TrendPullback(Strategy):
                 if 35.0 <= rsi14 <= 65.0:
                     lower_wick = min(open_px, close_px) - low_px
                     wick_ratio = lower_wick / candle_range
-                    # Trigger: confirmed bullish rejection candle closing green and taking out prev bar
-                    if close_px > open_px and close_px >= ema20 * 0.998 and (wick_ratio >= p["min_wick_ratio"] or close_px > prev_high * 0.999):
+                    # Trigger: confirmed bullish rejection candle closing green with mandatory wick
+                    if close_px > open_px and close_px >= ema20 * 0.998 and wick_ratio >= p["min_wick_ratio"]:
                         confidence = min(0.90, 0.60 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
                         # Structural swing-low stop: below the bounce pivot with noise breathing room
                         swing_low = min(low_px, prev_low)
@@ -198,8 +198,8 @@ class TrendPullback(Strategy):
                 if 35.0 <= rsi14 <= 65.0:
                     upper_wick = high_px - max(open_px, close_px)
                     wick_ratio = upper_wick / candle_range
-                    # Trigger: confirmed bearish rejection candle closing red and taking out prev bar
-                    if close_px < open_px and close_px <= ema20 * 1.002 and (wick_ratio >= p["min_wick_ratio"] or close_px < prev_low * 1.001):
+                    # Trigger: confirmed bearish rejection candle closing red with mandatory wick
+                    if close_px < open_px and close_px <= ema20 * 1.002 and wick_ratio >= p["min_wick_ratio"]:
                         confidence = min(0.90, 0.60 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
                         # Structural swing-high stop: above the bounce pivot with noise breathing room
                         swing_high = max(high_px, prev_high)

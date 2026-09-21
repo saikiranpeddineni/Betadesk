@@ -30,8 +30,9 @@ class Rsi2Reversion(Strategy):
         "rsi2_entry": 5.0,        # Extreme panic dip only (5.0 vs 10.0)
         "rsi2_exit": 80.0,
         "rsi2_profit_r": 1.75,    # Target at least 1.75R before normalization exit to preserve runners
+        "scale_out_half": False,  # Enabled at runtime via paper:strategies to create multi-R runners
         "ema_slope_lookback": 15,
-        "atr_stop_mult": 2.0,     # 2.0x ATR breathing room to prevent 1-minute noise suffocation
+        "atr_stop_mult": 2.0,     # 2.0x ATR breathing room to prevent 1-minute noise shakeouts
         "min_stop_pct": 0.006,    # 0.60% minimum stop cushion
         "reward_risk": 2.0,       # Target 2.0R for positive asymmetry
         "skip_volatile_regime": True,
@@ -134,8 +135,8 @@ class Rsi2Reversion(Strategy):
 
         prev_bar = df.iloc[-2]
         prev_rsi2 = float(prev_bar.get("rsi2", 50.0))
-        stabilized_long = not self.params["require_stabilization"] or float(last["low"]) >= float(prev_bar["low"]) * 0.999
-        stabilized_short = not self.params["require_stabilization"] or float(last["high"]) <= float(prev_bar["high"]) * 1.001
+        stabilized_long = not self.params["require_stabilization"] or float(last["low"]) >= float(prev_bar["low"])
+        stabilized_short = not self.params["require_stabilization"] or float(last["high"]) <= float(prev_bar["high"])
 
         # Macro Trend Filters: Strict VWAP alignment prevents fading runaway bull trends or longing falling knives
         macro_uptrend = (close >= vwap_now) and (ema20_now >= ema50_now or close >= ema50_now)
