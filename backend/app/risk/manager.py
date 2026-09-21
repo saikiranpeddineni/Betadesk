@@ -354,21 +354,22 @@ class RiskManager:
             return RiskDecision(False, f"strategy '{strategy}' cooldown active")
         if self.is_symbol_in_cooldown(symbol, now):
             return RiskDecision(False, f"ticker-specific cooldown active for {symbol}")
-        now = now or datetime.now(UTC)
-        local_t = now.astimezone(ET).time()
-        for start_t, end_t in self._blocked_entry_windows():
-            if start_t <= local_t <= end_t:
-                return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+        if now is not None or not getattr(self.clock, "always_open", False):
+            now_dt = now or datetime.now(UTC)
+            local_t = now_dt.astimezone(ET).time()
+            for start_t, end_t in self._blocked_entry_windows():
+                if start_t <= local_t <= end_t:
+                    return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
 
-        # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
-        if getattr(cfg, "midday_liquidity_gate", True):
-            if time(11, 30) <= local_t <= time(13, 0):
-                min_conf = getattr(cfg, "midday_min_confidence", 0.70)
-                if signal.confidence < min_conf:
-                    return RiskDecision(
-                        False,
-                        f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
-                    )
+            # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
+            if getattr(cfg, "midday_liquidity_gate", True):
+                if time(11, 30) <= local_t <= time(13, 0):
+                    min_conf = getattr(cfg, "midday_min_confidence", 0.70)
+                    if signal.confidence < min_conf:
+                        return RiskDecision(
+                            False,
+                            f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
+                        )
 
         if not self.clock.in_entry_window(cfg.no_entry_minutes_before_close, now):
             return RiskDecision(False, "outside entry window (market closed or too near close)")
@@ -508,11 +509,17 @@ class RiskManager:
                     f"({stop_distance / atr:.1f}x) -- no nearby invalidation",
                 )
 
-        # 9. Fixed Dollar 1R Risk Parity with Microcap Volatility Parity
+        # 9. Fixed Dollar 1R Risk Parity with Hard Dollar Risk Ceiling & Microcap Volatility Parity
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
-        # For sub-$5 microcaps, clamp maximum dollar risk to at most 0.5% equity to prevent outsized losses
+        max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
+        if max_dollar_risk > 0:
+            risk_amount = min(risk_amount, max_dollar_risk)
+
+        # For sub-$5 microcaps, clamp maximum dollar risk to at most $100 to prevent outsized losses
         if price < 5.0:
-            risk_amount = min(risk_amount, ctx.equity * 0.005)
+            sub5_cap = 100.0 if max_dollar_risk <= 0 else min(max_dollar_risk, 100.0)
+            risk_amount = min(risk_amount, ctx.equity * 0.005, sub5_cap)
+
         qty = int(risk_amount / stop_distance)
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
         # Microcap volatility parity: cap sub-$5 stocks to max 10% of equity
@@ -523,6 +530,8 @@ class RiskManager:
 
         # Enforce maximum order shares ceiling to prevent liquidity slippage on lower-priced stocks
         max_shares = getattr(cfg, "max_order_shares", 1500)
+        if price < 5.0:
+            max_shares = min(max_shares, 1000)
         if max_shares > 0:
             qty = min(qty, max_shares)
 

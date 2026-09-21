@@ -46,6 +46,7 @@ class OpeningRangeBreakout(Strategy):
     }
 
     from app.core.domain import Regime
+    enabled_by_default: bool = False
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
@@ -53,7 +54,7 @@ class OpeningRangeBreakout(Strategy):
         Regime.VOLATILE: 1.00,
     }
 
-    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
+    def __init__(self, params: dict | None = None, enabled: bool = False) -> None:
         super().__init__(params, enabled)
         self._traded: set[tuple[str, object]] = set()
         self._targets: dict[str, float] = {}

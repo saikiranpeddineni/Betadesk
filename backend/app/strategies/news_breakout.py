@@ -34,6 +34,8 @@ class NewsBreakout(Strategy):
         Regime.VOLATILE: 1.50,
     }
 
+    enabled_by_default: bool = False
+
     default_params = {
         "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
         "reward_risk": 2.0,         # 2.0R profit target
@@ -42,7 +44,7 @@ class NewsBreakout(Strategy):
         "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
     }
 
-    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
+    def __init__(self, params: dict | None = None, enabled: bool = False) -> None:
         super().__init__(params, enabled)
         self._traded: set[tuple[str, object]] = set()
         self._vwap_fade_count: dict[str, int] = {}

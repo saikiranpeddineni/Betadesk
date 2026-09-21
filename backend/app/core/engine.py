@@ -472,10 +472,8 @@ class TradingEngine:
             self.insights.on_performance(self.portfolio.stats(), 0.0)
             self._flattened_sessions.clear()
 
-        # 2b. ratchet trailing stops on newly closed bars (live brokers manage
-        # stops server-side; paper sim trails internally on process_bar).
-        if not isinstance(self.broker, PaperBroker):
-            await self._ratchet_trails(new_closed, positions)
+        # 2b. ratchet trailing stops on newly closed bars universally across all brokers
+        await self._ratchet_trails(new_closed, positions)
 
         # 3. kill switches
         ctx = AccountContext(
@@ -618,6 +616,7 @@ class TradingEngine:
                 updated = await self.broker.update_stop_loss(symbol, cand)
                 if updated:
                     pos.stop_loss = cand
+                    self._active_stops[symbol.upper()] = cand
 
     def _rolling_day_trades(self, now: datetime) -> int:
         """Day trades closed within the rolling 5-business-day PDT window."""

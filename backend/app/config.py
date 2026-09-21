@@ -32,6 +32,7 @@ class RiskConfig(BaseModel):
 
     # --- Core Risk ---
     risk_per_trade_pct: float = Field(0.35, ge=0.001)
+    max_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to $150 in production/paper config)")
     max_position_pct: float = Field(25.0, ge=0.01, le=500.0)
     max_open_positions: int = Field(4, ge=1, le=10000)
     max_daily_loss_pct: float = Field(1.5, ge=0.01, le=100.0)
@@ -133,6 +134,7 @@ class Settings(BaseSettings):
 
     # Risk defaults (seed RiskConfig)
     risk_per_trade_pct: float = Field(0.5, validation_alias="RISK_PER_TRADE_PCT")
+    max_dollar_risk: float = Field(150.0, validation_alias="MAX_DOLLAR_RISK")
     max_position_pct: float = Field(20.0, validation_alias="MAX_POSITION_PCT")
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(0.80, validation_alias="MAX_DAILY_LOSS_PCT")
@@ -230,6 +232,7 @@ class Settings(BaseSettings):
         return RiskConfig(
             entry_order_type=self.entry_order_type,
             risk_per_trade_pct=self.risk_per_trade_pct,
+            max_dollar_risk=self.max_dollar_risk,
             max_position_pct=self.max_position_pct,
             max_open_positions=self.max_open_positions,
             max_daily_loss_pct=self.max_daily_loss_pct,
