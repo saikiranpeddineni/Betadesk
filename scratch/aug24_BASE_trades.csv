@@ -1,7 +1,0 @@
-exit_at,symbol,strategy,side,qty,entry_price,exit_price,pnl,r_multiple,exit_reason
-2026-08-24T14:15:00+00:00,TSLA,rsi2_reversion,short,69.0,354.0392,353.9108,8.86,0.1,RSI(2) normalized to 21
-2026-08-24T14:22:00+00:00,MU,orb,short,27.0,890.5319,898.0696,-203.52,-1.02,stop_loss
-2026-08-24T14:31:00+00:00,AMD,orb,short,54.0,452.7294,456.3012,-192.88,-1.03,stop_loss
-2026-08-24T14:32:00+00:00,NVDA,orb,short,117.0,208.9632,209.7619,-93.45,-1.06,stop_loss
-2026-08-24T15:08:00+00:00,AAPL,orb,long,78.0,312.7275,311.9976,-56.93,-0.63,Momentum faded (Close < VWAP)
-2026-08-24T15:30:00+00:00,MU,gap_and_go,short,27.0,896.6206,900.4501,-103.4,-1.41,stop_loss

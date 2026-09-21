@@ -1,6 +1,0 @@
-exit_at,symbol,strategy,side,qty,entry_price,exit_price,pnl,r_multiple,exit_reason
-2026-08-19T15:06:00+00:00,TSLA,bb_squeeze,long,70.0,347.9596,346.4207,-107.72,-1.05,stop_loss
-2026-08-19T15:38:00+00:00,AAPL,gap_and_go,long,77.0,316.6983,316.6367,-4.74,-0.05,stop_loss
-2026-08-19T15:42:00+00:00,QQQ,bb_squeeze,long,34.0,717.8835,716.6666,-41.37,-1.2,stop_loss
-2026-08-19T19:33:00+00:00,AMZN,gap_and_go,long,46.5,262.8326,266.28,160.3,2.37,scale_out
-2026-08-19T19:55:00+00:00,AMZN,gap_and_go,long,46.5,262.8326,266.0068,147.6,2.19,end of day

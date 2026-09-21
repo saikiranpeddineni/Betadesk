@@ -1,4 +1,0 @@
-exit_at,symbol,strategy,side,qty,entry_price,exit_price,pnl,r_multiple,exit_reason
-2026-08-24T14:15:00+00:00,TSLA,rsi2_reversion,short,69.0,354.0392,353.9108,8.86,0.1,RSI(2) normalized to 21
-2026-08-24T15:08:00+00:00,AAPL,orb,long,78.0,312.7275,311.9976,-56.93,-0.63,Momentum faded (Close < VWAP)
-2026-08-24T15:38:00+00:00,NVDA,orb,short,116.0,210.003,210.237,-27.14,-0.55,Momentum faded (Close > VWAP)

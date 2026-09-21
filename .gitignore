@@ -20,6 +20,8 @@ backend/data/
 *.sqlite3
 *.log
 *.parquet
+scratch/
+backend/scratch/
 
 # OS / editors
 .DS_Store
