@@ -48,9 +48,11 @@ class BollingerBandSqueeze(Strategy):
         super().__init__(params, enabled)
         # {symbol: {"long": {"ts": Timestamp, "emitted": bool}, ...}}
         self._events: dict[str, dict[str, dict]] = {}
+        self._vwap_fade_count: dict[str, int] = {}
 
     def reset(self) -> None:
         self._events.clear()
+        self._vwap_fade_count.clear()
 
     def _set_event(self, symbol: str, side: str, event_ts, bar_idx: int) -> None:
         if symbol not in self._events:
@@ -105,31 +107,38 @@ class BollingerBandSqueeze(Strategy):
                     price=float(last["close"]),
                 )
 
-            vwap = float(last["vwap"]) if pd.notna(last.get("vwap")) else None
-            if vwap is not None:
-                # If we scaled out 50% (runner), use VWAP to exit the rest
-                initial = ctx.position.initial_qty
-                has_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
-                if ctx.position.qty > 0 and has_runner:
-                    if float(last["close"]) < vwap:
+            initial = ctx.position.initial_qty
+            has_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+
+            # Once scaled out into a runner, do NOT kill on 1-min VWAP dips --
+            # let the engine's dynamic profit ladder and trailing stop manage the multi-R runner!
+            if not has_runner:
+                opened_at = getattr(ctx.position, "opened_at", None)
+                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+
+                if trade_age_mins >= 5.0:
+                    close_px = float(last["close"])
+                    vwap = float(last["vwap"]) if pd.notna(last.get("vwap")) else close_px
+                    atr_val = float(last["atr14"]) if pd.notna(last.get("atr14")) else close_px * 0.01
+
+                    if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
+                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                    elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
+                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                    else:
+                        self._vwap_fade_count[symbol] = 0
+
+                    if self._vwap_fade_count.get(symbol, 0) >= 2:
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,
                             confidence=0.9,
                             strategy=self.name,
-                            reason="Runner momentum faded (Close < VWAP)",
-                            price=float(last["close"]),
+                            reason="Thesis invalidation (Close < VWAP - 0.5 ATR)",
+                            price=close_px,
                         )
-                if ctx.position.qty < 0 and has_runner:
-                    if float(last["close"]) > vwap:
-                        return Signal(
-                            symbol=symbol,
-                            action=SignalAction.EXIT,
-                            confidence=0.9,
-                            strategy=self.name,
-                            reason="Runner momentum faded (Close > VWAP)",
-                            price=float(last["close"]),
-                        )
+                else:
+                    self._vwap_fade_count[symbol] = 0
             return None
 
         # Block the noisy opening auction

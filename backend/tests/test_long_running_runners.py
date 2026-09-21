@@ -1,0 +1,236 @@
+"""Tests for long-running runner protection, multi-R profit preservation, and thesis stability."""
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.core.domain import Position, SignalAction
+from app.core.engine import TradingEngine
+from app.strategies.base import StrategyContext
+from app.strategies.bb_squeeze import BollingerBandSqueeze
+from app.strategies.momentum import MomentumCross
+from app.strategies.rsi_reversion import Rsi2Reversion
+from app.strategies.trend_pullback import TrendPullback
+
+NOW = datetime(2026, 9, 14, 15, 0, tzinfo=UTC)
+
+
+def _make_bars(n=80, closes=None, vwap_val=100.0, atr_val=1.0, rsi2_val=50.0):
+    idx = pd.date_range(start="2026-09-14 14:00", periods=n, freq="1min", tz="UTC")
+    if closes is None:
+        closes = [100.0] * n
+    df = pd.DataFrame(
+        {
+            "open": closes,
+            "high": [c + 0.5 for c in closes],
+            "low": [c - 0.5 for c in closes],
+            "close": closes,
+            "volume": [10000.0] * n,
+            "vwap": [vwap_val] * n,
+            "atr14": [atr_val] * n,
+            "rsi2": [rsi2_val] * n,
+            "rsi14": [55.0] * n,
+            "vol_z": [0.5] * n,
+            "macd_hist": [0.1] * n,
+            "ema9": closes,
+            "ema20": closes,
+            "ema50": [vwap_val - 1.0] * n,
+        },
+        index=idx,
+    )
+    return df
+
+
+def test_trend_pullback_runner_protection_from_1min_noise():
+    """Verify that a scaled runner in TrendPullback is protected from noise while non-runners exit on 2-bar confirmation."""
+    strat = TrendPullback()
+    vwap = 100.0
+    atr = 1.0
+
+    # 1. Non-runner (full position: initial_qty == qty)
+    pos_full = Position(
+        symbol="AAPL",
+        qty=100,
+        initial_qty=100,
+        avg_entry_price=98.0,
+        market_price=99.8,
+        strategy="trend_pullback",
+        opened_at=NOW - timedelta(minutes=10),
+    )
+    ctx_full = StrategyContext(position=pos_full, equity=100_000.0, regime=None, now=NOW)
+
+    # Case A: 1 bar below VWAP within 0.5 ATR buffer (99.8 vs 100.0) -> Does NOT exit
+    closes_a = [101.0] * 79 + [99.8]
+    df_a = _make_bars(n=80, closes=closes_a, vwap_val=vwap, atr_val=atr)
+    assert strat.on_bar(ctx_full, "AAPL", df_a) is None
+
+    # Case B: 1 bar below VWAP - 0.5 ATR (99.2) -> Does NOT exit (needs 2 bars confirmation)
+    closes_b = [101.0] * 79 + [99.2]
+    df_b = _make_bars(n=80, closes=closes_b, vwap_val=vwap, atr_val=atr)
+    assert strat.on_bar(ctx_full, "AAPL", df_b) is None
+
+    # Case C: 2nd consecutive bar below VWAP - 0.5 ATR -> EXITS
+    closes_c = [101.0] * 79 + [99.2]
+    df_c = _make_bars(n=80, closes=closes_c, vwap_val=vwap, atr_val=atr)
+    sig_full = strat.on_bar(ctx_full, "AAPL", df_c)
+    assert sig_full is not None and sig_full.action == SignalAction.EXIT
+    assert "Thesis invalidation" in sig_full.reason
+
+    # 2. Scaled runner (initial_qty=100, qty=50) is immune to VWAP noise
+    pos_runner = Position(
+        symbol="AAPL",
+        qty=50,
+        initial_qty=100,
+        avg_entry_price=98.0,
+        market_price=99.0,
+        strategy="trend_pullback",
+        opened_at=NOW - timedelta(minutes=10),
+    )
+    ctx_runner = StrategyContext(position=pos_runner, equity=100_000.0, regime=None, now=NOW)
+    # Even on multiple bars below VWAP, the runner is protected so engine profit ladder manages it
+    assert strat.on_bar(ctx_runner, "AAPL", df_c) is None
+
+
+def test_bb_squeeze_runner_protection_from_1min_noise():
+    """Verify that BBSqueeze runner is protected against momentary 1-minute VWAP touches."""
+    strat = BollingerBandSqueeze()
+    vwap = 50.0
+    atr = 0.5
+
+    pos_runner = Position(
+        symbol="TSLA",
+        qty=25,
+        initial_qty=50,
+        avg_entry_price=48.0,
+        market_price=49.9,
+        strategy="bb_squeeze",
+    )
+    ctx = StrategyContext(position=pos_runner, equity=100_000.0, regime=None, now=NOW)
+
+    # Single dip below VWAP (49.9 vs vwap 50.0) -> No exit
+    closes = [51.0] * 79 + [49.9]
+    df = _make_bars(n=80, closes=closes, vwap_val=vwap, atr_val=atr)
+    sig = strat.on_bar(ctx, "TSLA", df)
+    assert sig is None
+
+
+def test_momentum_runner_ignores_routine_ema_crosses():
+    """Verify that a MomentumCross runner ignores routine EMA9/EMA20 crosses during bull consolidations."""
+    strat = MomentumCross()
+    vwap = 100.0
+    atr = 1.0
+
+    # Non-runner: Exits on EMA cross down
+    pos_non_runner = Position(
+        symbol="NVDA",
+        qty=100,
+        initial_qty=100,
+        avg_entry_price=98.0,
+        market_price=101.0,
+        strategy="momentum",
+    )
+    ctx_non_runner = StrategyContext(position=pos_non_runner, equity=100_000.0, regime=None, now=NOW)
+
+    df_cross = _make_bars(n=80, closes=[101.0] * 80, vwap_val=vwap, atr_val=atr)
+    # Craft EMA cross down on last bar
+    df_cross.loc[df_cross.index[-2], "ema9"] = 101.5
+    df_cross.loc[df_cross.index[-2], "ema20"] = 101.2
+    df_cross.loc[df_cross.index[-1], "ema9"] = 100.8
+    df_cross.loc[df_cross.index[-1], "ema20"] = 101.0
+
+    sig_non_runner = strat.on_bar(ctx_non_runner, "NVDA", df_cross)
+    assert sig_non_runner is not None and sig_non_runner.action == SignalAction.EXIT
+    assert "EMA9 crossed back below EMA20" in sig_non_runner.reason
+
+    # Runner: Must IGNORE EMA cross down while above VWAP
+    pos_runner = Position(
+        symbol="NVDA",
+        qty=50,
+        initial_qty=100,
+        avg_entry_price=98.0,
+        market_price=101.0,
+        strategy="momentum",
+    )
+    ctx_runner = StrategyContext(position=pos_runner, equity=100_000.0, regime=None, now=NOW)
+    sig_runner = strat.on_bar(ctx_runner, "NVDA", df_cross)
+    assert sig_runner is None, "Momentum runner must not be choked by routine 1-min EMA crosses"
+
+    # Runner: Structural break below VWAP - 0.5 ATR (e.g. 99.0 < 99.5) -> DOES exit
+    df_broken = _make_bars(n=80, closes=[101.0] * 79 + [99.0], vwap_val=vwap, atr_val=atr)
+    sig_broken = strat.on_bar(ctx_runner, "NVDA", df_broken)
+    assert sig_broken is not None and sig_broken.action == SignalAction.EXIT
+    assert "Runner momentum thesis broken" in sig_broken.reason
+
+
+def test_rsi_reversion_runner_immunity_and_blowoff_exhaustion():
+    """Verify that RSI(2) runners are immune to normal overbought oscillations and only exit on parabolic climax."""
+    strat = Rsi2Reversion()
+    atr = 2.0
+    entry_px = 100.0
+
+    pos_runner = Position(
+        symbol="CRM",
+        qty=50,
+        initial_qty=100,
+        avg_entry_price=entry_px,
+        market_price=104.0,  # +2.0 ATR profit
+        strategy="rsi2_reversion",
+    )
+    ctx = StrategyContext(position=pos_runner, equity=100_000.0, regime=None, now=NOW)
+
+    # 1. Routine RSI(2) = 75 or 85 during healthy run -> Runner must NOT exit!
+    df_routine = _make_bars(n=80, closes=[104.0] * 80, rsi2_val=85.0, atr_val=atr)
+    sig_routine = strat.on_bar(ctx, "CRM", df_routine)
+    assert sig_routine is None, "RSI runner must ignore routine overbought signals to allow multi-R runs"
+
+    # 2. Extreme parabolic blow-off climax: RSI(2) = 96.0 and profit = 5.50 (2.75 ATR >= 2.5 ATR) -> Harvest!
+    df_climax = _make_bars(n=80, closes=[105.50] * 80, rsi2_val=96.0, atr_val=atr)
+    pos_runner.market_price = 105.50
+    sig_climax = strat.on_bar(ctx, "CRM", df_climax)
+    assert sig_climax is not None and sig_climax.action == SignalAction.EXIT
+    assert "Exhaustion peak harvest on runner" in sig_climax.reason
+
+
+@pytest.mark.asyncio
+async def test_progressive_ladder_locks_75pct_on_massive_runners():
+    """Verify that peak_r >= 5.0R locks at least 75% of peak gains on massive multi-R runners."""
+    eng = object.__new__(TradingEngine)
+    eng._banked_1r = set()
+    eng._exhaustion_harvested = set()
+    eng._floor_requested = {}
+    eng._active_stops = {}
+    eng._trail_water = {}
+
+    lot = SimpleNamespace(initial_risk_per_share=1.0, strategy="trend_pullback")
+    eng.portfolio = SimpleNamespace(_lots={"MSTR": lot})
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock(return_value=None)
+    eng.broker.update_stop_loss = AsyncMock(return_value=True)
+
+    # Case 1: Moderate runner at peak_r = 2.5R -> Floor is 1.5R (101.50)
+    eng._peak_r = {"MSTR": 2.5}
+    pos_25r = Position(symbol="MSTR", qty=10, avg_entry_price=100.0, market_price=102.5, stop_loss=100.0)
+    await eng._protect_open_winners([pos_25r], {})
+    assert pos_25r.stop_loss == pytest.approx(101.5)
+
+    # Case 2: Massive runner at peak_r = 5.0R -> Floor is max(4.0, 5.0 - 1.0, 5.0 * 0.75) = 4.0R (104.0)
+    eng._peak_r = {"MSTR": 5.0}
+    pos_50r = Position(symbol="MSTR", qty=10, avg_entry_price=100.0, market_price=105.0, stop_loss=101.5)
+    await eng._protect_open_winners([pos_50r], {})
+    assert pos_50r.stop_loss == pytest.approx(104.0), "5.0R runner must lock at least 4.0R (80%)"
+
+    # Case 3: Massive runner at peak_r = 6.0R -> Floor is max(4.0, 6.0 - 1.0, 6.0 * 0.75) = 5.0R (105.0)
+    eng._peak_r = {"MSTR": 6.0}
+    pos_60r = Position(symbol="MSTR", qty=10, avg_entry_price=100.0, market_price=106.0, stop_loss=104.0)
+    await eng._protect_open_winners([pos_60r], {})
+    assert pos_60r.stop_loss == pytest.approx(105.0), "6.0R runner locks 5.0R"
+
+    # Case 4: Super runner at peak_r = 8.0R -> Floor is max(6.0, 8.0 - 1.0, 8.0 * 0.75) = 7.0R (107.0)
+    eng._peak_r = {"MSTR": 8.0}
+    pos_80r = Position(symbol="MSTR", qty=10, avg_entry_price=100.0, market_price=108.0, stop_loss=104.5)
+    await eng._protect_open_winners([pos_80r], {})
+    assert pos_80r.stop_loss == pytest.approx(107.0), "8.0R runner locks 7.0R"

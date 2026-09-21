@@ -40,7 +40,8 @@ class RiskConfig(BaseModel):
     # --- Cooldowns (global + per-symbol + per-strategy) ---
     consecutive_loss_limit: int = Field(5, ge=1, le=1000)
     cooldown_minutes: int = Field(1, ge=0, le=1440)
-    symbol_cooldown_minutes: int = Field(1, ge=0, le=1440)       # per-ticker cooldown after a loss
+    symbol_cooldown_minutes: int = Field(15, ge=0, le=1440)       # per-ticker cooldown after a loss
+    symbol_win_cooldown_minutes: int = Field(15, ge=0, le=1440)   # per-ticker cooldown after a win/scratch to eliminate churn
     symbol_cooldown_escalation: bool = Field(True)               # double cooldown per repeat loss
     symbol_max_daily_losses: int = Field(2, ge=1, le=10)         # lockout ticker after N repeat losses in a session
     symbol_quarantine_minutes: int = Field(180, ge=1, le=1440)   # duration of ticker lockout
@@ -61,12 +62,14 @@ class RiskConfig(BaseModel):
     )
 
     # --- Instrument Quality ---
-    min_price: float = Field(3.0, ge=0.0)
-    min_avg_dollar_volume: float = Field(0.0, ge=0.0)
-    min_stop_pct: float = Field(0.0, ge=0.0)  # 0 = original behavior (no minimum enforced)
+    min_price: float = Field(5.0, ge=0.0)
+    min_avg_dollar_volume: float = Field(25000.0, ge=0.0)
+    min_stop_pct: float = Field(0.50, ge=0.0)  # 0.50% minimum stop cushion to prevent noise choking
     max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled (calibrated to 1.8% in production/paper config)
     min_stop_range_pct: float = Field(25.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
+    max_order_shares: int = Field(1500, ge=1, le=100000)         # hard ceiling on shares per single order to cap low-dollar volatility
+    max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0) # max % of median 1-min volume per clip
 
     # --- Profit Lock ---
     enable_daily_profit_lock: bool = Field(True)

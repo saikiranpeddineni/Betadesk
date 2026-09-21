@@ -189,13 +189,24 @@ class PaperBroker(Broker):
         symbol = order.symbol
         pos = self._positions.get(symbol)
         if pos is None or abs(pos.qty) < 1e-9:
+            initial_stop = order.stop_loss
+            if initial_stop is not None:
+                if signed_qty > 0 and initial_stop >= price:
+                    # Inverted long stop due to fill slippage: maintain planned stop distance or 1.5% buffer
+                    planned_risk = abs(order.limit_price - initial_stop) if order.limit_price else round(0.015 * price, 2)
+                    initial_stop = round(price - max(planned_risk, 0.01), 2)
+                elif signed_qty < 0 and initial_stop <= price:
+                    # Inverted short stop due to fill slippage: maintain planned stop distance or 1.5% buffer
+                    planned_risk = abs(order.limit_price - initial_stop) if order.limit_price else round(0.015 * price, 2)
+                    initial_stop = round(price + max(planned_risk, 0.01), 2)
+
             self._positions[symbol] = Position(
                 symbol=symbol,
                 qty=signed_qty,
                 avg_entry_price=price,
                 market_price=price,
                 initial_qty=signed_qty,
-                stop_loss=order.stop_loss,
+                stop_loss=initial_stop,
                 take_profit=order.take_profit,
                 scale_out_target=order.scale_out_target,
                 trail_stop_dist=order.trail_stop_dist,
@@ -256,6 +267,12 @@ class PaperBroker(Broker):
         pos = self._positions.get(symbol)
         if pos is None or abs(pos.qty) < 1e-9:
             return None
+        # Cancel any resting orders for this symbol first
+        for oid in list(self._resting):
+            ro = self._orders.get(oid)
+            if ro and ro.symbol == symbol:
+                await self.cancel(oid)
+
         side = OrderSide.SELL if pos.qty > 0 else OrderSide.BUY
         req = OrderRequest(
             symbol=symbol,
@@ -306,10 +323,10 @@ class PaperBroker(Broker):
             return False
         price = round(float(stop_price), 2)
         if pos.qty > 0:
-            if pos.stop_loss is not None and price <= pos.stop_loss:
+            if pos.stop_loss is not None and price < pos.stop_loss:
                 return False
         else:
-            if pos.stop_loss is not None and price >= pos.stop_loss:
+            if pos.stop_loss is not None and price > pos.stop_loss:
                 return False
         pos.stop_loss = price
         return True

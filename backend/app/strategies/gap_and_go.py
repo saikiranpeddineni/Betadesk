@@ -159,7 +159,7 @@ class GapAndGo(Strategy):
         confidence = min(0.90, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)))
 
         if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
-            stop = ema20 - atr
+            stop = max(ema20 - atr, close_px - 2.0 * atr)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -173,7 +173,7 @@ class GapAndGo(Strategy):
             )
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
-            stop = ema20 + atr
+            stop = min(ema20 + atr, close_px + 2.0 * atr)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

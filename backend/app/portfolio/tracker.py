@@ -81,7 +81,7 @@ class PortfolioTracker:
         lot = self._lots.get(symbol.upper())
         if lot and stop_loss is not None:
             lot.stop_loss = stop_loss
-            lot.initial_risk_per_share = abs(lot.avg_price - stop_loss)
+            lot.initial_risk_per_share = max(1e-4, abs(lot.avg_price - stop_loss))
 
     # ---- fills ----
 
