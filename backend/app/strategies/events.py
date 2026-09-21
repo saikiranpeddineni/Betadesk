@@ -102,18 +102,19 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
 
     # Event Classification
 
-    # 1. SHOCK (News/Event Gap)
-    if abs(gap_pct) > 3.0 and vol_z > 3.0:
-        return EventType.SHOCK, facts
-
-    # 2. REVERSAL (Abnormal Panic/Euphoria)
+    # 1. REVERSAL (Abnormal Panic/Euphoria)
     # Price is extended from VWAP and showing rejection wick
     if is_extended and is_rejected and abs(dist_vwap) > max(1.25, atr_pct * 1.25):
         return EventType.REVERSAL, facts
 
-    # 3. EXPANSION (Genuine Breakout)
+    # 2. EXPANSION (Genuine Breakout)
+    # Price breaking out outside opening range with volume and directional acceptance
     if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 1.0:
         return EventType.EXPANSION, facts
+
+    # 3. SHOCK (News/Event Gap)
+    if abs(gap_pct) > 3.0 and vol_z > 3.0:
+        return EventType.SHOCK, facts
 
     # 4. RELATIVE LAG / LEADER
     if rs_score is not None:

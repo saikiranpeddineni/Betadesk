@@ -240,8 +240,9 @@ class MomentumCross(Strategy):
                 strategy=self.name,
                 reason=reason,
                 price=close,
-                stop_loss=stop,
-                take_profit=close + p["reward_risk"] * normal_risk,
+                stop_loss=round(stop, 4),
+                scale_out_target=round(close + p["reward_risk"] * normal_risk, 4),
+                trail_stop_dist=round(effective_atr, 4),
             )
         if (
             short_trigger
@@ -267,8 +268,9 @@ class MomentumCross(Strategy):
                 strategy=self.name,
                 reason=reason,
                 price=close,
-                stop_loss=stop,
-                take_profit=close - p["reward_risk"] * normal_risk,
+                stop_loss=round(stop, 4),
+                scale_out_target=round(close - p["reward_risk"] * normal_risk, 4),
+                trail_stop_dist=round(effective_atr, 4),
             )
         return None
 

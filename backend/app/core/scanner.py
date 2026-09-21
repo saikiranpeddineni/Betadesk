@@ -409,7 +409,7 @@ class MarketScanner:
     async def _stage1(self, as_of: datetime) -> list[dict]:
         from app.config import get_settings
         cfg       = self.risk_config or get_settings().risk_config()
-        min_price = max(cfg.min_price, _MIN_PRICE)
+        min_price = min(cfg.min_price, _MIN_PRICE) if _MIN_PRICE > 0 else cfg.min_price
         min_dv    = cfg.min_avg_dollar_volume * 390
 
         # --- Stage 0: Alpaca screener → extra symbols to evaluate ---

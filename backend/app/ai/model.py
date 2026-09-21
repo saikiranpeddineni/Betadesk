@@ -111,10 +111,10 @@ class SignalModel:
 
         # Add structural trend bias using VWAP distance to survive extended hours chop
         vwap_dist = float(f.get("vwap_dist_pct", 0.0))
-        if vwap_dist > 0.025:
+        if vwap_dist > 2.5:
             # Stock is >2.5% above VWAP (massive structural runner)
             z += 2.0  # Strongly dampen counter-trend shorts
-        elif vwap_dist < -0.025:
+        elif vwap_dist < -2.5:
             # Stock is >2.5% below VWAP (massive structural dumper)
             z -= 2.0  # Strongly dampen counter-trend longs
 

@@ -62,7 +62,7 @@ class RiskConfig(BaseModel):
     )
 
     # --- Instrument Quality ---
-    min_price: float = Field(5.0, ge=0.0)
+    min_price: float = Field(1.50, ge=0.0)
     min_avg_dollar_volume: float = Field(25000.0, ge=0.0)
     min_stop_pct: float = Field(0.50, ge=0.0)  # 0.50% minimum stop cushion to prevent noise choking
     max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled (calibrated to 1.8% in production/paper config)

@@ -112,3 +112,23 @@ def test_enrich_empty_frame():
 
     out = enrich(empty_bars())
     assert out.empty
+
+
+def test_session_vwap_bands():
+    from app.indicators.ta import session_vwap_bands
+
+    df = make_bars(120)
+    bands = session_vwap_bands(df)
+    assert "vwap" in bands.columns
+    assert "vwap_std" in bands.columns
+    assert "vwap_upper_2" in bands.columns
+    assert "vwap_lower_2" in bands.columns
+
+    last = bands.iloc[-1]
+    assert last["vwap_lower_2"] <= last["vwap_lower_1"] <= last["vwap"] <= last["vwap_upper_1"] <= last["vwap_upper_2"]
+    assert last["vwap_std"] >= 0.0
+
+    enriched = enrich(df)
+    assert "vwap_upper_2" in enriched.columns
+    assert "vwap_lower_2" in enriched.columns
+

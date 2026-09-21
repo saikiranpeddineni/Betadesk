@@ -81,17 +81,36 @@ def bollinger(series: pd.Series, period: int = 20, num_std: float = 2.0) -> pd.D
     )
 
 
-def session_vwap(df: pd.DataFrame) -> pd.Series:
-    """Volume-weighted average price anchored to each U.S. trading session (ET date)."""
+def session_vwap_bands(df: pd.DataFrame) -> pd.DataFrame:
+    """Volume-weighted average price and standard deviation dispersion bands anchored to ET date."""
     high = pd.to_numeric(df["high"], errors="coerce")
     low = pd.to_numeric(df["low"], errors="coerce")
     close = pd.to_numeric(df["close"], errors="coerce")
     typical = (high + low + close) / 3.0
     vol = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
     session = df.index.tz_convert(ET).date
+
     pv_cum = (typical * vol).groupby(session).cumsum()
     v_cum = vol.groupby(session).cumsum().replace(0.0, np.nan)
-    return pv_cum / v_cum
+    vwap = pv_cum / v_cum
+
+    p2v_cum = ((typical ** 2) * vol).groupby(session).cumsum()
+    variance = (p2v_cum / v_cum) - (vwap ** 2)
+    vwap_std = pd.Series(np.sqrt(np.maximum(variance.fillna(0.0), 0.0)), index=df.index)
+
+    return pd.DataFrame({
+        "vwap": vwap,
+        "vwap_std": vwap_std,
+        "vwap_upper_1": vwap + vwap_std,
+        "vwap_lower_1": vwap - vwap_std,
+        "vwap_upper_2": vwap + 2.0 * vwap_std,
+        "vwap_lower_2": vwap - 2.0 * vwap_std,
+    })
+
+
+def session_vwap(df: pd.DataFrame) -> pd.Series:
+    """Volume-weighted average price anchored to each U.S. trading session (ET date)."""
+    return session_vwap_bands(df)["vwap"]
 
 
 def rolling_zscore(series: pd.Series, period: int = 20) -> pd.Series:
@@ -127,7 +146,13 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     out = out.join(macd(close))
     out["atr14"] = atr(out, 14)
     out = out.join(bollinger(close, 20, 2.0))
-    out["vwap"] = session_vwap(out)
+    vwap_bands = session_vwap_bands(out)
+    out["vwap"] = vwap_bands["vwap"]
+    out["vwap_std"] = vwap_bands["vwap_std"]
+    out["vwap_upper_1"] = vwap_bands["vwap_upper_1"]
+    out["vwap_lower_1"] = vwap_bands["vwap_lower_1"]
+    out["vwap_upper_2"] = vwap_bands["vwap_upper_2"]
+    out["vwap_lower_2"] = vwap_bands["vwap_lower_2"]
     out["vwap_dist_pct"] = (close / out["vwap"] - 1.0) * 100.0
     out["vol_sma20"] = sma(out["volume"].astype(float), 20)
     out["vol_z"] = rolling_zscore(out["volume"].astype(float), 20)

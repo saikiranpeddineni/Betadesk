@@ -255,16 +255,32 @@ class TradingEngine:
         for o_dict in reversed(db_orders):
             self.recent_orders.appendleft(Order(**o_dict))
 
-        # 4. Reconstruct Open Lots
+        # 4. Reconstruct Open Lots with risk metadata
         for pos in await self.broker.positions():
+            sym_key = pos.symbol.upper()
             strat = pos.strategy
             if strat == "alpaca":
                 strat = self.db.get_last_strategy(pos.symbol, self.mode)
-            self.portfolio._lots[pos.symbol.upper()] = _OpenLot(
+
+            stop_loss = pos.stop_loss or self._active_stops.get(sym_key)
+            if stop_loss is None or stop_loss <= 0:
+                for o in self.recent_orders:
+                    if o.symbol.upper() == sym_key and o.stop_loss:
+                        stop_loss = o.stop_loss
+                        break
+
+            initial_risk = None
+            if stop_loss is not None and stop_loss > 0:
+                initial_risk = max(1e-4, abs(pos.avg_entry_price - stop_loss))
+                self._active_stops[sym_key] = stop_loss
+
+            self.portfolio._lots[sym_key] = _OpenLot(
                 qty=pos.qty,
                 avg_price=pos.avg_entry_price,
                 entry_ts=pos.opened_at,
                 strategy=strat,
+                stop_loss=stop_loss,
+                initial_risk_per_share=initial_risk,
             )
 
         self.portfolio.peak_equity = max(self.portfolio.peak_equity, account.equity)
@@ -981,6 +997,10 @@ class TradingEngine:
             sym = pos.symbol.upper()
             lot = self.portfolio._lots.get(sym)
             risk = lot.initial_risk_per_share if lot else None
+            if (not risk or risk <= 0) and pos.stop_loss is not None:
+                risk = abs(pos.avg_entry_price - pos.stop_loss)
+                if lot:
+                    lot.initial_risk_per_share = risk
             if not risk or risk <= 0:
                 continue
             direction = 1.0 if pos.qty > 0 else -1.0
