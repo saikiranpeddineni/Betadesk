@@ -144,6 +144,7 @@ class Settings(BaseSettings):
     strategy_cooldown_minutes: int = Field(30, validation_alias="STRATEGY_COOLDOWN_MINUTES")
     max_daily_trades: int = Field(50, validation_alias="MAX_DAILY_TRADES")
     no_entry_minutes_before_close: int = Field(30, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
+    entry_block_windows: str = Field("15:00-16:00", validation_alias="ENTRY_BLOCK_WINDOWS")
     entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
     min_stop_range_pct: float = Field(25.0, validation_alias="MIN_STOP_RANGE_PCT")
@@ -152,6 +153,16 @@ class Settings(BaseSettings):
     enable_daily_profit_lock: bool = Field(True, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
     daily_profit_lock_arm_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
     daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
+
+    # Runner & Profit Protection
+    bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
+    bot_bank_1r: bool = Field(True, validation_alias="BOT_BANK_1R")
+    bot_green_floor_r: float = Field(0.50, validation_alias="BOT_GREEN_FLOOR_R")
+    bot_ladder_arm_r: float = Field(1.5, validation_alias="BOT_LADDER_ARM_R")
+    bot_ladder_buffer_r: float = Field(0.75, validation_alias="BOT_LADDER_BUFFER_R")
+    bot_be_arm_r: float = Field(0.80, validation_alias="BOT_BE_ARM_R")
+    bot_time_stop_min: float = Field(15.0, validation_alias="BOT_TIME_STOP_MIN")
+    bot_proof_r: float = Field(0.35, validation_alias="BOT_PROOF_R")
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")
@@ -237,6 +248,7 @@ class Settings(BaseSettings):
             daily_profit_lock_arm_pct=self.daily_profit_lock_arm_pct,
             daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
             ml_confidence_threshold=self.ml_confidence_threshold,
+            entry_block_windows=self.entry_block_windows,
         )
 
 

@@ -1008,7 +1008,7 @@ class TradingEngine:
                 continue
 
             # Leg 1: Bank 50% at +1.0R (Cash-flow lock, opt-in via BOT_BANK_1R=1)
-            if os.environ.get("BOT_BANK_1R", "0") == "1" and sym not in self._banked_1r:
+            if os.environ.get("BOT_BANK_1R", "0") == "1" and peak_r >= 1.0 and sym not in self._banked_1r:
                 pos_qty = abs(pos.qty)
                 if pos_qty >= 2 and lot.strategy:
                     bank_qty = float(int(pos_qty // 2))

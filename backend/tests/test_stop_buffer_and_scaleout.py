@@ -104,3 +104,21 @@ def test_rsi_reversion_scaleout():
     sig_single = strat.on_bar(ctx_single, "TEST", df)
     assert sig_single is not None
     assert sig_single.action == SignalAction.EXIT
+
+
+def test_settings_entry_block_windows_and_runner_params(monkeypatch):
+    monkeypatch.setenv("ENTRY_BLOCK_WINDOWS", "11:30-13:30,15:00-16:00")
+    monkeypatch.setenv("BOT_LADDER_ARM_R", "1.5")
+    monkeypatch.setenv("BOT_BANK_1R", "1")
+    monkeypatch.setenv("BOT_GREEN_FLOOR_R", "0.50")
+
+    from app.config import Settings
+    s = Settings()
+    assert s.entry_block_windows == "11:30-13:30,15:00-16:00"
+    assert s.bot_ladder_arm_r == 1.5
+    assert s.bot_bank_1r is True
+    assert s.bot_green_floor_r == 0.50
+
+    rc = s.risk_config()
+    assert rc.entry_block_windows == "11:30-13:30,15:00-16:00"
+
