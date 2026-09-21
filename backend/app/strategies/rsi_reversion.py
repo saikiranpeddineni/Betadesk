@@ -90,23 +90,29 @@ class Rsi2Reversion(Strategy):
             if ctx.position.qty > 0:
                 profit_dist = close - entry_px
                 if rsi2 >= p["rsi2_exit"] and profit_dist >= min_profit_r * atr:
+                    should_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2
+                    action = SignalAction.SCALE_OUT_HALF if should_scale else SignalAction.EXIT
+                    norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
                     return Signal(
                         symbol=symbol,
-                        action=SignalAction.EXIT,
+                        action=action,
                         confidence=0.9,
                         strategy=self.name,
-                        reason=f"RSI(2) profit normalization ({rsi2:.0f}, +{profit_dist/atr:.1f}R)",
+                        reason=f"RSI(2) profit normalization ({norm_label}, {rsi2:.0f}, +{profit_dist/atr:.1f}R)",
                         price=close,
                     )
             elif ctx.position.qty < 0:
                 profit_dist = entry_px - close
                 if rsi2 <= (100 - p["rsi2_exit"]) and profit_dist >= min_profit_r * atr:
+                    should_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2
+                    action = SignalAction.SCALE_OUT_HALF if should_scale else SignalAction.EXIT
+                    norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
                     return Signal(
                         symbol=symbol,
-                        action=SignalAction.EXIT,
+                        action=action,
                         confidence=0.9,
                         strategy=self.name,
-                        reason=f"RSI(2) profit normalization ({rsi2:.0f}, +{profit_dist/atr:.1f}R)",
+                        reason=f"RSI(2) profit normalization ({norm_label}, {rsi2:.0f}, +{profit_dist/atr:.1f}R)",
                         price=close,
                     )
             return None

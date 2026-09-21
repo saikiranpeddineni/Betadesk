@@ -36,6 +36,7 @@ class TrendPullback(Strategy):
         "max_vol_z": 1.5,       # allow institutional support volume on the bounce
         "min_wick_ratio": 0.20, # rejection wick must be >= 20% of candle range
         "reward_risk": 2.5,
+        "stop_atr_buffer": 0.75, # breathing room below swing low to eliminate 1-min noise shakeouts
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -168,12 +169,13 @@ class TrendPullback(Strategy):
                     # Trigger: confirmed bullish rejection candle closing green and taking out prev bar
                     if close_px > open_px and close_px >= ema20 * 0.998 and (wick_ratio >= p["min_wick_ratio"] or close_px > prev_high * 0.999):
                         confidence = min(0.90, 0.60 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
-                        # Structural swing-low stop: just below the lowest wick of the bounce pivot
+                        # Structural swing-low stop: below the bounce pivot with noise breathing room
                         swing_low = min(low_px, prev_low)
-                        stop = swing_low - 0.20 * atr14
+                        stop_buf = p.get("stop_atr_buffer", 0.75) * atr14
+                        stop = swing_low - stop_buf
                         risk = close_px - stop
-                        if risk <= 0 or risk < 0.20 * atr14:
-                            stop = close_px - 0.50 * atr14
+                        if risk <= 0 or risk < stop_buf:
+                            stop = close_px - max(stop_buf, 0.75 * atr14)
                             risk = close_px - stop
 
                         return Signal(
@@ -199,12 +201,13 @@ class TrendPullback(Strategy):
                     # Trigger: confirmed bearish rejection candle closing red and taking out prev bar
                     if close_px < open_px and close_px <= ema20 * 1.002 and (wick_ratio >= p["min_wick_ratio"] or close_px < prev_low * 1.001):
                         confidence = min(0.90, 0.60 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
-                        # Structural swing-high stop: just above the highest wick of the bounce pivot
+                        # Structural swing-high stop: above the bounce pivot with noise breathing room
                         swing_high = max(high_px, prev_high)
-                        stop = swing_high + 0.20 * atr14
+                        stop_buf = p.get("stop_atr_buffer", 0.75) * atr14
+                        stop = swing_high + stop_buf
                         risk = stop - close_px
-                        if risk <= 0 or risk < 0.20 * atr14:
-                            stop = close_px + 0.50 * atr14
+                        if risk <= 0 or risk < stop_buf:
+                            stop = close_px + max(stop_buf, 0.75 * atr14)
                             risk = stop - close_px
 
                         return Signal(
