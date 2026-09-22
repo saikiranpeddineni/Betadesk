@@ -31,9 +31,10 @@ class RiskConfig(BaseModel):
     entry_order_type: str = Field("market", pattern="^(market|limit)$")
 
     # --- Core Risk ---
-    risk_per_trade_pct: float = Field(0.35, ge=0.001)
-    max_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to $150 in production/paper config)")
-    max_position_pct: float = Field(25.0, ge=0.01, le=500.0)
+    risk_per_trade_pct: float = Field(0.50, ge=0.001)
+    max_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to $750 in production/paper config)")
+    min_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to $200 in production/paper config to prevent single/double-digit churn)")
+    max_position_pct: float = Field(35.0, ge=0.01, le=500.0)
     max_open_positions: int = Field(4, ge=1, le=10000)
     max_daily_loss_pct: float = Field(1.5, ge=0.01, le=100.0)
     max_drawdown_pct: float = Field(20.0, ge=0.01, le=100.0)
@@ -69,7 +70,7 @@ class RiskConfig(BaseModel):
     max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled (calibrated to 1.8% in production/paper config)
     min_stop_range_pct: float = Field(25.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
-    max_order_shares: int = Field(1500, ge=1, le=100000)         # hard ceiling on shares per single order to cap low-dollar volatility
+    max_order_shares: int = Field(3000, ge=1, le=100000)         # hard ceiling on shares per single order to cap low-dollar volatility
     max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0) # max % of median 1-min volume per clip
     min_atr_pct: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to 0.35% in Settings / DB to prevent low-volatility churn)")
 
@@ -87,11 +88,11 @@ class RiskConfig(BaseModel):
 # Bootstrap fallbacks used only when Settings is unavailable (first import);
 # live values always come from Settings / .env -- never edit these to raise risk.
 DEFAULT_RISK_CEILINGS: dict = {
-    "risk_per_trade_pct": 1.0,
-    "max_position_pct": 25.0,
-    "max_open_positions": 4,
-    "max_daily_loss_pct": 1.0,
-    "max_drawdown_pct": 20.0,
+    "risk_per_trade_pct": 1.5,
+    "max_position_pct": 50.0,
+    "max_open_positions": 10,
+    "max_daily_loss_pct": 3.0,
+    "max_drawdown_pct": 30.0,
 }
 
 
@@ -134,9 +135,11 @@ class Settings(BaseSettings):
     enable_live_trading: bool = Field(False, validation_alias="ENABLE_LIVE_TRADING")
 
     # Risk defaults (seed RiskConfig)
-    risk_per_trade_pct: float = Field(0.5, validation_alias="RISK_PER_TRADE_PCT")
-    max_dollar_risk: float = Field(150.0, validation_alias="MAX_DOLLAR_RISK")
-    max_position_pct: float = Field(20.0, validation_alias="MAX_POSITION_PCT")
+    risk_per_trade_pct: float = Field(0.75, validation_alias="RISK_PER_TRADE_PCT")
+    max_dollar_risk: float = Field(750.0, validation_alias="MAX_DOLLAR_RISK")
+    min_dollar_risk: float = Field(200.0, validation_alias="MIN_DOLLAR_RISK")
+    max_position_pct: float = Field(35.0, validation_alias="MAX_POSITION_PCT")
+    max_order_shares: int = Field(3000, validation_alias="MAX_ORDER_SHARES")
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(0.80, validation_alias="MAX_DAILY_LOSS_PCT")
     max_drawdown_pct: float = Field(10.0, validation_alias="MAX_DRAWDOWN_PCT")

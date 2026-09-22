@@ -30,7 +30,7 @@ class Rsi2Reversion(Strategy):
         "rsi2_entry": 5.0,        # Extreme panic dip only (5.0 vs 10.0)
         "rsi2_exit": 80.0,
         "rsi2_profit_r": 1.75,    # Target at least 1.75R before normalization exit to preserve runners
-        "scale_out_half": False,  # Enabled at runtime via paper:strategies to create multi-R runners
+        "scale_out_half": False,  # Default False: full exit captures heavy triple-digit profit
         "ema_slope_lookback": 15,
         "atr_stop_mult": 2.0,     # 2.0x ATR breathing room to prevent 1-minute noise shakeouts
         "min_stop_pct": 0.006,    # 0.60% minimum stop cushion
@@ -38,6 +38,10 @@ class Rsi2Reversion(Strategy):
         "skip_volatile_regime": True,
         "require_stabilization": True,
     }
+
+    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
+        super().__init__(params, enabled=enabled)
+        self._scaled_out: set[str] = set()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         p = self.params
@@ -49,6 +53,10 @@ class Rsi2Reversion(Strategy):
         close = float(last["close"])
         rsi2 = float(last["rsi2"])
         atr = float(last["atr14"])
+
+        # Release scale-out memory once position is flat
+        if ctx.position is None or ctx.position.strategy != self.name:
+            self._scaled_out.discard(symbol)
 
         # --- Position Management (Symmetric Profit Harvest) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
@@ -92,8 +100,10 @@ class Rsi2Reversion(Strategy):
                 profit_dist = close - entry_px
                 min_dist = max(min_profit_r * atr, entry_px * 0.0075)
                 if rsi2 >= p["rsi2_exit"] and profit_dist >= min_dist:
-                    should_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2
-                    action = SignalAction.SCALE_OUT_HALF if should_scale else SignalAction.EXIT
+                    can_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2 and symbol not in self._scaled_out
+                    action = SignalAction.SCALE_OUT_HALF if can_scale else SignalAction.EXIT
+                    if action == SignalAction.SCALE_OUT_HALF:
+                        self._scaled_out.add(symbol)
                     norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
                     return Signal(
                         symbol=symbol,
@@ -107,8 +117,10 @@ class Rsi2Reversion(Strategy):
                 profit_dist = entry_px - close
                 min_dist = max(min_profit_r * atr, entry_px * 0.0075)
                 if rsi2 <= (100 - p["rsi2_exit"]) and profit_dist >= min_dist:
-                    should_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2
-                    action = SignalAction.SCALE_OUT_HALF if should_scale else SignalAction.EXIT
+                    can_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2 and symbol not in self._scaled_out
+                    action = SignalAction.SCALE_OUT_HALF if can_scale else SignalAction.EXIT
+                    if action == SignalAction.SCALE_OUT_HALF:
+                        self._scaled_out.add(symbol)
                     norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
                     return Signal(
                         symbol=symbol,

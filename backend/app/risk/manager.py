@@ -539,9 +539,9 @@ class RiskManager:
         qty = min(qty, int(max_notional / price))
 
         # Enforce maximum order shares ceiling to prevent liquidity slippage on lower-priced stocks
-        max_shares = getattr(cfg, "max_order_shares", 1500)
+        max_shares = getattr(cfg, "max_order_shares", 3000)
         if price < 5.0:
-            max_shares = min(max_shares, 1000)
+            max_shares = min(max_shares, 1500)
         if max_shares > 0:
             qty = min(qty, max_shares)
 
@@ -568,6 +568,15 @@ class RiskManager:
             qty = min(qty, int(max(0.0, ctx.cash) / price))
         if qty < 1:
             return RiskDecision(False, "computed size below 1 share (risk budget, cash, or buying power too small)")
+
+        # Enforce Minimum Dollar Risk Floor to eradicate single & double digit PnL trades
+        actual_dollar_risk = round(qty * stop_distance, 2)
+        min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
+        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < min_dollar_risk:
+            return RiskDecision(
+                False,
+                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${min_dollar_risk:.2f}) -- prevents single/double-digit pnl churn",
+            )
 
         # 10. Take-profit synthesis and direction validation
         side = OrderSide.BUY if signal.action == SignalAction.ENTER_LONG else OrderSide.SELL

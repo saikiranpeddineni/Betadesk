@@ -205,4 +205,106 @@ async def test_alpaca_submit_auto_heals_base_price_rejection():
     assert order.stop_loss >= 30.04
 
 
+def test_risk_manager_enforces_min_dollar_risk_floor(open_clock):
+    """Verify that RiskManager rejects setups where caps reduce total dollar risk below min_dollar_risk floor."""
+    from app.config import RiskConfig
+    from app.core.domain import Signal, SignalAction
+    from app.risk.manager import AccountContext, RiskManager
+    from tests.conftest import MID_SESSION, make_bars
+
+    cfg = RiskConfig(
+        risk_per_trade_pct=0.75,
+        max_dollar_risk=750.0,
+        min_dollar_risk=200.0,
+        max_position_pct=35.0,
+        max_order_shares=500,  # Cap shares to force tiny dollar risk
+    )
+    rm = RiskManager(cfg, open_clock)
+
+    # 1. BFLY-like setup: $8.00 stock with $0.10 stop distance.
+    # Sized shares = min(750/0.10=7500, max_order_shares=500) -> 500 shares.
+    # Dollar risk = 500 * $0.10 = $50.00 (< $200.00 floor)
+    bars = make_bars(120, price=8.0)
+    sig = Signal(
+        symbol="BFLY",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.8,
+        strategy="orb",
+        reason="test",
+        price=8.0,
+        stop_loss=7.90,
+    )
+    ctx = AccountContext(
+        equity=90000.0,
+        cash=90000.0,
+        positions=[],
+        day_pnl=0.0,
+        session_start_equity=90000.0,
+        peak_equity=90000.0,
+        day_trades_today=0,
+        is_paper=True,
+    )
+    decision = rm.evaluate_entry(sig, ctx, bars, now=MID_SESSION)
+    assert not decision.approved
+    assert "below minimum viable trade floor" in decision.reason
+
+    # 2. Fully viable setup: AAPL with $2.50 stop distance.
+    # Dollar risk = min(90000 * 0.0075 = 675, 750) = 675.
+    # Qty = 675 / 2.50 = 270 shares -> actual risk = 270 * 2.50 = $675 (>= $200)
+    bars_viable = make_bars(120, price=200.0)
+    sig_viable = Signal(
+        symbol="AAPL",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.8,
+        strategy="orb",
+        reason="test",
+        price=200.0,
+        stop_loss=197.50,
+    )
+    decision_viable = rm.evaluate_entry(sig_viable, ctx, bars_viable, now=MID_SESSION)
+    assert decision_viable.approved
+    assert decision_viable.order.qty * (200.0 - 197.50) >= 200.0
+
+
+def test_rsi2_reversion_anti_micro_slicing():
+    """Verify that rsi2_reversion does not emit repetitive SCALE_OUT_HALF and defaults to full exit."""
+    from app.core.domain import Position, SignalAction
+    from app.strategies.base import StrategyContext
+    from app.strategies.rsi_reversion import Rsi2Reversion
+    from tests.conftest import make_bars
+    import numpy as np
+
+    strat = Rsi2Reversion()
+    bars = make_bars(120, price=100.0)
+    bars["rsi2"] = 85.0  # Above 80 exit
+    bars["atr14"] = 1.0
+    bars["ema50"] = 98.0
+
+    from datetime import UTC, datetime
+    from app.core.domain import Regime
+
+    # Default scale_out_half is False: must emit full EXIT
+    pos = Position(symbol="AAPL", qty=66, avg_entry_price=96.0, market_price=100.0, strategy="rsi2_reversion")
+    sctx = StrategyContext(
+        position=pos,
+        equity=100_000.0,
+        regime=Regime.TREND_UP,
+        now=datetime(2026, 1, 6, 15, 30, tzinfo=UTC),
+    )
+    sig = strat.on_bar(sctx, "AAPL", bars)
+    assert sig is not None
+    assert sig.action == SignalAction.EXIT
+
+    # If scale_out_half is enabled and qty >= 20, first bar scales out half
+    strat_scale = Rsi2Reversion({"scale_out_half": True, "rsi2_profit_r": 1.5})
+    sig1 = strat_scale.on_bar(sctx, "AAPL", bars)
+    assert sig1 is not None
+    assert sig1.action == SignalAction.SCALE_OUT_HALF
+
+    # Second consecutive bar: symbol is in _scaled_out, so it CANNOT scale out again! It full exits.
+    sig2 = strat_scale.on_bar(sctx, "AAPL", bars)
+    assert sig2 is not None
+    assert sig2.action == SignalAction.EXIT
+
+
 

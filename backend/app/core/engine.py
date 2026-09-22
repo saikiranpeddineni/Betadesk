@@ -875,7 +875,8 @@ class TradingEngine:
                 self.risk.on_trade_closed(trade, now=now)
                 self.db.save_trade(trade, self.mode)
                 self.publish("trade", trade.model_dump(mode="json"))
-                if "scale" in (trade.exit_reason or "").lower():
+                is_partial_reduction = any(k in (trade.exit_reason or "").lower() for k in ("scale", "bank", "partial"))
+                if is_partial_reduction:
                     await self._apply_runner_protection(fill.symbol, now)
                 elif not self.portfolio.has_lot(fill.symbol):
                     self._scaled_out_symbols.discard(fill.symbol.upper())
@@ -1059,10 +1060,11 @@ class TradingEngine:
             # Leg 1: Bank 50% at +1.0R (Cash-flow lock, opt-in via BOT_BANK_1R=1)
             bank_1r_env = os.environ.get("BOT_BANK_1R")
             bank_1r_on = (bank_1r_env == "1") if bank_1r_env is not None else (getattr(settings, "bot_bank_1r", False) if settings else False)
-            if bank_1r_on and peak_r >= 1.0 and sym not in self._banked_1r:
+            if bank_1r_on and peak_r >= 1.0 and sym not in self._banked_1r and sym not in self._scaled_out_symbols:
                 pos_qty = abs(pos.qty)
                 if pos_qty >= 2 and lot.strategy:
                     bank_qty = float(int(pos_qty // 2))
+                    self._scaled_out_symbols.add(sym)
                     try:
                         await self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
                     except Exception as exc:  # noqa: BLE001
