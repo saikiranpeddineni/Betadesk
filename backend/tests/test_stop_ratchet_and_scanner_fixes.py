@@ -167,3 +167,42 @@ async def test_check_synthetic_stops_picks_tightest_stop():
     eng.broker.close_position.assert_awaited_once_with("SOFI", reason="stop_loss")
 
 
+@pytest.mark.asyncio
+async def test_alpaca_submit_auto_heals_base_price_rejection():
+    """Ensure AlpacaBroker.submit auto-adjusts stop loss on HTTP 422 base_price geometry rejections."""
+    from app.core.domain import OrderRequest, OrderSide, OrderType
+
+    broker = object.__new__(AlpacaBroker)
+    broker._client = MagicMock()
+    broker._meta = {}
+    broker._working_entry_ids = set()
+    broker._symbol_meta = {}
+    broker._trail_meta = {}
+    broker._to_order = lambda raw, stop_loss=None, take_profit=None: SimpleNamespace(
+        id="order-123", stop_loss=stop_loss, status="submitted"
+    )
+
+    first_call_err = Exception(
+        '{"base_price":"30.03","code":42210000,"message":"stop_loss.stop_price must be >= base_price + 0.01"}'
+    )
+    mock_raw = SimpleNamespace(id="raw-123")
+    broker._client.submit_order = MagicMock(side_effect=[first_call_err, mock_raw])
+
+    req = OrderRequest(
+        symbol="ASST",
+        side=OrderSide.SELL,
+        qty=617,
+        order_type=OrderType.MARKET,
+        stop_loss=29.98,
+        strategy="bear_momentum",
+        reason="EMA9<EMA20 cross below VWAP",
+    )
+
+    order = await broker.submit(req)
+    assert broker._client.submit_order.call_count == 2
+    retry_req = broker._client.submit_order.call_args_list[1][0][0]
+    assert retry_req.stop_loss.stop_price >= 30.04
+    assert order.stop_loss >= 30.04
+
+
+

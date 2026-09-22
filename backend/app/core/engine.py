@@ -921,6 +921,12 @@ class TradingEngine:
                                 await self.broker.update_stop_loss(fill.symbol, stop)
                             except Exception:
                                 pass
+                    elif self.broker is not None and not isinstance(self.broker, PaperBroker):
+                        # Ensure protective stop order is active at the broker if entry filled without OTO
+                        try:
+                            await self.broker.update_stop_loss(fill.symbol, stop)
+                        except Exception:
+                            pass
 
                 self.portfolio.note_stop(fill.symbol, stop)
         self.publish("orders", self.orders_payload())

@@ -16,6 +16,8 @@ Live-safety notes:
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from datetime import UTC, datetime, timedelta
 
 from app.brokers.base import Broker, Fill
@@ -234,27 +236,100 @@ class AlpacaBroker(Broker):
         else:
             request = MarketOrderRequest(**kwargs)
 
+        effective_stop = req.stop_loss
         try:
             raw = await asyncio.to_thread(self._client.submit_order, request)
         except Exception as exc:  # noqa: BLE001
-            applog.error("broker.alpaca", f"Order rejected {req.symbol} {req.side} {qty}: {exc}")
-            return Order(
-                client_order_id=req.client_order_id,
-                symbol=req.symbol.upper(),
-                side=req.side,
-                qty=qty,
-                order_type=req.order_type,
-                limit_price=req.limit_price,
-                status=OrderStatus.REJECTED,
-                strategy=req.strategy,
-                reason=f"{req.reason} | rejected: {exc}",
-            )
+            err_text = str(exc)
+            retry_raw = None
+
+            # Self-healing handler for Alpaca HTTP 422 base_price stop-loss geometry rejections
+            # e.g.: {"base_price":"30.03","code":42210000,"message":"stop_loss.stop_price must be >= base_price + 0.01"}
+            if ("stop_loss.stop_price must be" in err_text or "42210000" in err_text) and req.stop_loss is not None:
+                base_price = None
+                match = re.search(r"\{.*\}", err_text)
+                if match:
+                    try:
+                        err_data = json.loads(match.group(0))
+                        if err_data.get("base_price") is not None:
+                            base_price = float(err_data["base_price"])
+                    except Exception:
+                        pass
+
+                # Retry Layer 1: Auto-adjust stop_price to satisfy Alpaca's confirmed live base_price
+                if base_price is not None and base_price > 0:
+                    ref_price = req.limit_price if (req.limit_price and req.limit_price > 0) else base_price
+                    intended_risk = abs(req.stop_loss - ref_price)
+                    if intended_risk <= 0.01:
+                        intended_risk = max(0.05, round(base_price * 0.01, 2))
+
+                    if side == OrderSide.SELL:  # Short entry -> Stop must be >= base_price + 0.01
+                        new_stop = max(round(req.stop_loss, 2), round(base_price + max(intended_risk, 0.02), 2))
+                    else:  # Long entry -> Stop must be <= base_price - 0.01
+                        new_stop = min(round(req.stop_loss, 2), round(base_price - max(intended_risk, 0.02), 2))
+
+                    if new_stop > 0:
+                        applog.warning(
+                            "broker.alpaca",
+                            f"{req.symbol}: stop {req.stop_loss:.2f} clashed with live base_price {base_price:.2f}. "
+                            f"Auto-adjusting stop to {new_stop:.2f} and retrying OTO submission.",
+                        )
+                        kwargs["stop_loss"] = StopLossRequest(stop_price=new_stop)
+                        effective_stop = new_stop
+                        if req.order_type == OrderType.LIMIT:
+                            retry_request = LimitOrderRequest(limit_price=round(req.limit_price, 2), **kwargs)
+                        else:
+                            retry_request = MarketOrderRequest(**kwargs)
+                        try:
+                            retry_raw = await asyncio.to_thread(self._client.submit_order, retry_request)
+                        except Exception as retry_exc:
+                            applog.warning(
+                                "broker.alpaca",
+                                f"{req.symbol}: OTO retry failed ({retry_exc}). Falling back to clean entry order.",
+                            )
+
+                # Retry Layer 2: If stop geometry still fails against volatile moving quotes,
+                # submit clean parent order without OTO bracket so entry fill is secured.
+                if retry_raw is None:
+                    clean_kwargs = dict(kwargs)
+                    clean_kwargs.pop("order_class", None)
+                    clean_kwargs.pop("stop_loss", None)
+                    clean_kwargs.pop("take_profit", None)
+                    if req.order_type == OrderType.LIMIT:
+                        clean_request = LimitOrderRequest(limit_price=round(req.limit_price, 2), **clean_kwargs)
+                    else:
+                        clean_request = MarketOrderRequest(**clean_kwargs)
+                    try:
+                        retry_raw = await asyncio.to_thread(self._client.submit_order, clean_request)
+                        applog.info(
+                            "broker.alpaca",
+                            f"{req.symbol}: clean entry submitted without OTO; protective stop {req.stop_loss:.2f} "
+                            f"will be attached post-fill.",
+                        )
+                    except Exception as clean_exc:
+                        applog.error("broker.alpaca", f"Clean entry fallback failed for {req.symbol}: {clean_exc}")
+
+            if retry_raw is not None:
+                raw = retry_raw
+            else:
+                applog.error("broker.alpaca", f"Order rejected {req.symbol} {req.side} {qty}: {exc}")
+                return Order(
+                    client_order_id=req.client_order_id,
+                    symbol=req.symbol.upper(),
+                    side=req.side,
+                    qty=qty,
+                    order_type=req.order_type,
+                    limit_price=req.limit_price,
+                    status=OrderStatus.REJECTED,
+                    strategy=req.strategy,
+                    reason=f"{req.reason} | rejected: {exc}",
+                )
         self._meta[str(raw.id)] = (req.strategy, req.reason)
         self._working_entry_ids.add(str(raw.id))
         self._symbol_meta[req.symbol.upper()] = (req.strategy, req.reason)
         if req.trail_stop_dist is not None:
             self._trail_meta[req.symbol.upper()] = float(req.trail_stop_dist)
-        order = self._to_order(raw, stop_loss=req.stop_loss, take_profit=req.take_profit)
+        order = self._to_order(raw, stop_loss=effective_stop, take_profit=req.take_profit)
         applog.trade("broker.alpaca", f"Submitted {req.side.upper()} {qty} {req.symbol} ({req.strategy})")
         return order
 
