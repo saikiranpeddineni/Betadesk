@@ -1004,10 +1004,14 @@ class TradingEngine:
         for stale in [k for k in list(active_stops) if k not in positioned]:
             del active_stops[stale]
 
-        ladder_on = os.environ.get("BOT_RUNNER_LADDER", "1") == "1"
+        settings = getattr(self, "settings", None)
+        ladder_env = os.environ.get("BOT_RUNNER_LADDER")
+        ladder_on = (ladder_env == "1") if ladder_env is not None else (getattr(settings, "bot_runner_ladder", True) if settings else True)
         try:
-            arm_r = float(os.environ.get("BOT_LADDER_ARM_R", "2.0"))
-            buf_r = float(os.environ.get("BOT_LADDER_BUFFER_R", "1.0"))
+            arm_r_def = getattr(settings, "bot_ladder_arm_r", 2.0) if settings else 2.0
+            buf_r_def = getattr(settings, "bot_ladder_buffer_r", 1.0) if settings else 1.0
+            arm_r = float(os.environ.get("BOT_LADDER_ARM_R", arm_r_def))
+            buf_r = float(os.environ.get("BOT_LADDER_BUFFER_R", buf_r_def))
         except ValueError:
             arm_r, buf_r = 2.0, 1.0
 
@@ -1037,16 +1041,19 @@ class TradingEngine:
             )
             self._peak_r[sym] = peak_r
 
-            # Give the trade room: no protection until it has shown +1.0R (configurable via BOT_BE_ARM_R)
+            # Give the trade room: no protection until it has shown +1.5R in live runtime (configurable via Settings / BOT_BE_ARM_R)
             try:
-                be_arm_r = float(os.environ.get("BOT_BE_ARM_R", "1.0"))
+                be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.0) if settings else 1.0
+                be_arm_r = float(os.environ.get("BOT_BE_ARM_R", be_arm_r_def))
             except ValueError:
                 be_arm_r = 1.0
             if peak_r < be_arm_r:
                 continue
 
             # Leg 1: Bank 50% at +1.0R (Cash-flow lock, opt-in via BOT_BANK_1R=1)
-            if os.environ.get("BOT_BANK_1R", "0") == "1" and peak_r >= 1.0 and sym not in self._banked_1r:
+            bank_1r_env = os.environ.get("BOT_BANK_1R")
+            bank_1r_on = (bank_1r_env == "1") if bank_1r_env is not None else (getattr(settings, "bot_bank_1r", False) if settings else False)
+            if bank_1r_on and peak_r >= 1.0 and sym not in self._banked_1r:
                 pos_qty = abs(pos.qty)
                 if pos_qty >= 2 and lot.strategy:
                     bank_qty = float(int(pos_qty // 2))
@@ -1107,7 +1114,8 @@ class TradingEngine:
             floor = be
 
             # Optional green floor when peak reaches >= 1.20R
-            green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", "0") or 0)
+            green_r_def = getattr(settings, "bot_green_floor_r", 0.0) if settings else 0.0
+            green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", green_r_def) or 0)
             if green_r > 0 and peak_r >= 1.20:
                 floor = round(pos.avg_entry_price + direction * (green_r * risk), 2)
 

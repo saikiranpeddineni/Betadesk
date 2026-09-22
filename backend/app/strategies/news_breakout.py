@@ -163,7 +163,6 @@ class NewsBreakout(Strategy):
                 reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Gap Up",
                 price=close_px,
                 stop_loss=round(stop, 4),
-                take_profit=round(target, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(close_px - stop, 4),
             )
@@ -189,7 +188,6 @@ class NewsBreakout(Strategy):
                 reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down",
                 price=close_px,
                 stop_loss=round(stop, 4),
-                take_profit=round(target, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(stop - close_px, 4),
             )

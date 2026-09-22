@@ -96,6 +96,8 @@ class RelativeStrength(Strategy):
                 if dist_vwap >= 0
                 else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} > 0.8, breaking local high below VWAP"
             )
+            risk = 1.5 * atr
+            target = close_px + risk * self.params["reward_risk"]
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -103,8 +105,9 @@ class RelativeStrength(Strategy):
                 strategy=self.name,
                 reason=reason,
                 price=close_px,
-                stop_loss=round(close_px - 1.5 * atr, 4),
-                take_profit=round(close_px + 1.5 * atr * self.params["reward_risk"], 4),
+                stop_loss=round(close_px - risk, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(risk, 4),
             )
 
         # Short setup: Low RS stock breaking local low (below VWAP leader breakdown or above VWAP failure)
@@ -114,6 +117,8 @@ class RelativeStrength(Strategy):
                 if dist_vwap <= 0
                 else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low above VWAP"
             )
+            risk = 1.5 * atr
+            target = close_px - risk * self.params["reward_risk"]
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
@@ -121,8 +126,9 @@ class RelativeStrength(Strategy):
                 strategy=self.name,
                 reason=reason,
                 price=close_px,
-                stop_loss=round(close_px + 1.5 * atr, 4),
-                take_profit=round(close_px - 1.5 * atr * self.params["reward_risk"], 4),
+                stop_loss=round(close_px + risk, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(risk, 4),
             )
 
         return None

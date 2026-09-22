@@ -24,7 +24,7 @@ class OpeningRangeBreakout(Strategy):
     default_params = {
         "entry_cutoff_time": "10:30",
         "atr_stop_mult": 1.5,          # Calibrated stop multiplier
-        "reward_risk": 1.5,            # Take profit / scale-out target
+        "reward_risk": 2.5,            # Take profit / scale-out target (2.5R)
         "min_risk_atr": 0.75,          # skip when stop would sit unrealistically tight
         "use_daily_drift_filter": True, # fade-proofing: don't fight the 20-day trend
         "drift_buffer_pct": 1.0,       # +/- % around daily SMA20 that counts as neutral
@@ -224,7 +224,6 @@ class OpeningRangeBreakout(Strategy):
                 reason=f"Accepted Expansion Event: Broke above 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(close + 2.0 * risk, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(risk, 4),
             )
@@ -264,7 +263,6 @@ class OpeningRangeBreakout(Strategy):
                 reason=f"Accepted Expansion Event: Broke below 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(close - 2.0 * risk, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(risk, 4),
             )
