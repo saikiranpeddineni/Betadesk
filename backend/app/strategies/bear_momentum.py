@@ -113,35 +113,45 @@ class BearMomentum(Strategy):
                             strategy=self.name, reason="Breakeven Stop (Hit entry after +1.5R)", price=close
                         )
 
-            if ctx.position.qty > 0 and crossed_down and close < vwap_val:
-                return Signal(
-                    symbol=symbol,
-                    action=SignalAction.EXIT,
-                    confidence=0.9,
-                    strategy=self.name,
-                    reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
-                    price=close,
-                )
-            if ctx.position.qty < 0 and crossed_up and close > vwap_val:
-                return Signal(
-                    symbol=symbol,
-                    action=SignalAction.EXIT,
-                    confidence=0.9,
-                    strategy=self.name,
-                    reason="EMA9 crossed above EMA20 and reclaimed VWAP -- momentum faded",
-                    price=close,
-                )
+            initial = ctx.position.initial_qty
+            entry_px = ctx.position.avg_entry_price
+            profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
+            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * effective_atr)
 
-            # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below VWAP)
+            # Once expanded into a runner or scaled out, do not kill on routine EMA crosses -- let engine profit ladder manage it
+            if not has_runner:
+                opened_at = getattr(ctx.position, "opened_at", None)
+                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+                if trade_age_mins >= 3.0:
+                    if ctx.position.qty > 0 and crossed_down and close < vwap_val:
+                        return Signal(
+                            symbol=symbol,
+                            action=SignalAction.EXIT,
+                            confidence=0.9,
+                            strategy=self.name,
+                            reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
+                            price=close,
+                        )
+                    if ctx.position.qty < 0 and crossed_up and close > vwap_val:
+                        return Signal(
+                            symbol=symbol,
+                            action=SignalAction.EXIT,
+                            confidence=0.9,
+                            strategy=self.name,
+                            reason="EMA9 crossed above EMA20 and reclaimed VWAP -- momentum faded",
+                            price=close,
+                        )
+
+            # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below/above VWAP)
             if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close
+                    strategy=self.name, reason="Momentum faded (Close < VWAP - 1.5 ATR)", price=close
                 )
             elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
+                    strategy=self.name, reason="Momentum faded (Close > VWAP + 1.5 ATR)", price=close
                 )
 
             return None

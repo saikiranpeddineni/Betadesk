@@ -108,9 +108,13 @@ class BollingerBandSqueeze(Strategy):
                 )
 
             initial = ctx.position.initial_qty
-            has_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+            entry_px = ctx.position.avg_entry_price
+            close_px = float(last["close"])
+            atr_val = float(last["atr14"]) if pd.notna(last.get("atr14")) else close_px * 0.01
+            profit_dist = (close_px - entry_px) if ctx.position.qty > 0 else (entry_px - close_px)
+            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * atr_val)
 
-            # Once scaled out into a runner, do NOT kill on 1-min VWAP dips --
+            # Once expanded into a runner or scaled out, do NOT kill on 1-min VWAP dips --
             # let the engine's dynamic profit ladder and trailing stop manage the multi-R runner!
             if not has_runner:
                 opened_at = getattr(ctx.position, "opened_at", None)

@@ -80,7 +80,10 @@ class OpeningRangeBreakout(Strategy):
         # --- Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
             initial = ctx.position.initial_qty
-            is_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+            entry_px = ctx.position.avg_entry_price
+            atr_val = float(last.get("atr14", close * 0.01))
+            profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
+            is_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * atr_val)
 
             target = self._targets.get(symbol)
             if target and (symbol, today) not in self._scaled_out:

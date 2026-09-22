@@ -90,7 +90,15 @@ class MomentumCross(Strategy):
                 )
 
             initial = ctx.position.initial_qty
-            has_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+            entry_px = ctx.position.avg_entry_price
+            stop_px = ctx.position.stop_loss
+            is_ratcheted = False
+            if stop_px is not None:
+                if ctx.position.qty > 0 and stop_px > entry_px:
+                    is_ratcheted = True
+                elif ctx.position.qty < 0 and stop_px < entry_px:
+                    is_ratcheted = True
+            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or is_ratcheted
             vwap_val = float(last.get("vwap", close))
 
             # If the trade has scaled out into a runner:

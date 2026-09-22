@@ -1048,7 +1048,7 @@ class TradingEngine:
             )
             self._peak_r[sym] = peak_r
 
-            # Give the trade room: no protection until it has shown +1.5R in live runtime (configurable via Settings / BOT_BE_ARM_R)
+            # Give the trade room: no protection until it has shown +1.20R in live runtime (configurable via Settings / BOT_BE_ARM_R)
             try:
                 be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.0) if settings else 1.0
                 be_arm_r = float(os.environ.get("BOT_BE_ARM_R", be_arm_r_def))
@@ -1121,7 +1121,7 @@ class TradingEngine:
             cur = pos.stop_loss or active_stops.get(sym)
             floor = be
 
-            # Optional green floor when peak reaches >= 1.20R
+            # Optional green floor when peak reaches >= 1.20R (locks in green gain if configured)
             green_r_def = getattr(settings, "bot_green_floor_r", 0.0) if settings else 0.0
             green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", green_r_def) or 0)
             if green_r > 0 and peak_r >= 1.20:
@@ -1129,13 +1129,19 @@ class TradingEngine:
 
             # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
             if ladder_on and peak_r >= arm_r:
-                locked_r = max(0.0, peak_r - buf_r)
-                # Never give back more than 35% of peak gains on super-expanded runners (peak_r >= 3.0R)
+                locked_r = max(green_r, peak_r - buf_r)
+                # At peak_r >= 2.0R, lock at least 60% of peak gains
+                if peak_r >= 2.0:
+                    locked_r = max(locked_r, peak_r * 0.60)
+                # At peak_r >= 3.0R, lock at least 65% of peak gains
                 if peak_r >= 3.0:
                     locked_r = max(locked_r, peak_r * 0.65)
                 # On massive runners (peak_r >= 5.0R), protect at least 75% of peak gains
                 if peak_r >= 5.0:
                     locked_r = max(locked_r, peak_r * 0.75)
+                # On historic runners (peak_r >= 8.0R), protect at least 85% of peak gains
+                if peak_r >= 8.0:
+                    locked_r = max(locked_r, peak_r * 0.85)
                 ladder_px = round(pos.avg_entry_price + direction * locked_r * risk, 2)
                 if direction > 0:
                     floor = max(floor, ladder_px)

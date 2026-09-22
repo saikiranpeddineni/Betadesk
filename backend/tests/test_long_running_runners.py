@@ -56,7 +56,7 @@ def test_trend_pullback_runner_protection_from_1min_noise():
         symbol="AAPL",
         qty=100,
         initial_qty=100,
-        avg_entry_price=98.0,
+        avg_entry_price=100.0,
         market_price=99.8,
         strategy="trend_pullback",
         opened_at=NOW - timedelta(minutes=10),
@@ -129,7 +129,7 @@ def test_momentum_runner_ignores_routine_ema_crosses():
         symbol="NVDA",
         qty=100,
         initial_qty=100,
-        avg_entry_price=98.0,
+        avg_entry_price=100.5,
         market_price=101.0,
         strategy="momentum",
     )
