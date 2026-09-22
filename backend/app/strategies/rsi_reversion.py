@@ -90,7 +90,8 @@ class Rsi2Reversion(Strategy):
 
             if ctx.position.qty > 0:
                 profit_dist = close - entry_px
-                if rsi2 >= p["rsi2_exit"] and profit_dist >= min_profit_r * atr:
+                min_dist = max(min_profit_r * atr, entry_px * 0.0075)
+                if rsi2 >= p["rsi2_exit"] and profit_dist >= min_dist:
                     should_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2
                     action = SignalAction.SCALE_OUT_HALF if should_scale else SignalAction.EXIT
                     norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
@@ -104,7 +105,8 @@ class Rsi2Reversion(Strategy):
                     )
             elif ctx.position.qty < 0:
                 profit_dist = entry_px - close
-                if rsi2 <= (100 - p["rsi2_exit"]) and profit_dist >= min_profit_r * atr:
+                min_dist = max(min_profit_r * atr, entry_px * 0.0075)
+                if rsi2 <= (100 - p["rsi2_exit"]) and profit_dist >= min_dist:
                     should_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2
                     action = SignalAction.SCALE_OUT_HALF if should_scale else SignalAction.EXIT
                     norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"

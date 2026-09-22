@@ -109,25 +109,31 @@ class MomentumCross(Strategy):
                     )
                 return None
 
-            # Non-runner initial position: standard momentum exit on EMA cross
-            if ctx.position.qty > 0 and crossed_down:
-                return Signal(
-                    symbol=symbol,
-                    action=SignalAction.EXIT,
-                    confidence=0.9,
-                    strategy=self.name,
-                    reason="EMA9 crossed back below EMA20 -- momentum faded",
-                    price=close,
-                )
-            if ctx.position.qty < 0 and crossed_up:
-                return Signal(
-                    symbol=symbol,
-                    action=SignalAction.EXIT,
-                    confidence=0.9,
-                    strategy=self.name,
-                    reason="EMA9 crossed back above EMA20 -- momentum faded",
-                    price=close,
-                )
+            # Non-runner initial position: standard momentum exit on EMA cross with 3-minute incubation
+            opened_at = getattr(ctx.position, "opened_at", None)
+            if opened_at is not None and ctx.now >= opened_at:
+                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0
+            else:
+                trade_age_mins = 999.0
+            if trade_age_mins >= 3.0:
+                if ctx.position.qty > 0 and crossed_down:
+                    return Signal(
+                        symbol=symbol,
+                        action=SignalAction.EXIT,
+                        confidence=0.9,
+                        strategy=self.name,
+                        reason="EMA9 crossed back below EMA20 -- momentum faded",
+                        price=close,
+                    )
+                if ctx.position.qty < 0 and crossed_up:
+                    return Signal(
+                        symbol=symbol,
+                        action=SignalAction.EXIT,
+                        confidence=0.9,
+                        strategy=self.name,
+                        reason="EMA9 crossed back above EMA20 -- momentum faded",
+                        price=close,
+                    )
 
             # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
             if ctx.position.qty > 0 and close < (vwap_val - 0.5 * effective_atr):

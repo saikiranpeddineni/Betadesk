@@ -112,6 +112,8 @@ class TradingEngine:
         self._banked_1r: set[str] = set()
         # {symbol: True} once a statistical exhaustion peak scale-out has been banked
         self._exhaustion_harvested: set[str] = set()
+        # {symbol} tracked to ensure only ONE partial scale-out executes per trade
+        self._scaled_out_symbols_set: set[str] = set()
         # {symbol: floor} last stop level requested from the broker -- prevents
         # re-requesting (and log-spamming) an unchanged floor every tick.
         self._floor_requested: dict[str, float] = {}
@@ -121,6 +123,16 @@ class TradingEngine:
         self._last_exits: dict[tuple[str, str], datetime] = {}
         # {symbol: {change_pct, rs_score}} refreshed on each successful scan
         self._mover_meta: dict[str, dict] = {}
+
+    @property
+    def _scaled_out_symbols(self) -> set[str]:
+        if not hasattr(self, "_scaled_out_symbols_set"):
+            self._scaled_out_symbols_set: set[str] = set()
+        return self._scaled_out_symbols_set
+
+    @_scaled_out_symbols.setter
+    def _scaled_out_symbols(self, val: set[str]) -> None:
+        self._scaled_out_symbols_set = val
 
     # ------------------------------------------------------------------
     # data availability (charts work even while the engine is stopped)
@@ -675,6 +687,8 @@ class TradingEngine:
             lot = self.portfolio._lots.get(symbol.upper())
             if lot:
                 position.strategy = lot.strategy
+                if getattr(position, "initial_qty", None) is None:
+                    position.initial_qty = lot.qty
         df = enrich(self.data.frame(symbol, "1Min", limit=400))
         if df.empty or len(df) < 30:
             return
@@ -745,13 +759,16 @@ class TradingEngine:
                     await self.broker.close_position(symbol, reason=sig.reason)
                     await self._drain_fills(now)
                     self._trail_water.pop(symbol.upper(), None)
+                    self._scaled_out_symbols.discard(symbol.upper())
                 continue
             # SCALE_OUT_HALF: sell an integer half, resize protection only after fill.
-            if position is None or abs(position.qty) < 2:
+            # Strictly enforced: exactly ONE partial scale-out permitted per trade to eliminate odd-lot churn.
+            if position is None or abs(position.qty) < 2 or symbol.upper() in self._scaled_out_symbols:
                 continue
             pos_qty = abs(position.qty)
             scale_qty = float(int(pos_qty // 2))
             applog.info("engine", f"{symbol}: strategy scale out -- {sig.reason}")
+            self._scaled_out_symbols.add(symbol.upper())
             # Free the shares BEFORE selling: Alpaca holds the full position
             # against the protective stop, so a reducing sell submitted first
             # is rejected 40310000 "insufficient qty available" (2026-08-25 RXRX).
@@ -860,6 +877,8 @@ class TradingEngine:
                 self.publish("trade", trade.model_dump(mode="json"))
                 if "scale" in (trade.exit_reason or "").lower():
                     await self._apply_runner_protection(fill.symbol, now)
+                elif not self.portfolio.has_lot(fill.symbol):
+                    self._scaled_out_symbols.discard(fill.symbol.upper())
                 self._trades_since_insight += 1
                 if self._trades_since_insight >= 5:
                     self._trades_since_insight = 0

@@ -71,6 +71,7 @@ class RiskConfig(BaseModel):
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
     max_order_shares: int = Field(1500, ge=1, le=100000)         # hard ceiling on shares per single order to cap low-dollar volatility
     max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0) # max % of median 1-min volume per clip
+    min_atr_pct: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to 0.35% in Settings / DB to prevent low-volatility churn)")
 
     # --- Profit Lock ---
     enable_daily_profit_lock: bool = Field(True)
@@ -151,6 +152,7 @@ class Settings(BaseSettings):
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
     min_stop_range_pct: float = Field(25.0, validation_alias="MIN_STOP_RANGE_PCT")
     max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")
+    min_atr_pct: float = Field(0.35, validation_alias="MIN_ATR_PCT")
     flatten_minutes_before_close: int = Field(5, validation_alias="FLATTEN_MINUTES_BEFORE_CLOSE")
     enable_daily_profit_lock: bool = Field(True, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
     daily_profit_lock_arm_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
@@ -247,6 +249,7 @@ class Settings(BaseSettings):
             min_stop_pct=self.min_stop_pct,
             min_stop_range_pct=self.min_stop_range_pct,
             max_stop_atr_mult=self.max_stop_atr_mult,
+            min_atr_pct=self.min_atr_pct,
             enable_daily_profit_lock=self.enable_daily_profit_lock,
             daily_profit_lock_arm_pct=self.daily_profit_lock_arm_pct,
             daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,

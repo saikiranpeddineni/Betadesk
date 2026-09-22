@@ -442,6 +442,16 @@ class RiskManager:
         atr = None
         if "atr14" in bars.columns and pd.notna(bars["atr14"].iloc[-1]):
             atr = float(bars["atr14"].iloc[-1])
+
+        # 6b. Minimum volatility gate: stock must move enough to pay for commissions and slippage
+        min_atr_pct = getattr(cfg, "min_atr_pct", 0.0) or 0.0
+        if min_atr_pct > 0 and atr is not None and atr > 0:
+            atr_pct = (atr / price) * 100.0
+            if atr_pct < min_atr_pct:
+                return RiskDecision(
+                    False,
+                    f"insufficient volatility: ATR {atr:.2f} ({atr_pct:.2f}%) below minimum {min_atr_pct:.2f}%",
+                )
         if stop_loss is None:
             if atr is None or atr <= 0:
                 return RiskDecision(False, "no stop provided and ATR unavailable")
