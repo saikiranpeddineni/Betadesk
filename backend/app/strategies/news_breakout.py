@@ -34,7 +34,7 @@ class NewsBreakout(Strategy):
         Regime.VOLATILE: 1.50,
     }
 
-    enabled_by_default: bool = False
+    enabled_by_default: bool = True
 
     default_params = {
         "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
@@ -44,7 +44,7 @@ class NewsBreakout(Strategy):
         "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
     }
 
-    def __init__(self, params: dict | None = None, enabled: bool = False) -> None:
+    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
         self._traded: set[tuple[str, object]] = set()
         self._vwap_fade_count: dict[str, int] = {}
@@ -130,12 +130,28 @@ class NewsBreakout(Strategy):
         )
 
         rr = self.params.get("reward_risk", 2.0)
-        open_today = float(df[et_dates == today].iloc[0]["open"]) if any(et_dates == today) else close_px
+        today_df = df[et_dates == today]
+        open_today = float(today_df.iloc[0]["open"]) if not today_df.empty else close_px
         is_green_bar = close_px >= float(last_row["open"])
         is_red_bar = close_px <= float(last_row["open"])
 
-        # 2. Long Setup: Price above VWAP, Gap > 0, holding above open print, green trigger bar
-        if close_px > vwap and ctx.facts.gap_pct > 0 and long_ok and close_px >= open_today and is_green_bar:
+        candle_range = max(float(last_row["high"]) - float(last_row["low"]), 1e-6)
+        close_ratio_long = (close_px - float(last_row["low"])) / candle_range
+        close_ratio_short = (float(last_row["high"]) - close_px) / candle_range
+
+        session_high_prev = float(today_df["high"].iloc[:-1].max()) if len(today_df) >= 3 else open_today
+        session_low_prev = float(today_df["low"].iloc[:-1].min()) if len(today_df) >= 3 else open_today
+
+        # 2. Long Setup: Price above VWAP, Gap > 0, holding above open print, green trigger bar closing near highs, breaking session high
+        if (
+            close_px > vwap
+            and ctx.facts.gap_pct > 0
+            and long_ok
+            and close_px >= open_today
+            and is_green_bar
+            and close_ratio_long >= 0.50
+            and close_px >= session_high_prev * 0.998
+        ):
             stop = close_px - self.params["atr_stop_mult"] * atr
             target = close_px + (close_px - stop) * rr
 
@@ -152,8 +168,16 @@ class NewsBreakout(Strategy):
                 trail_stop_dist=round(close_px - stop, 4),
             )
 
-        # 3. Short Setup: Price below VWAP, Gap < 0, holding below open print, red trigger bar
-        if close_px < vwap and ctx.facts.gap_pct < 0 and short_ok and close_px <= open_today and is_red_bar:
+        # 3. Short Setup: Price below VWAP, Gap < 0, holding below open print, red trigger bar closing near lows, breaking session low
+        if (
+            close_px < vwap
+            and ctx.facts.gap_pct < 0
+            and short_ok
+            and close_px <= open_today
+            and is_red_bar
+            and close_ratio_short >= 0.50
+            and close_px <= session_low_prev * 1.002
+        ):
             stop = close_px + self.params["atr_stop_mult"] * atr
             target = close_px - (stop - close_px) * rr
 

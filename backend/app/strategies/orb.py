@@ -46,7 +46,7 @@ class OpeningRangeBreakout(Strategy):
     }
 
     from app.core.domain import Regime
-    enabled_by_default: bool = False
+    enabled_by_default: bool = True
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
@@ -54,7 +54,7 @@ class OpeningRangeBreakout(Strategy):
         Regime.VOLATILE: 1.00,
     }
 
-    def __init__(self, params: dict | None = None, enabled: bool = False) -> None:
+    def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
         self._traded: set[tuple[str, object]] = set()
         self._targets: dict[str, float] = {}
@@ -180,6 +180,12 @@ class OpeningRangeBreakout(Strategy):
             drift_long_ok = close > daily_sma - buffer
             drift_short_ok = close < daily_sma + buffer
 
+        # Candlestick characteristics for false breakout filtering
+        open_px = float(last.get("open", close))
+        high_px = float(last.get("high", close))
+        low_px = float(last.get("low", close))
+        bar_range = max(high_px - low_px, 1e-6)
+
         # Check Long Breakout
         if dist_orb is not None and dist_orb > 0:
             if not drift_long_ok:
@@ -188,6 +194,16 @@ class OpeningRangeBreakout(Strategy):
             # the breakout happened without us; chasing it buys exhaustion.
             if max_ext_long > 0 and ext_atr > max_ext_long:
                 return None
+            # Candle close acceptance: must actually close above OR high and not be a heavy topping tail / bull trap
+            if close <= or_high:
+                return None
+            close_ratio_long = (close - low_px) / bar_range
+            if close < open_px and close_ratio_long < 0.50:
+                return None
+            # Macro market alignment: do not buy breakout longs if SPY is in a confirmed downtrend below VWAP
+            if getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
+                return None
+
             # Midpoint invalidation: breaking back below 50% of the opening range invalidates the breakout
             or_mid = (or_high + or_low) / 2.0
             structural_stop = max(or_mid, or_low)
@@ -219,6 +235,16 @@ class OpeningRangeBreakout(Strategy):
                 return None
             if max_ext > 0 and -ext_atr > max_ext:
                 return None
+            # Candle close acceptance: must actually close below OR low and not be a bottoming tail / bear trap
+            if close >= or_low:
+                return None
+            close_ratio_short = (high_px - close) / bar_range
+            if close > open_px and close_ratio_short < 0.50:
+                return None
+            # Macro market alignment: do not short breakdowns if SPY is in a confirmed uptrend above VWAP
+            if getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+                return None
+
             or_mid = (or_high + or_low) / 2.0
             structural_stop = min(or_mid, or_high)
             safety_stop = close + self.params["atr_stop_mult"] * atr

@@ -16,7 +16,7 @@ from app.strategies.entry_intelligence import _entry_location_assessment
 
 @register
 class BearMomentum(Strategy):
-    enabled_by_default = False  # experimental sibling of momentum; enable per-config
+    enabled_by_default = True
     name = "bear_momentum"
     description = "Bear-side EMA momentum variant: wider stops, breakeven logic, no hard TP"
     default_params = {
@@ -203,26 +203,6 @@ class BearMomentum(Strategy):
             if stretch_pct > 15.0:
                 is_bnf_panic = True
 
-        if (
-            crossed_up
-            and close > vwap_now
-            and float(last["macd_hist"]) > float(prev["macd_hist"])
-            and p["rsi_min"] <= rsi <= p["rsi_max"]
-            and not structural_downtrend  # Don't buy if EMA20 is still below VWAP (bearish regime)
-            and is_long_structurally_sound
-        ):
-            stop = close - p["atr_stop_mult"] * effective_atr
-
-            return Signal(
-                symbol=symbol,
-                action=SignalAction.ENTER_LONG,
-                confidence=confidence,
-                strategy=self.name,
-                reason=f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}",
-                price=close,
-                stop_loss=stop,
-                omit_take_profit=True,
-            )
         if (
             crossed_down
             and close < vwap_now

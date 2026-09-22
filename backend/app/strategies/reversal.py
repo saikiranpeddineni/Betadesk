@@ -110,8 +110,12 @@ class VwapReversion(Strategy):
         upper_wick = high_px - max(open_px, close)
         upper_wick_ratio = upper_wick / candle_range
 
-        # Long Entry: Downside displacement + exhaustion wick + green rejection candle
-        if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.25:
+        prev_bar = df.iloc[-2] if len(df) >= 2 else last
+        stabilized_long = not self.params.get("require_stabilization", True) or float(last["low"]) >= float(prev_bar["low"])
+        stabilized_short = not self.params.get("require_stabilization", True) or float(last["high"]) <= float(prev_bar["high"])
+
+        # Long Entry: Downside displacement + exhaustion wick + green rejection candle + stabilization
+        if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.25 and stabilized_long:
             stop = low_px - 0.25 * atr
             risk = close - stop
             if risk <= 0:
@@ -129,8 +133,8 @@ class VwapReversion(Strategy):
                 trail_stop_dist=round(risk, 4),
             )
 
-        # Short Entry: Upside displacement + exhaustion wick + red rejection candle
-        if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.25:
+        # Short Entry: Upside displacement + exhaustion wick + red rejection candle + stabilization
+        if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.25 and stabilized_short:
             stop = high_px + 0.25 * atr
             risk = stop - close
             if risk <= 0:
