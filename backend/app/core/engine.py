@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -123,6 +123,9 @@ class TradingEngine:
         self._last_exits: dict[tuple[str, str], datetime] = {}
         # {symbol: {change_pct, rs_score}} refreshed on each successful scan
         self._mover_meta: dict[str, dict] = {}
+        # Cross-strategy ticker health tracking {symbol: {"last_loss_at": ts, "loss_count": int, "total_loss": float}}
+        self._session_ticker_losses: dict[str, dict] = {}
+        self._last_midday_intel_ts: float = 0.0
 
     @property
     def _scaled_out_symbols(self) -> set[str]:
@@ -481,6 +484,7 @@ class TradingEngine:
         session = self.clock.session_date(now)
         if self.portfolio.roll_session(session, account.equity):
             self.risk.roll_session(session)
+            self._session_ticker_losses.clear()
             self.insights.on_performance(self.portfolio.stats(), 0.0)
             self._flattened_sessions.clear()
 
@@ -543,6 +547,20 @@ class TradingEngine:
                 await self._evaluate_symbol(symbol, pos_by_symbol.get(symbol.upper()), account.equity, now)
             await self._drain_fills(now)
 
+        # 5b. Midday regime & capital preservation telemetry
+        if not positions and (now.timestamp() - self._last_midday_intel_ts) >= 1800:
+            local_t = now.astimezone(ET).time()
+            if time(11, 45) <= local_t <= time(14, 0):
+                self._last_midday_intel_ts = now.timestamp()
+                range_count = sum(1 for r in self._regimes.values() if r == Regime.RANGE)
+                total_regimes = max(len(self._regimes), 1)
+                if (range_count / total_regimes) >= 0.40:
+                    self.insights.on_risk_event(
+                        "Midday Capital Preservation Active",
+                        f"Watchlist is {range_count}/{total_regimes} Range-bound. Momentum breakout engines holding fire; standing by for institutional afternoon volume.",
+                        severity="info",
+                    )
+
         # 6. mark equity + persist
         account = await self.broker.account() if new_closed else account
         self.portfolio.mark_equity(account.equity, now)
@@ -584,14 +602,37 @@ class TradingEngine:
         if peak_r >= 1.0 and risk and risk > 0:
             be_stop = round(position.avg_entry_price + (direction * 0.15 * risk), 2)
 
-        # Optional: don't trail at all until the trade has proven itself --
-        # trailing from entry shakes out winners on the first routine pullback.
-        if os.environ.get("BOT_TRAIL_AFTER_PROOF") == "1":
+        # Dynamic Incubation & Proof-Before-Trail Engine:
+        # Never trail stops on normal 1-minute noise immediately after fill.
+        # Requires that the trade has demonstrated directional conviction (+0.75R default)
+        # or incubation window has passed.
+        settings = getattr(self, "settings", None)
+        trail_after_proof = getattr(settings, "bot_trail_after_proof", True) if settings else True
+        if os.environ.get("BOT_TRAIL_AFTER_PROOF") is not None:
+            trail_after_proof = (os.environ.get("BOT_TRAIL_AFTER_PROOF") == "1")
+
+        if trail_after_proof:
             try:
-                proof_r = float(os.environ.get("BOT_PROOF_R", "0.5"))
-            except ValueError:
-                proof_r = 0.5
+                proof_r_def = getattr(settings, "bot_proof_r", 0.75) if settings else 0.75
+                proof_r = float(os.environ.get("BOT_PROOF_R", str(proof_r_def)))
+            except (ValueError, TypeError):
+                proof_r = 0.75
+
+            try:
+                incubation_def = getattr(settings, "bot_incubation_minutes", 5.0) if settings else 5.0
+                incubation_mins = float(os.environ.get("BOT_INCUBATION_MINUTES", str(incubation_def)))
+            except (ValueError, TypeError):
+                incubation_mins = 5.0
+
+            trade_age_mins = 0.0
+            if lot is not None and lot.entry_ts is not None:
+                trade_age_mins = (utcnow() - lot.entry_ts).total_seconds() / 60.0
+
+            # During incubation window (first 5 minutes) or until peak_r reaches proof_r (0.75R),
+            # DO NOT trail -- let the initial structural stop protect the trade without choking on wicks!
             if peak_r < proof_r:
+                return None
+            if trade_age_mins < incubation_mins and peak_r < 1.0:
                 return None
 
         if position.qty > 0:
@@ -819,6 +860,25 @@ class TradingEngine:
 
         approved_names: set[str] = set()
         for sig in accepted:
+            sym_key = symbol.upper()
+            # Cross-Strategy Ticker Health Gate: Prevent double-dipping on broken tickers across different strategies
+            loss_info = self._session_ticker_losses.get(sym_key)
+            if loss_info is not None:
+                loss_count = loss_info.get("loss_count", 0)
+                last_loss = loss_info.get("last_loss_at")
+                if loss_count >= 2:
+                    reason = f"Cross-strategy ticker quarantine: {sym_key} has {loss_count} losses today -- locked out to eliminate chop"
+                    applog.warning("engine", reason)
+                    self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                    continue
+                if last_loss is not None:
+                    elapsed = (now - last_loss).total_seconds() / 60.0
+                    if elapsed < 45.0 and sig.confidence < 0.70:
+                        reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires 45m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
+                        applog.info("engine", f"{sym_key}: {reason}")
+                        self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                        continue
+
             ctx = await self._build_entry_ctx()
             decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
             if not decision.approved or decision.order is None:
@@ -875,6 +935,22 @@ class TradingEngine:
                 self.risk.on_trade_closed(trade, now=now)
                 self.db.save_trade(trade, self.mode)
                 self.publish("trade", trade.model_dump(mode="json"))
+
+                # Track cross-strategy ticker health
+                sym = trade.symbol.upper()
+                r = trade.r_multiple
+                is_scratch = trade.pnl == 0.0 or (
+                    trade.pnl_pct is not None
+                    and abs(trade.pnl_pct) <= 0.08
+                    and (r is not None and abs(float(r)) <= 0.15)
+                )
+                if trade.pnl < 0 and not is_scratch:
+                    info = self._session_ticker_losses.get(sym, {"loss_count": 0, "total_loss": 0.0})
+                    info["last_loss_at"] = now
+                    info["loss_count"] = info.get("loss_count", 0) + 1
+                    info["total_loss"] = info.get("total_loss", 0.0) + trade.pnl
+                    self._session_ticker_losses[sym] = info
+
                 is_partial_reduction = any(k in (trade.exit_reason or "").lower() for k in ("scale", "bank", "partial"))
                 if is_partial_reduction:
                     await self._apply_runner_protection(fill.symbol, now)

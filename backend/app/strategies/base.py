@@ -61,6 +61,16 @@ class StrategyContext:
             return pnl <= 0
         return True
 
+    def symbol_has_session_loss(self, symbol: str) -> bool:
+        """Check if this symbol incurred a net loss in ANY strategy today."""
+        sym = symbol.upper()
+        total_pnl = sum(
+            strat_map.get(sym, 0.0)
+            for strat_map in self.trades_today_by_strategy.values()
+            if sym in strat_map
+        )
+        return total_pnl < 0.0
+
     # Event-Driven Architecture facts
     event_type: EventType | None = None
     facts: MarketFacts | None = None

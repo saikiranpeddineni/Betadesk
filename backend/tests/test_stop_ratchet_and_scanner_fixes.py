@@ -307,4 +307,102 @@ def test_rsi2_reversion_anti_micro_slicing():
     assert sig2.action == SignalAction.EXIT
 
 
+def test_engine_trail_incubation_and_proof():
+    """Verify that _trail_candidate protects breathing room during incubation and arms at proof."""
+    from app.core.domain import OrderSide, Position, utcnow
+    from app.core.engine import TradingEngine
+    from app.portfolio.tracker import _OpenLot
+
+    eng = object.__new__(TradingEngine)
+    eng._trail_water = {}
+    eng._peak_r = {}
+    eng.settings = SimpleNamespace(bot_trail_after_proof=True, bot_proof_r=0.75, bot_incubation_minutes=5.0)
+
+    # Mock portfolio with an open lot
+    lot = _OpenLot(
+        qty=100.0,
+        avg_price=100.0,
+        entry_ts=utcnow(),
+        strategy="momentum",
+        stop_loss=98.0,
+        initial_risk_per_share=2.0,
+    )
+    eng.portfolio = SimpleNamespace(_lots={"SMCI": lot})
+
+    pos = Position(
+        symbol="SMCI",
+        qty=100,
+        avg_entry_price=100.0,
+        market_price=100.50,  # +0.25R profit (not yet 0.75R proof)
+        stop_loss=98.0,
+        trail_stop_dist=1.5,
+    )
+
+    # 1. During incubation (age < 5 min and peak_r 0.25R < 0.75R), stop MUST NOT ratchet!
+    cand = eng._trail_candidate(pos, bar_high=100.80, bar_low=100.20)
+    assert cand is None, "Trailing stop must not ratchet before achieving proof_r"
+
+    # 2. Once price expands to +1.0R (market_price = 102.0), breakeven is armed (+0.15R = 100.30)
+    pos.market_price = 102.0
+    cand_proof = eng._trail_candidate(pos, bar_high=102.50, bar_low=101.80)
+    assert cand_proof is not None
+    # Breakeven floor is entry (100.0) + 0.15 * 2.0 = 100.30
+    assert cand_proof >= 100.30, f"Expected cand >= 100.30, got {cand_proof}"
+
+
+@pytest.mark.asyncio
+async def test_cross_strategy_ticker_memory_blocks_reentry():
+    """Verify that a stock incurring a loss is gated across other strategies."""
+    from app.core.domain import OrderSide, Position, Regime, Signal, SignalAction, utcnow
+    from app.core.engine import TradingEngine
+    from unittest.mock import MagicMock
+
+    eng = object.__new__(TradingEngine)
+    eng._session_ticker_losses = {
+        "MRNA": {
+            "loss_count": 1,
+            "last_loss_at": utcnow(),
+            "total_loss": -208.0,
+        }
+    }
+    eng.insights = MagicMock()
+    eng.insights.on_signal = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.publish = MagicMock()
+    eng.pipeline = MagicMock()
+    eng.risk = MagicMock()
+    eng.clock = MagicMock(session_date=lambda now: "2026-09-23")
+    eng._note_entry_results = MagicMock()
+
+    # Incoming signal from a DIFFERENT strategy (e.g. orb) with normal confidence (0.60)
+    sig_low_conf = Signal(
+        symbol="MRNA",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.60,
+        strategy="orb",
+        reason="15m breakout",
+        price=189.99,
+    )
+    eng.pipeline.process = MagicMock(return_value=([sig_low_conf], []))
+
+    df_dummy = pd.DataFrame({"close": [189.99]})
+    await eng._handle_entries("MRNA", [sig_low_conf], df_dummy, Regime.TREND_UP, utcnow())
+
+    # Risk manager evaluate_entry must NOT have been called because cross-strategy gate blocked it!
+    eng.risk.evaluate_entry.assert_not_called()
+
+    # When loss_count reaches 2, even high confidence must be quarantined
+    eng._session_ticker_losses["MRNA"]["loss_count"] = 2
+    sig_high_conf = Signal(
+        symbol="MRNA",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.90,
+        strategy="orb",
+        reason="15m breakout",
+        price=189.99,
+    )
+    eng.pipeline.process = MagicMock(return_value=([sig_high_conf], []))
+    await eng._handle_entries("MRNA", [sig_high_conf], df_dummy, Regime.TREND_UP, utcnow())
+    eng.risk.evaluate_entry.assert_not_called()
+
+
 

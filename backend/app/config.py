@@ -169,7 +169,9 @@ class Settings(BaseSettings):
     bot_ladder_buffer_r: float = Field(0.75, validation_alias="BOT_LADDER_BUFFER_R")
     bot_be_arm_r: float = Field(1.20, validation_alias="BOT_BE_ARM_R")
     bot_time_stop_min: float = Field(15.0, validation_alias="BOT_TIME_STOP_MIN")
-    bot_proof_r: float = Field(0.35, validation_alias="BOT_PROOF_R")
+    bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")
+    bot_trail_after_proof: bool = Field(True, validation_alias="BOT_TRAIL_AFTER_PROOF")
+    bot_incubation_minutes: float = Field(5.0, validation_alias="BOT_INCUBATION_MINUTES")
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")

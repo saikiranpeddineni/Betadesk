@@ -193,8 +193,7 @@ class OpeningRangeBreakout(Strategy):
         if dist_orb is not None and dist_orb > 0:
             if not drift_long_ok:
                 return None
-            # Long anti-chase: skip blowoff entries already far above VWAP --
-            # the breakout happened without us; chasing it buys exhaustion.
+            # Long anti-chase: skip blowoff entries already far above VWAP
             if max_ext_long > 0 and ext_atr > max_ext_long:
                 return None
             # Candle close acceptance: must actually close above OR high and not be a heavy topping tail / bull trap
