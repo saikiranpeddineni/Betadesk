@@ -31,8 +31,8 @@ class VwapReversion(Strategy):
 
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
-        Regime.TREND_UP: 0.0,    # Strictly forbid counter-trend fading on trend-up days
-        Regime.TREND_DOWN: 0.0,  # Strictly forbid counter-trend fading on trend-down days
+        Regime.TREND_UP: 0.40,    # Permit extreme exhaustion fades
+        Regime.TREND_DOWN: 0.40,  # Permit extreme exhaustion fades
         Regime.RANGE: 1.30,      # Mean reversion thrives in range-bound chop
         Regime.VOLATILE: 0.50,   # Selective in volatile market conditions
     }
@@ -80,19 +80,20 @@ class VwapReversion(Strategy):
         if ctx.event_type != EventType.REVERSAL:
             return None
 
-        # Strictly forbid counter-trend fading on active trend days
+        atr = float(last.get("atr14", close * 0.01))
+        vwap = float(last.get("vwap", close))
+        dist_vwap = ctx.facts.distance_from_vwap_pct
+
+        # On active trend days, only permit fading extreme overextensions (>= 2.5 ATR from VWAP)
         if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
-            return None
+            if abs(close - vwap) < 2.5 * atr:
+                return None
 
         if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
             return None
         vol_z = float(last.get("vol_z", 0.0))
         if self.params["max_entry_vol_z"] is not None and vol_z > self.params["max_entry_vol_z"]:
             return None
-
-        atr = float(last.get("atr14", close * 0.01))
-        vwap = float(last.get("vwap", close))
-        dist_vwap = ctx.facts.distance_from_vwap_pct
 
         # Ensure we have enough room to target (at least 1.5 ATR from VWAP)
         if abs(close - vwap) < 1.5 * atr:

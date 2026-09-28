@@ -39,7 +39,7 @@ class NewsBreakout(Strategy):
     default_params = {
         "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
         "reward_risk": 2.0,         # 2.0R profit target
-        "entry_cutoff_time": "11:00",  # Morning catalyst drive window only (after 11:00 news shocks get faded)
+        "entry_cutoff_time": "14:00",  # Allow morning and afternoon catalyst continuation drives
         "start_time": "09:45",      # SHOCK gaps in the first minutes get faded (60d: 0% WR at open)
         "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
     }

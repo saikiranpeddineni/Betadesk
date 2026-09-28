@@ -179,17 +179,18 @@ class RiskManager:
                 streak = self.symbol_loss_streaks.get(symbol, 0) + 1
                 self.symbol_loss_streaks[symbol] = streak
                 max_symbol_losses = getattr(self.config, "symbol_max_daily_losses", 2)
+                factor = 2 ** min(streak - 1, 3) if self.config.symbol_cooldown_escalation else 1
+                escalated_mins = min(self.config.symbol_cooldown_minutes * factor, 390)
                 if streak >= max_symbol_losses:
-                    quarantine_mins = getattr(self.config, "symbol_quarantine_minutes", 180)
-                    minutes = quarantine_mins
+                    quarantine_mins = getattr(self.config, "symbol_quarantine_minutes", 60)
+                    minutes = max(quarantine_mins, escalated_mins)
                     applog.warning(
                         "risk",
                         f"TICKER QUARANTINE: {symbol} has {streak} repeat losses (limit {max_symbol_losses}) "
                         f"-- locking out ticker for {minutes} minutes to eliminate chop",
                     )
                 else:
-                    factor = 2 ** min(streak - 1, 3) if self.config.symbol_cooldown_escalation else 1
-                    minutes = min(self.config.symbol_cooldown_minutes * factor, 390)
+                    minutes = escalated_mins
                     applog.warning(
                         "risk",
                         f"Loss on {symbol} (streak {streak}) -- cooling down this ticker for "
@@ -364,7 +365,7 @@ class RiskManager:
             # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
             if getattr(cfg, "midday_liquidity_gate", True):
                 if time(11, 30) <= local_t <= time(13, 0):
-                    min_conf = getattr(cfg, "midday_min_confidence", 0.70)
+                    min_conf = getattr(cfg, "midday_min_confidence", 0.50)
                     if signal.confidence < min_conf:
                         return RiskDecision(
                             False,
@@ -411,9 +412,8 @@ class RiskManager:
         if bars.empty:
             return RiskDecision(False, "no market data")
         price = signal.price or float(bars["close"].iloc[-1])
-        # Live movers have a relaxed price floor ($1.50) and relaxed dollar-volume floor ($10k/min),
-        # but are NEVER permitted to trade on zero liquidity or sub-penny manipulation.
-        price_floor = min(1.50, cfg.min_price) if symbol in self.live_mover_symbols else cfg.min_price
+        # Live movers have a relaxed price floor ($0.10) to support penny stocks and small-cap momentum
+        price_floor = min(0.10, cfg.min_price) if symbol in self.live_mover_symbols else cfg.min_price
         if price < price_floor:
             return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
 
@@ -525,10 +525,10 @@ class RiskManager:
         if max_dollar_risk > 0:
             risk_amount = min(risk_amount, max_dollar_risk)
 
-        # For sub-$5 microcaps, clamp maximum dollar risk to at most $100 to prevent outsized losses
+        # For sub-$5 microcaps and penny stocks, allow viable trade sizing while preventing blowups
         if price < 5.0:
-            sub5_cap = 100.0 if max_dollar_risk <= 0 else min(max_dollar_risk, 100.0)
-            risk_amount = min(risk_amount, ctx.equity * 0.005, sub5_cap)
+            sub5_cap = 250.0 if max_dollar_risk <= 0 else min(max_dollar_risk, 250.0)
+            risk_amount = min(risk_amount, max(150.0, ctx.equity * 0.01), sub5_cap)
 
         qty = int(risk_amount / stop_distance)
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
@@ -538,10 +538,12 @@ class RiskManager:
 
         qty = min(qty, int(max_notional / price))
 
-        # Enforce maximum order shares ceiling to prevent liquidity slippage on lower-priced stocks
+        # Enforce maximum order shares ceiling: allow up to 20k shares for penny stocks (<$1)
         max_shares = getattr(cfg, "max_order_shares", 3000)
-        if price < 5.0:
-            max_shares = min(max_shares, 1500)
+        if price < 1.0:
+            max_shares = max(max_shares, 20000)
+        elif price < 5.0:
+            max_shares = max(max_shares, 5000)
         if max_shares > 0:
             qty = min(qty, max_shares)
 
@@ -551,7 +553,7 @@ class RiskManager:
             med_vol = float(recent_vol.median())
             if med_vol > 0:
                 part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
-                vol_cap = max(50, int(med_vol * part_pct))
+                vol_cap = max(500 if price < 1.0 else 100, int(med_vol * part_pct))
                 if qty > vol_cap:
                     applog.info(
                         "risk",
@@ -569,13 +571,14 @@ class RiskManager:
         if qty < 1:
             return RiskDecision(False, "computed size below 1 share (risk budget, cash, or buying power too small)")
 
-        # Enforce Minimum Dollar Risk Floor to eradicate single & double digit PnL trades
+        # Enforce Minimum Dollar Risk Floor: scaled to $50 for penny stocks (<$5.0) and volume-capped orders
         actual_dollar_risk = round(qty * stop_distance, 2)
         min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
-        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < min_dollar_risk:
+        effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0 else min_dollar_risk
+        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
             return RiskDecision(
                 False,
-                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${min_dollar_risk:.2f}) -- prevents single/double-digit pnl churn",
+                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents single/double-digit pnl churn",
             )
 
         # 10. Take-profit synthesis and direction validation

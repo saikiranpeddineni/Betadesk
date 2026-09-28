@@ -46,25 +46,25 @@ class RiskConfig(BaseModel):
     symbol_win_cooldown_minutes: int = Field(15, ge=0, le=1440)   # per-ticker cooldown after a win/scratch to eliminate churn
     symbol_cooldown_escalation: bool = Field(True)               # double cooldown per repeat loss
     symbol_max_daily_losses: int = Field(2, ge=1, le=10)         # lockout ticker after N repeat losses in a session
-    symbol_quarantine_minutes: int = Field(180, ge=1, le=1440)   # duration of ticker lockout
+    symbol_quarantine_minutes: int = Field(60, ge=1, le=1440)    # duration of ticker lockout (60m allows afternoon recovery while preventing morning chop churn)
     strategy_consecutive_loss_limit: int = Field(3, ge=1, le=1000) # per-strategy consecutive loss limit
     strategy_cooldown_minutes: int = Field(1, ge=0, le=1440)     # per-strategy pause duration
     max_daily_trades: int = Field(50, ge=1, le=100000)           # hard cap on total entries per session
     midday_liquidity_gate: bool = Field(True)                    # filter low-conviction signals during 11:30-13:00 ET
-    midday_min_confidence: float = Field(0.70, ge=0.0, le=1.0)
+    midday_min_confidence: float = Field(0.50, ge=0.0, le=1.0)
 
     # --- Session Windows ---
     no_entry_minutes_before_close: int = Field(30, ge=0, le=390)
     flatten_minutes_before_close: int = Field(5, ge=0, le=390)
-    # ET windows where new entries are blocked, e.g. "10:05-10:40,15:00-15:30"
+    # ET windows where new entries are blocked, e.g. "10:05-10:40" (empty by default to allow afternoon trading)
     entry_block_windows: str = Field(
-        "15:00-16:00",
+        "",
         description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
         max_length=500,
     )
 
     # --- Instrument Quality ---
-    min_price: float = Field(1.50, ge=0.0)
+    min_price: float = Field(0.10, ge=0.0)  # allow penny stocks down to $0.10
     min_avg_dollar_volume: float = Field(25000.0, ge=0.0)
     min_stop_pct: float = Field(0.50, ge=0.0)  # 0.50% minimum stop cushion to prevent noise choking
     max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled (calibrated to 1.8% in production/paper config)

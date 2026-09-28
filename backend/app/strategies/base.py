@@ -134,9 +134,9 @@ class Strategy(ABC):
             return True
         import os
         try:
-            relock_min = float(os.environ.get("BOT_RELOCK_MIN", "0") or 0)
+            relock_min = float(os.environ.get("BOT_RELOCK_MIN", "30") or 30)
         except ValueError:
-            relock_min = 0.0
+            relock_min = 30.0
         if relock_min <= 0:
             return False
         exit_at = ctx.last_trade_exit_at.get((self.name, symbol.upper()))

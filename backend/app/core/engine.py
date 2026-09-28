@@ -867,10 +867,17 @@ class TradingEngine:
                 loss_count = loss_info.get("loss_count", 0)
                 last_loss = loss_info.get("last_loss_at")
                 if loss_count >= 2:
-                    reason = f"Cross-strategy ticker quarantine: {sym_key} has {loss_count} losses today -- locked out to eliminate chop"
-                    applog.warning("engine", reason)
-                    self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                    continue
+                    elapsed = (now - last_loss).total_seconds() / 60.0 if last_loss is not None else 999.0
+                    quarantine_val = getattr(getattr(self.risk, "config", None), "symbol_quarantine_minutes", 60)
+                    try:
+                        quarantine_min = float(quarantine_val)
+                    except (TypeError, ValueError):
+                        quarantine_min = 60.0
+                    if elapsed < quarantine_min:
+                        reason = f"Cross-strategy ticker quarantine: {sym_key} has {loss_count} losses today -- locked out for {quarantine_min:.0f}m ({elapsed:.0f}m elapsed) to eliminate chop"
+                        applog.warning("engine", reason)
+                        self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                        continue
                 if last_loss is not None:
                     elapsed = (now - last_loss).total_seconds() / 60.0
                     if elapsed < 45.0 and sig.confidence < 0.70:
@@ -882,6 +889,7 @@ class TradingEngine:
             ctx = await self._build_entry_ctx()
             decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
             if not decision.approved or decision.order is None:
+                applog.info("engine", f"{symbol}: risk rejected {sig.strategy} -- {decision.reason}")
                 self.publish(
                     "insight",
                     self.insights.on_signal(sig, gated=True, gate_reason=decision.reason).model_dump(mode="json"),

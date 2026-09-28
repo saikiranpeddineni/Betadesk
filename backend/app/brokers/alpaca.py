@@ -226,13 +226,16 @@ class AlpacaBroker(Broker):
             else:
                 kwargs["order_class"] = OrderClass.OTO
 
+            is_subdollar = (req.limit_price is not None and req.limit_price < 1.0) or (req.stop_loss is not None and req.stop_loss < 1.0)
+            dec = 4 if is_subdollar else 2
             if req.stop_loss is not None:
-                kwargs["stop_loss"] = StopLossRequest(stop_price=round(req.stop_loss, 2))
+                kwargs["stop_loss"] = StopLossRequest(stop_price=round(req.stop_loss, dec))
             if req.take_profit is not None:
-                kwargs["take_profit"] = TakeProfitRequest(limit_price=round(req.take_profit, 2))
+                kwargs["take_profit"] = TakeProfitRequest(limit_price=round(req.take_profit, dec))
 
         if req.order_type == OrderType.LIMIT:
-            request = LimitOrderRequest(limit_price=round(req.limit_price, 2), **kwargs)
+            dec = 4 if (req.limit_price is not None and req.limit_price < 1.0) else 2
+            request = LimitOrderRequest(limit_price=round(req.limit_price, dec), **kwargs)
         else:
             request = MarketOrderRequest(**kwargs)
 
@@ -260,24 +263,26 @@ class AlpacaBroker(Broker):
                 if base_price is not None and base_price > 0:
                     ref_price = req.limit_price if (req.limit_price and req.limit_price > 0) else base_price
                     intended_risk = abs(req.stop_loss - ref_price)
-                    if intended_risk <= 0.01:
-                        intended_risk = max(0.05, round(base_price * 0.01, 2))
+                    dec = 4 if base_price < 1.0 else 2
+                    min_risk_step = 0.005 if base_price < 1.0 else 0.02
+                    if intended_risk <= 0.001:
+                        intended_risk = max(0.01 if base_price < 1.0 else 0.05, round(base_price * 0.01, dec))
 
                     if side == OrderSide.SELL:  # Short entry -> Stop must be >= base_price + 0.01
-                        new_stop = max(round(req.stop_loss, 2), round(base_price + max(intended_risk, 0.02), 2))
+                        new_stop = max(round(req.stop_loss, dec), round(base_price + max(intended_risk, min_risk_step), dec))
                     else:  # Long entry -> Stop must be <= base_price - 0.01
-                        new_stop = min(round(req.stop_loss, 2), round(base_price - max(intended_risk, 0.02), 2))
+                        new_stop = min(round(req.stop_loss, dec), round(base_price - max(intended_risk, min_risk_step), dec))
 
                     if new_stop > 0:
                         applog.warning(
                             "broker.alpaca",
-                            f"{req.symbol}: stop {req.stop_loss:.2f} clashed with live base_price {base_price:.2f}. "
-                            f"Auto-adjusting stop to {new_stop:.2f} and retrying OTO submission.",
+                            f"{req.symbol}: stop {req.stop_loss:.4f} clashed with live base_price {base_price:.4f}. "
+                            f"Auto-adjusting stop to {new_stop:.4f} and retrying OTO submission.",
                         )
                         kwargs["stop_loss"] = StopLossRequest(stop_price=new_stop)
                         effective_stop = new_stop
                         if req.order_type == OrderType.LIMIT:
-                            retry_request = LimitOrderRequest(limit_price=round(req.limit_price, 2), **kwargs)
+                            retry_request = LimitOrderRequest(limit_price=round(req.limit_price, dec), **kwargs)
                         else:
                             retry_request = MarketOrderRequest(**kwargs)
                         try:

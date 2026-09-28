@@ -45,7 +45,7 @@ class BearMomentum(Strategy):
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.10,
+        Regime.RANGE: 0.50,
         Regime.VOLATILE: 0.80,
     }
 
@@ -122,8 +122,8 @@ class BearMomentum(Strategy):
             if not has_runner:
                 opened_at = getattr(ctx.position, "opened_at", None)
                 trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
-                if trade_age_mins >= 3.0:
-                    if ctx.position.qty > 0 and crossed_down and close < vwap_val:
+                if trade_age_mins >= 5.0:
+                    if ctx.position.qty > 0 and crossed_down and close < (vwap_val - 0.3 * effective_atr):
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,
@@ -132,7 +132,7 @@ class BearMomentum(Strategy):
                             reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
                             price=close,
                         )
-                    if ctx.position.qty < 0 and crossed_up and close > vwap_val:
+                    if ctx.position.qty < 0 and crossed_up and close > (vwap_val + 0.3 * effective_atr):
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,
@@ -165,10 +165,10 @@ class BearMomentum(Strategy):
         if now_time > cutoff_t:
             return None
 
-        # Afternoon Chop Filter
+        # Afternoon Trend Filter: Allow clean continuation moves without requiring extreme volume
         if now_time >= time(12, 30):
             er20 = float(last.get("er20", 0.0))
-            if vol_z <= 1.5 and er20 <= 0.6:
+            if vol_z <= 0.5 and er20 <= 0.30:
                 return None
 
         confidence = min(0.85, 0.55 + 0.05 * max(0.0, vol_z) + 0.1 * (float(last["er20"]) if pd.notna(last.get("er20")) else 0.0))

@@ -40,7 +40,7 @@ class BollingerBandSqueeze(Strategy):
         "reward_risk": 2.0,
         "use_trend_filter": True,
         "min_minutes_since_open": 5,
-        "block_lunch": True,
+        "block_lunch": False,
         "event_window_bars": EVENT_WINDOW_BARS,
     }
 
@@ -152,9 +152,9 @@ class BollingerBandSqueeze(Strategy):
         if mins_since_open < p.get("min_minutes_since_open", 5):
             return None
 
-        # Block midday dead-volume chop (11:45 to 12:45 ET) while allowing 13:00-14:00 breakouts (e.g. BHVN)
+        # Block midday dead-volume chop (11:45 to 12:45 ET) if block_lunch is explicitly enabled
         minute_of_day = now_et.hour * 60 + now_et.minute
-        if p.get("block_lunch", True) and (11 * 60 + 45) <= minute_of_day < (12 * 60 + 45):
+        if p.get("block_lunch", False) and (11 * 60 + 45) <= minute_of_day < (12 * 60 + 45):
             return None
 
         lb = int(p["width_percentile_lookback"])

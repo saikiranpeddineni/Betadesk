@@ -96,7 +96,7 @@ _MAX_PER_SECTOR     = 3     # diversity cap per sector
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
 _FETCH_SEM          = 8     # concurrent fetch limit
-_MIN_PRICE          = 1.50  # minimum stock price (allow small caps down to $1.50)
+_MIN_PRICE          = 0.10  # minimum stock price (allow penny stocks down to $0.10)
 _GAP_THRESHOLD_PCT  = 0.5   # gap >= 0.5% -> flagged as gap mover
 _MOVER_THRESHOLD_PCT = 0.5  # intraday move >= 0.5% -> flagged as gainer/loser
 _MOVER_SCORE_BOOST  = 0.25  # composite score boost for flagged movers

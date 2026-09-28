@@ -22,10 +22,10 @@ class OpeningRangeBreakout(Strategy):
     name = "orb"
     description = "Trades accepted EXPANSION events out of the opening range."
     default_params = {
-        "entry_cutoff_time": "10:30",
+        "entry_cutoff_time": "13:30",
         "atr_stop_mult": 1.5,          # Calibrated stop multiplier
         "reward_risk": 2.5,            # Take profit / scale-out target (2.5R)
-        "min_risk_atr": 0.75,          # skip when stop would sit unrealistically tight
+        "min_risk_atr": 1.25,          # skip when stop would sit unrealistically tight
         "use_daily_drift_filter": True, # fade-proofing: don't fight the 20-day trend
         "drift_buffer_pct": 1.0,       # +/- % around daily SMA20 that counts as neutral
         # Anti-chase guard: refuse SHORT entries extended more than this many
@@ -208,13 +208,10 @@ class OpeningRangeBreakout(Strategy):
 
             # Midpoint invalidation: breaking back below 50% of the opening range invalidates the breakout
             or_mid = (or_high + or_low) / 2.0
-            structural_stop = max(or_mid, or_low)
-            safety_stop = close - self.params["atr_stop_mult"] * atr
-            stop = max(structural_stop, safety_stop)
-
-            risk = close - stop
-            if risk <= 0 or risk < self.params["min_risk_atr"] * atr:
-                return None
+            min_stop_dist = max(atr * float(self.params.get("min_risk_atr", 1.25)), abs(close - or_mid))
+            safety_dist = max(min_stop_dist, float(self.params.get("atr_stop_mult", 1.5)) * atr)
+            stop = close - safety_dist
+            risk = safety_dist
 
             target = close + self.params["reward_risk"] * risk
             self._targets[symbol] = target
@@ -247,13 +244,10 @@ class OpeningRangeBreakout(Strategy):
                 return None
 
             or_mid = (or_high + or_low) / 2.0
-            structural_stop = min(or_mid, or_high)
-            safety_stop = close + self.params["atr_stop_mult"] * atr
-            stop = min(structural_stop, safety_stop)
-
-            risk = stop - close
-            if risk <= 0 or risk < self.params["min_risk_atr"] * atr:
-                return None
+            min_stop_dist = max(atr * float(self.params.get("min_risk_atr", 1.25)), abs(or_mid - close))
+            safety_dist = max(min_stop_dist, float(self.params.get("atr_stop_mult", 1.5)) * atr)
+            stop = close + safety_dist
+            risk = safety_dist
 
             target = close - self.params["reward_risk"] * risk
             self._targets[symbol] = target
