@@ -74,6 +74,18 @@ class InsightEngine:
     def on_risk_event(self, title: str, detail: str, severity: str = "warning") -> InsightItem:
         return self._add(InsightItem(kind="risk", title=title, detail=detail, severity=severity))
 
+    def on_gemini_decision(self, symbol: str, verdict: str, reason: str, trap_risk: str = "LOW") -> InsightItem:
+        sev = "success" if verdict == "APPROVED" else "warning" if verdict == "DERISK" else "error"
+        return self._add(
+            InsightItem(
+                kind="ai_agent",
+                symbol=symbol,
+                title=f"Gemini AI Council: {symbol} {verdict}",
+                detail=f"{reason} (Trap risk: {trap_risk})",
+                severity=sev,
+            )
+        )
+
     def on_performance(self, stats: dict, day_pnl: float) -> InsightItem:
         pf = stats.get("profit_factor")
         total_trades = stats.get("total_trades", 0)

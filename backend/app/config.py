@@ -43,7 +43,7 @@ class RiskConfig(BaseModel):
     consecutive_loss_limit: int = Field(5, ge=1, le=1000)
     cooldown_minutes: int = Field(1, ge=0, le=1440)
     symbol_cooldown_minutes: int = Field(15, ge=0, le=1440)       # per-ticker cooldown after a loss
-    symbol_win_cooldown_minutes: int = Field(15, ge=0, le=1440)   # per-ticker cooldown after a win/scratch to eliminate churn
+    symbol_win_cooldown_minutes: int = Field(0, ge=0, le=1440)    # 0 = do not restrict winning tickers from continuation trades
     symbol_cooldown_escalation: bool = Field(True)               # double cooldown per repeat loss
     symbol_max_daily_losses: int = Field(2, ge=1, le=10)         # lockout ticker after N repeat losses in a session
     symbol_quarantine_minutes: int = Field(60, ge=1, le=1440)    # duration of ticker lockout (60m allows afternoon recovery while preventing morning chop churn)
@@ -150,7 +150,7 @@ class Settings(BaseSettings):
     strategy_cooldown_minutes: int = Field(30, validation_alias="STRATEGY_COOLDOWN_MINUTES")
     max_daily_trades: int = Field(50, validation_alias="MAX_DAILY_TRADES")
     no_entry_minutes_before_close: int = Field(30, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
-    entry_block_windows: str = Field("15:00-16:00", validation_alias="ENTRY_BLOCK_WINDOWS")
+    entry_block_windows: str = Field("", validation_alias="ENTRY_BLOCK_WINDOWS")
     entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
     min_stop_range_pct: float = Field(25.0, validation_alias="MIN_STOP_RANGE_PCT")
@@ -201,6 +201,9 @@ class Settings(BaseSettings):
     ml_confidence_threshold: float = Field(0.55, validation_alias="ML_CONFIDENCE_THRESHOLD")
     ml_horizon_bars: int = Field(15, validation_alias="ML_HORIZON_BARS")
     anthropic_api_key: str = Field("", validation_alias="ANTHROPIC_API_KEY")
+    gemini_api_key: str = Field("", validation_alias="GEMINI_API_KEY")
+    gemini_model: str = Field("gemini-1.5-flash", validation_alias="GEMINI_MODEL")
+    enable_ai_agent_gate: bool = Field(True, validation_alias="ENABLE_AI_AGENT_GATE")
 
     # Storage
     db_path: str = Field("", validation_alias="ALPHADESK_DB_PATH")

@@ -14,6 +14,7 @@ behavior validated offline is the behavior that trades.
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, time, timedelta
@@ -71,6 +72,17 @@ class TradingEngine:
 
         self.model = SignalModel(MODELS_DIR)
         self.insights = InsightEngine(settings.anthropic_api_key)
+
+        from app.ai.gemini_agent import GeminiAgentCouncil
+        gemini_key = getattr(settings, "gemini_api_key", "") or os.environ.get("GEMINI_API_KEY", "")
+        gemini_model = getattr(settings, "gemini_model", "gemini-1.5-flash") or os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
+        gemini_enabled = getattr(settings, "enable_ai_agent_gate", True)
+        self.gemini_council = GeminiAgentCouncil(
+            api_key=gemini_key,
+            model=gemini_model,
+            timeout_sec=1.5,
+            enabled=gemini_enabled,
+        )
 
         self.watchlist: list[str] = db.get_setting("watchlist", mode=settings.mode) or settings.watchlist_symbols()
         self._base_watchlist: list[str] = list(self.watchlist)  # fallback when scanner yields nothing
@@ -906,6 +918,38 @@ class TradingEngine:
                     self.insights.on_signal(sig, gated=True, gate_reason=decision.reason).model_dump(mode="json"),
                 )
                 continue
+
+            # --- Gemini AI Agent Council Gatekeeper ---
+            gemini_council = getattr(self, "gemini_council", None)
+            if gemini_council and gemini_council.enabled:
+                ai_dec = await gemini_council.evaluate_entry(
+                    signal=sig,
+                    symbol=symbol,
+                    df=df,
+                    account_equity=ctx.equity if ctx else 100_000.0,
+                    spy_regime=getattr(ctx, "spy_regime", None),
+                    spy_vwap_bias=getattr(ctx, "spy_vwap_bias", None),
+                    prior_ticker_loss=abs(loss_info["total_loss"]) if loss_info else 0.0,
+                )
+                self.publish(
+                    "insight",
+                    self.insights.on_gemini_decision(
+                        symbol=symbol,
+                        verdict=ai_dec.verdict,
+                        reason=ai_dec.reason,
+                        trap_risk=ai_dec.trap_risk,
+                    ).model_dump(mode="json"),
+                )
+                if ai_dec.verdict == "REJECTED":
+                    applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason} (Trap risk: {ai_dec.trap_risk})")
+                    continue
+                elif ai_dec.verdict == "DERISK" and decision.order:
+                    orig_qty = decision.order.qty
+                    decision.order.qty = max(1, int(orig_qty * ai_dec.recommended_size_multiplier))
+                    applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({ai_dec.reason})")
+                else:
+                    applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
+
             order = await self.broker.submit(decision.order)
             self.recent_orders.appendleft(order)
             self.db.save_order(order, self.mode)
@@ -1411,6 +1455,21 @@ class TradingEngine:
                     lost_vwap = (direction > 0 and pos.market_price < vwap) or (direction < 0 and pos.market_price > vwap)
                     if lost_vwap:
                         reason = f"Dead-Money Invalidation Cut ({age_min:.0f}m stalled <0.25R, lost VWAP)"
+                        applog.info("engine", f"{sym}: {reason}")
+                        await self.broker.close_position(sym, reason=reason)
+                        await self._drain_fills(now)
+                        self._peak_r.pop(sym, None)
+                        closed_any = True
+                        continue
+
+            # Gemini AI Position Thesis Review: Stalled momentum advisory early scratch
+            gemini_council = getattr(self, "gemini_council", None)
+            if gemini_council and gemini_council.enabled and age_min >= 6.0 and peak_r < 0.40:
+                bars_df = new_closed.get(sym) if new_closed else None
+                if bars_df is not None and not bars_df.empty:
+                    exit_dec = await gemini_council.evaluate_exit(pos, bars_df, age_min, cur_r, peak_r)
+                    if exit_dec.should_exit and exit_dec.urgency == "SCRATCH_EARLY":
+                        reason = f"Gemini Advisory Cut: {exit_dec.reason}"
                         applog.info("engine", f"{sym}: {reason}")
                         await self.broker.close_position(sym, reason=reason)
                         await self._drain_fills(now)
