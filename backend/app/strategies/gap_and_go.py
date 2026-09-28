@@ -137,6 +137,13 @@ class GapAndGo(Strategy):
             if is_gap_up and close_px < ctx.daily_sma20 * 0.95:
                 return None  # buying into a dead daily downtrend
 
+        # Institutional Macro Alignment: Never buy long gap continuations when SPY is in confirmed downtrend below VWAP
+        if is_gap_up and getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
+            return None
+        # Never short gap-downs when SPY is in confirmed uptrend above VWAP (short squeeze danger)
+        if is_gap_down and getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+            return None
+
         # Bidirectional Anti-chase: skip gap-DOWN shorts stretched far below VWAP
         # (shorting an exhausted flush) and gap-UP longs stretched far above VWAP
         # (buying a parabolic blow-off top / bull trap into exhaustion).

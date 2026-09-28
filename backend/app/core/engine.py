@@ -476,8 +476,8 @@ class TradingEngine:
                     pos.stop_loss = self._active_stops[sym_key]
 
         # 1c. Time stop: exit trades that never proved themselves (no follow-
-        # through within N minutes). Disabled unless BOT_TIME_STOP_MIN is set.
-        if await self._apply_time_stops(positions, now):
+        # through within N minutes). Strategy-aware + dead-money liquidation.
+        if await self._apply_time_stops(positions, now, new_closed):
             positions = await self.broker.positions()
 
         # 2. session roll
@@ -1169,7 +1169,7 @@ class TradingEngine:
             if peak_r < be_arm_r:
                 continue
 
-            # Leg 1: Bank 50% at +1.0R (Cash-flow lock, opt-in via BOT_BANK_1R=1)
+            # Leg 1: Bank 50% at +1.0R (Cash-flow lock, opt-in via BOT_BANK_1R=1 or settings.bot_bank_1r)
             bank_1r_env = os.environ.get("BOT_BANK_1R")
             bank_1r_on = (bank_1r_env == "1") if bank_1r_env is not None else (getattr(settings, "bot_bank_1r", False) if settings else False)
             if bank_1r_on and peak_r >= 1.0 and sym not in self._banked_1r and sym not in self._scaled_out_symbols:
@@ -1178,7 +1178,9 @@ class TradingEngine:
                     bank_qty = float(int(pos_qty // 2))
                     self._scaled_out_symbols.add(sym)
                     try:
-                        await self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
+                        res = self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
+                        if asyncio.iscoroutine(res):
+                            await res
                     except Exception as exc:  # noqa: BLE001
                         applog.warning("engine", f"{sym}: protective resize before bank failed: {exc}")
                     req = OrderRequest(
@@ -1189,9 +1191,11 @@ class TradingEngine:
                         strategy=lot.strategy,
                         reason="Banked +50% at +1R",
                     )
-                    order = await self.broker.submit(req)
-                    self.recent_orders.appendleft(order)
-                    self.db.save_order(order, self.mode)
+                    res = self.broker.submit(req)
+                    order = await res if asyncio.iscoroutine(res) else res
+                    if order is not None:
+                        self.recent_orders.appendleft(order)
+                        self.db.save_order(order, self.mode)
                     self._banked_1r.add(sym)
                     applog.info("engine", f"{sym}: banked {bank_qty:.0f} sh at +{peak_r:.1f}R")
 
@@ -1235,7 +1239,7 @@ class TradingEngine:
 
             # Optional green floor when peak reaches >= 1.20R (locks in green gain if configured)
             green_r_def = getattr(settings, "bot_green_floor_r", 0.0) if settings else 0.0
-            green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", green_r_def) or 0)
+            green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", str(green_r_def)) if os.environ.get("BOT_GREEN_FLOOR_R") is not None else green_r_def)
             if green_r > 0 and peak_r >= 1.20:
                 floor = round(pos.avg_entry_price + direction * (green_r * risk), 2)
 
@@ -1356,7 +1360,7 @@ class TradingEngine:
             await self._drain_fills(now)
         return closed_any
 
-    async def _apply_time_stops(self, positions: list, now: datetime) -> bool:  # noqa: ANN001
+    async def _apply_time_stops(self, positions: list, now: datetime, new_closed: dict | None = None) -> bool:  # noqa: ANN001
         """Time stop: exit trades that never reached PROOF_R within N minutes.
 
         A breakout/reversion entry that hasn't shown its required favorable
@@ -1364,12 +1368,16 @@ class TradingEngine:
         capital to noise. Strategy-aware:
           - bb_squeeze gets 45m compression breathing room
           - momentum/orb/gap_and_go get 15m structural proof window
+          - Institutional Dead-Money rule: exits after 10m if stalled (<0.25R) and price lost VWAP
         """
         import os
 
+        settings = getattr(self, "settings", None)
         try:
-            minutes = float(os.environ.get("BOT_TIME_STOP_MIN", "0") or 0)
-            proof_r = float(os.environ.get("BOT_PROOF_R", "0.5") or 0.5)
+            min_def = getattr(settings, "bot_time_stop_min", 0.0) if settings else 0.0
+            proof_def = getattr(settings, "bot_proof_r", 0.5) if settings else 0.5
+            minutes = float(os.environ.get("BOT_TIME_STOP_MIN", str(min_def)) if os.environ.get("BOT_TIME_STOP_MIN") is not None else min_def)
+            proof_r = float(os.environ.get("BOT_PROOF_R", str(proof_def)) if os.environ.get("BOT_PROOF_R") is not None else proof_def)
         except ValueError:
             return False
         if minutes <= 0 or not positions or self.broker is None or self.portfolio is None:
@@ -1382,17 +1390,37 @@ class TradingEngine:
             if lot is None or lot.entry_ts is None:
                 continue
             age_min = (now - lot.entry_ts).total_seconds() / 60.0
-            
-            # Strategy-aware allowance: bb_squeeze gets 45m compression breathing room
-            req_minutes = 45.0 if lot.strategy == "bb_squeeze" else minutes
-            if age_min < req_minutes:
-                continue
             risk = lot.initial_risk_per_share
             if not risk or risk <= 0:
                 continue
             direction = 1.0 if pos.qty > 0 else -1.0
             cur_r = ((pos.market_price - pos.avg_entry_price) * direction) / risk
-            if max(self._peak_r.get(sym, 0.0), cur_r) >= proof_r:
+            peak_r = max(self._peak_r.get(sym, 0.0), cur_r)
+
+            # Strategy-aware allowance: bb_squeeze gets 45m compression breathing room
+            req_minutes = 45.0 if lot.strategy == "bb_squeeze" else minutes
+
+            # Institutional Dead-Money early cut (Millennium Pod Rule):
+            # If trade has stalled for >= 10m with no expansion (peak_r < 0.25R) and lost VWAP,
+            # cut immediately with a scratch loss instead of donating a full 1R stop loss.
+            if age_min >= 10.0 and peak_r < 0.25 and lot.strategy in ("momentum", "orb", "gap_and_go"):
+                vwap = None
+                if new_closed and sym in new_closed and not new_closed[sym].empty:
+                    vwap = float(new_closed[sym].iloc[-1].get("vwap", 0.0))
+                if vwap and vwap > 0:
+                    lost_vwap = (direction > 0 and pos.market_price < vwap) or (direction < 0 and pos.market_price > vwap)
+                    if lost_vwap:
+                        reason = f"Dead-Money Invalidation Cut ({age_min:.0f}m stalled <0.25R, lost VWAP)"
+                        applog.info("engine", f"{sym}: {reason}")
+                        await self.broker.close_position(sym, reason=reason)
+                        await self._drain_fills(now)
+                        self._peak_r.pop(sym, None)
+                        closed_any = True
+                        continue
+
+            if age_min < req_minutes:
+                continue
+            if peak_r >= proof_r:
                 continue
             reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
             applog.info("engine", f"{sym}: {reason}")

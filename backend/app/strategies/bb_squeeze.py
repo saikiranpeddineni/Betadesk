@@ -197,6 +197,13 @@ class BollingerBandSqueeze(Strategy):
         if not confirmed_long and not confirmed_short:
             return None
 
+        # Institutional Macro Alignment: Never confirm long squeeze breakout when SPY is in confirmed downtrend below VWAP
+        if confirmed_long and getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
+            return None
+        # Never confirm short squeeze breakdown when SPY is in confirmed uptrend above VWAP (short squeeze danger)
+        if confirmed_short and getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+            return None
+
         # Ensure breakout hasn't reversed back inside the band
         if confirmed_long and close < last["bb_mid"]:
             return None

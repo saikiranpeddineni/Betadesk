@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.core.domain import OrderSide, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
 
@@ -230,6 +230,13 @@ class MomentumCross(Strategy):
 
         long_trigger = crossed_up or continuation_long
         short_trigger = crossed_down or continuation_short
+
+        # Institutional Macro Alignment: Never buy long momentum when SPY is in confirmed downtrend below VWAP
+        if getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
+            long_trigger = False
+        # Never short momentum when SPY is in confirmed uptrend above VWAP (short squeeze danger)
+        if getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+            short_trigger = False
 
         if (
             long_trigger

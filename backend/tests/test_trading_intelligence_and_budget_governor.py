@@ -278,3 +278,80 @@ async def test_engine_cross_strategy_failed_ticker_blocked_if_overextended():
 
     # Risk manager evaluate_entry must NOT have been called because extension gate blocked it!
     eng.risk.evaluate_entry.assert_not_called()
+
+
+def test_gap_and_go_respects_macro_spy_downtrend():
+    """Verify GapAndGo suppresses long entries when SPY is in a confirmed downtrend below VWAP."""
+    strat = GapAndGo(params={"max_ext_vwap_atr": 2.0, "min_gap_pct": 2.0, "vol_z_min": 1.0, "start_time": "09:35", "end_time": "14:30"})
+    start = datetime(2026, 9, 28, 9, 30, tzinfo=ET)
+    times = [start + timedelta(minutes=i) for i in range(40)]
+    df = pd.DataFrame({
+        "open": [10.0] * 39 + [10.1],
+        "high": [10.4] * 39 + [10.5],
+        "low": [9.9] * 39 + [10.0],
+        "close": [10.2] * 39 + [10.3],
+        "volume": [100000.0] * 40,
+        "vwap": [10.1] * 40,
+        "atr14": [0.3] * 40,
+        "ema9": [10.2] * 40,
+        "ema20": [10.1] * 40,
+        "vol_z": [2.5] * 40,
+    }, index=times)
+
+    # 1. Normal conditions: signal generates
+    ctx_normal = _make_strategy_ctx(mover_change_pct=5.0, daily_sma20=10.0)
+    ctx_normal.spy_regime = Regime.TREND_UP
+    ctx_normal.spy_vwap_bias = "above"
+    sig_ok = strat.on_bar(ctx_normal, "XYZ", df)
+    assert sig_ok is not None
+    assert sig_ok.action == SignalAction.ENTER_LONG
+
+    # 2. SPY confirmed downtrend below VWAP: signal MUST be suppressed
+    ctx_bear = _make_strategy_ctx(mover_change_pct=5.0, daily_sma20=10.0)
+    ctx_bear.spy_regime = Regime.TREND_DOWN
+    ctx_bear.spy_vwap_bias = "below"
+    sig_blocked = strat.on_bar(ctx_bear, "XYZ", df)
+    assert sig_blocked is None
+
+
+@pytest.mark.asyncio
+async def test_dead_money_invalidation_cut():
+    """Verify that stalled breakout trades (>10m, <0.25R, lost VWAP) trigger dead-money liquidation."""
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+    from app.core.engine import TradingEngine
+
+    eng = object.__new__(TradingEngine)
+    eng._peak_r = {"STALL": 0.10}  # Peak was only 0.10R (virtually zero progress)
+    now = datetime(2026, 9, 28, 10, 0, tzinfo=UTC)
+    entry_ts = now - timedelta(minutes=11)  # 11 minutes old
+
+    pos = Position(
+        symbol="STALL",
+        qty=100,
+        avg_entry_price=50.0,
+        market_price=49.80,  # Below entry and below VWAP
+        stop_loss=48.0,
+    )
+    lot = SimpleNamespace(
+        initial_risk_per_share=2.0,
+        strategy="momentum",
+        entry_ts=entry_ts,
+    )
+    eng.portfolio = SimpleNamespace(_lots={"STALL": lot})
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock(return_value=None)
+    eng._drain_fills = AsyncMock(return_value=None)
+    eng.settings = SimpleNamespace(bot_time_stop_min=15.0, bot_proof_r=0.5)
+
+    # New closed bar has VWAP = 50.10 (price 49.80 is on wrong side of VWAP)
+    new_closed = {
+        "STALL": pd.DataFrame([{"vwap": 50.10, "close": 49.80}])
+    }
+
+    closed = await eng._apply_time_stops([pos], now, new_closed)
+    assert closed is True
+    eng.broker.close_position.assert_called_once()
+    args, kwargs = eng.broker.close_position.call_args
+    assert "Dead-Money Invalidation Cut" in kwargs["reason"]
+
