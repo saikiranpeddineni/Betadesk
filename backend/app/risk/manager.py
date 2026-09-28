@@ -174,10 +174,10 @@ class RiskManager:
         )
 
         if trade.pnl <= 0 and not is_scratch:
+            streak = self.symbol_loss_streaks.get(symbol, 0) + 1
+            self.symbol_loss_streaks[symbol] = streak
             # Per-symbol cooldown, escalating on repeat losses of the same ticker
             if self.config.symbol_cooldown_minutes > 0:
-                streak = self.symbol_loss_streaks.get(symbol, 0) + 1
-                self.symbol_loss_streaks[symbol] = streak
                 max_symbol_losses = getattr(self.config, "symbol_max_daily_losses", 2)
                 factor = 2 ** min(streak - 1, 3) if self.config.symbol_cooldown_escalation else 1
                 escalated_mins = min(self.config.symbol_cooldown_minutes * factor, 390)
@@ -519,11 +519,36 @@ class RiskManager:
                     f"({stop_distance / atr:.1f}x) -- no nearby invalidation",
                 )
 
-        # 9. Fixed Dollar 1R Risk Parity with Hard Dollar Risk Ceiling & Microcap Volatility Parity
+        # 9. Fixed Dollar 1R Risk Parity with Dynamic Daily Budget Governor & Ticker De-Risking
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
         max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
         if max_dollar_risk > 0:
             risk_amount = min(risk_amount, max_dollar_risk)
+
+        # Dynamic Daily Budget Governor:
+        # Prevent new trades from risking more than the remaining buffer to max_daily_loss_pct
+        if ctx.session_start_equity > 0 and getattr(cfg, "max_daily_loss_pct", 0.0) > 0:
+            max_daily_loss_dollars = ctx.session_start_equity * (cfg.max_daily_loss_pct / 100.0)
+            current_loss = max(0.0, -ctx.day_pnl)
+            remaining_budget = max_daily_loss_dollars - current_loss
+            if remaining_budget <= 0:
+                return RiskDecision(False, f"daily loss limit reached (${current_loss:,.2f} >= ${max_daily_loss_dollars:,.2f})")
+            # Size new trade to at most 80% of remaining buffer to absorb potential slippage
+            risk_amount = min(risk_amount, remaining_budget * 0.80)
+
+        # Adaptive Ticker De-Risking:
+        # If ticker has an active loss today, cut risk in half and verify it has reclaimed VWAP
+        symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
+        if symbol_losses >= 1:
+            de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
+            risk_amount = min(risk_amount, de_risk_cap)
+            if not bars.empty and "vwap" in bars.columns:
+                vwap_val = float(bars["vwap"].iloc[-1])
+                if pd.notna(vwap_val) and vwap_val > 0:
+                    if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
+                        return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading below VWAP ({price:.2f} < {vwap_val:.2f})")
+                    if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
+                        return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
 
         # For sub-$5 microcaps and penny stocks, allow viable trade sizing while preventing blowups
         if price < 5.0:

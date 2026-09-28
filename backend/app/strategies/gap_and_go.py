@@ -38,7 +38,7 @@ class GapAndGo(Strategy):
     default_params = {
         "min_gap_pct": 2.0,     # minimum gap percentage to qualify
         "vol_z_min": 2.0,       # minimum volume Z-score for conviction (standard institutional threshold)
-        "max_ext_vwap_atr": 1.5,  # anti-chase: max ATRs below VWAP on gap-DOWN shorts; 0 = off
+        "max_ext_vwap_atr": 2.0,  # bidirectional anti-chase: max ATRs from VWAP (prevents chasing exhausted flushes or blowoffs)
         # Location floor for longs: gap-UP continuation requires proximity to the
         # session high. A close more than k * ATR below the high means the gap
         # already failed intraday and the entry is catching the fade, not the
@@ -137,12 +137,15 @@ class GapAndGo(Strategy):
             if is_gap_up and close_px < ctx.daily_sma20 * 0.95:
                 return None  # buying into a dead daily downtrend
 
-        # Anti-chase: skip gap-DOWN shorts stretched more than k * ATR below VWAP
-        # (shorting an exhausted flush). Longs uncapped -- upside grinds persist;
-        # late shorts into flushes are the documented loser pattern (2026-08-24).
-        max_ext = float(p.get("max_ext_vwap_atr") or 0.0)
-        if max_ext > 0 and atr > 0 and is_gap_down and (vwap - close_px) / atr > max_ext:
-            return None
+        # Bidirectional Anti-chase: skip gap-DOWN shorts stretched far below VWAP
+        # (shorting an exhausted flush) and gap-UP longs stretched far above VWAP
+        # (buying a parabolic blow-off top / bull trap into exhaustion).
+        max_ext = float(p.get("max_ext_vwap_atr", 2.0) or 2.0)
+        if max_ext > 0 and atr > 0:
+            if is_gap_down and (vwap - close_px) / atr > max_ext:
+                return None
+            if is_gap_up and (close_px - vwap) / atr > max_ext:
+                return None
 
         # Long location floor: skip gap-UP continuations priced far off the
         # session high (the drive already died; entry would be catching the fade).

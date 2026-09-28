@@ -160,8 +160,10 @@ class OpeningRangeBreakout(Strategy):
             if vwap_now is not None and pd.notna(vwap_now) and atr > 0
             else 0.0
         )
-        max_ext = float(self.params.get("max_ext_vwap_atr") or 0.0)
-        max_ext_long = float(self.params.get("max_ext_vwap_atr_long") or 0.0)
+        max_ext_val = self.params.get("max_ext_vwap_atr")
+        max_ext = float(max_ext_val if max_ext_val is not None else self.default_params.get("max_ext_vwap_atr", 1.5))
+        max_ext_long_val = self.params.get("max_ext_vwap_atr_long")
+        max_ext_long = float(max_ext_long_val if max_ext_long_val is not None else self.default_params.get("max_ext_vwap_atr_long", 2.5))
 
         # We need the ORB high/low to set a structural stop
         today_df = df[et_dates == today]
@@ -196,6 +198,17 @@ class OpeningRangeBreakout(Strategy):
             # Long anti-chase: skip blowoff entries already far above VWAP
             if max_ext_long > 0 and ext_atr > max_ext_long:
                 return None
+            # Panic dump / dead-cat bounce trap guard:
+            # If any of the recent 3 bars had a massive distribution dump (> 1.5 ATR drop on heavy volume),
+            # an immediate tick up is a bull trap / dead-cat bounce.
+            if len(df) >= 4:
+                recent_drops = df.iloc[-4:-1]
+                for _, rbar in recent_drops.iterrows():
+                    r_open = float(rbar.get("open", rbar["close"]))
+                    r_close = float(rbar["close"])
+                    r_vol_z = float(rbar.get("vol_z", 0.0))
+                    if (r_open - r_close) > 1.5 * atr and r_vol_z > 1.2:
+                        return None
             # Candle close acceptance: must actually close above OR high and not be a heavy topping tail / bull trap
             if close <= or_high:
                 return None

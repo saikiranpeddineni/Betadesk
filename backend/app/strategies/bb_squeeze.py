@@ -41,6 +41,7 @@ class BollingerBandSqueeze(Strategy):
         "use_trend_filter": True,
         "min_minutes_since_open": 5,
         "block_lunch": False,
+        "max_ext_vwap_atr": 2.5,  # anti-chase: reject breakouts already extended > 2.5 ATR from VWAP
         "event_window_bars": EVENT_WINDOW_BARS,
     }
 
@@ -201,6 +202,24 @@ class BollingerBandSqueeze(Strategy):
             return None
         if confirmed_short and close > last["bb_mid"]:
             return None
+
+        # Breakout Quality & Bull/Bear Trap Filter:
+        # Never confirm a breakout on below-average volume (vol_z < 0) or counter-trend candle body
+        open_px = float(last.get("open", close))
+        if confirmed_long and (vol_z < 0.0 or close < open_px):
+            return None
+        if confirmed_short and (vol_z < 0.0 or close > open_px):
+            return None
+
+        # Anti-chase Overextension Filter:
+        # Reject breakouts already extended more than k * ATR from VWAP (climax blowoffs)
+        vwap_val = float(last.get("vwap", 0.0))
+        max_ext = float(p.get("max_ext_vwap_atr", 2.5) or 2.5)
+        if max_ext > 0 and atr > 0 and vwap_val > 0:
+            if confirmed_long and (close - vwap_val) / atr > max_ext:
+                return None
+            if confirmed_short and (vwap_val - close) / atr > max_ext:
+                return None
 
         # Structural VWAP vs EMA20 Trend Filter (with 30 min morning gap grace period)
         if p.get("use_trend_filter", True):

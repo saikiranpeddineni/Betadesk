@@ -880,11 +880,22 @@ class TradingEngine:
                         continue
                 if last_loss is not None:
                     elapsed = (now - last_loss).total_seconds() / 60.0
-                    if elapsed < 45.0 and sig.confidence < 0.70:
-                        reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires 45m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
-                        applog.info("engine", f"{sym_key}: {reason}")
-                        self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                        continue
+                    if elapsed < 45.0:
+                        if sig.confidence < 0.70:
+                            reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires 45m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
+                            applog.info("engine", f"{sym_key}: {reason}")
+                            self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                            continue
+                        # If confidence >= 0.70, still require that the ticker is not overextended from VWAP (> 2.0 ATR)
+                        if not df.empty and "vwap" in df.columns and "atr14" in df.columns:
+                            c_px = float(df["close"].iloc[-1])
+                            v_px = float(df["vwap"].iloc[-1])
+                            a_px = float(df["atr14"].iloc[-1])
+                            if a_px > 0 and v_px > 0 and abs(c_px - v_px) / a_px > 2.0:
+                                reason = f"Cross-strategy failed-ticker gate: {sym_key} lost earlier; cannot re-enter within 45m while extended {abs(c_px - v_px) / a_px:.1f}x ATR from VWAP"
+                                applog.info("engine", f"{sym_key}: {reason}")
+                                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                                continue
 
             ctx = await self._build_entry_ctx()
             decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
@@ -939,6 +950,23 @@ class TradingEngine:
                 order.filled_at = fill.ts
                 self.db.save_order(order, self.mode)
             trade = self.portfolio.on_fill(fill)
+            if trade is None and order is not None and order.stop_loss is not None and fill.qty > 0:
+                cfg_max_risk = getattr(self.risk.config, "max_dollar_risk", 750.0) or 750.0
+                if cfg_max_risk > 0:
+                    max_allowed_dist = cfg_max_risk / fill.qty
+                    actual_dist = abs(fill.price - order.stop_loss)
+                    if actual_dist > max_allowed_dist:
+                        new_stop = round(fill.price - max_allowed_dist, 2 if fill.price >= 1.0 else 4) if fill.side == OrderSide.BUY else round(fill.price + max_allowed_dist, 2 if fill.price >= 1.0 else 4)
+                        applog.warning(
+                            "engine",
+                            f"{fill.symbol}: fill slipped to {fill.price:.2f} (planned stop {order.stop_loss:.2f}) -- "
+                            f"tightening stop to {new_stop:.2f} to strictly preserve ${cfg_max_risk:.0f} max risk ceiling",
+                        )
+                        order.stop_loss = new_stop
+                        try:
+                            await self.broker.update_stop_loss(fill.symbol, new_stop)
+                        except Exception as exc:  # noqa: BLE001
+                            applog.error("engine", f"{fill.symbol}: update_stop_loss failed: {exc}")
             if trade is not None:
                 self.risk.on_trade_closed(trade, now=now)
                 self.db.save_trade(trade, self.mode)
