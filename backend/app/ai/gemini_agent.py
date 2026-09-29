@@ -61,7 +61,7 @@ class GeminiAgentCouncil:
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
         self.model = model or os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
         self.timeout_sec = timeout_sec
-        self.enabled = enabled and bool(self.api_key)
+        self.enabled = enabled
         self._client: httpx.AsyncClient | None = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -88,15 +88,20 @@ class GeminiAgentCouncil:
         spy_vwap_bias: str | None = None,
         prior_ticker_loss: float = 0.0,
     ) -> GeminiDecision:
-        """Evaluate a candidate entry signal using Gemini AI reasoning."""
-        # Graceful fallback if disabled or no API key
-        if not self.enabled or not self.api_key:
+        """Evaluate a candidate entry signal using Gemini AI or deterministic quant reasoning."""
+        if not self.enabled:
             return GeminiDecision(
                 verdict="APPROVED",
                 confidence=0.75,
                 trap_risk="LOW",
                 reason="Gemini council inactive (deterministic local rules active)",
                 recommended_size_multiplier=1.0,
+            )
+
+        # If no Gemini API key configured, use deterministic local quant council directly
+        if not self.api_key:
+            return self._deterministic_evaluate_entry(
+                signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
             )
 
         try:
@@ -119,18 +124,16 @@ class GeminiAgentCouncil:
             resp = await client.post(url, json=payload)
             if resp.status_code != 200:
                 applog.warning("gemini_agent", f"Gemini API returned status {resp.status_code}: {resp.text[:120]}")
-                return GeminiDecision(
-                    verdict="APPROVED",
-                    confidence=0.70,
-                    trap_risk="LOW",
-                    reason="Gemini API HTTP error (fail-safe approved)",
-                    recommended_size_multiplier=1.0,
+                return self._deterministic_evaluate_entry(
+                    signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
                 )
 
             data = resp.json()
             candidates = data.get("candidates") or []
             if not candidates:
-                return GeminiDecision("APPROVED", 0.70, "LOW", "Gemini empty candidate", 1.0)
+                return self._deterministic_evaluate_entry(
+                    signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+                )
 
             raw_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
             result = json.loads(raw_text)
@@ -157,8 +160,163 @@ class GeminiAgentCouncil:
             applog.info("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- fail-safe approving")
             return GeminiDecision("APPROVED", 0.70, "LOW", "Gemini timeout fallback", 1.0)
         except Exception as exc:  # noqa: BLE001
-            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation error: {exc} -- fail-safe approving")
-            return GeminiDecision("APPROVED", 0.70, "LOW", f"Gemini error fallback: {exc}", 1.0)
+            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation error: {exc} -- running local quant evaluation")
+            return self._deterministic_evaluate_entry(
+                signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+            )
+
+    def _deterministic_evaluate_entry(
+        self,
+        signal: Signal,
+        symbol: str,
+        df: pd.DataFrame,
+        account_equity: float,
+        spy_regime: str | None,
+        spy_vwap_bias: str | None,
+        prior_ticker_loss: float,
+    ) -> GeminiDecision:
+        """Deterministic institutional quantitative trap detection and conviction sizing."""
+        if df.empty:
+            return GeminiDecision("APPROVED", 0.75, "LOW", "No bar history to evaluate; fail-safe approved", 1.0)
+
+        t = self._extract_entry_telemetry(
+            signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+        )
+        side = t["side"]  # "LONG" or "SHORT"
+        strategy = t["strategy"]
+        vwap_dist = t["vwap_distance_in_atr"]
+        vol_z = t["volume_z_score"]
+        rsi14 = t["rsi14"]
+        ema_cross = t["ema9_vs_ema20"]  # "BULLISH_CROSS" or "BEARISH_CROSS"
+        close = t["proposed_price"]
+        vwap = t["vwap"]
+
+        # 1. PARABOLIC BLOW-OFF TOP (Long Trap)
+        if side == "LONG":
+            if vwap_dist > 3.0 or (vwap_dist > 2.5 and rsi14 > 75.0):
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.92,
+                    trap_risk="HIGH",
+                    reason=f"Parabolic exhaustion: price {vwap_dist:.1f} ATR above VWAP (RSI14={rsi14:.0f})",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Blow-off top trap risk",
+                )
+            if rsi14 > 82.0:
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.88,
+                    trap_risk="HIGH",
+                    reason=f"Extreme RSI14 overbought ({rsi14:.1f}) - elevated mean-reversion risk",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Severe RSI exhaustion",
+                )
+
+        # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap)
+        if side == "SHORT":
+            if close > vwap and ema_cross == "BULLISH_CROSS":
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.92,
+                    trap_risk="HIGH",
+                    reason="Bear trap: shorting above VWAP into bullish EMA structure (EMA9 > EMA20)",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Severe counter-trend short trap",
+                )
+            if vwap_dist < -3.0 or (vwap_dist < -2.5 and rsi14 < 25.0):
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.90,
+                    trap_risk="HIGH",
+                    reason=f"Oversold exhaustion: price {vwap_dist:.1f} ATR below VWAP (RSI14={rsi14:.0f})",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Oversold climax bottom trap",
+                )
+            if rsi14 < 18.0:
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.88,
+                    trap_risk="HIGH",
+                    reason=f"Extreme RSI14 oversold ({rsi14:.1f}) - severe squeeze risk on shorts",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Extreme oversold bounce risk",
+                )
+
+        # 3. FALLING KNIFE BREAKOUT LONG TRAP
+        if side == "LONG" and strategy in ("momentum", "orb", "gap_and_go", "trend_pullback", "news_breakout", "bb_squeeze"):
+            if close < vwap and ema_cross == "BEARISH_CROSS" and vwap_dist < -1.5:
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.88,
+                    trap_risk="HIGH",
+                    reason="Trend breakdown: breakout long attempted below VWAP with bearish EMA alignment",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Falling knife trap",
+                )
+
+        # 4. VOLUME QUALITY (Fakeout Guard on Breakouts)
+        if strategy in ("orb", "gap_and_go", "news_breakout", "bb_squeeze"):
+            if vol_z < -0.8:
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.82,
+                    trap_risk="MEDIUM",
+                    reason=f"Low-volume fakeout: volume Z-score ({vol_z:.2f}) indicates lack of institutional participation",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Volume starvation",
+                )
+            if vol_z < 0.0:
+                return GeminiDecision(
+                    verdict="DERISK",
+                    confidence=0.75,
+                    trap_risk="LOW",
+                    reason=f"Sub-average volume on breakout (vol_z={vol_z:.2f}): scaling position to 0.5x",
+                    recommended_size_multiplier=0.5,
+                    key_observation="Sub-par volume",
+                )
+
+        # 5. PRIOR SESSION TICKER LOSS DE-RISKING
+        if prior_ticker_loss >= 150.0:
+            return GeminiDecision(
+                verdict="DERISK",
+                confidence=0.75,
+                trap_risk="MEDIUM",
+                reason=f"Prior session ticker bleed (${prior_ticker_loss:.0f}): scaling position to 0.5x to preserve capital",
+                recommended_size_multiplier=0.5,
+                key_observation="Ticker quarantine protection",
+            )
+
+        # 6. MACRO SPY DOWNTREND HEADWIND
+        if side == "LONG" and str(spy_regime).lower() in ("regime.trend_down", "trend_down") and strategy not in ("relative_strength", "rsi2_reversion"):
+            return GeminiDecision(
+                verdict="DERISK",
+                confidence=0.70,
+                trap_risk="LOW",
+                reason="Macro SPY downtrend headwind: scaling long position to 0.5x",
+                recommended_size_multiplier=0.5,
+                key_observation="Broad market divergence",
+            )
+
+        # 7. HIGH CONVICTION INSTITUTIONAL ALIGNMENT
+        if side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z > 1.0 and 45.0 <= rsi14 <= 70.0:
+            return GeminiDecision(
+                verdict="APPROVED",
+                confidence=0.90,
+                trap_risk="LOW",
+                reason="Institutional momentum confirmed: clean trend structure above VWAP with volume expansion",
+                recommended_size_multiplier=1.0,
+                key_observation="Prime momentum continuation",
+            )
+
+        # 8. DEFAULT CLEAN SETUP
+        return GeminiDecision(
+            verdict="APPROVED",
+            confidence=0.82,
+            trap_risk="LOW",
+            reason="Deterministic quant council: setup parameters validated",
+            recommended_size_multiplier=1.0,
+            key_observation="Technical validation passed",
+        )
 
     # ------------------------------------------------------------------
     # Exit Evaluation
@@ -173,8 +331,11 @@ class GeminiAgentCouncil:
         peak_r: float,
     ) -> GeminiExitDecision:
         """Evaluate whether a stalled or struggling trade should be scratched early."""
-        if not self.enabled or not self.api_key:
+        if not self.enabled:
             return GeminiExitDecision(should_exit=False, urgency="HOLD", confidence=0.5, reason="Gemini inactive")
+
+        if not self.api_key:
+            return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
 
         try:
             telemetry = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r)
@@ -192,7 +353,7 @@ class GeminiAgentCouncil:
             client = await self._get_client()
             resp = await client.post(url, json=payload)
             if resp.status_code != 200:
-                return GeminiExitDecision(False, "HOLD", 0.5, "Gemini exit API error fallback")
+                return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
 
             data = resp.json()
             raw_text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
@@ -207,7 +368,43 @@ class GeminiAgentCouncil:
 
         except Exception as exc:  # noqa: BLE001
             applog.debug("gemini_agent", f"{position.symbol}: Exit check failed: {exc}")
-            return GeminiExitDecision(False, "HOLD", 0.5, "Gemini exit exception fallback")
+            return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
+
+    def _deterministic_evaluate_exit(
+        self,
+        position: Position,
+        df: pd.DataFrame,
+        age_minutes: float,
+        cur_r: float,
+        peak_r: float,
+    ) -> GeminiExitDecision:
+        """Deterministic institutional position thesis monitor."""
+        if df.empty:
+            return GeminiExitDecision(should_exit=False, urgency="HOLD", confidence=0.5, reason="No bar data")
+
+        t = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r)
+        direction = t["direction"]
+        close = t["current_price"]
+        vwap = t["vwap"]
+        vol_z = t["volume_z_score"]
+
+        # Thesis failure cut: stalled momentum trade that broke across VWAP with collapsed volume
+        if age_minutes >= 8.0 and peak_r < 0.20:
+            lost_vwap = (direction == "LONG" and close < vwap) or (direction == "SHORT" and close > vwap)
+            if lost_vwap and vol_z < 0.0:
+                return GeminiExitDecision(
+                    should_exit=True,
+                    urgency="SCRATCH_EARLY",
+                    confidence=0.85,
+                    reason=f"Thesis failed: stalled {age_minutes:.0f}m across VWAP with declining volume (cur_r={cur_r:.2f}R, vol_z={vol_z:.1f})",
+                )
+
+        return GeminiExitDecision(
+            should_exit=False,
+            urgency="HOLD",
+            confidence=0.80,
+            reason="Position structure intact, holding for target/trail",
+        )
 
     # ------------------------------------------------------------------
     # Telemetry & Prompt Engineering

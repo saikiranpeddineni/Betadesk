@@ -32,7 +32,7 @@ class GapAndGo(Strategy):
     regime_weights = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.10,
+        Regime.RANGE: 0.40,
         Regime.VOLATILE: 0.80,
     }
     default_params = {

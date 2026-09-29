@@ -50,7 +50,7 @@ class OpeningRangeBreakout(Strategy):
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.10,
+        Regime.RANGE: 0.40,
         Regime.VOLATILE: 1.00,
     }
 

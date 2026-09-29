@@ -37,6 +37,7 @@ class Rsi2Reversion(Strategy):
         "reward_risk": 2.0,       # Target 2.0R for positive asymmetry
         "skip_volatile_regime": True,
         "require_stabilization": True,
+        "enable_short": False,  # Long-only by default (canonical Connors RSI2) to avoid fighting upward equity drift
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -176,25 +177,26 @@ class Rsi2Reversion(Strategy):
                 trail_stop_dist=round(risk, 4),
             )
 
-        # Short Entry: Extreme RSI(2) overbought spike (>= 95) inside an established macro downtrend
-        short_entry_thresh = 100 - p["rsi2_entry"]
-        is_overbought_spike = (prev_rsi2 >= short_entry_thresh) or (rsi2 >= short_entry_thresh)
-        if is_overbought_spike and macro_downtrend and is_red and stabilized_short:
-            stop_dist = max(close * p.get("min_stop_pct", 0.006), p["atr_stop_mult"] * effective_atr)
-            stop = close + stop_dist
-            risk = stop_dist
-            max_spike = max(prev_rsi2, rsi2)
-            return Signal(
-                symbol=symbol,
-                action=SignalAction.ENTER_SHORT,
-                confidence=min(0.85, 0.60 + max(0.0, max_spike - short_entry_thresh) * 0.03),
-                strategy=self.name,
-                reason=f"Extreme RSI(2) {max_spike:.1f} spike in Downtrend (Red Reversal)",
-                price=close,
-                stop_loss=round(stop, 4),
-                take_profit=round(close - p["reward_risk"] * risk, 4),
-                scale_out_target=round(close - 1.2 * risk, 4),
-                trail_stop_dist=round(risk, 4),
-            )
+        # Short Entry: Extreme RSI(2) overbought spike (>= 95) inside an established macro downtrend (only if enable_short=True)
+        if p.get("enable_short", False):
+            short_entry_thresh = 100 - p["rsi2_entry"]
+            is_overbought_spike = (prev_rsi2 >= short_entry_thresh) or (rsi2 >= short_entry_thresh)
+            if is_overbought_spike and macro_downtrend and is_red and stabilized_short:
+                stop_dist = max(close * p.get("min_stop_pct", 0.006), p["atr_stop_mult"] * effective_atr)
+                stop = close + stop_dist
+                risk = stop_dist
+                max_spike = max(prev_rsi2, rsi2)
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.ENTER_SHORT,
+                    confidence=min(0.85, 0.60 + max(0.0, max_spike - short_entry_thresh) * 0.03),
+                    strategy=self.name,
+                    reason=f"Extreme RSI(2) {max_spike:.1f} spike in Downtrend (Red Reversal)",
+                    price=close,
+                    stop_loss=round(stop, 4),
+                    take_profit=round(close - p["reward_risk"] * risk, 4),
+                    scale_out_target=round(close - 1.2 * risk, 4),
+                    trail_stop_dist=round(risk, 4),
+                )
 
         return None

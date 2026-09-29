@@ -237,3 +237,51 @@ async def test_engine_gates_trade_when_gemini_rejects(sample_df):
         symbol="TRAP", verdict="REJECTED", reason="Parabolic trap", trap_risk="HIGH"
     )
 
+
+@pytest.mark.asyncio
+async def test_deterministic_quant_blocks_bear_trap_short(sample_df):
+    """Council must reject shorting above VWAP with bullish EMAs when offline."""
+    council = GeminiAgentCouncil(api_key="", enabled=True)
+    # sample_df has close=101.5, vwap=100.5, ema9=101.2, ema20=100.8 (bullish structure)
+    short_sig = Signal(symbol="HOOD", action=SignalAction.ENTER_SHORT, confidence=0.8, strategy="rsi2_reversion", reason="Overbought", price=101.5)
+
+    decision = await council.evaluate_entry(short_sig, "HOOD", sample_df)
+    assert decision.verdict == "REJECTED"
+    assert decision.trap_risk == "HIGH"
+    assert decision.recommended_size_multiplier == 0.0
+    assert "bear trap" in decision.reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_deterministic_quant_blocks_parabolic_blowoff(sample_df):
+    """Council must reject longs extended > 3.0 ATR above VWAP."""
+    council = GeminiAgentCouncil(api_key="", enabled=True)
+    blown_df = sample_df.copy()
+    blown_df["close"] = 105.0  # 4.5 ATR above VWAP (100.5)
+    blown_df["rsi14"] = 84.0
+
+    long_sig = Signal(symbol="RUNNER", action=SignalAction.ENTER_LONG, confidence=0.85, strategy="momentum", reason="High breakout", price=105.0)
+
+    decision = await council.evaluate_entry(long_sig, "RUNNER", blown_df)
+    assert decision.verdict == "REJECTED"
+    assert decision.trap_risk == "HIGH"
+    assert decision.recommended_size_multiplier == 0.0
+    assert "parabolic" in decision.reason.lower() or "overbought" in decision.reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_deterministic_quant_exit_on_stalled_lost_vwap(sample_df):
+    """Council must advise early scratch when stalled trade lost VWAP on dying volume."""
+    council = GeminiAgentCouncil(api_key="", enabled=True)
+    stalled_df = sample_df.copy()
+    stalled_df["close"] = 99.8  # Lost VWAP (100.5)
+    stalled_df["vol_z"] = -1.2  # Volume collapsed
+
+    pos = Position(symbol="XYZ", qty=100, avg_entry_price=100.2, market_price=99.8, stop_loss=98.0)
+    exit_dec = await council.evaluate_exit(pos, stalled_df, age_minutes=12.0, cur_r=-0.15, peak_r=0.08)
+
+    assert exit_dec.should_exit is True
+    assert exit_dec.urgency == "SCRATCH_EARLY"
+    assert "stalled" in exit_dec.reason.lower()
+
+

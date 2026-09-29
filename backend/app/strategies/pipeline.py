@@ -20,7 +20,7 @@ from app.ai.model import SignalModel
 from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import REGISTRY
 
-MIN_COMPOSITE_SCORE = 0.35
+MIN_COMPOSITE_SCORE = 0.20
 
 
 def _regime_weights() -> dict[str, dict[Regime, float]]:
