@@ -221,8 +221,8 @@ class RiskManager:
             if not is_scratch:
                 self.consecutive_losses = 0
                 self.strategy_consecutive_losses[strategy] = 0
-                # Post-win cooldown: prevent immediately re-entering and churning the exact same ticker after banking profits
-                win_cooldown = getattr(self.config, "symbol_win_cooldown_minutes", 15)
+                # Post-win cooldown: 0 = disabled (allows immediate continuation trades on winning runners)
+                win_cooldown = getattr(self.config, "symbol_win_cooldown_minutes", 0)
                 if win_cooldown > 0 and trade.pnl > 0:
                     existing_cd = self.symbol_cooldowns.get(symbol)
                     target_cd = now_dt + timedelta(minutes=win_cooldown)

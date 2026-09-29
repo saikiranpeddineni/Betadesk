@@ -773,8 +773,8 @@ class TradingEngine:
             regime=regime,
             now=now,
             daily_sma20=sma20[1] if sma20 else None,
-            spy_regime=spy_reg,
-            spy_vwap_bias=spy_vwap_bias,
+            spy_regime=spy_reg if getattr(self.settings, "enable_macro_spy_gate", False) else None,
+            spy_vwap_bias=spy_vwap_bias if getattr(self.settings, "enable_macro_spy_gate", False) else None,
             trades_today_by_strategy=self._session_trade_map(session),
             last_trade_exit_at=self._last_exits,
             mover_change_pct=change_pct,
@@ -880,21 +880,26 @@ class TradingEngine:
                 last_loss = loss_info.get("last_loss_at")
                 if loss_count >= 2:
                     elapsed = (now - last_loss).total_seconds() / 60.0 if last_loss is not None else 999.0
-                    quarantine_val = getattr(getattr(self.risk, "config", None), "symbol_quarantine_minutes", 60)
+                    quarantine_val = getattr(getattr(self.risk, "config", None), "symbol_quarantine_minutes", 0)
                     try:
                         quarantine_min = float(quarantine_val)
                     except (TypeError, ValueError):
-                        quarantine_min = 60.0
-                    if elapsed < quarantine_min:
+                        quarantine_min = 0.0
+                    if quarantine_min > 0 and elapsed < quarantine_min:
                         reason = f"Cross-strategy ticker quarantine: {sym_key} has {loss_count} losses today -- locked out for {quarantine_min:.0f}m ({elapsed:.0f}m elapsed) to eliminate chop"
                         applog.warning("engine", reason)
                         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                         continue
                 if last_loss is not None:
                     elapsed = (now - last_loss).total_seconds() / 60.0
-                    if elapsed < 45.0:
+                    cooldown_val = getattr(getattr(self.risk, "config", None), "symbol_cooldown_minutes", 45)
+                    try:
+                        cooldown_threshold = float(cooldown_val)
+                    except (TypeError, ValueError):
+                        cooldown_threshold = 45.0
+                    if cooldown_threshold > 0 and elapsed < cooldown_threshold:
                         if sig.confidence < 0.70:
-                            reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires 45m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
+                            reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires {cooldown_threshold:.0f}m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
                             applog.info("engine", f"{sym_key}: {reason}")
                             self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                             continue
@@ -904,7 +909,7 @@ class TradingEngine:
                             v_px = float(df["vwap"].iloc[-1])
                             a_px = float(df["atr14"].iloc[-1])
                             if a_px > 0 and v_px > 0 and abs(c_px - v_px) / a_px > 2.0:
-                                reason = f"Cross-strategy failed-ticker gate: {sym_key} lost earlier; cannot re-enter within 45m while extended {abs(c_px - v_px) / a_px:.1f}x ATR from VWAP"
+                                reason = f"Cross-strategy failed-ticker gate: {sym_key} lost earlier; cannot re-enter within {cooldown_threshold:.0f}m while extended {abs(c_px - v_px) / a_px:.1f}x ATR from VWAP"
                                 applog.info("engine", f"{sym_key}: {reason}")
                                 self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                                 continue
