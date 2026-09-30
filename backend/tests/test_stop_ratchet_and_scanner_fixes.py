@@ -54,6 +54,47 @@ async def test_alpaca_update_stop_loss_market_price_guard():
     assert res_short is False
 
 
+@pytest.mark.asyncio
+async def test_alpaca_update_stop_loss_heals_order_already_replaced():
+    """Ensure update_stop_loss auto-heals when Alpaca returns 42210000 'order already replaced'."""
+    broker = object.__new__(AlpacaBroker)
+    broker._client = MagicMock()
+    broker._own_working_entries = lambda raw: set()
+    broker._meta = {}
+
+    # Short position on HOOD: qty -33, market price 112.00, target stop 113.35 (> market price)
+    short_pos = SimpleNamespace(qty="-33", current_price="112.00")
+    broker._client.get_open_position = MagicMock(return_value=short_pos)
+
+    # Mock an initial open stop order with id "stale-order-1"
+    stale_order = SimpleNamespace(id="stale-order-1", type="stop", side="buy", qty="33", stop_price="114.00")
+
+    # 1st call to get_orders returns stale_order
+    # 2nd call to get_orders (fresh query in Case 3) returns a newly created order already at 113.35
+    replaced_order = SimpleNamespace(id="new-order-2", type="stop", side="buy", qty="33", stop_price="113.35")
+    broker._client.get_orders = MagicMock(side_effect=[[stale_order], [replaced_order]])
+
+    # replace_order_by_id raises the exact Alpaca exception reported by user
+    broker._client.replace_order_by_id = MagicMock(
+        side_effect=Exception('{"code":42210000,"message":"order already replaced"}')
+    )
+
+    res = await broker.update_stop_loss("HOOD", 113.35)
+    assert res is True, "Failed to auto-heal order already replaced"
+
+    # Also test scenario where fresh order query does NOT have 113.35 yet -> cancels & submits clean stop
+    unrelated_order = SimpleNamespace(id="old-bracket-1", type="stop", side="buy", qty="33", stop_price="115.00")
+    broker._client.get_orders = MagicMock(side_effect=[[stale_order], [unrelated_order]])
+    broker._client.cancel_order_by_id = MagicMock()
+    broker._client.submit_order = MagicMock(return_value=SimpleNamespace(id="clean-stop-3"))
+
+    res2 = await broker.update_stop_loss("HOOD", 113.35)
+    assert res2 is True
+    broker._client.cancel_order_by_id.assert_called_with("old-bracket-1")
+    broker._client.submit_order.assert_called_once()
+
+
+
 def test_engine_trail_candidate_market_price_guard():
     """Ensure _trail_candidate never emits stop prices that penetrate the live market."""
     eng = object.__new__(TradingEngine)

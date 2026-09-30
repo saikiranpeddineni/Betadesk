@@ -597,18 +597,43 @@ class AlpacaBroker(Broker):
             for o in stop_orders:
                 try:
                     req = ReplaceOrderRequest(stop_price=round(stop_price, 2))
-                    await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
+                    res = await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
+                    if res and hasattr(res, "id"):
+                        self._meta[str(res.id)] = ("alpaca", "stop_loss")
                     return True
                 except Exception as e:  # noqa: BLE001
-                    err_str = str(e).lower()
-                    if "advanced orders" in err_str or "unable to replace" in err_str:
-                        needs_bracket_unlock = True
-                        break  # fall through to clean bracket unlock replacement
-                    applog.warning("broker.alpaca", f"replace_order_by_id for {symbol} failed: {e}")
-                    raise
+                    applog.warning("broker.alpaca", f"replace_order_by_id for {symbol} ({o.id}) failed: {e}")
+                    needs_bracket_unlock = True
+                    break
 
-            # Case 3: Advanced bracket or missing stop -> cancel all protective legs to unlock held shares
+            # Case 3: Advanced bracket, already replaced, or missing stop -> verify or cancel all protective legs to unlock held shares
             if needs_bracket_unlock or not stop_orders:
+                # Re-query open orders: check if a replacement order already landed at target stop_price
+                try:
+                    fresh_raw = await asyncio.to_thread(
+                        self._client.get_orders,
+                        GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()]),
+                    )
+                    fresh_stops = [
+                        fo for fo in fresh_raw
+                        if str(fo.id) not in own_entries and "stop" in _resolve_type(fo.type)
+                    ]
+                    for fo in fresh_stops:
+                        fo_stop = float(fo.stop_price) if getattr(fo, "stop_price", None) else None
+                        if fo_stop is not None and abs(fo_stop - stop_price) < 0.01:
+                            applog.info(
+                                "broker.alpaca",
+                                f"{symbol}: stop order already active at requested price {stop_price:.2f} ({fo.id})",
+                            )
+                            return True
+                    # If not already at stop_price, refresh all_protective to cleanly cancel and replace
+                    all_protective = [
+                        fo for fo in fresh_raw
+                        if str(fo.id) not in own_entries and ("stop" in _resolve_type(fo.type) or "limit" in _resolve_type(fo.type))
+                    ]
+                except Exception:
+                    pass
+
                 for o in all_protective:
                     try:
                         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
