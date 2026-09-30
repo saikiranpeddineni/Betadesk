@@ -849,7 +849,46 @@ class TradingEngine:
                         )
                         continue
 
-                    applog.info("engine", f"{symbol}: strategy exit -- {sig.reason}")
+                    # --- Gemini AI Exit Arbiter ---
+                    gemini_council = getattr(self, "gemini_council", None)
+                    if gemini_council and gemini_council.enabled and not is_eod:
+                        risk = getattr(lot, "initial_risk_per_share", 0.0) if lot else 0.0
+                        if not risk or risk <= 0:
+                            risk = abs(position.avg_entry_price * 0.01)
+                        dir_mult = 1.0 if position.qty > 0 else -1.0
+                        cur_r = ((position.market_price - position.avg_entry_price) * dir_mult) / risk if risk > 0 else 0.0
+                        peak_r = max(self._peak_r.get(symbol.upper(), 0.0), cur_r)
+
+                        exit_dec = await gemini_council.evaluate_exit(
+                            position=position,
+                            df=df,
+                            age_minutes=trade_age_mins,
+                            cur_r=cur_r,
+                            peak_r=peak_r,
+                            strategy_reason=sig.reason,
+                        )
+                        self.publish(
+                            "insight",
+                            self.insights.on_gemini_decision(
+                                symbol=symbol,
+                                verdict=exit_dec.urgency,
+                                reason=exit_dec.reason,
+                                trap_risk="HIGH" if exit_dec.should_exit else "LOW",
+                            ).model_dump(mode="json"),
+                        )
+                        if not exit_dec.should_exit:
+                            applog.info(
+                                "engine",
+                                f"GEMINI VETOED {symbol} strategy exit ({sig.reason}): {exit_dec.reason} (conf: {exit_dec.confidence:.2f}) -- holding runner",
+                            )
+                            continue
+                        else:
+                            applog.info(
+                                "engine",
+                                f"GEMINI CONFIRMED {symbol} strategy exit: {exit_dec.reason} (conf: {exit_dec.confidence:.2f})",
+                            )
+
+                    applog.info("engine", f"{symbol}: strategy exit approved -- {sig.reason}")
                     await self.broker.close_position(symbol, reason=sig.reason)
                     await self._drain_fills(now)
                     self._trail_water.pop(symbol.upper(), None)
@@ -1507,9 +1546,51 @@ class TradingEngine:
             # Strategy-aware allowance: bb_squeeze gets 45m compression breathing room
             req_minutes = 45.0 if lot.strategy == "bb_squeeze" else minutes
 
-            # Institutional Dead-Money early cut (Millennium Pod Rule):
-            # If trade has stalled for >= 10m with no expansion (peak_r < 0.25R) and lost VWAP,
-            # cut immediately with a scratch loss instead of donating a full 1R stop loss.
+            # --- Gemini AI Position Thesis Arbiter ---
+            gemini_council = getattr(self, "gemini_council", None)
+            incubation_min = float(getattr(getattr(self, "risk_config", None), "bot_incubation_minutes", 15.0) or 15.0)
+
+            if gemini_council and gemini_council.enabled:
+                # Do not cut prematurely during the incubation window
+                if age_min < incubation_min:
+                    continue
+
+                bars_df = new_closed.get(sym) if new_closed else None
+                # If trade is stalled below proof_r or past time threshold, submit to Gemini for thesis evaluation
+                is_stalled = peak_r < 0.25 or (age_min >= req_minutes and peak_r < proof_r)
+                if is_stalled and bars_df is not None and not bars_df.empty:
+                    exit_dec = await gemini_council.evaluate_exit(
+                        position=pos,
+                        df=bars_df,
+                        age_minutes=age_min,
+                        cur_r=cur_r,
+                        peak_r=peak_r,
+                        strategy_reason=f"Time-based thesis review ({age_min:.0f}m elapsed, peak {peak_r:.2f}R)",
+                    )
+                    if exit_dec.should_exit:
+                        reason = f"Gemini Advisory Cut: {exit_dec.reason}"
+                        applog.info("engine", f"{sym}: {reason}")
+                        self.publish(
+                            "insight",
+                            self.insights.on_gemini_decision(
+                                symbol=sym,
+                                verdict=exit_dec.urgency,
+                                reason=exit_dec.reason,
+                                trap_risk="HIGH",
+                            ).model_dump(mode="json"),
+                        )
+                        await self.broker.close_position(sym, reason=reason)
+                        await self._drain_fills(now)
+                        self._peak_r.pop(sym, None)
+                        closed_any = True
+                        continue
+                    else:
+                        # Gemini says HOLD: let the runner continue working
+                        continue
+                # If not stalled or Gemini evaluates intact, continue holding
+                continue
+
+            # Institutional Dead-Money early cut (Millennium Pod Rule) -- Offline fallback only:
             if age_min >= 10.0 and peak_r < 0.25 and lot.strategy in ("momentum", "orb", "gap_and_go"):
                 vwap = None
                 if new_closed and sym in new_closed and not new_closed[sym].empty:
@@ -1519,31 +1600,6 @@ class TradingEngine:
                     if lost_vwap:
                         reason = f"Dead-Money Invalidation Cut ({age_min:.0f}m stalled <0.25R, lost VWAP)"
                         applog.info("engine", f"{sym}: {reason}")
-                        await self.broker.close_position(sym, reason=reason)
-                        await self._drain_fills(now)
-                        self._peak_r.pop(sym, None)
-                        closed_any = True
-                        continue
-
-            # Gemini AI Position Thesis Review: Stalled momentum advisory scratch (post-incubation only)
-            gemini_council = getattr(self, "gemini_council", None)
-            incubation_min = float(getattr(getattr(self, "risk_config", None), "bot_incubation_minutes", 15.0) or 15.0)
-            if gemini_council and gemini_council.enabled and age_min >= max(incubation_min, 15.0) and peak_r < 0.20:
-                bars_df = new_closed.get(sym) if new_closed else None
-                if bars_df is not None and not bars_df.empty:
-                    exit_dec = await gemini_council.evaluate_exit(pos, bars_df, age_min, cur_r, peak_r)
-                    if exit_dec.should_exit and exit_dec.urgency == "SCRATCH_EARLY":
-                        reason = f"Gemini Advisory Cut: {exit_dec.reason}"
-                        applog.info("engine", f"{sym}: {reason}")
-                        self.publish(
-                            "insight",
-                            self.insights.on_gemini_decision(
-                                symbol=sym,
-                                verdict="SCRATCH_EARLY",
-                                reason=exit_dec.reason,
-                                trap_risk="HIGH",
-                            ).model_dump(mode="json"),
-                        )
                         await self.broker.close_position(sym, reason=reason)
                         await self._drain_fills(now)
                         self._peak_r.pop(sym, None)

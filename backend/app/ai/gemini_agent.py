@@ -339,16 +339,22 @@ class GeminiAgentCouncil:
         age_minutes: float,
         cur_r: float,
         peak_r: float,
+        strategy_reason: str | None = None,
     ) -> GeminiExitDecision:
-        """Evaluate whether a stalled or struggling trade should be scratched early."""
+        """Evaluate whether a trade should be exited now or held as a profitable runner."""
         if not self.enabled:
-            return GeminiExitDecision(should_exit=False, urgency="HOLD", confidence=0.5, reason="Gemini inactive")
+            return GeminiExitDecision(
+                should_exit=True if strategy_reason else False,
+                urgency="EXIT_CONFIRMED" if strategy_reason else "HOLD",
+                confidence=0.5,
+                reason="Gemini inactive",
+            )
 
         if not self.api_key:
-            return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
+            return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r, strategy_reason)
 
         try:
-            telemetry = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r)
+            telemetry = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r, strategy_reason)
             prompt = self._build_exit_prompt(telemetry)
 
             url = f"{GEMINI_API_URL.format(model=self.model)}?key={self.api_key}"
@@ -362,11 +368,26 @@ class GeminiAgentCouncil:
 
             client = await self._get_client()
             resp = await client.post(url, json=payload)
+            if resp.status_code in (503, 429):
+                # High-demand capacity spike on Google servers: immediate failover to alternative fast model
+                fallback_model = "gemini-3.5-flash-lite" if "flash-lite" not in self.model else "gemini-3.8-flash"
+                applog.info("gemini_agent", f"{self.model} returned {resp.status_code} (demand spike) on exit check -- failover to {fallback_model}")
+                fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
+                try:
+                    resp = await client.post(fb_url, json=payload)
+                except Exception:
+                    pass
+
             if resp.status_code != 200:
-                return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
+                applog.warning("gemini_agent", f"Gemini exit check returned {resp.status_code}: {resp.text[:120]}")
+                return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r, strategy_reason)
 
             data = resp.json()
-            raw_text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r, strategy_reason)
+
+            raw_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
             result = json.loads(raw_text)
 
             should_exit = bool(result.get("should_exit", False))
@@ -377,8 +398,8 @@ class GeminiAgentCouncil:
             return GeminiExitDecision(should_exit=should_exit, urgency=urgency, confidence=conf, reason=reason)
 
         except Exception as exc:  # noqa: BLE001
-            applog.debug("gemini_agent", f"{position.symbol}: Exit check failed: {exc}")
-            return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
+            applog.debug("gemini_agent", f"{position.symbol}: Exit check failed ({type(exc).__name__}): {exc}")
+            return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r, strategy_reason)
 
     def _deterministic_evaluate_exit(
         self,
@@ -387,18 +408,37 @@ class GeminiAgentCouncil:
         age_minutes: float,
         cur_r: float,
         peak_r: float,
+        strategy_reason: str | None = None,
     ) -> GeminiExitDecision:
-        """Deterministic institutional position thesis monitor."""
+        """Deterministic institutional position thesis monitor and exit arbiter."""
         if df.empty:
             return GeminiExitDecision(should_exit=False, urgency="HOLD", confidence=0.5, reason="No bar data")
 
-        t = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r)
+        t = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r, strategy_reason)
         direction = t["direction"]
         close = t["current_price"]
         vwap = t["vwap"]
         vol_z = t["volume_z_score"]
 
-        # Thesis failure cut: stalled momentum trade that broke across VWAP with collapsed volume
+        # Strategy exit verification:
+        if strategy_reason:
+            # If price is still healthy above VWAP with normal volume, veto premature exits
+            if direction == "LONG" and close >= vwap and vol_z >= -1.0:
+                return GeminiExitDecision(
+                    should_exit=False,
+                    urgency="HOLD",
+                    confidence=0.85,
+                    reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+                )
+            # If broken below VWAP, confirm strategy exit
+            return GeminiExitDecision(
+                should_exit=True,
+                urgency="EXIT_CONFIRMED",
+                confidence=0.85,
+                reason=f"Confirmed exit: broken below VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
+            )
+
+        # Stalled thesis failure cut: stalled momentum trade that broke across VWAP with collapsed volume
         if age_minutes >= 8.0 and peak_r < 0.20:
             lost_vwap = (direction == "LONG" and close < vwap) or (direction == "SHORT" and close > vwap)
             if lost_vwap and vol_z < 0.0:
@@ -469,11 +509,15 @@ class GeminiAgentCouncil:
         age_min: float,
         cur_r: float,
         peak_r: float,
+        strategy_reason: str | None = None,
     ) -> dict[str, Any]:
         last = df.iloc[-1] if not df.empty else {}
         close = float(last.get("close", pos.market_price))
         vwap = float(last.get("vwap", close))
         vol_z = float(last.get("vol_z", 0.0))
+        rsi = float(last.get("rsi14", 50.0))
+        ema9 = float(last.get("ema9", close))
+        ema20 = float(last.get("ema20", close))
         return {
             "symbol": pos.symbol,
             "qty": pos.qty,
@@ -485,6 +529,9 @@ class GeminiAgentCouncil:
             "current_r": round(cur_r, 2),
             "peak_r": round(peak_r, 2),
             "volume_z_score": round(vol_z, 2),
+            "rsi14": round(rsi, 1),
+            "trend": "BULLISH_TREND" if ema9 >= ema20 else "BEARISH_TREND",
+            "strategy_reason": strategy_reason or "None (Routine Thesis Monitor)",
         }
 
     def _build_entry_prompt(self, t: dict[str, Any]) -> str:
@@ -523,29 +570,32 @@ Output STRICT JSON only:
 }}"""
 
     def _build_exit_prompt(self, t: dict[str, Any]) -> str:
-        return f"""You are an elite quantitative trade execution specialist managing live open positions.
-Evaluate whether this open trade has broken its momentum thesis and should be scratched early to preserve capital.
-CRITICAL MANDATE:
-- Allow winning trades to RUN into large profits. DO NOT panic exit on routine pullbacks, consolidation, or healthy basing.
-- Only exit early if the trade has experienced sustained stagnation with institutional abandonment (severe negative volume and persistent breach of VWAP).
-- Always default to HOLD to maximize runner longevity and capture asymmetric upside.
+        return f"""You are the Chief Trade Execution Specialist and Lead Quantitative Risk Officer at an elite prop hedge fund.
+Evaluate whether this live open trade should be EXITED now or HELD as a long-running profitable runner.
 
-Position Data:
-- Symbol: {t['symbol']} | Direction: {t['direction']}
+Position Telemetry:
+- Symbol: {t['symbol']} | Direction: {t['direction']} | Shares: {t['qty']}
 - Entry Price: ${t['entry_price']} | Current Price: ${t['current_price']} | VWAP: ${t['vwap']}
 - Trade Age: {t['age_minutes']} minutes
-- Current R: {t['current_r']}R | Peak Favorable Excursion: {t['peak_r']}R
-- Volume Z-Score: {t['volume_z_score']}
+- Current Profit: {t['current_r']}R | Peak Profit (MFE): {t['peak_r']}R
+- Volume Z-Score: {t['volume_z_score']} (Surging > 1.5, Dead < 0.0)
+- RSI14: {t['rsi14']} | Trend Structure: {t['trend']}
+- Strategy Exit Signal Reason: {t['strategy_reason']}
 
-Decision Rules:
-- If a momentum trade has stalled for >= 15 minutes, never reached +0.25R, volume has collapsed, and price is persistently across VWAP:
-  The thesis has failed -> should_exit = true, urgency = "SCRATCH_EARLY".
-- If trade has healthy volume, is consolidating normally, or is expanding toward targets -> should_exit = false, urgency = "HOLD".
+CORE TRADING PHILOSOPHY:
+1. MAXIMIZE RUNNER PROFITS & PREVENT PREMATURE PANIC EXITS:
+   - Routine pullbacks to EMA20 or VWAP with normal volume are NOT exit signals. They are normal trend continuation consolidations.
+   - Do NOT exit simply due to minor indicator dips or micro fluctuations if the broader trend is holding. Default to HOLD to let winners run.
+2. WHEN TO CONFIRM AN EXIT:
+   - Severe institutional breakdown: Price persistently below VWAP on heavy selling pressure.
+   - Dead-money stagnation: Trade has been open past the incubation window with collapsed volume and zero follow-through.
+   - Large profit milestone reached or clear parabolic exhaustion climax.
 
 Output STRICT JSON only:
 {{
   "should_exit": <true or false>,
-  "urgency": "HOLD" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW",
+  "urgency": "HOLD" | "EXIT_CONFIRMED" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW",
   "confidence": <float between 0.0 and 1.0>,
-  "reason": "<1-sentence concise reason>"
+  "reason": "<clear 1-sentence explanation of why to exit or hold>"
 }}"""
+

@@ -374,3 +374,144 @@ async def test_engine_blocks_short_entries_in_long_only_mode(sample_df):
     eng.insights.on_signal.assert_called_once_with(short_sig, gated=True, gate_reason="Short entries disabled (Long-only profitable mode active)")
 
 
+@pytest.mark.asyncio
+async def test_engine_gemini_vetoes_strategy_exit_to_hold_runner(sample_df):
+    """Verifies that TradingEngine._evaluate_symbol holds the runner when Gemini vetoes a strategy exit."""
+    from types import SimpleNamespace
+    from datetime import datetime, timezone, timedelta
+    from app.core.domain import Position, Signal, SignalAction
+    from app.core.engine import TradingEngine
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.mode = "demo"
+    eng._peak_r = {}
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.insights = MagicMock()
+    eng.insights.on_regime_change = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.insights.on_gemini_decision = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.publish = MagicMock()
+    eng._drain_fills = AsyncMock()
+    eng.clock = MagicMock(session_date=lambda dt: "2026-09-30")
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+
+    now = datetime(2026, 9, 30, 14, 0, 0, tzinfo=timezone.utc)
+    entry_ts = now - timedelta(minutes=20)  # Post-incubation
+
+    pos = Position(symbol="SHOP", qty=100, avg_entry_price=100.0, market_price=105.0)
+    eng._current_position = AsyncMock(return_value=pos)
+
+    mock_lot = SimpleNamespace(entry_ts=entry_ts, initial_risk_per_share=2.0, strategy="momentum", qty=100)
+    eng.portfolio = SimpleNamespace(_lots={"SHOP": mock_lot})
+    eng.risk_config = SimpleNamespace(bot_incubation_minutes=15.0)
+
+    # Strategy signals exit
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "momentum"
+    exit_sig = Signal(symbol="SHOP", action=SignalAction.EXIT, confidence=0.8, strategy="momentum", reason="EMA9 crossed below EMA20")
+    mock_strat.on_bar = MagicMock(return_value=exit_sig)
+    eng.strategies = [mock_strat]
+
+    # Gemini Council VETOES the exit (returns should_exit=False, urgency="HOLD")
+    mock_council = MagicMock()
+    mock_council.enabled = True
+    mock_council.evaluate_exit = AsyncMock(
+        return_value=GeminiExitDecision(
+            should_exit=False,
+            urgency="HOLD",
+            confidence=0.88,
+            reason="Bullish trend structure intact above VWAP, vetoing premature indicator cross",
+        )
+    )
+    eng.gemini_council = mock_council
+
+    eng.data = MagicMock()
+    eng.data.frame = MagicMock(return_value=sample_df)
+
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock()
+
+    await eng._evaluate_symbol("SHOP", pos, 100_000.0, now)
+
+    # Gemini vetoed: broker.close_position must NOT be called!
+    eng.broker.close_position.assert_not_called()
+    mock_council.evaluate_exit.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_engine_gemini_confirms_strategy_exit(sample_df):
+    """Verifies that TradingEngine._evaluate_symbol closes the trade when Gemini confirms the exit."""
+    from types import SimpleNamespace
+    from datetime import datetime, timezone, timedelta
+    from app.core.domain import Position, Signal, SignalAction
+    from app.core.engine import TradingEngine
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.mode = "demo"
+    eng._peak_r = {}
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.insights = MagicMock()
+    eng.insights.on_regime_change = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.insights.on_gemini_decision = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.publish = MagicMock()
+    eng._drain_fills = AsyncMock()
+    eng.clock = MagicMock(session_date=lambda dt: "2026-09-30")
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+
+    now = datetime(2026, 9, 30, 14, 0, 0, tzinfo=timezone.utc)
+    entry_ts = now - timedelta(minutes=20)
+
+    pos = Position(symbol="SHOP", qty=100, avg_entry_price=100.0, market_price=98.0)
+    eng._current_position = AsyncMock(return_value=pos)
+
+    mock_lot = SimpleNamespace(entry_ts=entry_ts, initial_risk_per_share=2.0, strategy="momentum", qty=100)
+    eng.portfolio = SimpleNamespace(_lots={"SHOP": mock_lot})
+    eng.risk_config = SimpleNamespace(bot_incubation_minutes=15.0)
+
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "momentum"
+    exit_sig = Signal(symbol="SHOP", action=SignalAction.EXIT, confidence=0.8, strategy="momentum", reason="Institutional breakdown")
+    mock_strat.on_bar = MagicMock(return_value=exit_sig)
+    eng.strategies = [mock_strat]
+
+    # Gemini Council confirms the exit
+    mock_council = MagicMock()
+    mock_council.enabled = True
+    mock_council.evaluate_exit = AsyncMock(
+        return_value=GeminiExitDecision(
+            should_exit=True,
+            urgency="EXIT_CONFIRMED",
+            confidence=0.91,
+            reason="Confirmed exit: heavy breakdown below VWAP on distribution volume",
+        )
+    )
+    eng.gemini_council = mock_council
+
+    eng.data = MagicMock()
+    eng.data.frame = MagicMock(return_value=sample_df)
+
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock()
+
+    await eng._evaluate_symbol("SHOP", pos, 100_000.0, now)
+
+    # Gemini confirmed: broker.close_position MUST be called!
+    eng.broker.close_position.assert_called_once_with("SHOP", reason="Institutional breakdown")
+
+
+
