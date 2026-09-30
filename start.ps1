@@ -21,6 +21,7 @@ $env:BOT_BANK_1R       = "1"   # bank 50% shares at 1R profit floor, trail remai
 $env:BOT_RELOCK_MIN    = "20"  # allow strategy re-entry 20 min after exit (TSLA/MU trend re-capture)
 $env:BOT_REGIME_SLOPE  = "1"   # low-ER + decisive slope = TREND, not RANGE (flush-day blindness)
 $env:BOT_FULL_DISCOVERY = "1"   # snapshot-scan ALL tradable symbols for daily movers (pennies included)
+$env:BOT_INCUBATION_MINUTES = "15.0" # minimum holding window (mins) before strategy indicator exits are permitted
 
 $bind = "127.0.0.1"; $port = "8788"
 if (Test-Path ".env") {
