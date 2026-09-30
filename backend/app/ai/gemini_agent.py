@@ -555,9 +555,9 @@ Decision Criteria:
    - Falling knife / Dead-cat bounce: Shorting oversold bottom or buying into crashing market -> REJECT.
 2. CONVICTION & LONG RUNNER ASYMMETRY:
    - High institutional conviction: Volume surging (Z > 1.5), clean pullback near VWAP (0.2-1.5 ATR), SPY alignment, strong upside expansion potential (reward-to-risk >= 2.0) -> APPROVED (multiplier 1.0).
-   - Moderate conviction: Setup is valid but has minor market divergence -> DERISK (multiplier 0.5).
-3. LONG-ONLY MANDATE:
-   - If side is SHORT -> REJECT (Shorting is strictly disabled to prevent asymmetric short-squeeze loss). All capital is allocated exclusively to high-conviction LONG runner setups.
+3. DIRECTIONAL SETUP CRITERIA (LONG & SHORT):
+   - LONG TRADES: Valid on bullish pullback or breakout near VWAP with volume expansion -> APPROVED.
+   - SHORT TRADES: Valid on clean breakdown below VWAP with bearish EMA alignment and selling volume. BUT shorting an oversold stock (> 2.0x ATR below VWAP or RSI < 30) into support has extreme squeeze risk -> REJECT.
 
 Output STRICT JSON only:
 {{
