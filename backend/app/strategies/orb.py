@@ -22,7 +22,7 @@ class OpeningRangeBreakout(Strategy):
     name = "orb"
     description = "Trades accepted EXPANSION events out of the opening range."
     default_params = {
-        "entry_cutoff_time": "13:30",
+        "entry_cutoff_time": "11:00",          # Opening morning session only: 9:30 - 11:00 AM ET
         "atr_stop_mult": 1.5,          # Calibrated stop multiplier
         "reward_risk": 2.5,            # Take profit / scale-out target (2.5R)
         "min_risk_atr": 1.25,          # skip when stop would sit unrealistically tight

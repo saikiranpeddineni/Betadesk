@@ -110,7 +110,12 @@ class TradingEngine:
             if "start_time" in s.params:
                 s.params["start_time"] = "09:30"
             if "entry_cutoff_time" in s.params:
-                s.params["entry_cutoff_time"] = "15:58"
+                if s.name == "orb":
+                    s.params["entry_cutoff_time"] = "11:00"
+                elif s.name == "gap_and_go":
+                    s.params["entry_cutoff_time"] = "11:30"
+                else:
+                    s.params["entry_cutoff_time"] = "15:58"
             if "end_time" in s.params:
                 s.params["end_time"] = "15:58"
             if "min_minutes_since_open" in s.params:
