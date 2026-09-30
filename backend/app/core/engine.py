@@ -80,7 +80,7 @@ class TradingEngine:
         self.gemini_council = GeminiAgentCouncil(
             api_key=gemini_key,
             model=gemini_model,
-            timeout_sec=4.0,
+            timeout_sec=7.0,
             enabled=gemini_enabled,
         )
 
