@@ -35,6 +35,9 @@ export function SettingsModal(props: { onClose: () => void }) {
     return d;
   });
   const [saving, setSaving] = useState(false);
+  const [geminiEnabled, setGeminiEnabled] = useState(() => status?.gemini?.enabled ?? true);
+  const [geminiModel, setGeminiModel] = useState(() => status?.gemini?.model ?? "gemini-1.5-flash");
+  const geminiHasKey = status?.gemini?.has_key ?? false;
 
   async function toggleStrategy(name: string, enabled: boolean) {
     try {
@@ -58,6 +61,7 @@ export function SettingsModal(props: { onClose: () => void }) {
     setSaving(true);
     try {
       await api.updateRisk(payload);
+      await api.updateGeminiSettings({ enabled: geminiEnabled, model: geminiModel });
       const s = await api.status();
       useStore.getState().setStatus(s);
       showToast("info", "Settings saved successfully");
@@ -89,6 +93,51 @@ export function SettingsModal(props: { onClose: () => void }) {
         </div>
 
         <div style={{ marginTop: 18, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 700 }}>Gemini AI Agent Council</div>
+              <div className="muted" style={{ fontSize: 11 }}>
+                Primary LLM risk auditor & quantitative trap detector
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="badge gemini" style={{ fontSize: 10 }}>
+                {geminiEnabled ? (geminiHasKey ? `Live LLM (${geminiModel})` : "Local Quant Council") : "Disabled"}
+              </span>
+              <button
+                className={`switch ${geminiEnabled ? "on" : ""}`}
+                onClick={() => setGeminiEnabled(!geminiEnabled)}
+                title={geminiEnabled ? "Disable Gemini Council" : "Enable Gemini Council"}
+              />
+            </div>
+          </div>
+          <div className="form-grid" style={{ marginTop: 8 }}>
+            <div className="field">
+              <label>Gemini Model</label>
+              <select
+                value={geminiModel}
+                onChange={(e) => setGeminiModel(e.target.value)}
+                disabled={!geminiEnabled}
+                style={{
+                  padding: "6px 8px",
+                  background: "var(--panel-2)",
+                  border: "1px solid var(--border-strong)",
+                  borderRadius: 6,
+                  color: "var(--text)",
+                }}
+              >
+                <option value="gemini-1.5-flash">gemini-1.5-flash (Fast, Low Latency)</option>
+                <option value="gemini-1.5-pro">gemini-1.5-pro (Deep Quantitative Reasoning)</option>
+                <option value="gemini-2.0-flash-exp">gemini-2.0-flash-exp (Next-Gen Experimental)</option>
+              </select>
+              <span className="hint">
+                API Key: {geminiHasKey ? "Configured in .env" : "Not set (using deterministic institutional fallback)"}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div style={{ marginTop: 18, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
           <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
             <b>Strategies</b> — changes apply immediately
           </div>
@@ -115,7 +164,8 @@ export function SettingsModal(props: { onClose: () => void }) {
             <b>Environment</b> (from <span className="mono">.env</span>, restart to change):
             data provider <b>{status?.provider ?? "—"}</b> · broker <b>{status?.broker ?? "auto"}</b> ·
             Alpaca keys <b>{status?.has_alpaca_keys ? "configured" : "not set"}</b> ·
-            live trading <b>{status?.live_trading_enabled ? "ENABLED" : "disabled"}</b>
+            live trading <b>{status?.live_trading_enabled ? "ENABLED" : "disabled"}</b> ·
+            Gemini AI <b>{status?.gemini?.enabled ? (status.gemini.has_key ? `active (${status.gemini.model})` : "local quant mode") : "disabled"}</b>
             <br />
             AI model: <b>{status?.model.trained ? `trained (${status.model.samples} samples)` : "heuristic (untrained)"}</b>
           </div>

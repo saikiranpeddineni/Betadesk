@@ -16,6 +16,7 @@ export function SidePanel() {
 function InsightsPanel() {
   const insights = useStore((s) => s.insights);
   const model = useStore((s) => s.status?.model);
+  const gemini = useStore((s) => s.status?.gemini);
   const showToast = useStore((s) => s.showToast);
   const [training, setTraining] = useState(false);
 
@@ -36,9 +37,20 @@ function InsightsPanel() {
     <div className="panel grow">
       <div className="panel-head">
         <span>AI Insights</span>
-        <span className="faint" style={{ textTransform: "none", letterSpacing: 0 }}>
-          {model?.trained ? "ML model" : "heuristic"}
-        </span>
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          {gemini?.enabled && (
+            <span
+              className="badge gemini"
+              style={{ fontSize: 9, padding: "1px 6px" }}
+              title={gemini.has_key ? `Live Gemini AI (${gemini.model})` : "Deterministic Local Quant Council"}
+            >
+              {gemini.has_key ? `Gemini: ${gemini.model}` : "Gemini Quant"}
+            </span>
+          )}
+          <span className="faint" style={{ textTransform: "none", letterSpacing: 0 }}>
+            {model?.trained ? "ML model" : "heuristic"}
+          </span>
+        </div>
       </div>
       <div className="panel-body">
         {!model?.trained && (

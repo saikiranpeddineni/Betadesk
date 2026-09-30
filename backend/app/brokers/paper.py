@@ -108,6 +108,9 @@ class PaperBroker(Broker):
             reason=req.reason,
             status=OrderStatus.SUBMITTED,
             submitted_at=self._now,
+            ai_verdict=req.ai_verdict,
+            ai_confidence=req.ai_confidence,
+            ai_reason=req.ai_reason,
         )
         self._orders[order.id] = order
 

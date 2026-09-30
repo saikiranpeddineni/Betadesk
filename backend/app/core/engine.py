@@ -84,6 +84,13 @@ class TradingEngine:
             enabled=gemini_enabled,
         )
 
+        # Restore persisted Gemini council overrides if set
+        stored_gemini = db.get_setting("gemini_settings", mode=settings.mode) or {}
+        if "enabled" in stored_gemini:
+            self.gemini_council.enabled = bool(stored_gemini["enabled"])
+        if "model" in stored_gemini and stored_gemini["model"]:
+            self.gemini_council.model = str(stored_gemini["model"])
+
         self.watchlist: list[str] = db.get_setting("watchlist", mode=settings.mode) or settings.watchlist_symbols()
         self._base_watchlist: list[str] = list(self.watchlist)  # fallback when scanner yields nothing
         stored_risk = db.get_setting("risk_config", mode=settings.mode) or {}
@@ -967,12 +974,17 @@ class TradingEngine:
                 )
                 continue
 
-            if ai_dec and ai_dec.verdict == "DERISK" and decision.order:
-                orig_qty = decision.order.qty
-                decision.order.qty = max(1, int(orig_qty * ai_dec.recommended_size_multiplier))
-                applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({ai_dec.reason})")
-            elif ai_dec:
-                applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
+            if ai_dec and decision.order:
+                decision.order.ai_verdict = ai_dec.verdict
+                decision.order.ai_confidence = ai_dec.confidence
+                decision.order.ai_reason = ai_dec.reason
+                decision.order.reason = f"[{ai_dec.verdict}] {decision.order.reason} | {ai_dec.reason}"
+                if ai_dec.verdict == "DERISK":
+                    orig_qty = decision.order.qty
+                    decision.order.qty = max(1, int(orig_qty * ai_dec.recommended_size_multiplier))
+                    applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({ai_dec.reason})")
+                else:
+                    applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
 
             order = await self.broker.submit(decision.order)
             self.recent_orders.appendleft(order)
@@ -1495,6 +1507,15 @@ class TradingEngine:
                     if exit_dec.should_exit and exit_dec.urgency == "SCRATCH_EARLY":
                         reason = f"Gemini Advisory Cut: {exit_dec.reason}"
                         applog.info("engine", f"{sym}: {reason}")
+                        self.publish(
+                            "insight",
+                            self.insights.on_gemini_decision(
+                                symbol=sym,
+                                verdict="SCRATCH_EARLY",
+                                reason=exit_dec.reason,
+                                trap_risk="HIGH",
+                            ).model_dump(mode="json"),
+                        )
                         await self.broker.close_position(sym, reason=reason)
                         await self._drain_fills(now)
                         self._peak_r.pop(sym, None)
@@ -1624,6 +1645,13 @@ class TradingEngine:
         }
 
     def status(self) -> dict:
+        gemini_council = getattr(self, "gemini_council", None)
+        gemini_info = {
+            "enabled": getattr(gemini_council, "enabled", False) if gemini_council else False,
+            "model": getattr(gemini_council, "model", "gemini-1.5-flash") if gemini_council else "gemini-1.5-flash",
+            "has_key": bool(getattr(gemini_council, "api_key", False)) if gemini_council else False,
+            "mode": "live_llm" if (gemini_council and gemini_council.enabled and gemini_council.api_key) else ("local_quant" if (gemini_council and gemini_council.enabled) else "disabled"),
+        }
         return {
             "state": self.state,
             "mode": self.mode,
@@ -1633,6 +1661,7 @@ class TradingEngine:
             "watchlist": self.watchlist,
             "risk": self.risk.status() if self.risk else {"config": self.risk_config.model_dump()},
             "model": self.model.info(),
+            "gemini": gemini_info,
             "live_trading_enabled": self.settings.enable_live_trading,
             "has_alpaca_keys": self.settings.has_alpaca_keys,
             "tick": self._tick_count,
@@ -1709,6 +1738,11 @@ class TradingEngine:
             self.risk.config = self.risk_config
         if self.pipeline is not None:
             self.pipeline.ml_threshold = self.risk_config.ml_confidence_threshold
+        if getattr(self, "gemini_council", None) is not None:
+            if "enable_ai_agent_gate" in partial:
+                self.gemini_council.enabled = bool(partial["enable_ai_agent_gate"])
+            if "gemini_model" in partial and partial["gemini_model"]:
+                self.gemini_council.model = str(partial["gemini_model"])
         applog.info("risk", f"Risk config updated: {partial}")
         self.publish("status", self.status())
         return self.risk_config

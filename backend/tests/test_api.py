@@ -31,6 +31,10 @@ def test_status(client):
     assert body["mode"] == "demo"
     assert body["provider"] == "synthetic"
     assert "SPY" in body["watchlist"]
+    assert "gemini" in body
+    assert body["gemini"]["enabled"] is True
+    assert "model" in body["gemini"]
+    assert "mode" in body["gemini"]
 
 
 def test_watchlist_roundtrip(client):
@@ -96,6 +100,26 @@ def test_risk_settings_validation(client):
     assert client.get("/api/settings").json()["risk"]["risk_per_trade_pct"] == 0.75
     # Out-of-bounds rejected by validation
     assert client.put("/api/settings/risk", json={"risk_per_trade_pct": -1}).status_code == 400
+
+
+def test_gemini_settings_api(client):
+    r = client.get("/api/settings/gemini")
+    assert r.status_code == 200
+    data = r.json()
+    assert "enabled" in data
+    assert "model" in data
+    assert "mode" in data
+
+    # Update Gemini settings via PUT
+    put_r = client.put("/api/settings/gemini", json={"enabled": False, "model": "gemini-1.5-pro"})
+    assert put_r.status_code == 200
+    assert put_r.json()["enabled"] is False
+    assert put_r.json()["model"] == "gemini-1.5-pro"
+
+    # Status reflects update
+    status_r = client.get("/api/status")
+    assert status_r.json()["gemini"]["enabled"] is False
+    assert status_r.json()["gemini"]["model"] == "gemini-1.5-pro"
 
 
 def test_strategies_endpoints(client):

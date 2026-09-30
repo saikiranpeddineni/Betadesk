@@ -37,6 +37,15 @@ export interface RiskConfig {
   min_price: number;
   min_avg_dollar_volume: number;
   ml_confidence_threshold: number;
+  enable_ai_agent_gate?: boolean;
+  gemini_model?: string;
+}
+
+export interface GeminiStatus {
+  enabled: boolean;
+  model: string;
+  has_key: boolean;
+  mode: "live_llm" | "local_quant" | "disabled";
 }
 
 export interface ModelInfo {
@@ -58,6 +67,7 @@ export interface Status {
   watchlist: string[];
   risk: RiskStatus;
   model: ModelInfo;
+  gemini?: GeminiStatus;
   live_trading_enabled: boolean;
   has_alpaca_keys: boolean;
   tick: number;
@@ -114,6 +124,9 @@ export interface OrderRow {
   reason: string;
   submitted_at: string;
   filled_at: string | null;
+  ai_verdict?: string | null;
+  ai_confidence?: number | null;
+  ai_reason?: string | null;
 }
 
 export interface TradeRow {

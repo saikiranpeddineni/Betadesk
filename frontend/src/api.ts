@@ -4,6 +4,7 @@ import type {
   BacktestResult,
   BacktestSummary,
   Bar,
+  GeminiStatus,
   Insight,
   LogRow,
   Metrics,
@@ -95,4 +96,8 @@ export const api = {
   }) => request<BacktestResult>("/api/backtest", { method: "POST", body: JSON.stringify(body) }),
   backtests: () => request<BacktestSummary[]>("/api/backtests"),
   backtest: (id: string) => request<BacktestResult>(`/api/backtests/${id}`),
+
+  geminiSettings: () => request<GeminiStatus>("/api/settings/gemini"),
+  updateGeminiSettings: (body: { enabled?: boolean; model?: string; api_key?: string }) =>
+    request<GeminiStatus>("/api/settings/gemini", { method: "PUT", body: JSON.stringify(body) }),
 };

@@ -91,6 +91,9 @@ class OrderRequest(BaseModel):
     strategy: str = "manual"
     reason: str = ""
     time_in_force: str = "day"
+    ai_verdict: str | None = None
+    ai_confidence: float | None = None
+    ai_reason: str | None = None
 
 
 class Order(BaseModel):
@@ -115,6 +118,9 @@ class Order(BaseModel):
     # Distinguishes entries from bracket children in the paper simulator
     parent_id: str | None = None
     leg: str = "entry"  # entry | stop | target | exit
+    ai_verdict: str | None = None
+    ai_confidence: float | None = None
+    ai_reason: str | None = None
 
 
 class Position(BaseModel):

@@ -71,6 +71,33 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
         <span className={`dot ${connected ? "connected" : "disconnected"}`} />
         {connected ? "Stream" : "Reconnecting…"}
       </span>
+      <span
+        className="market-dot"
+        title={
+          status?.gemini?.enabled
+            ? status.gemini.has_key
+              ? `Gemini AI Agent Council: Active Live LLM (${status.gemini.model})`
+              : "Gemini AI Agent Council: Active (Deterministic Local Quant Council - No API Key Set)"
+            : "Gemini AI Agent Council: Inactive / Disabled"
+        }
+      >
+        <span
+          className={`dot ${
+            status?.gemini?.enabled
+              ? status.gemini.has_key
+                ? "gemini-live"
+                : "gemini-local"
+              : "gemini-off"
+          }`}
+        />
+        <span style={{ fontWeight: 600 }}>
+          {status?.gemini?.enabled
+            ? status.gemini.has_key
+              ? `Gemini: ${status.gemini.model}`
+              : "Gemini: Local Quant"
+            : "Gemini: Off"}
+        </span>
+      </span>
 
       <div className="top-stats">
         <div className="stat">

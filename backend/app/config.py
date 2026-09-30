@@ -83,8 +83,10 @@ class RiskConfig(BaseModel):
     daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1)
     daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0)
 
-    # --- ML Gate ---
+    # --- ML & Gemini AI Council Gate ---
     ml_confidence_threshold: float = Field(0.0, ge=0.0, le=1.0)
+    enable_ai_agent_gate: bool = Field(True, description="Enable Gemini AI Agent Council gate")
+    gemini_model: str = Field("gemini-1.5-flash", description="Gemini model identifier")
 
     model_config = {"validate_assignment": True}
 
@@ -275,6 +277,8 @@ class Settings(BaseSettings):
             daily_profit_lock_arm_pct=self.daily_profit_lock_arm_pct,
             daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
             ml_confidence_threshold=self.ml_confidence_threshold,
+            enable_ai_agent_gate=self.enable_ai_agent_gate,
+            gemini_model=self.gemini_model,
             entry_block_windows=self.entry_block_windows,
         )
 

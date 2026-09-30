@@ -237,6 +237,7 @@ async def get_settings_route(request: Request) -> dict:
     return {
         "mode": engine.mode,
         "risk": engine.risk_config.model_dump(),
+        "gemini": engine.status().get("gemini"),
         "data_provider": s.resolve_data_provider(engine.mode),
         "broker": s.broker,
         "live_trading_enabled": s.enable_live_trading,
@@ -254,6 +255,54 @@ async def put_risk(request: Request, body: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 - pydantic validation detail
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return cfg.model_dump()
+
+
+class GeminiSettingsBody(BaseModel):
+    enabled: bool | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
+@router.get("/settings/gemini")
+async def get_gemini_settings(request: Request) -> dict:
+    engine = _engine(request)
+    council = getattr(engine, "gemini_council", None)
+    if council is None:
+        return {"enabled": False, "model": "gemini-1.5-flash", "has_key": False, "mode": "disabled"}
+    return {
+        "enabled": council.enabled,
+        "model": council.model,
+        "has_key": bool(council.api_key),
+        "mode": "live_llm" if council.enabled and council.api_key else ("local_quant" if council.enabled else "disabled"),
+    }
+
+
+@router.put("/settings/gemini")
+async def put_gemini_settings(body: GeminiSettingsBody, request: Request) -> dict:
+    engine = _engine(request)
+    council = getattr(engine, "gemini_council", None)
+    if council is None:
+        raise HTTPException(status_code=400, detail="Gemini Council not initialized")
+    if body.enabled is not None:
+        council.enabled = body.enabled
+    if body.model is not None and body.model.strip():
+        council.model = body.model.strip()
+    if body.api_key is not None:
+        council.api_key = body.api_key.strip()
+
+    overrides = engine.db.get_setting("gemini_settings", mode=engine.mode) or {}
+    overrides["enabled"] = council.enabled
+    overrides["model"] = council.model
+    if body.api_key is not None:
+        overrides["has_key"] = bool(council.api_key)
+    engine.db.set_setting("gemini_settings", overrides, mode=engine.mode)
+    engine.publish("status", engine.status())
+    return {
+        "enabled": council.enabled,
+        "model": council.model,
+        "has_key": bool(council.api_key),
+        "mode": "live_llm" if council.enabled and council.api_key else ("local_quant" if council.enabled else "disabled"),
+    }
 
 
 @router.get("/strategies")
