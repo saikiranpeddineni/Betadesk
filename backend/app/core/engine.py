@@ -21,6 +21,8 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 from app.ai.insights import InsightEngine
 from app.ai.model import SignalModel
 from app.ai.regime import detect_regime
