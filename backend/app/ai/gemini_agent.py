@@ -45,6 +45,14 @@ class GeminiExitDecision:
     reason: str
 
 
+@dataclass
+class GeminiHarvestDecision:
+    action: str  # "EXTEND_RUNNER" | "BANK_50" | "HARVEST_ALL"
+    target_r: float  # e.g. 2.0, 2.5, 3.0
+    confidence: float
+    reason: str
+
+
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 
@@ -457,6 +465,114 @@ class GeminiAgentCouncil:
         )
 
     # ------------------------------------------------------------------
+    # Dynamic Profit Harvesting & Runner Extension
+    # ------------------------------------------------------------------
+
+    async def evaluate_profit_harvest(
+        self,
+        position: Position,
+        df: pd.DataFrame,
+        cur_r: float,
+        peak_r: float,
+        current_target_r: float = 1.0,
+    ) -> GeminiHarvestDecision:
+        """Evaluate whether to extend the runner to higher R-targets, bank 50%, or harvest 100% at peak."""
+        if not self.enabled:
+            return GeminiHarvestDecision(
+                action="BANK_50",
+                target_r=current_target_r + 1.0,
+                confidence=0.5,
+                reason="Gemini inactive -- fallback to standard bank",
+            )
+
+        if not self.api_key:
+            return self._deterministic_evaluate_profit_harvest(position, df, cur_r, peak_r, current_target_r)
+
+        try:
+            telemetry = self._extract_harvest_telemetry(position, df, cur_r, peak_r, current_target_r)
+            prompt = self._build_harvest_prompt(telemetry)
+
+            url = f"{GEMINI_API_URL.format(model=self.model)}?key={self.api_key}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "responseMimeType": "application/json",
+                },
+            }
+
+            client = await self._get_client()
+            resp = await client.post(url, json=payload)
+            if resp.status_code in (503, 429):
+                fallback_model = "gemini-3.5-flash-lite" if "flash-lite" not in self.model else "gemini-3.8-flash"
+                applog.info("gemini_agent", f"{self.model} returned {resp.status_code} on harvest check -- failover to {fallback_model}")
+                fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
+                try:
+                    resp = await client.post(fb_url, json=payload)
+                except Exception:
+                    pass
+
+            if resp.status_code != 200:
+                applog.warning("gemini_agent", f"Gemini profit harvest returned {resp.status_code}: {resp.text[:120]}")
+                return self._deterministic_evaluate_profit_harvest(position, df, cur_r, peak_r, current_target_r)
+
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return self._deterministic_evaluate_profit_harvest(position, df, cur_r, peak_r, current_target_r)
+
+            raw_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
+            result = json.loads(raw_text)
+
+            action = str(result.get("action", "BANK_50")).upper().strip()
+            if action not in ("EXTEND_RUNNER", "BANK_50", "HARVEST_ALL"):
+                action = "BANK_50"
+
+            target_r = float(result.get("target_r", current_target_r + 1.0))
+            if target_r <= current_target_r:
+                target_r = current_target_r + 1.0
+
+            conf = float(result.get("confidence", 0.8))
+            reason = str(result.get("reason", "Profit harvesting telemetry processed"))
+
+            return GeminiHarvestDecision(action=action, target_r=target_r, confidence=conf, reason=reason)
+
+        except Exception as exc:  # noqa: BLE001
+            applog.debug("gemini_agent", f"{position.symbol}: Profit harvest check failed ({type(exc).__name__}): {exc}")
+            return self._deterministic_evaluate_profit_harvest(position, df, cur_r, peak_r, current_target_r)
+
+    def _deterministic_evaluate_profit_harvest(
+        self,
+        position: Position,
+        df: pd.DataFrame,
+        cur_r: float,
+        peak_r: float,
+        current_target_r: float = 1.0,
+    ) -> GeminiHarvestDecision:
+        """Deterministic institutional profit harvest arbiter."""
+        if df.empty:
+            return GeminiHarvestDecision("BANK_50", current_target_r + 1.0, 0.6, "No bar data, banking standard 50%")
+
+        last = df.iloc[-1]
+        close = float(last.get("close", position.market_price))
+        vwap = float(last.get("vwap", close))
+        vol_z = float(last.get("vol_z", 0.0))
+        rsi14 = float(last.get("rsi14", 50.0))
+        direction = 1 if position.qty > 0 else -1
+
+        atr14 = float(last.get("atr14", close * 0.01))
+        vwap_dist = abs(close - vwap) / atr14 if atr14 > 0 else 0.0
+        if vwap_dist >= 2.5 and (rsi14 >= 80 if direction > 0 else rsi14 <= 20):
+            return GeminiHarvestDecision("HARVEST_ALL", peak_r, 0.9, f"Exhaustion climax: {vwap_dist:.1f}x ATR stretch from VWAP")
+
+        if cur_r < 1.8 and vol_z >= 1.0 and (close > vwap if direction > 0 else close < vwap) and (rsi14 < 72 if direction > 0 else rsi14 > 28):
+            next_t = max(2.0, current_target_r + 1.0)
+            return GeminiHarvestDecision("EXTEND_RUNNER", next_t, 0.85, f"Strong momentum (vol_z={vol_z:.1f}) -- letting 100% position run toward +{next_t:.1f}R")
+
+        next_t = max(current_target_r + 1.0, peak_r + 1.0)
+        return GeminiHarvestDecision("BANK_50", next_t, 0.80, f"Milestone reached at +{peak_r:.1f}R -- banking 50% cash flow, trailing remainder")
+
+    # ------------------------------------------------------------------
     # Telemetry & Prompt Engineering
     # ------------------------------------------------------------------
 
@@ -598,4 +714,69 @@ Output STRICT JSON only:
   "confidence": <float between 0.0 and 1.0>,
   "reason": "<clear 1-sentence explanation of why to exit or hold>"
 }}"""
+
+    def _extract_harvest_telemetry(
+        self,
+        pos: Position,
+        df: pd.DataFrame,
+        cur_r: float,
+        peak_r: float,
+        current_target_r: float,
+    ) -> dict[str, Any]:
+        last = df.iloc[-1] if not df.empty else {}
+        close = float(last.get("close", pos.market_price))
+        vwap = float(last.get("vwap", close))
+        vol_z = float(last.get("vol_z", 0.0))
+        rsi = float(last.get("rsi14", 50.0))
+        ema9 = float(last.get("ema9", close))
+        ema20 = float(last.get("ema20", close))
+        atr = float(last.get("atr14", close * 0.01))
+        vwap_dist = abs(close - vwap) / atr if atr > 0 else 0.0
+
+        return {
+            "symbol": pos.symbol.upper(),
+            "direction": "LONG" if pos.qty > 0 else "SHORT",
+            "qty": abs(pos.qty),
+            "entry_price": round(pos.avg_entry_price, 2),
+            "current_price": round(close, 2),
+            "vwap": round(vwap, 2),
+            "vwap_dist_atr": round(vwap_dist, 2),
+            "current_r": round(cur_r, 2),
+            "peak_r": round(peak_r, 2),
+            "current_target_r": round(current_target_r, 1),
+            "volume_z_score": round(vol_z, 2),
+            "rsi14": round(rsi, 1),
+            "trend": "STRONG_BULLISH" if ema9 > ema20 and close > vwap else "BULLISH" if close > vwap else "BEARISH",
+        }
+
+    def _build_harvest_prompt(self, t: dict[str, Any]) -> str:
+        return f"""You are the Chief Quantitative Portfolio Manager and Head of Trade Execution at a premier hedge fund.
+A profitable open trade has crossed an R-multiple milestone (+{t['peak_r']}R).
+Decide whether to:
+1. "EXTEND_RUNNER": Momentum is accelerating with high volume and clean structure. DO NOT bank profits yet. Let 100% of the position ride to capture a massive +2.0R to +4.0R runner.
+2. "BANK_50": Momentum is showing normal deceleration, consolidation, or nearing resistance. Bank 50% shares now to lock in cash flow, while letting the remaining 50% runner trail.
+3. "HARVEST_ALL": Extreme parabolic climax, exhaustion wick, or severe blow-off volume. Close 100% of the position immediately to lock in the peak gain.
+
+Position & Momentum Telemetry:
+- Symbol: {t['symbol']} | Direction: {t['direction']} | Shares: {t['qty']}
+- Entry Price: ${t['entry_price']} | Current Price: ${t['current_price']} | VWAP: ${t['vwap']}
+- Current Profit: +{t['current_r']}R | Peak Profit (MFE): +{t['peak_r']}R
+- Current Milestone Checkpoint: +{t['current_target_r']}R
+- Volume Z-Score: {t['volume_z_score']} (> 1.5 indicates surging institutional volume)
+- VWAP Distance: {t['vwap_dist_atr']} ATRs
+- RSI14: {t['rsi14']} | Trend EMA Alignment: {t['trend']}
+
+GUIDELINES:
+- If Volume Z-Score is >= 1.0, trend alignment is strong, and price is not overextended (> 2.5 ATR), PREFER "EXTEND_RUNNER" with a higher target_r (e.g. 2.0, 2.5, 3.0) so we capture big outlier winners without cutting them short.
+- If approaching key psychological levels (+2R, +3R) or volume is tapering off, choose "BANK_50" to bank profit and trail the rest.
+- If RSI > 80 (or < 20 for short) with extreme VWAP extension (> 2.5 ATR) or blow-off exhaustion, choose "HARVEST_ALL".
+
+Output STRICT JSON only:
+{{
+  "action": "EXTEND_RUNNER" | "BANK_50" | "HARVEST_ALL",
+  "target_r": <float for next milestone target, e.g. 2.0, 2.5, 3.0>,
+  "confidence": <float between 0.0 and 1.0>,
+  "reason": "<concise 1-sentence analytical justification>"
+}}"""
+
 

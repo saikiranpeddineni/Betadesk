@@ -48,6 +48,8 @@ def _mk_engine(broker: PaperBroker) -> TradingEngine:
     eng._trail_water = {}
     eng._peak_r = {}
     eng._banked_1r = set()
+    eng._bank_target_r = {}
+    eng._last_harvest_eval_r = {}
     eng._exhaustion_harvested = set()
     eng._floor_requested = {}
     eng._last_exits = {}
@@ -406,3 +408,96 @@ async def test_engine_incubation_shield_suppresses_premature_exit():
 
     # broker.close_position must NOT have been called due to the 15-minute incubation shield!
     eng.broker.close_position.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gemini_dynamic_profit_harvest_extends_runner():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.ai.gemini_agent import GeminiHarvestDecision
+
+    b = PaperBroker(starting_cash=100_000, fill_market_on="immediate")
+    b.submit = MagicMock(return_value=None)
+    b.resize_protective_orders = MagicMock(return_value=None)
+    eng = _mk_engine(b)
+    eng._bank_target_r = {}
+    eng._last_harvest_eval_r = {}
+
+    pos = Position(symbol="WINNER", qty=10, avg_entry_price=100.0, market_price=101.2, stop_loss=99.0)
+    lot = SimpleNamespace(strategy="momentum", initial_risk_per_share=1.0, entry_ts=NOW)
+    eng.portfolio._lots["WINNER"] = lot
+
+    # Mock Gemini Council returning EXTEND_RUNNER
+    eng.gemini_council = MagicMock()
+    eng.gemini_council.enabled = True
+    eng.gemini_council.evaluate_profit_harvest = AsyncMock(
+        return_value=GeminiHarvestDecision(
+            action="EXTEND_RUNNER",
+            target_r=2.5,
+            confidence=0.92,
+            reason="Massive continuation volume, room to run to +2.5R",
+        )
+    )
+
+    df = pd.DataFrame({
+        "open": [100.0, 101.0],
+        "high": [100.5, 101.5],
+        "low": [99.5, 100.8],
+        "close": [100.2, 101.2],
+        "vol_z": [0.5, 2.5],
+        "vwap": [100.1, 100.4],
+    })
+
+    await eng._protect_open_winners([pos], {"WINNER": df})
+
+    # Assert that Gemini extended target to 2.5R
+    assert eng._bank_target_r["WINNER"] == 2.5
+    # Assert that NO shares were sold (b.submit was NOT called)
+    b.submit.assert_not_called()
+    assert "WINNER" not in eng._banked_1r
+
+
+@pytest.mark.asyncio
+async def test_gemini_dynamic_profit_harvest_banks_50():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.ai.gemini_agent import GeminiHarvestDecision
+
+    b = PaperBroker(starting_cash=100_000, fill_market_on="immediate")
+    b.submit = MagicMock(return_value=None)
+    b.resize_protective_orders = MagicMock(return_value=None)
+    eng = _mk_engine(b)
+    eng._bank_target_r = {}
+    eng._last_harvest_eval_r = {}
+
+    pos = Position(symbol="WINNER", qty=10, avg_entry_price=100.0, market_price=101.2, stop_loss=99.0)
+    lot = SimpleNamespace(strategy="momentum", initial_risk_per_share=1.0, entry_ts=NOW)
+    eng.portfolio._lots["WINNER"] = lot
+
+    # Mock Gemini Council returning BANK_50
+    eng.gemini_council = MagicMock()
+    eng.gemini_council.enabled = True
+    eng.gemini_council.evaluate_profit_harvest = AsyncMock(
+        return_value=GeminiHarvestDecision(
+            action="BANK_50",
+            target_r=2.0,
+            confidence=0.85,
+            reason="Approaching overhead resistance, take 50% profit",
+        )
+    )
+
+    df = pd.DataFrame({
+        "open": [100.0, 101.0],
+        "high": [100.5, 101.5],
+        "low": [99.5, 100.8],
+        "close": [100.2, 101.2],
+        "vol_z": [0.5, 0.2],
+        "vwap": [100.1, 100.4],
+    })
+
+    await eng._protect_open_winners([pos], {"WINNER": df})
+
+    # Assert that 50% was banked
+    assert "WINNER" in eng._banked_1r
+    b.submit.assert_called_once()
+    order_req = b.submit.call_args[0][0]
+    assert order_req.qty == 5.0
+    assert order_req.side == OrderSide.SELL

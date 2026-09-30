@@ -140,6 +140,10 @@ class TradingEngine:
         self._peak_r: dict[str, float] = {}
         # {symbol: True} once a +1R partial has been banked this trade
         self._banked_1r: set[str] = set()
+        # {symbol: target_r} dynamic milestone target set by Gemini (default 1.0R)
+        self._bank_target_r: dict[str, float] = {}
+        # {symbol: peak_r} last R level evaluated by Gemini profit arbiter
+        self._last_harvest_eval_r: dict[str, float] = {}
         # {symbol: True} once a statistical exhaustion peak scale-out has been banked
         self._exhaustion_harvested: set[str] = set()
         # {symbol} tracked to ensure only ONE partial scale-out executes per trade
@@ -1256,6 +1260,16 @@ class TradingEngine:
             del self._peak_r[stale]
         for stale in [k for k in self._banked_1r if k not in positioned]:
             self._banked_1r.discard(stale)
+        bank_targets = getattr(self, "_bank_target_r", None)
+        if bank_targets is None:
+            bank_targets = self._bank_target_r = {}
+        for stale in [k for k in list(bank_targets) if k not in positioned]:
+            del bank_targets[stale]
+        last_harvest_eval = getattr(self, "_last_harvest_eval_r", None)
+        if last_harvest_eval is None:
+            last_harvest_eval = self._last_harvest_eval_r = {}
+        for stale in [k for k in list(last_harvest_eval) if k not in positioned]:
+            del last_harvest_eval[stale]
         harvested = getattr(self, "_exhaustion_harvested", None)
         if harvested is None:
             harvested = self._exhaustion_harvested = set()
@@ -1299,10 +1313,11 @@ class TradingEngine:
             if bars is not None and not bars.empty:
                 last_bar = bars.iloc[-1]
                 extreme_probe = float(last_bar["high"]) if direction > 0 else float(last_bar["low"])
+            cur_r = ((pos.market_price - pos.avg_entry_price) * direction) / risk
             peak_r = max(
                 self._peak_r.get(sym, 0.0),
                 ((extreme_probe - pos.avg_entry_price) * direction) / risk,
-                ((pos.market_price - pos.avg_entry_price) * direction) / risk,
+                cur_r,
             )
             self._peak_r[sym] = peak_r
 
@@ -1315,35 +1330,78 @@ class TradingEngine:
             if peak_r < be_arm_r:
                 continue
 
-            # Leg 1: Bank 50% at +1.0R (Cash-flow lock, opt-in via BOT_BANK_1R=1 or settings.bot_bank_1r)
+            # Leg 1: Dynamic Gemini Profit Arbiter & Milestone Harvesting
+            target_r = self._bank_target_r.get(sym, 1.0)
+            last_eval_r = self._last_harvest_eval_r.get(sym, 0.0)
+            is_new_milestone = (peak_r >= target_r) and (peak_r - last_eval_r >= 0.20)
+
             bank_1r_env = os.environ.get("BOT_BANK_1R")
             bank_1r_on = (bank_1r_env == "1") if bank_1r_env is not None else (getattr(settings, "bot_bank_1r", False) if settings else False)
-            if bank_1r_on and peak_r >= 1.0 and sym not in self._banked_1r and sym not in self._scaled_out_symbols:
-                pos_qty = abs(pos.qty)
-                if pos_qty >= 2 and lot.strategy:
-                    bank_qty = float(int(pos_qty // 2))
-                    self._scaled_out_symbols.add(sym)
-                    try:
-                        res = self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
-                        if asyncio.iscoroutine(res):
-                            await res
-                    except Exception as exc:  # noqa: BLE001
-                        applog.warning("engine", f"{sym}: protective resize before bank failed: {exc}")
-                    req = OrderRequest(
-                        symbol=sym,
-                        side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
-                        qty=bank_qty,
-                        order_type=OrderType.MARKET,
-                        strategy=lot.strategy,
-                        reason="Banked +50% at +1R",
+
+            gemini_council = getattr(self, "gemini_council", None)
+            if is_new_milestone and sym not in self._banked_1r and sym not in self._scaled_out_symbols and lot.strategy and lot.strategy != "manual":
+                self._last_harvest_eval_r[sym] = peak_r
+                bars_df = bars if bars is not None and not bars.empty else pd.DataFrame()
+
+                harvest_dec = None
+                if gemini_council and gemini_council.enabled:
+                    harvest_dec = await gemini_council.evaluate_profit_harvest(
+                        position=pos,
+                        df=bars_df,
+                        cur_r=cur_r,
+                        peak_r=peak_r,
+                        current_target_r=target_r,
                     )
-                    res = self.broker.submit(req)
-                    order = await res if asyncio.iscoroutine(res) else res
-                    if order is not None:
-                        self.recent_orders.appendleft(order)
-                        self.db.save_order(order, self.mode)
+
+                if harvest_dec and harvest_dec.action == "EXTEND_RUNNER":
+                    next_target = max(target_r + 0.5, harvest_dec.target_r)
+                    self._bank_target_r[sym] = next_target
+                    applog.info(
+                        "engine",
+                        f"{sym}: GEMINI EXTENDED RUNNER to +{next_target:.1f}R (100% position riding) -- {harvest_dec.reason}",
+                    )
+                    self.publish("insight", {
+                        "symbol": sym,
+                        "type": "gemini_runner_extended",
+                        "target_r": next_target,
+                        "reason": harvest_dec.reason,
+                    })
+                elif harvest_dec and harvest_dec.action == "HARVEST_ALL":
+                    applog.info(
+                        "engine",
+                        f"{sym}: GEMINI HARVEST ALL at +{peak_r:.1f}R -- {harvest_dec.reason}",
+                    )
+                    await self.broker.close_position(sym, reason=f"Gemini Peak Harvest: {harvest_dec.reason}")
                     self._banked_1r.add(sym)
-                    applog.info("engine", f"{sym}: banked {bank_qty:.0f} sh at +{peak_r:.1f}R")
+                    self._scaled_out_symbols.add(sym)
+                    continue
+                elif bank_1r_on or (harvest_dec and harvest_dec.action == "BANK_50"):
+                    pos_qty = abs(pos.qty)
+                    if pos_qty >= 2:
+                        bank_qty = float(int(pos_qty // 2))
+                        self._scaled_out_symbols.add(sym)
+                        try:
+                            res = self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception as exc:  # noqa: BLE001
+                            applog.warning("engine", f"{sym}: protective resize before bank failed: {exc}")
+                        bank_reason = f"Banked 50% at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})"
+                        req = OrderRequest(
+                            symbol=sym,
+                            side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
+                            qty=bank_qty,
+                            order_type=OrderType.MARKET,
+                            strategy=lot.strategy,
+                            reason=bank_reason,
+                        )
+                        res = self.broker.submit(req)
+                        order = await res if asyncio.iscoroutine(res) else res
+                        if order is not None:
+                            self.recent_orders.appendleft(order)
+                            self.db.save_order(order, self.mode)
+                        self._banked_1r.add(sym)
+                        applog.info("engine", f"{sym}: banked {bank_qty:.0f} sh at +{peak_r:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
 
             # Leg 2: Statistical Exhaustion Harvest (Selling directly into Parabolic Blow-offs)
             if peak_r >= 1.75 and sym not in harvested and last_bar is not None:
