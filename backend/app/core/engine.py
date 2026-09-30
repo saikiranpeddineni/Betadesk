@@ -119,8 +119,8 @@ class TradingEngine:
         # Dynamic market scanner — disabled in demo mode
         self.scanner: MarketScanner | None = None
         self._last_scan_time: datetime | None = None
-        # Refresh interval in seconds (default 15 min, overridable via settings)
-        self._scanner_refresh_sec: float = getattr(settings, "scanner_refresh_minutes", 15) * 60.0
+        # Refresh interval in seconds (default 5 min, overridable via settings)
+        self._scanner_refresh_sec: float = getattr(settings, "scanner_refresh_minutes", 5) * 60.0
 
         self.recent_orders: deque[Order] = deque(maxlen=200)
         self._regimes: dict[str, Regime] = {}

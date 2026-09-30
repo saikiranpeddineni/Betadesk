@@ -91,8 +91,8 @@ _SECTOR: dict[str, str] = {
 }
 
 # Tuning
-_TARGET_SYMBOLS     = 12    # final watchlist size
-_MAX_PER_SECTOR     = 3     # diversity cap per sector
+_TARGET_SYMBOLS     = 25    # final watchlist size
+_MAX_PER_SECTOR     = 5     # diversity cap per sector
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
 _FETCH_SEM          = 8     # concurrent fetch limit
@@ -109,7 +109,7 @@ _DISCOVERY_CHUNK          = 300    # symbols per snapshot request (~0.4s each)
 _DISCOVERY_TOP_N          = 10     # gainers + losers injected per scan
 _DISCOVERY_MIN_PREV_CLOSE = 0.10   # dust/reverse-split artifacts
 _DISCOVERY_STALE_SEC      = 300    # skip quotes older than 5 minutes
-_MAX_LIVE_MOVERS          = 8      # discovered movers selected per scan (sector-cap exempt)
+_MAX_LIVE_MOVERS          = 20     # discovered movers selected per scan (all top movers captured)
 
 # Broader liquid universe for snapshot-based mover discovery when the Alpaca
 # screener endpoint is unavailable (free data plans return 404 on it). One
@@ -417,8 +417,11 @@ class MarketScanner:
         alpaca_by_sym   = {m["symbol"]: m for m in alpaca_movers}
         alpaca_symbols  = list(alpaca_by_sym.keys())
 
-        # Combine static pool + Alpaca live symbols (deduplicated)
-        base_pool = self.core_watchlist if self.core_watchlist is not None else CANDIDATE_POOL
+        # Combine static pool + core watchlist + Alpaca live symbols (deduplicated)
+        if getattr(self, "use_screener", False):
+            base_pool = sorted(set(self.core_watchlist or []) | set(CANDIDATE_POOL))
+        else:
+            base_pool = self.core_watchlist if self.core_watchlist is not None else CANDIDATE_POOL
         all_symbols = sorted(set(base_pool) | set(alpaca_symbols))
         applog.info("scanner", f"[Stage1] Evaluating {len(all_symbols)} symbols ({len(base_pool)} base + {len(set(alpaca_symbols) - set(base_pool))} live)")
 
@@ -614,7 +617,7 @@ class MarketScanner:
             # post-mortem showed slot-capped anchors could evict them (TSLA
             # itself got dropped by a midday scan rotation).
             final.extend(a for a in self.core_watchlist if a not in final)
-            final = final[:30]  # same ceiling as the manual watchlist editor
+            final = final[:50]  # expanded ceiling to capture full market opportunities
 
             self._last_symbols = final
             self._last_candidates = {c["symbol"]: c for c in stage1}

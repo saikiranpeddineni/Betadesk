@@ -196,7 +196,7 @@ class Settings(BaseSettings):
     default_watchlist: str = Field(
         "SPY,QQQ,AAPL,NVDA,TSLA,MSFT,AMD,META", validation_alias="DEFAULT_WATCHLIST"
     )
-    scanner_refresh_minutes: int = Field(15, validation_alias="SCANNER_REFRESH_MINUTES")
+    scanner_refresh_minutes: int = Field(5, validation_alias="SCANNER_REFRESH_MINUTES")
     # Live top-mover injection into the watchlist. Disable for closer
     # backtest/live parity (backtests never see screener-driven symbols).
     enable_mover_screener: bool = Field(True, validation_alias="ENABLE_MOVER_SCREENER")
