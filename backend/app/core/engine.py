@@ -75,7 +75,7 @@ class TradingEngine:
 
         from app.ai.gemini_agent import GeminiAgentCouncil
         gemini_key = getattr(settings, "gemini_api_key", "") or os.environ.get("GEMINI_API_KEY", "")
-        gemini_model = getattr(settings, "gemini_model", "gemini-1.5-flash") or os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
+        gemini_model = getattr(settings, "gemini_model", "gemini-3.8-flash") or os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
         gemini_enabled = getattr(settings, "enable_ai_agent_gate", True)
         self.gemini_council = GeminiAgentCouncil(
             api_key=gemini_key,
@@ -896,6 +896,15 @@ class TradingEngine:
         approved_names: set[str] = set()
         for sig in accepted:
             sym_key = symbol.upper()
+            # Long-Only Mandate: Prevent short entries to protect against asymmetric short-squeeze losses
+            risk_cfg = getattr(self, "risk_config", None)
+            allow_shorts = getattr(risk_cfg, "allow_short_trades", False) if risk_cfg else False
+            if not allow_shorts and sig.action == SignalAction.ENTER_SHORT:
+                reason = "Short entries disabled (Long-only profitable mode active)"
+                applog.info("engine", f"{sym_key}: {reason}")
+                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                continue
+
             # Cross-Strategy Ticker Health Gate: Prevent double-dipping on broken tickers across different strategies
             loss_info = self._session_ticker_losses.get(sym_key)
             if loss_info is not None:
@@ -1648,7 +1657,7 @@ class TradingEngine:
         gemini_council = getattr(self, "gemini_council", None)
         gemini_info = {
             "enabled": getattr(gemini_council, "enabled", False) if gemini_council else False,
-            "model": getattr(gemini_council, "model", "gemini-1.5-flash") if gemini_council else "gemini-1.5-flash",
+            "model": getattr(gemini_council, "model", "gemini-3.8-flash") if gemini_council else "gemini-3.8-flash",
             "has_key": bool(getattr(gemini_council, "api_key", False)) if gemini_council else False,
             "mode": "live_llm" if (gemini_council and gemini_council.enabled and gemini_council.api_key) else ("local_quant" if (gemini_council and gemini_council.enabled) else "disabled"),
         }

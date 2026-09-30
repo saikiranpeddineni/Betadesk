@@ -36,7 +36,8 @@ export function SettingsModal(props: { onClose: () => void }) {
   });
   const [saving, setSaving] = useState(false);
   const [geminiEnabled, setGeminiEnabled] = useState(() => status?.gemini?.enabled ?? true);
-  const [geminiModel, setGeminiModel] = useState(() => status?.gemini?.model ?? "gemini-1.5-flash");
+  const [geminiModel, setGeminiModel] = useState(() => status?.gemini?.model ?? "gemini-3.8-flash");
+  const [allowShorts, setAllowShorts] = useState(() => status?.risk?.config?.allow_short_trades ?? false);
   const geminiHasKey = status?.gemini?.has_key ?? false;
 
   async function toggleStrategy(name: string, enabled: boolean) {
@@ -49,7 +50,7 @@ export function SettingsModal(props: { onClose: () => void }) {
   }
 
   async function save() {
-    const payload: Record<string, number> = {};
+    const payload: Record<string, number | boolean> = {};
     for (const f of FIELDS) {
       const v = Number(draft[f.key]);
       if (!Number.isFinite(v)) {
@@ -58,9 +59,10 @@ export function SettingsModal(props: { onClose: () => void }) {
       }
       payload[f.key] = v;
     }
+    payload.allow_short_trades = allowShorts;
     setSaving(true);
     try {
-      await api.updateRisk(payload);
+      await api.updateRisk(payload as any);
       await api.updateGeminiSettings({ enabled: geminiEnabled, model: geminiModel });
       const s = await api.status();
       useStore.getState().setStatus(s);
@@ -95,7 +97,7 @@ export function SettingsModal(props: { onClose: () => void }) {
         <div style={{ marginTop: 18, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
             <div>
-              <div style={{ fontSize: 13, fontWeight: 700 }}>Gemini AI Agent Council</div>
+              <div style={{ fontSize: 13, fontWeight: 700 }}>Gemini AI Agent Council & Execution Mandate</div>
               <div className="muted" style={{ fontSize: 11 }}>
                 Primary LLM risk auditor & quantitative trap detector
               </div>
@@ -126,12 +128,32 @@ export function SettingsModal(props: { onClose: () => void }) {
                   color: "var(--text)",
                 }}
               >
-                <option value="gemini-1.5-flash">gemini-1.5-flash (Fast, Low Latency)</option>
-                <option value="gemini-1.5-pro">gemini-1.5-pro (Deep Quantitative Reasoning)</option>
-                <option value="gemini-2.0-flash-exp">gemini-2.0-flash-exp (Next-Gen Experimental)</option>
+                <option value="gemini-3.8-flash">gemini-3.8-flash (Recommended: Fast & High Conviction)</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Ultra Low Latency)</option>
+                <option value="gemini-pro-latest">gemini-pro-latest (Deep Macro Reasoning)</option>
               </select>
               <span className="hint">
                 API Key: {geminiHasKey ? "Configured in .env" : "Not set (using deterministic institutional fallback)"}
+              </span>
+            </div>
+            <div className="field">
+              <label>Direction Mandate</label>
+              <select
+                value={allowShorts ? "both" : "long_only"}
+                onChange={(e) => setAllowShorts(e.target.value === "both")}
+                style={{
+                  padding: "6px 8px",
+                  background: "var(--panel-2)",
+                  border: "1px solid var(--border-strong)",
+                  borderRadius: 6,
+                  color: "var(--text)",
+                }}
+              >
+                <option value="long_only">Long-Only (Prohibit shorting to eliminate squeeze losses)</option>
+                <option value="both">Long and Short</option>
+              </select>
+              <span className="hint">
+                Focuses 100% of capital on upside momentum breakout runners.
               </span>
             </div>
           </div>

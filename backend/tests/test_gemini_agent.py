@@ -345,3 +345,32 @@ async def test_engine_order_attribution_on_gemini_approval(sample_df):
     eng.broker.submit.assert_called_once_with(mock_order)
 
 
+@pytest.mark.asyncio
+async def test_engine_blocks_short_entries_in_long_only_mode(sample_df):
+    """Verifies that TradingEngine blocks short entry signals when allow_short_trades is False."""
+    from types import SimpleNamespace
+    from app.core.domain import utcnow
+    from app.core.engine import TradingEngine
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.mode = "demo"
+    eng._tick_count = 1
+    eng.risk_config = SimpleNamespace(allow_short_trades=False)
+    eng.insights = MagicMock()
+    eng.insights.on_signal = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.publish = MagicMock()
+    eng.clock = MagicMock(session_date=lambda now: "2026-09-30")
+    eng._note_entry_results = MagicMock()
+    eng.broker = MagicMock()
+    eng.broker.submit = AsyncMock(return_value=None)
+
+    short_sig = Signal(symbol="TSLA", action=SignalAction.ENTER_SHORT, confidence=0.85, strategy="momentum", price=250.0)
+    eng.pipeline = MagicMock()
+    eng.pipeline.process = MagicMock(return_value=([short_sig], []))
+
+    await eng._handle_entries("TSLA", [short_sig], sample_df, Regime.TREND_DOWN, utcnow())
+
+    eng.broker.submit.assert_not_called()
+    eng.insights.on_signal.assert_called_once_with(short_sig, gated=True, gate_reason="Short entries disabled (Long-only profitable mode active)")
+
+

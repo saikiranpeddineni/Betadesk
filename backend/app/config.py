@@ -86,7 +86,8 @@ class RiskConfig(BaseModel):
     # --- ML & Gemini AI Council Gate ---
     ml_confidence_threshold: float = Field(0.0, ge=0.0, le=1.0)
     enable_ai_agent_gate: bool = Field(True, description="Enable Gemini AI Agent Council gate")
-    gemini_model: str = Field("gemini-1.5-flash", description="Gemini model identifier")
+    gemini_model: str = Field("gemini-3.8-flash", description="Gemini model identifier")
+    allow_short_trades: bool = Field(False, description="Allow short entry orders. Default False (Long-Only)")
 
     model_config = {"validate_assignment": True}
 
@@ -212,8 +213,9 @@ class Settings(BaseSettings):
     ml_horizon_bars: int = Field(15, validation_alias="ML_HORIZON_BARS")
     anthropic_api_key: str = Field("", validation_alias="ANTHROPIC_API_KEY")
     gemini_api_key: str = Field("", validation_alias="GEMINI_API_KEY")
-    gemini_model: str = Field("gemini-1.5-flash", validation_alias="GEMINI_MODEL")
+    gemini_model: str = Field("gemini-3.8-flash", validation_alias="GEMINI_MODEL")
     enable_ai_agent_gate: bool = Field(True, validation_alias="ENABLE_AI_AGENT_GATE")
+    allow_short_trades: bool = Field(False, validation_alias="ALLOW_SHORT_TRADES")
 
     # Storage
     db_path: str = Field("", validation_alias="ALPHADESK_DB_PATH")
@@ -279,6 +281,7 @@ class Settings(BaseSettings):
             ml_confidence_threshold=self.ml_confidence_threshold,
             enable_ai_agent_gate=self.enable_ai_agent_gate,
             gemini_model=self.gemini_model,
+            allow_short_trades=self.allow_short_trades,
             entry_block_windows=self.entry_block_windows,
         )
 

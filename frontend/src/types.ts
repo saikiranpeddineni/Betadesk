@@ -39,6 +39,7 @@ export interface RiskConfig {
   ml_confidence_threshold: number;
   enable_ai_agent_gate?: boolean;
   gemini_model?: string;
+  allow_short_trades?: boolean;
 }
 
 export interface GeminiStatus {

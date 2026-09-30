@@ -54,12 +54,12 @@ class GeminiAgentCouncil:
     def __init__(
         self,
         api_key: str = "",
-        model: str = "gemini-1.5-flash",
-        timeout_sec: float = 1.5,
+        model: str = "gemini-3.8-flash",
+        timeout_sec: float = 3.5,
         enabled: bool = True,
     ) -> None:
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
-        self.model = model or os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
+        self.model = model or os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
         self.timeout_sec = timeout_sec
         self.enabled = enabled
         self._client: httpx.AsyncClient | None = None
@@ -496,9 +496,11 @@ Decision Criteria:
    - Parabolic blow-off top: Longs extended > 2.5x ATR above VWAP with extreme RSI (>80) are exhaustion traps -> REJECT.
    - Low-volume fakeouts: Volume Z-score < 0.0 or fighting SPY broad market downtrend -> REJECT.
    - Falling knife / Dead-cat bounce: Shorting oversold bottom or buying into crashing market -> REJECT.
-2. CONVICTION & DERISK:
-   - High institutional conviction: Volume surging (Z > 1.5), clean pullback near VWAP (0.2-1.5 ATR), SPY alignment -> APPROVED (multiplier 1.0).
-   - Moderate conviction: Setup is valid but has prior session ticker loss or minor market divergence -> DERISK (multiplier 0.5).
+2. CONVICTION & LONG RUNNER ASYMMETRY:
+   - High institutional conviction: Volume surging (Z > 1.5), clean pullback near VWAP (0.2-1.5 ATR), SPY alignment, strong upside expansion potential (reward-to-risk >= 2.0) -> APPROVED (multiplier 1.0).
+   - Moderate conviction: Setup is valid but has minor market divergence -> DERISK (multiplier 0.5).
+3. LONG-ONLY MANDATE:
+   - If side is SHORT -> REJECT (Shorting is strictly disabled to prevent asymmetric short-squeeze loss). All capital is allocated exclusively to high-conviction LONG runner setups.
 
 Output STRICT JSON only:
 {{
