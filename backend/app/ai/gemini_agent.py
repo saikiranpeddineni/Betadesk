@@ -668,11 +668,12 @@ Decision Criteria:
 1. TRAP DETECTION:
    - Parabolic blow-off top: Longs extended > 2.5x ATR above VWAP with extreme RSI (>80) are exhaustion traps -> REJECT.
    - Low-volume fakeouts: Volume Z-score < 0.0 or fighting SPY broad market downtrend -> REJECT.
+   - Breakout Below VWAP Trap: For breakout strategies (orb, gap_and_go, news_breakout, momentum), a LONG breakout attempted while price is below VWAP (< -0.2 ATR) is a severe counter-trend trap -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
    - Falling knife / Dead-cat bounce: Shorting oversold bottom or buying into crashing market -> REJECT.
 2. CONVICTION & LONG RUNNER ASYMMETRY:
-   - High institutional conviction: Volume surging (Z > 1.5), clean pullback near VWAP (0.2-1.5 ATR), SPY alignment, strong upside expansion potential (reward-to-risk >= 2.0) -> APPROVED (multiplier 1.0).
+   - High institutional conviction: Volume surging (Z > 1.0), clean trend structure, SPY alignment, strong upside expansion potential (reward-to-risk >= 2.0) -> APPROVED (multiplier 1.0).
 3. DIRECTIONAL SETUP CRITERIA (LONG & SHORT):
-   - LONG TRADES: Valid on bullish pullback or breakout near VWAP with volume expansion -> APPROVED.
+   - LONG TRADES: Valid on bullish pullback or breakout at or above VWAP with volume expansion -> APPROVED.
    - SHORT TRADES: Valid on clean breakdown below VWAP with bearish EMA alignment and selling volume. BUT shorting an oversold stock (> 2.0x ATR below VWAP or RSI < 30) into support has extreme squeeze risk -> REJECT.
 
 Output STRICT JSON only:
