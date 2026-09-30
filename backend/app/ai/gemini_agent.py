@@ -55,7 +55,7 @@ class GeminiAgentCouncil:
         self,
         api_key: str = "",
         model: str = "gemini-3.8-flash",
-        timeout_sec: float = 7.0,
+        timeout_sec: float = 15.0,
         enabled: bool = True,
     ) -> None:
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
