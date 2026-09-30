@@ -75,12 +75,12 @@ class TradingEngine:
 
         from app.ai.gemini_agent import GeminiAgentCouncil
         gemini_key = getattr(settings, "gemini_api_key", "") or os.environ.get("GEMINI_API_KEY", "")
-        gemini_model = getattr(settings, "gemini_model", "gemini-3.8-flash") or os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+        gemini_model = getattr(settings, "gemini_model", "gemini-3.5-flash-lite") or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         gemini_enabled = getattr(settings, "enable_ai_agent_gate", True)
         self.gemini_council = GeminiAgentCouncil(
             api_key=gemini_key,
             model=gemini_model,
-            timeout_sec=1.5,
+            timeout_sec=4.0,
             enabled=gemini_enabled,
         )
 
@@ -1676,7 +1676,7 @@ class TradingEngine:
         gemini_council = getattr(self, "gemini_council", None)
         gemini_info = {
             "enabled": getattr(gemini_council, "enabled", False) if gemini_council else False,
-            "model": getattr(gemini_council, "model", "gemini-3.8-flash") if gemini_council else "gemini-3.8-flash",
+            "model": getattr(gemini_council, "model", "gemini-3.5-flash-lite") if gemini_council else "gemini-3.5-flash-lite",
             "has_key": bool(getattr(gemini_council, "api_key", False)) if gemini_council else False,
             "mode": "live_llm" if (gemini_council and gemini_council.enabled and gemini_council.api_key) else ("local_quant" if (gemini_council and gemini_council.enabled) else "disabled"),
         }

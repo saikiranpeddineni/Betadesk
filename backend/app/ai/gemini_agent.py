@@ -122,6 +122,16 @@ class GeminiAgentCouncil:
 
             client = await self._get_client()
             resp = await client.post(url, json=payload)
+            if resp.status_code in (503, 429):
+                # High-demand capacity spike on Google servers: immediate failover to alternative fast model
+                fallback_model = "gemini-3.5-flash-lite" if "flash-lite" not in self.model else "gemini-3.8-flash"
+                applog.info("gemini_agent", f"{self.model} returned {resp.status_code} (demand spike) -- failover to {fallback_model}")
+                fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
+                try:
+                    resp = await client.post(fb_url, json=payload)
+                except Exception:
+                    pass
+
             if resp.status_code != 200:
                 applog.warning("gemini_agent", f"Gemini API returned status {resp.status_code}: {resp.text[:120]}")
                 return self._deterministic_evaluate_entry(
@@ -160,7 +170,7 @@ class GeminiAgentCouncil:
             applog.info("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- fail-safe approving")
             return GeminiDecision("APPROVED", 0.70, "LOW", "Gemini timeout fallback", 1.0)
         except Exception as exc:  # noqa: BLE001
-            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation error: {exc} -- running local quant evaluation")
+            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation error ({type(exc).__name__}): {exc} -- running local quant evaluation")
             return self._deterministic_evaluate_entry(
                 signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
             )
