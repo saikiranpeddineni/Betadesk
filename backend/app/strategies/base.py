@@ -122,11 +122,10 @@ class Strategy(ABC):
             traded.add((symbol, session_date))
 
     def _entry_allowed(self, ctx: StrategyContext, symbol: str, session_date: object) -> bool:
-        """Once-per-day gate with optional time-based unlock (BOT_RELOCK_MIN).
+        """Once-per-day gate with time-based unlock (BOT_RELOCK_MIN).
 
         A consumed (symbol, day) pair blocks re-entry until RELOCK minutes have
         passed since that trade's exit -- then a fresh signal may try again.
-        Without the env var this is exactly the old once-per-day behavior.
         """
         key = (symbol.upper(), session_date)
         blocked = key in getattr(self, "_traded", set()) or ctx.strategy_blocked_today(self.name, symbol)
@@ -134,9 +133,9 @@ class Strategy(ABC):
             return True
         import os
         try:
-            relock_min = float(os.environ.get("BOT_RELOCK_MIN", "30") or 30)
+            relock_min = float(os.environ.get("BOT_RELOCK_MIN", "1") or 1)
         except ValueError:
-            relock_min = 30.0
+            relock_min = 1.0
         if relock_min <= 0:
             return False
         exit_at = ctx.last_trade_exit_at.get((self.name, symbol.upper()))

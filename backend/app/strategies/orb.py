@@ -130,8 +130,8 @@ class OpeningRangeBreakout(Strategy):
         if not self._entry_allowed(ctx, symbol, today):
             return None
 
-        cutoff_t = time.fromisoformat(self.params["entry_cutoff_time"])
-        if now_time < time(9, 45) or now_time > cutoff_t:
+        cutoff_t = time.fromisoformat(self.params.get("entry_cutoff_time", "15:58"))
+        if now_time < time(9, 30) or now_time > cutoff_t:
             return None
 
         # Only process EXPANSION events

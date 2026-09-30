@@ -20,7 +20,7 @@ from app.ai.model import SignalModel
 from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import REGISTRY
 
-MIN_COMPOSITE_SCORE = 0.20
+MIN_COMPOSITE_SCORE = 0.0
 
 
 def _regime_weights() -> dict[str, dict[Regime, float]]:
@@ -45,6 +45,8 @@ class SignalPipeline:
 
     def _effective_threshold(self, strategy: str) -> float:
         """Global floor, raised by any stricter per-strategy override."""
+        if self.ml_threshold <= 0.0:
+            return 0.0
         cls = REGISTRY.get(strategy)
         per_strategy = getattr(cls, "ml_threshold", 0.0) if cls else 0.0
         return max(self.ml_threshold, float(per_strategy))
@@ -81,9 +83,9 @@ class SignalPipeline:
             sig.ml_probability = round(ml, 4)
             sig.score = round(sig.confidence * weight * ml, 4)
             threshold = self._effective_threshold(sig.strategy)
-            if ml < threshold:
+            if threshold > 0.0 and ml < threshold:
                 rejected.append((sig, f"ML confidence {ml:.2f} below threshold {threshold:.2f}"))
-            elif sig.score < MIN_COMPOSITE_SCORE:
+            elif MIN_COMPOSITE_SCORE > 0.0 and sig.score < MIN_COMPOSITE_SCORE:
                 rejected.append(
                     (sig, f"composite score {sig.score:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
                           f"(regime weight {weight:.2f})")

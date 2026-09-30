@@ -387,7 +387,7 @@ table.grid th.r { text-align: right; }
 }
 .insight.success { border-left-color: var(--green); }
 .insight.warning { border-left-color: var(--amber); }
-.insight.danger { border-left-color: var(--red); }
+.insight.danger, .insight.error { border-left-color: var(--red); }
 .insight.info { border-left-color: var(--accent); }
 .insight .t { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; font-size: 12px; margin-bottom: 3px; }
 .insight .time { color: var(--faint); font-size: 10px; font-weight: 400; flex-shrink: 0; }

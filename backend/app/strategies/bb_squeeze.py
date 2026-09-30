@@ -39,7 +39,7 @@ class BollingerBandSqueeze(Strategy):
         "atr_stop_mult": 2.0,
         "reward_risk": 2.0,
         "use_trend_filter": True,
-        "min_minutes_since_open": 5,
+        "min_minutes_since_open": 0,
         "block_lunch": False,
         "max_ext_vwap_atr": 2.5,  # anti-chase: reject breakouts already extended > 2.5 ATR from VWAP
         "event_window_bars": EVENT_WINDOW_BARS,
@@ -150,7 +150,7 @@ class BollingerBandSqueeze(Strategy):
         from zoneinfo import ZoneInfo
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
         mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
-        if mins_since_open < p.get("min_minutes_since_open", 5):
+        if mins_since_open < p.get("min_minutes_since_open", 0):
             return None
 
         # Block midday dead-volume chop (11:45 to 12:45 ET) if block_lunch is explicitly enabled

@@ -40,21 +40,21 @@ class RiskConfig(BaseModel):
     max_drawdown_pct: float = Field(20.0, ge=0.01, le=100.0)
 
     # --- Cooldowns (global + per-symbol + per-strategy) ---
-    consecutive_loss_limit: int = Field(5, ge=1, le=1000)
-    cooldown_minutes: int = Field(1, ge=0, le=1440)
-    symbol_cooldown_minutes: int = Field(5, ge=0, le=1440)       # per-ticker cooldown after a loss
+    consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
+    cooldown_minutes: int = Field(0, ge=0, le=1440)
+    symbol_cooldown_minutes: int = Field(0, ge=0, le=1440)       # per-ticker cooldown (0 = disabled)
     symbol_win_cooldown_minutes: int = Field(0, ge=0, le=1440)    # 0 = do not restrict winning tickers from continuation trades
     symbol_cooldown_escalation: bool = Field(False)              # do not penalize repeat attempts with compounding lockouts
-    symbol_max_daily_losses: int = Field(3, ge=1, le=10)         # lockout ticker after N repeat losses in a session
+    symbol_max_daily_losses: int = Field(10, ge=1, le=100)       # lockout ticker after N repeat losses in a session
     symbol_quarantine_minutes: int = Field(0, ge=0, le=1440)     # 0 = disabled (allows trading without ticker quarantine)
-    strategy_consecutive_loss_limit: int = Field(5, ge=1, le=1000) # per-strategy consecutive loss limit
-    strategy_cooldown_minutes: int = Field(1, ge=0, le=1440)     # per-strategy pause duration
-    max_daily_trades: int = Field(100, ge=1, le=100000)          # entries per session
+    strategy_consecutive_loss_limit: int = Field(1000, ge=1, le=10000) # per-strategy consecutive loss limit
+    strategy_cooldown_minutes: int = Field(0, ge=0, le=1440)     # per-strategy pause duration (0 = disabled)
+    max_daily_trades: int = Field(1000, ge=1, le=100000)         # entries per session
     midday_liquidity_gate: bool = Field(False)                   # unrestrict midday trading
-    midday_min_confidence: float = Field(0.50, ge=0.0, le=1.0)
+    midday_min_confidence: float = Field(0.0, ge=0.0, le=1.0)
 
     # --- Session Windows ---
-    no_entry_minutes_before_close: int = Field(10, ge=0, le=390)
+    no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
     flatten_minutes_before_close: int = Field(3, ge=0, le=390)
     # ET windows where new entries are blocked, e.g. "10:05-10:40" (empty by default to allow afternoon trading)
     entry_block_windows: str = Field(
@@ -64,11 +64,11 @@ class RiskConfig(BaseModel):
     )
 
     # --- Instrument Quality ---
-    min_price: float = Field(0.10, ge=0.0)  # allow penny stocks down to $0.10
+    min_price: float = Field(0.01, ge=0.0)  # allow all penny stocks down to $0.01
     min_avg_dollar_volume: float = Field(25000.0, ge=0.0)
     min_stop_pct: float = Field(0.0, ge=0.0)
     max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled
-    min_stop_range_pct: float = Field(25.0, ge=0.0)
+    min_stop_range_pct: float = Field(0.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
     max_order_shares: int = Field(20000, ge=1, le=100000)        # expanded share cap
     max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0) # max % of median 1-min volume per clip
@@ -84,7 +84,7 @@ class RiskConfig(BaseModel):
     daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0)
 
     # --- ML Gate ---
-    ml_confidence_threshold: float = Field(0.52, ge=0.0, le=1.0)
+    ml_confidence_threshold: float = Field(0.0, ge=0.0, le=1.0)
 
     model_config = {"validate_assignment": True}
 
@@ -147,19 +147,19 @@ class Settings(BaseSettings):
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(1.50, validation_alias="MAX_DAILY_LOSS_PCT")
     max_drawdown_pct: float = Field(15.0, validation_alias="MAX_DRAWDOWN_PCT")
-    consecutive_loss_limit: int = Field(5, validation_alias="CONSECUTIVE_LOSS_LIMIT")
-    cooldown_minutes: int = Field(5, validation_alias="COOLDOWN_MINUTES")
-    symbol_cooldown_minutes: int = Field(5, validation_alias="SYMBOL_COOLDOWN_MINUTES")
+    consecutive_loss_limit: int = Field(1000, validation_alias="CONSECUTIVE_LOSS_LIMIT")
+    cooldown_minutes: int = Field(0, validation_alias="COOLDOWN_MINUTES")
+    symbol_cooldown_minutes: int = Field(0, validation_alias="SYMBOL_COOLDOWN_MINUTES")
     symbol_win_cooldown_minutes: int = Field(0, validation_alias="SYMBOL_WIN_COOLDOWN_MINUTES")
     symbol_quarantine_minutes: int = Field(0, validation_alias="SYMBOL_QUARANTINE_MINUTES")
-    strategy_consecutive_loss_limit: int = Field(5, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
-    strategy_cooldown_minutes: int = Field(1, validation_alias="STRATEGY_COOLDOWN_MINUTES")
-    max_daily_trades: int = Field(100, validation_alias="MAX_DAILY_TRADES")
-    no_entry_minutes_before_close: int = Field(10, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
+    strategy_consecutive_loss_limit: int = Field(1000, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
+    strategy_cooldown_minutes: int = Field(0, validation_alias="STRATEGY_COOLDOWN_MINUTES")
+    max_daily_trades: int = Field(1000, validation_alias="MAX_DAILY_TRADES")
+    no_entry_minutes_before_close: int = Field(0, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
     entry_block_windows: str = Field("", validation_alias="ENTRY_BLOCK_WINDOWS")
     entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
-    min_stop_range_pct: float = Field(25.0, validation_alias="MIN_STOP_RANGE_PCT")
+    min_stop_range_pct: float = Field(0.0, validation_alias="MIN_STOP_RANGE_PCT")
     max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")
     min_atr_pct: float = Field(0.0, validation_alias="MIN_ATR_PCT")
     flatten_minutes_before_close: int = Field(3, validation_alias="FLATTEN_MINUTES_BEFORE_CLOSE")
@@ -206,7 +206,7 @@ class Settings(BaseSettings):
 
 
     # AI
-    ml_confidence_threshold: float = Field(0.55, validation_alias="ML_CONFIDENCE_THRESHOLD")
+    ml_confidence_threshold: float = Field(0.0, validation_alias="ML_CONFIDENCE_THRESHOLD")
     ml_horizon_bars: int = Field(15, validation_alias="ML_HORIZON_BARS")
     anthropic_api_key: str = Field("", validation_alias="ANTHROPIC_API_KEY")
     gemini_api_key: str = Field("", validation_alias="GEMINI_API_KEY")

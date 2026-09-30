@@ -200,6 +200,9 @@ async def run_backtest(
         db.set_setting("risk_config", params.risk.model_dump())
 
     engine = TradingEngine(settings, db)
+    # Ensure backtest runs deterministic local quant council offline without live REST calls
+    if getattr(engine, "gemini_council", None):
+        engine.gemini_council.api_key = ""
 
     # 3. Inject our Mocks
     engine.mode = "paper"

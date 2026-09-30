@@ -97,6 +97,17 @@ class TradingEngine:
         self.portfolio: PortfolioTracker | None = None
         self.pipeline: SignalPipeline | None = None
         self.strategies: list[Strategy] = create_strategies(db.get_setting("strategies", mode=settings.mode))
+        for s in self.strategies:
+            if "start_time" in s.params:
+                s.params["start_time"] = "09:30"
+            if "entry_cutoff_time" in s.params:
+                s.params["entry_cutoff_time"] = "15:58"
+            if "end_time" in s.params:
+                s.params["end_time"] = "15:58"
+            if "min_minutes_since_open" in s.params:
+                s.params["min_minutes_since_open"] = 0
+            if "block_lunch" in s.params:
+                s.params["block_lunch"] = False
 
         # Dynamic market scanner — disabled in demo mode
         self.scanner: MarketScanner | None = None
@@ -346,6 +357,11 @@ class TradingEngine:
                 await self._drain_fills(utcnow())
             except Exception as exc:  # noqa: BLE001
                 applog.error("engine", f"flatten on stop failed: {exc}")
+        if getattr(self, "gemini_council", None) is not None:
+            try:
+                await self.gemini_council.close()
+            except Exception as exc:  # noqa: BLE001
+                applog.debug("engine", f"gemini_council close error: {exc}")
         if self.state != EngineState.HALTED:
             self.state = EngineState.STOPPED
         applog.info("engine", "Engine stopped")
@@ -892,11 +908,11 @@ class TradingEngine:
                         continue
                 if last_loss is not None:
                     elapsed = (now - last_loss).total_seconds() / 60.0
-                    cooldown_val = getattr(getattr(self.risk, "config", None), "symbol_cooldown_minutes", 45)
+                    cooldown_val = getattr(getattr(self.risk, "config", None), "symbol_cooldown_minutes", 0)
                     try:
                         cooldown_threshold = float(cooldown_val)
                     except (TypeError, ValueError):
-                        cooldown_threshold = 45.0
+                        cooldown_threshold = 0.0
                     if cooldown_threshold > 0 and elapsed < cooldown_threshold:
                         if sig.confidence < 0.70:
                             reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires {cooldown_threshold:.0f}m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
@@ -915,17 +931,10 @@ class TradingEngine:
                                 continue
 
             ctx = await self._build_entry_ctx()
-            decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
-            if not decision.approved or decision.order is None:
-                applog.info("engine", f"{symbol}: risk rejected {sig.strategy} -- {decision.reason}")
-                self.publish(
-                    "insight",
-                    self.insights.on_signal(sig, gated=True, gate_reason=decision.reason).model_dump(mode="json"),
-                )
-                continue
 
-            # --- Gemini AI Agent Council Gatekeeper ---
+            # --- Gemini AI Agent Council Primary Gatekeeper ---
             gemini_council = getattr(self, "gemini_council", None)
+            ai_dec = None
             if gemini_council and gemini_council.enabled:
                 ai_dec = await gemini_council.evaluate_entry(
                     signal=sig,
@@ -948,12 +957,22 @@ class TradingEngine:
                 if ai_dec.verdict == "REJECTED":
                     applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason} (Trap risk: {ai_dec.trap_risk})")
                     continue
-                elif ai_dec.verdict == "DERISK" and decision.order:
-                    orig_qty = decision.order.qty
-                    decision.order.qty = max(1, int(orig_qty * ai_dec.recommended_size_multiplier))
-                    applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({ai_dec.reason})")
-                else:
-                    applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
+
+            decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
+            if not decision.approved or decision.order is None:
+                applog.info("engine", f"{symbol}: risk rejected {sig.strategy} -- {decision.reason}")
+                self.publish(
+                    "insight",
+                    self.insights.on_signal(sig, gated=True, gate_reason=decision.reason).model_dump(mode="json"),
+                )
+                continue
+
+            if ai_dec and ai_dec.verdict == "DERISK" and decision.order:
+                orig_qty = decision.order.qty
+                decision.order.qty = max(1, int(orig_qty * ai_dec.recommended_size_multiplier))
+                applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({ai_dec.reason})")
+            elif ai_dec:
+                applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
 
             order = await self.broker.submit(decision.order)
             self.recent_orders.appendleft(order)

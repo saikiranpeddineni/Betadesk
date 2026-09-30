@@ -45,7 +45,7 @@ class GapAndGo(Strategy):
         # drive (measured root cause of the 2026-08-25 MAIR-style loss).
         # 0 = off.
         "max_dist_high_atr": 0.0,
-        "start_time": "09:35",  # only trade after the first 5 minutes are established
+        "start_time": "09:30",  # unrestricted from market open
         "end_time": "14:30",    # allow morning drive and afternoon continuation drives
         "reward_risk": 2.5,
         "use_daily_drift_filter": True, # don't short stocks in strong daily uptrends
@@ -86,8 +86,8 @@ class GapAndGo(Strategy):
 
         # Time gating (morning drive only)
         p = self.params
-        start_t = time.fromisoformat(p["start_time"])
-        end_t = time.fromisoformat(p["end_time"])
+        start_t = time.fromisoformat(p.get("start_time", "09:30"))
+        end_t = time.fromisoformat(p.get("end_time", "15:58"))
         if not (start_t <= now_time <= end_t):
             return None
 

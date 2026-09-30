@@ -40,7 +40,7 @@ class NewsBreakout(Strategy):
         "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
         "reward_risk": 2.0,         # 2.0R profit target
         "entry_cutoff_time": "14:00",  # Allow morning and afternoon catalyst continuation drives
-        "start_time": "09:45",      # SHOCK gaps in the first minutes get faded (60d: 0% WR at open)
+        "start_time": "09:45",      # Configurable start time (engine configures 09:30)
         "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
     }
 
@@ -106,7 +106,7 @@ class NewsBreakout(Strategy):
         if not self._entry_allowed(ctx, symbol, today):
             return None
 
-        cutoff_t = time.fromisoformat(self.params["entry_cutoff_time"])
+        cutoff_t = time.fromisoformat(self.params.get("entry_cutoff_time", "15:58"))
         if now_time > cutoff_t:
             return None
 

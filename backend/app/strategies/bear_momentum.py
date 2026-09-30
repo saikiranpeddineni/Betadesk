@@ -25,7 +25,7 @@ class BearMomentum(Strategy):
         "vol_z_min": 0.0,
         "atr_stop_mult": 2.5,
         "reward_risk": 1.8,
-        "entry_cutoff_time": "15:45",
+        "entry_cutoff_time": "15:58",
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
