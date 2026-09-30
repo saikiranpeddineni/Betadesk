@@ -796,8 +796,8 @@ class TradingEngine:
             regime=regime,
             now=now,
             daily_sma20=sma20[1] if sma20 else None,
-            spy_regime=spy_reg if getattr(self.settings, "enable_macro_spy_gate", False) else None,
-            spy_vwap_bias=spy_vwap_bias if getattr(self.settings, "enable_macro_spy_gate", False) else None,
+            spy_regime=spy_reg if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
+            spy_vwap_bias=spy_vwap_bias if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
             trades_today_by_strategy=self._session_trade_map(session),
             last_trade_exit_at=self._last_exits,
             mover_change_pct=change_pct,
@@ -831,6 +831,24 @@ class TradingEngine:
             position = await self._current_position(symbol)
             if sig.action == SignalAction.EXIT:
                 if position is not None:
+                    # Runner Incubation & Anti-Panic Guard:
+                    # Do NOT panic exit during the incubation window unless it is an EOD exit (15:55 ET).
+                    now_et = now.astimezone(ET).time()
+                    is_eod = now_et >= time(15, 55)
+                    lot = self.portfolio._lots.get(symbol.upper()) if getattr(self, "portfolio", None) else None
+                    entry_ts = getattr(lot, "entry_ts", None) if lot else getattr(position, "opened_at", None)
+                    trade_age_mins = (now - entry_ts).total_seconds() / 60.0 if entry_ts else 999.0
+                    risk_cfg = getattr(self, "risk_config", None)
+                    incubation_min = float(getattr(risk_cfg, "bot_incubation_minutes", 15.0) or 15.0)
+
+                    if not is_eod and trade_age_mins < incubation_min:
+                        applog.info(
+                            "engine",
+                            f"{symbol}: trade age {trade_age_mins:.1f}m < {incubation_min:.0f}m incubation window -- "
+                            f"suppressing premature panic exit ({sig.reason}) to let long-running trade develop",
+                        )
+                        continue
+
                     applog.info("engine", f"{symbol}: strategy exit -- {sig.reason}")
                     await self.broker.close_position(symbol, reason=sig.reason)
                     await self._drain_fills(now)
@@ -1507,9 +1525,10 @@ class TradingEngine:
                         closed_any = True
                         continue
 
-            # Gemini AI Position Thesis Review: Stalled momentum advisory early scratch
+            # Gemini AI Position Thesis Review: Stalled momentum advisory scratch (post-incubation only)
             gemini_council = getattr(self, "gemini_council", None)
-            if gemini_council and gemini_council.enabled and age_min >= 6.0 and peak_r < 0.40:
+            incubation_min = float(getattr(getattr(self, "risk_config", None), "bot_incubation_minutes", 15.0) or 15.0)
+            if gemini_council and gemini_council.enabled and age_min >= max(incubation_min, 15.0) and peak_r < 0.20:
                 bars_df = new_closed.get(sym) if new_closed else None
                 if bars_df is not None and not bars_df.empty:
                     exit_dec = await gemini_council.evaluate_exit(pos, bars_df, age_min, cur_r, peak_r)

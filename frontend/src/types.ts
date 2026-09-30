@@ -40,6 +40,7 @@ export interface RiskConfig {
   enable_ai_agent_gate?: boolean;
   gemini_model?: string;
   allow_short_trades?: boolean;
+  bot_incubation_minutes?: number;
 }
 
 export interface GeminiStatus {

@@ -39,9 +39,10 @@ class VwapReversion(Strategy):
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
+        self._scaled_out: set[tuple[str, object]] = set()
 
     def reset(self) -> None:
-        pass
+        self._scaled_out.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty or ctx.event_type is None or ctx.facts is None:
@@ -55,9 +56,10 @@ class VwapReversion(Strategy):
         candle_range = max(high_px - low_px, 1e-6)
         now_time = df.index[-1].astimezone(ET).time()
 
-        # --- Position Management (Thesis Exit) ---
+        # --- Position Management (Thesis Scale-Out & Runner Management) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
             vwap = float(last.get("vwap", close))
+            today = df.index[-1].tz_convert(ET).date()
 
             # EOD Exit
             if now_time >= time(15, 55):
@@ -66,11 +68,14 @@ class VwapReversion(Strategy):
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
                 )
 
-            if ctx.position.qty > 0 and close >= vwap or ctx.position.qty < 0 and close <= vwap:
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Reversion achieved (hit VWAP)", price=close
-                )
+            # Bank 50% at VWAP and let the remainder ride as a multi-R runner
+            if (symbol, today) not in self._scaled_out:
+                if (ctx.position.qty > 0 and close >= vwap) or (ctx.position.qty < 0 and close <= vwap):
+                    self._scaled_out.add((symbol, today))
+                    return Signal(
+                        symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
+                        strategy=self.name, reason="Reversion achieved (hit VWAP) -- banking 50% profit to let runner ride", price=close
+                    )
 
             return None
 

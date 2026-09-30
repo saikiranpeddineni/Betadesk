@@ -22,8 +22,9 @@ class MomentumCross(Strategy):
         "rsi_min": 50.0,
         "rsi_max": 78.0,
         "vol_z_min": 0.0,
-        "atr_stop_mult": 1.5,
-        "reward_risk": 1.8,
+        "atr_stop_mult": 2.0,
+        "reward_risk": 2.5,
+        "incubation_minutes": 15.0,
         "entry_cutoff_time": "15:58",
     }
 
@@ -32,11 +33,13 @@ class MomentumCross(Strategy):
         self._traded: set[tuple[str, object]] = set()
         self._targets: dict[str, float] = {}
         self._scaled_out: set[tuple[str, object]] = set()
+        self._vwap_fade_count: dict[str, int] = {}
 
     def reset(self) -> None:
         self._traded.clear()
         self._targets.clear()
         self._scaled_out.clear()
+        self._vwap_fade_count.clear()
 
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
@@ -70,15 +73,11 @@ class MomentumCross(Strategy):
         crossed_up = prev["ema9"] <= prev["ema20"] and last["ema9"] > last["ema20"]
         crossed_down = prev["ema9"] >= prev["ema20"] and last["ema9"] < last["ema20"]
 
-        # Early exit management for an open momentum position
+        # Position Management (Runner Scaling & Incubation Protection)
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
                 return None
 
-            from datetime import time
-            from zoneinfo import ZoneInfo
-            ET = ZoneInfo("America/New_York")
-            now_time = df.index[-1].astimezone(ET).time()
             if now_time >= time(15, 55):
                 return Signal(
                     symbol=symbol,
@@ -92,6 +91,22 @@ class MomentumCross(Strategy):
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price
             stop_px = ctx.position.stop_loss
+            today = df.index[-1].tz_convert(ET).date()
+
+            # Target Scale-Out (50% at 2.5R to lock in gains and fund runner)
+            target = self._targets.get(symbol)
+            if target and (symbol, today) not in self._scaled_out:
+                if (ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target):
+                    self._scaled_out.add((symbol, today))
+                    return Signal(
+                        symbol=symbol,
+                        action=SignalAction.SCALE_OUT_HALF,
+                        confidence=1.0,
+                        strategy=self.name,
+                        reason=f"Scaled out 50% at target ({p.get('reward_risk', 2.5):.1f}R)",
+                        price=close,
+                    )
+
             is_ratcheted = False
             if stop_px is not None:
                 if ctx.position.qty > 0 and stop_px > entry_px:
@@ -101,9 +116,8 @@ class MomentumCross(Strategy):
             has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or is_ratcheted
             vwap_val = float(last.get("vwap", close))
 
-            # If the trade has scaled out into a runner:
-            # Do NOT kill on 1-min EMA cross -- let the runner run with the profit ladder!
-            # Only exit runner if structural thesis breaks below VWAP - 0.5 ATR
+            # Active runner: let it run with the engine's dynamic profit ratchet!
+            # The runner ignores routine 1-min EMA crosses; only exits if structural thesis breaks across VWAP - 0.5 ATR
             if has_runner:
                 if ctx.position.qty > 0 and close < (vwap_val - 0.5 * effective_atr):
                     return Signal(
@@ -117,42 +131,54 @@ class MomentumCross(Strategy):
                     )
                 return None
 
-            # Non-runner initial position: standard momentum exit on EMA cross with 3-minute incubation
+            # Non-runner initial position: INCUBATION PROTECTION
+            # Do NOT panic exit during the incubation window!
             opened_at = getattr(ctx.position, "opened_at", None)
-            if opened_at is not None and ctx.now >= opened_at:
-                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0
-            else:
-                trade_age_mins = 999.0
-            if trade_age_mins >= 3.0:
-                if ctx.position.qty > 0 and crossed_down:
-                    return Signal(
-                        symbol=symbol,
-                        action=SignalAction.EXIT,
-                        confidence=0.9,
-                        strategy=self.name,
-                        reason="EMA9 crossed back below EMA20 -- momentum faded",
-                        price=close,
-                    )
-                if ctx.position.qty < 0 and crossed_up:
-                    return Signal(
-                        symbol=symbol,
-                        action=SignalAction.EXIT,
-                        confidence=0.9,
-                        strategy=self.name,
-                        reason="EMA9 crossed back above EMA20 -- momentum faded",
-                        price=close,
-                    )
+            trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if (opened_at is not None and ctx.now >= opened_at) else 999.0
+            incubation = float(p.get("incubation_minutes", 15.0))
 
-            # Thesis broken: Momentum faded (Give it 0.5 ATR breathing room below VWAP)
-            if ctx.position.qty > 0 and close < (vwap_val - 0.5 * effective_atr):
+            if trade_age_mins < incubation:
+                # Under incubation: let the position breathe, protected solely by the structural stop
+                self._vwap_fade_count[symbol] = 0
+                return None
+
+            # Post-incubation thesis invalidation: require confirmed breakdown beyond VWAP - 0.75 ATR
+            fade_dist = 0.75 * effective_atr
+            if ctx.position.qty > 0 and close < (vwap_val - fade_dist):
+                self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            elif ctx.position.qty < 0 and close > (vwap_val + fade_dist):
+                self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            else:
+                self._vwap_fade_count[symbol] = 0
+
+            if self._vwap_fade_count.get(symbol, 0) >= 2:
                 return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close < VWAP)", price=close
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=1.0,
+                    strategy=self.name,
+                    reason="Momentum thesis broken (confirmed bars beyond VWAP - 0.75 ATR)",
+                    price=close,
                 )
-            elif ctx.position.qty < 0 and close > (vwap_val + 0.5 * effective_atr):
+
+            # Secondary post-incubation check: EMA reversal after full incubation
+            if ctx.position.qty > 0 and crossed_down:
                 return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=0.9,
+                    strategy=self.name,
+                    reason="EMA9 crossed back below EMA20 -- momentum faded",
+                    price=close,
+                )
+            if ctx.position.qty < 0 and crossed_up:
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=0.9,
+                    strategy=self.name,
+                    reason="EMA9 crossed back above EMA20 -- momentum faded",
+                    price=close,
                 )
 
             return None
@@ -254,6 +280,8 @@ class MomentumCross(Strategy):
                 else f"EMA9 trend continuation pullback above VWAP, RSI {rsi:.0f}"
             )
 
+            target_px = round(close + p["reward_risk"] * normal_risk, 4)
+            self._targets[symbol] = target_px
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -262,7 +290,7 @@ class MomentumCross(Strategy):
                 reason=reason,
                 price=close,
                 stop_loss=round(stop, 4),
-                scale_out_target=round(close + p["reward_risk"] * normal_risk, 4),
+                scale_out_target=target_px,
                 trail_stop_dist=round(effective_atr, 4),
             )
         if (
@@ -282,6 +310,8 @@ class MomentumCross(Strategy):
                 else f"EMA9 trend continuation pullback below VWAP, RSI {rsi:.0f}"
             )
 
+            target_px = round(close - p["reward_risk"] * normal_risk, 4)
+            self._targets[symbol] = target_px
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

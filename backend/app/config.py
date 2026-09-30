@@ -88,6 +88,7 @@ class RiskConfig(BaseModel):
     enable_ai_agent_gate: bool = Field(True, description="Enable Gemini AI Agent Council gate")
     gemini_model: str = Field("gemini-3.8-flash", description="Gemini model identifier")
     allow_short_trades: bool = Field(False, description="Allow short entry orders. Default False (Long-Only)")
+    bot_incubation_minutes: float = Field(15.0, ge=0.0, le=120.0, description="Minimum trade holding window (mins) before indicator thesis exits are permitted")
 
     model_config = {"validate_assignment": True}
 
@@ -182,7 +183,7 @@ class Settings(BaseSettings):
     bot_time_stop_min: float = Field(0.0, validation_alias="BOT_TIME_STOP_MIN")
     bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")
     bot_trail_after_proof: bool = Field(True, validation_alias="BOT_TRAIL_AFTER_PROOF")
-    bot_incubation_minutes: float = Field(5.0, validation_alias="BOT_INCUBATION_MINUTES")
+    bot_incubation_minutes: float = Field(15.0, validation_alias="BOT_INCUBATION_MINUTES")
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")

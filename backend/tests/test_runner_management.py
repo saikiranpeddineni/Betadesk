@@ -350,3 +350,59 @@ def test_peak_state_resets_between_trades(monkeypatch):
         return True
 
     assert asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_engine_incubation_shield_suppresses_premature_exit():
+    """Verify TradingEngine suppresses premature indicator exits during incubation."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.core.engine import TradingEngine
+    from app.core.domain import Signal, SignalAction, Position
+    from types import SimpleNamespace
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.risk_config = SimpleNamespace(bot_incubation_minutes=15.0)
+    eng.data = MagicMock()
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock()
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+    eng.publish = MagicMock()
+    eng.insights = MagicMock()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.clock = MagicMock(session_date=lambda now: "2026-09-30")
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+
+    now = datetime(2026, 9, 30, 14, 0, tzinfo=UTC)
+    opened_at = now - timedelta(minutes=5)  # 5 min old (inside 15m incubation)
+    pos = Position(symbol="RUNNER", qty=10, avg_entry_price=100.0, market_price=99.5, stop_loss=98.0, opened_at=opened_at)
+    eng._current_position = AsyncMock(return_value=pos)
+    eng.portfolio = SimpleNamespace(_lots={"RUNNER": SimpleNamespace(entry_ts=opened_at, strategy="momentum", qty=10)})
+
+    # Mock single strategy returning an premature exit signal
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "momentum"
+    exit_sig = Signal(symbol="RUNNER", action=SignalAction.EXIT, confidence=0.8, strategy="momentum", reason="1-min dip")
+    mock_strat.on_bar = MagicMock(return_value=exit_sig)
+    eng.strategies = [mock_strat]
+
+    # Mock 100 bars DataFrame
+    df = pd.DataFrame({
+        "open": [100.0] * 50,
+        "high": [101.0] * 50,
+        "low": [99.0] * 50,
+        "close": [99.5] * 50,
+        "volume": [1000.0] * 50,
+    }, index=pd.date_range("2026-09-30 13:00", periods=50, freq="1min", tz="UTC"))
+    eng.data.frame = MagicMock(return_value=df)
+
+    await eng._evaluate_symbol("RUNNER", pos, 100_000.0, now)
+
+    # broker.close_position must NOT have been called due to the 15-minute incubation shield!
+    eng.broker.close_position.assert_not_called()

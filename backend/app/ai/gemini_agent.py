@@ -515,6 +515,10 @@ Output STRICT JSON only:
     def _build_exit_prompt(self, t: dict[str, Any]) -> str:
         return f"""You are an elite quantitative trade execution specialist managing live open positions.
 Evaluate whether this open trade has broken its momentum thesis and should be scratched early to preserve capital.
+CRITICAL MANDATE:
+- Allow winning trades to RUN into large profits. DO NOT panic exit on routine pullbacks, consolidation, or healthy basing.
+- Only exit early if the trade has experienced sustained stagnation with institutional abandonment (severe negative volume and persistent breach of VWAP).
+- Always default to HOLD to maximize runner longevity and capture asymmetric upside.
 
 Position Data:
 - Symbol: {t['symbol']} | Direction: {t['direction']}
@@ -524,9 +528,9 @@ Position Data:
 - Volume Z-Score: {t['volume_z_score']}
 
 Decision Rules:
-- If a momentum trade has stalled for >= 8 minutes, never reached +0.30R, volume has collapsed, and price is slipping across VWAP:
+- If a momentum trade has stalled for >= 15 minutes, never reached +0.25R, volume has collapsed, and price is persistently across VWAP:
   The thesis has failed -> should_exit = true, urgency = "SCRATCH_EARLY".
-- If trade has healthy volume or is expanding toward targets -> should_exit = false, urgency = "HOLD".
+- If trade has healthy volume, is consolidating normally, or is expanding toward targets -> should_exit = false, urgency = "HOLD".
 
 Output STRICT JSON only:
 {{

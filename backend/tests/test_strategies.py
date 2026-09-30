@@ -21,12 +21,12 @@ from tests.conftest import make_bars
 NOW = datetime(2026, 1, 6, 16, 0, tzinfo=UTC)
 
 
-def ctx(position=None, regime=Regime.RANGE, event_type=None, facts=None) -> StrategyContext:
+def ctx(position=None, regime=Regime.RANGE, event_type=None, facts=None, now=NOW) -> StrategyContext:
     return StrategyContext(
         position=position,
         equity=100_000.0,
         regime=regime,
-        now=NOW,
+        now=now,
         event_type=event_type,
         facts=facts,
     )
@@ -188,3 +188,55 @@ def test_strategies_quiet_during_warmup():
     df = enrich(make_bars(10))
     for strat in create_strategies():
         assert strat.on_bar(ctx(), "TEST", df) is None
+
+
+def test_momentum_incubation_protects_young_positions():
+    """Verify that MomentumCross does NOT panic exit during the incubation holding window."""
+    strat = MomentumCross()
+    up = np.linspace(100, 105, 80)
+    down = np.linspace(105, 103.4, 20)
+    closes = np.concatenate([up, down])
+    opens = np.concatenate([[closes[0]], closes[:-1]])
+    idx = pd.date_range(start=pd.Timestamp("2026-01-06 14:30", tz="UTC"), periods=100, freq="1min")
+    df = enrich(pd.DataFrame({
+        "open": opens, "high": np.maximum(opens, closes) * 1.0003,
+        "low": np.minimum(opens, closes) * 0.9997, "close": closes,
+        "volume": 60_000.0 * np.random.default_rng(4).lognormal(0, 0.25, 100),
+    }, index=idx))
+
+    crossed_mask = (df["ema9"].shift(1) >= df["ema20"].shift(1)) & (df["ema9"] < df["ema20"])
+    cross_positions = np.flatnonzero(crossed_mask.to_numpy())
+    at_cross = df.iloc[: cross_positions[-1] + 1]
+
+    # Position entered only 4 minutes ago (inside the 15-minute incubation window)
+    from datetime import timedelta
+    from app.core.domain import Position
+    now = at_cross.index[-1].to_pydatetime()
+    opened_at = now - timedelta(minutes=4)
+    young_pos = Position(
+        symbol="TEST", qty=10, avg_entry_price=100, market_price=103,
+        strategy="momentum", opened_at=opened_at,
+    )
+    sig = strat.on_bar(ctx(position=young_pos, now=now), "TEST", at_cross)
+    # Must NOT panic exit during incubation!
+    assert sig is None
+
+
+def test_reversal_scales_out_at_vwap_and_preserves_runner():
+    """Verify that ReversionStrategy scales out 50% at VWAP rather than killing the trade."""
+    from app.core.domain import Position
+    strat = VwapReversion()
+    df = enrich(make_bars(60))
+    last_vwap = float(df["vwap"].iloc[-1])
+    df.iloc[-1, df.columns.get_loc("close")] = last_vwap + 0.5
+    pos = Position(
+        symbol="TEST", qty=10, avg_entry_price=last_vwap - 2.0,
+        market_price=last_vwap + 0.5, strategy="vwap_reversion",
+    )
+    from types import SimpleNamespace
+    event_type = EventType.REVERSAL
+    facts = SimpleNamespace(distance_from_vwap_pct=0.0)
+    sig = strat.on_bar(ctx(position=pos, event_type=event_type, facts=facts), "TEST", df)
+    assert sig is not None
+    assert sig.action == SignalAction.SCALE_OUT_HALF
+    assert "banking 50% profit" in sig.reason

@@ -38,6 +38,7 @@ export function SettingsModal(props: { onClose: () => void }) {
   const [geminiEnabled, setGeminiEnabled] = useState(() => status?.gemini?.enabled ?? true);
   const [geminiModel, setGeminiModel] = useState(() => status?.gemini?.model ?? "gemini-3.8-flash");
   const [allowShorts, setAllowShorts] = useState(() => status?.risk?.config?.allow_short_trades ?? false);
+  const [incubationMinutes, setIncubationMinutes] = useState(() => status?.risk?.config?.bot_incubation_minutes ?? 15);
   const geminiHasKey = status?.gemini?.has_key ?? false;
 
   async function toggleStrategy(name: string, enabled: boolean) {
@@ -60,6 +61,7 @@ export function SettingsModal(props: { onClose: () => void }) {
       payload[f.key] = v;
     }
     payload.allow_short_trades = allowShorts;
+    payload.bot_incubation_minutes = incubationMinutes;
     setSaving(true);
     try {
       await api.updateRisk(payload as any);
@@ -154,6 +156,27 @@ export function SettingsModal(props: { onClose: () => void }) {
               </select>
               <span className="hint">
                 Focuses 100% of capital on upside momentum breakout runners.
+              </span>
+            </div>
+            <div className="field">
+              <label>Incubation Holding Window (Minutes)</label>
+              <input
+                type="number"
+                min="0"
+                max="120"
+                step="1"
+                value={incubationMinutes}
+                onChange={(e) => setIncubationMinutes(Number(e.target.value))}
+                style={{
+                  padding: "6px 8px",
+                  background: "var(--panel-2)",
+                  border: "1px solid var(--border-strong)",
+                  borderRadius: 6,
+                  color: "var(--text)",
+                }}
+              />
+              <span className="hint">
+                Minimum time before allowing indicator exits (default 15m). Eliminates premature panic exits.
               </span>
             </div>
           </div>
