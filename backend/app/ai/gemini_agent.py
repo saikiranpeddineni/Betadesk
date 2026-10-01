@@ -71,6 +71,13 @@ class GeminiAgentCouncil:
         self.timeout_sec = timeout_sec
         self.enabled = enabled
         self._client: httpx.AsyncClient | None = None
+        # Ordered waterfall of models to try when the primary returns 503/429.
+        # Each must be in a separate Google capacity pool.
+        self._fallback_models: list[str] = [
+            "gemini-2.0-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-1.5-flash-lite",
+        ]
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -81,6 +88,54 @@ class GeminiAgentCouncil:
         if self._client and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
+
+    async def _call_gemini(self, payload: dict, label: str = "") -> httpx.Response:
+        """Try primary model then each fallback in order; return first 200-OK response.
+
+        Args:
+            payload: The JSON body to POST to the Gemini API.
+            label:   Short tag used in log messages (e.g. "entry", "exit", "harvest").
+
+        Returns:
+            The first response with status_code 200, or the last response received
+            if all models are exhausted (caller must handle non-200 gracefully).
+        """
+        client = await self._get_client()
+        models_to_try = [self.model] + self._fallback_models
+        resp: httpx.Response | None = None
+
+        for i, model in enumerate(models_to_try):
+            url = f"{GEMINI_API_URL.format(model=model)}?key={self.api_key}"
+            try:
+                resp = await client.post(url, json=payload)
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("gemini_agent", f"[{label}] {model} connection error ({type(exc).__name__}): {exc}")
+                continue
+
+            if resp.status_code == 200:
+                if i > 0:
+                    applog.info("gemini_agent", f"[{label}] {model} succeeded after {i} failover(s)")
+                return resp
+
+            if resp.status_code in (503, 429):
+                next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+                if next_model:
+                    applog.info(
+                        "gemini_agent",
+                        f"[{label}] {model} returned {resp.status_code} (capacity spike) "
+                        f"-- cascading to {next_model}",
+                    )
+                    continue
+                # All models exhausted
+                applog.warning("gemini_agent", f"[{label}] All Gemini models exhausted ({resp.status_code}) -- deterministic fallback")
+                return resp
+
+            # Any other non-200 (400, 401, etc.) — no point retrying other models
+            applog.warning("gemini_agent", f"[{label}] {model} returned {resp.status_code}: {resp.text[:120]}")
+            return resp
+
+        # Should not be reached, but satisfy type-checker
+        return resp  # type: ignore[return-value]
 
     # ------------------------------------------------------------------
     # Entry Evaluation
@@ -119,7 +174,6 @@ class GeminiAgentCouncil:
             )
             prompt = self._build_entry_prompt(telemetry)
 
-            url = f"{GEMINI_API_URL.format(model=self.model)}?key={self.api_key}"
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
@@ -128,20 +182,9 @@ class GeminiAgentCouncil:
                 },
             }
 
-            client = await self._get_client()
-            resp = await client.post(url, json=payload)
-            if resp.status_code in (503, 429):
-                # High-demand capacity spike on Google servers: immediate failover to alternative fast model
-                fallback_model = "gemini-3.1-flash-lite" if "3.5-flash-lite" in self.model else "gemini-3.5-flash-lite"
-                applog.info("gemini_agent", f"{self.model} returned {resp.status_code} (demand spike) -- failover to {fallback_model}")
-                fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
-                try:
-                    resp = await client.post(fb_url, json=payload)
-                except Exception:
-                    pass
+            resp = await self._call_gemini(payload, label="entry")
 
             if resp.status_code != 200:
-                applog.warning("gemini_agent", f"Gemini API returned status {resp.status_code}: {resp.text[:120]}")
                 return self._deterministic_evaluate_entry(
                     signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
                 )
@@ -365,7 +408,6 @@ class GeminiAgentCouncil:
             telemetry = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r, strategy_reason)
             prompt = self._build_exit_prompt(telemetry)
 
-            url = f"{GEMINI_API_URL.format(model=self.model)}?key={self.api_key}"
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
@@ -374,20 +416,9 @@ class GeminiAgentCouncil:
                 },
             }
 
-            client = await self._get_client()
-            resp = await client.post(url, json=payload)
-            if resp.status_code in (503, 429):
-                # High-demand capacity spike on Google servers: immediate failover to alternative fast model
-                fallback_model = "gemini-3.1-flash-lite" if "3.5-flash-lite" in self.model else "gemini-3.5-flash-lite"
-                applog.info("gemini_agent", f"{self.model} returned {resp.status_code} (demand spike) on exit check -- failover to {fallback_model}")
-                fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
-                try:
-                    resp = await client.post(fb_url, json=payload)
-                except Exception:
-                    pass
+            resp = await self._call_gemini(payload, label="exit")
 
             if resp.status_code != 200:
-                applog.warning("gemini_agent", f"Gemini exit check returned {resp.status_code}: {resp.text[:120]}")
                 return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r, strategy_reason)
 
             data = resp.json()
@@ -492,7 +523,6 @@ class GeminiAgentCouncil:
             telemetry = self._extract_harvest_telemetry(position, df, cur_r, peak_r, current_target_r)
             prompt = self._build_harvest_prompt(telemetry)
 
-            url = f"{GEMINI_API_URL.format(model=self.model)}?key={self.api_key}"
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
@@ -501,19 +531,9 @@ class GeminiAgentCouncil:
                 },
             }
 
-            client = await self._get_client()
-            resp = await client.post(url, json=payload)
-            if resp.status_code in (503, 429):
-                fallback_model = "gemini-3.1-flash-lite" if "3.5-flash-lite" in self.model else "gemini-3.5-flash-lite"
-                applog.info("gemini_agent", f"{self.model} returned {resp.status_code} on harvest check -- failover to {fallback_model}")
-                fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
-                try:
-                    resp = await client.post(fb_url, json=payload)
-                except Exception:
-                    pass
+            resp = await self._call_gemini(payload, label="harvest")
 
             if resp.status_code != 200:
-                applog.warning("gemini_agent", f"Gemini profit harvest returned {resp.status_code}: {resp.text[:120]}")
                 return self._deterministic_evaluate_profit_harvest(position, df, cur_r, peak_r, current_target_r)
 
             data = resp.json()
