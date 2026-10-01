@@ -169,6 +169,16 @@ class TradingEngine:
         self._last_midday_intel_ts: float = 0.0
 
     @property
+    def recent_orders(self) -> deque[Order]:
+        if not hasattr(self, "_recent_orders_deque"):
+            self._recent_orders_deque: deque[Order] = deque(maxlen=200)
+        return self._recent_orders_deque
+
+    @recent_orders.setter
+    def recent_orders(self, val: deque[Order]) -> None:
+        self._recent_orders_deque = val
+
+    @property
     def _scaled_out_symbols(self) -> set[str]:
         if not hasattr(self, "_scaled_out_symbols_set"):
             self._scaled_out_symbols_set: set[str] = set()
@@ -930,7 +940,8 @@ class TradingEngine:
             )
             order = await self.broker.submit(req)
             self.recent_orders.appendleft(order)
-            self.db.save_order(order, self.mode)
+            if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                self.db.save_order(order, getattr(self, "mode", "paper"))
             await self._drain_fills(now)
 
         if entries:
@@ -1065,7 +1076,8 @@ class TradingEngine:
 
             order = await self.broker.submit(decision.order)
             self.recent_orders.appendleft(order)
-            self.db.save_order(order, self.mode)
+            if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                self.db.save_order(order, getattr(self, "mode", "paper"))
             approved_names.add(sig.strategy)
             self.publish("insight", self.insights.on_signal(sig, gated=False).model_dump(mode="json"))
             self.publish("orders", self.orders_payload())
@@ -1406,7 +1418,8 @@ class TradingEngine:
                         order = await res if asyncio.iscoroutine(res) else res
                         if order is not None:
                             self.recent_orders.appendleft(order)
-                            self.db.save_order(order, self.mode)
+                            if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                                self.db.save_order(order, getattr(self, "mode", "paper"))
                         self._banked_1r.add(sym)
                         applog.info("engine", f"{sym}: banked {bank_qty:.0f} sh at +{peak_r:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
 
@@ -1439,7 +1452,8 @@ class TradingEngine:
                         )
                         order = await self.broker.submit(req)
                         self.recent_orders.appendleft(order)
-                        self.db.save_order(order, self.mode)
+                        if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                            self.db.save_order(order, getattr(self, "mode", "paper"))
                         harvested.add(sym)
                         applog.info("engine", f"{sym}: banked {harvest_qty:.0f} sh on peak exhaustion (RSI2={rsi2:.0f}, {peak_r:.1f}R)")
 

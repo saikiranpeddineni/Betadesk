@@ -3,39 +3,118 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
+# 1. Virtual Environment Validation
 $venvPy = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path $venvPy)) {
     Write-Host "Virtual env missing -- run .\install.ps1 first." -ForegroundColor Red
     exit 1
 }
-if (-not (Test-Path "frontend\dist\index.html")) {
-    Write-Host "UI not built -- run .\install.ps1 first." -ForegroundColor Yellow
+
+# 2. Frontend Build Artifact Check
+$frontendBuilt = Test-Path "frontend\dist\index.html"
+if (-not $frontendBuilt) {
+    Write-Host "UI not built -- run .\install.ps1 or 'npm run build' in frontend/ to compile UI." -ForegroundColor Yellow
 }
 
-# Feature flags must be real process env vars (.env is NOT loaded into os.environ).
-$env:BOT_RUNNER_LADDER = "1"   # progressive multi-stage profit ratchet on runners (+16.2% exact replay)
-$env:BOT_LADDER_ARM_R  = "1.5" # start initial green lock at +1.5R (Entry + 0.35R)
-$env:BOT_LADDER_BUFFER_R = "1.0" # trail runners at (Peak R - 1.0R) to never lose Max R
-$env:BOT_EXTRA_POOL    = "1"   # widen scanner candidate pool with 12 extra liquid names
-$env:BOT_BANK_1R       = "1"   # bank 50% shares at 1R profit floor, trail remainder to +2R/trailing ratchet
-$env:BOT_RELOCK_MIN    = "20"  # allow strategy re-entry 20 min after exit (TSLA/MU trend re-capture)
-$env:BOT_REGIME_SLOPE  = "1"   # low-ER + decisive slope = TREND, not RANGE (flush-day blindness)
-$env:BOT_FULL_DISCOVERY = "1"   # snapshot-scan ALL tradable symbols for daily movers (pennies included)
-$env:BOT_INCUBATION_MINUTES = "15.0" # minimum holding window (mins) before strategy indicator exits are permitted
-$env:BOT_TIME_STOP_MIN    = "30.0" # mechanical time-stop ceiling (mins) to eliminate stale underwater positions
-$env:BOT_PROOF_R          = "0.50" # minimum R follow-through required to avoid structural cut
+# 3. Robust .env Parser: load all variables into the process environment
+$envFile = Join-Path $PSScriptRoot ".env"
+$bind = "127.0.0.1"
+$port = "8788"
 
-$bind = "127.0.0.1"; $port = "8788"
-if (Test-Path ".env") {
-    foreach ($line in Get-Content ".env") {
-        if ($line -match "^\s*ALPHADESK_HOST\s*=\s*(.+)$") { $bind = $Matches[1].Trim() }
-        if ($line -match "^\s*ALPHADESK_PORT\s*=\s*(.+)$") { $port = $Matches[1].Trim() }
+if (Test-Path $envFile) {
+    foreach ($line in Get-Content $envFile) {
+        $trimmed = $line.Trim()
+        # Skip empty lines and comment lines
+        if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
+
+        # Match KEY = VALUE
+        if ($trimmed -match '^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
+            $key = $Matches[1].Trim()
+            $val = $Matches[2].Trim()
+
+            # Strip enclosing quotes or trailing inline comments
+            if ($val -match '^["''](.*)["'']$') {
+                $val = $Matches[1]
+            } elseif ($val -match '^([^#]*?)\s*#.*$') {
+                $val = $Matches[1].Trim()
+            }
+
+            # Export into process environment if not already set by caller
+            if (-not [System.Environment]::GetEnvironmentVariable($key, "Process")) {
+                [System.Environment]::SetEnvironmentVariable($key, $val, "Process")
+            }
+
+            if ($key -eq "ALPHADESK_HOST" -and $val) { $bind = $val }
+            if ($key -eq "ALPHADESK_PORT" -and $val) { $port = $val }
+        }
     }
 }
 
+# 4. Quantitative Runtime Defaults for Feature Flags (if missing from .env)
+$defaults = [ordered]@{
+    "BOT_RUNNER_LADDER"      = "1"
+    "BOT_LADDER_ARM_R"       = "1.5"
+    "BOT_LADDER_BUFFER_R"    = "1.0"
+    "BOT_EXTRA_POOL"         = "1"
+    "BOT_BANK_1R"            = "1"
+    "BOT_RELOCK_MIN"         = "20"
+    "BOT_REGIME_SLOPE"       = "1"
+    "BOT_FULL_DISCOVERY"     = "1"
+    "BOT_INCUBATION_MINUTES" = "15.0"
+    "BOT_TIME_STOP_MIN"      = "30.0"
+    "BOT_PROOF_R"            = "0.50"
+    "BOT_GREEN_FLOOR_R"      = "0.35"
+    "BOT_BE_ARM_R"           = "1.20"
+    "BOT_ADAPTIVE_REENTRY"   = "1"
+    "BOT_TRAIL_AFTER_PROOF"  = "1"
+}
+
+foreach ($k in $defaults.Keys) {
+    if (-not [System.Environment]::GetEnvironmentVariable($k, "Process")) {
+        [System.Environment]::SetEnvironmentVariable($k, $defaults[$k], "Process")
+    }
+}
+
+# 5. Pre-flight Port Conflict Check
+try {
+    $tcp = Get-NetTCPConnection -LocalPort ([int]$port) -State Listen -ErrorAction SilentlyContinue
+    if ($tcp) {
+        $proc = Get-Process -Id $tcp.OwningProcess -ErrorAction SilentlyContinue
+        Write-Host "WARNING: Port $port is already bound by PID $($tcp.OwningProcess) ($($proc.ProcessName))." -ForegroundColor Yellow
+        Write-Host "If this is a previous AlphaDesk instance, terminate it before starting a new one." -ForegroundColor Yellow
+    }
+} catch {
+    # Ignore if NetTCPConnection cmdlet is not available
+}
+
+# 6. Target Browser URL (0.0.0.0 is not browser-navigable on Windows)
+$browserHost = if ($bind -eq "0.0.0.0") { "localhost" } else { $bind }
+$targetUrl = "http://${browserHost}:${port}"
+
+$activeMode = [System.Environment]::GetEnvironmentVariable("ALPHADESK_MODE", "Process")
 Write-Host ""
-Write-Host "=== AlphaDesk starting on http://${bind}:${port} ===" -ForegroundColor Cyan
+Write-Host "=== AlphaDesk starting on $targetUrl ===" -ForegroundColor Cyan
+Write-Host "Mode: $activeMode | Port: $port" -ForegroundColor Gray
 Write-Host "Press Ctrl+C to stop."
 Write-Host ""
-Start-Process "http://${bind}:${port}"
+
+# 7. Non-blocking Browser Launcher (polls socket until uvicorn binds to eliminate ERR_CONNECTION_REFUSED)
+Start-Job -ScriptBlock {
+    param($url, $p)
+    $attempts = 0
+    while ($attempts -lt 40) {
+        Start-Sleep -Milliseconds 250
+        try {
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $client.Connect("127.0.0.1", [int]$p)
+            $client.Close()
+            Start-Process $url
+            break
+        } catch {
+            $attempts++
+        }
+    }
+} -ArgumentList $targetUrl, $port | Out-Null
+
+# 8. Start Uvicorn Server
 & $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port

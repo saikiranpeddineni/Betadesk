@@ -61,13 +61,13 @@ class GeminiAgentCouncil:
 
     def __init__(
         self,
-        api_key: str = "",
-        model: str = "gemini-3.8-flash",
+        api_key: str | None = None,
+        model: str | None = None,
         timeout_sec: float = 15.0,
         enabled: bool = True,
     ) -> None:
-        self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
-        self.model = model or os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+        self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
+        self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
         self.timeout_sec = timeout_sec
         self.enabled = enabled
         self._client: httpx.AsyncClient | None = None
