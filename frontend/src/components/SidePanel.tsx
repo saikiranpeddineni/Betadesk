@@ -41,14 +41,15 @@ function InsightsPanel() {
           {gemini?.enabled && (
             <span
               className="badge gemini"
-              style={{ fontSize: 9, padding: "1px 6px" }}
               title={gemini.has_key ? `Live Gemini AI (${gemini.model})` : "Deterministic Local Quant Council"}
             >
-              {gemini.has_key ? `Gemini: ${gemini.model}` : "Gemini Quant"}
+              {gemini.has_key
+                ? `Gemini ${gemini.model.replace("gemini-", "").replace("-flash-lite", " Lite").replace("-flash", " Flash")}`
+                : "Quant"}
             </span>
           )}
-          <span className="faint" style={{ textTransform: "none", letterSpacing: 0, fontSize: 11 }}>
-            {model?.trained ? "ML model" : "heuristic"}
+          <span className="badge" style={{ background: "transparent", color: "var(--muted)" }}>
+            {model?.trained ? "ML Active" : "Heuristic"}
           </span>
           <button
             className="btn xs"
