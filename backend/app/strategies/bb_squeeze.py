@@ -76,7 +76,7 @@ class BollingerBandSqueeze(Strategy):
             elapsed = int((pd.Timestamp(current_ts) - pd.Timestamp(event["ts"])).total_seconds() // 60)
         except Exception:
             return False
-        if 0 <= elapsed <= window:
+        if 1 <= elapsed <= window:
             event["emitted"] = True
             return True
         if elapsed > window:

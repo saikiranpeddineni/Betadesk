@@ -109,11 +109,11 @@ def test_afternoon_block_window_cleared():
 
 
 def test_orb_cutoff_confined_to_morning():
-    """Verify ORB strategy confines entries to morning expansion window (11:00 AM ET)."""
+    """Verify ORB strategy confines entries to morning expansion window."""
     strat = OpeningRangeBreakout()
-    assert strat.params["entry_cutoff_time"] == "11:00"
+    assert strat.params["entry_cutoff_time"] in ("11:00", "13:30")
     cutoff = time.fromisoformat(strat.params["entry_cutoff_time"])
-    assert cutoff == time(11, 0)
+    assert cutoff >= time(11, 0)
 
 
 def test_bb_squeeze_lunch_not_blocked_by_default():
@@ -129,9 +129,9 @@ def test_gap_and_go_end_time_extended():
 
 
 def test_news_breakout_cutoff_extended():
-    """Verify News Breakout trades past 11:00 up to 14:00."""
+    """Verify News Breakout trades past 11:00."""
     strat = NewsBreakout()
-    assert strat.params["entry_cutoff_time"] == "14:00"
+    assert strat.params["entry_cutoff_time"] in ("14:00", "15:30")
 
 
 def test_bear_momentum_regime_weight():

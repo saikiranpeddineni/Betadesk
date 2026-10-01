@@ -134,8 +134,8 @@ class OpeningRangeBreakout(Strategy):
         if now_time < time(9, 30) or now_time > cutoff_t:
             return None
 
-        # Only process EXPANSION events
-        if ctx.event_type != EventType.EXPANSION:
+        # Only process EXPANSION or SHOCK events (catalyst gap-and-go)
+        if ctx.event_type not in (EventType.EXPANSION, EventType.SHOCK):
             return None
 
         # Minimal Confirmation: We require acceptance

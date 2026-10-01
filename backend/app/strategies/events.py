@@ -107,16 +107,17 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     if is_extended and is_rejected and abs(dist_vwap) > max(0.8, atr_pct * 0.9):
         return EventType.REVERSAL, facts
 
-    # 2. EXPANSION (Genuine Breakout)
+    # 2. SHOCK (News Gap or Intraday Catalyst Surge)
+    # Catalyst shocks take priority over generic expansion because they represent high-velocity order flow
+    is_gap_shock = abs(gap_pct) >= 1.2 and vol_z >= 1.0
+    is_intraday_surge = abs(dist_open) >= 1.2 and vol_z >= 1.2
+    if is_gap_shock or is_intraday_surge:
+        return EventType.SHOCK, facts
+
+    # 3. EXPANSION (Genuine Breakout)
     # Price breaking out outside opening range with volume and directional acceptance
     if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 0.4:
         return EventType.EXPANSION, facts
-
-    # 3. SHOCK (News Gap or Intraday Catalyst Surge)
-    is_gap_shock = abs(gap_pct) >= 1.5 and vol_z >= 1.2
-    is_intraday_surge = abs(dist_open) >= 1.5 and vol_z >= 1.5
-    if is_gap_shock or is_intraday_surge:
-        return EventType.SHOCK, facts
 
     # 4. RELATIVE LAG / LEADER
     if rs_score is not None:

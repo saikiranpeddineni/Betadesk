@@ -39,9 +39,9 @@ class NewsBreakout(Strategy):
     default_params = {
         "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
         "reward_risk": 2.0,         # 2.0R profit target
-        "entry_cutoff_time": "14:00",  # Allow morning and afternoon catalyst continuation drives
+        "entry_cutoff_time": "15:30",  # Allow morning and afternoon catalyst continuation drives
         "start_time": "09:45",      # Configurable start time (engine configures 09:30)
-        "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
+        "max_stretch_atr": 5.5,     # Allow explosive catalyst runners without chasing blowoffs > 5.5 ATR
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -117,8 +117,15 @@ class NewsBreakout(Strategy):
         vol_z = ctx.facts.volume_z
         atr = float(last_row.get("atr14", close_px * 0.01))
 
-        # Only process high-conviction SHOCK events with volume confirmation
-        if ctx.event_type != EventType.SHOCK or vol_z < 1.2:
+        # Only process high-conviction SHOCK or catalyst EXPANSION events with volume confirmation
+        if ctx.event_type not in (EventType.SHOCK, EventType.EXPANSION) or vol_z < 0.8:
+            return None
+
+        # Require an actual catalyst condition (gap or intraday velocity)
+        dist_open = ctx.facts.distance_from_open_pct or 0.0
+        gap_pct = ctx.facts.gap_pct or 0.0
+        has_catalyst = abs(gap_pct) >= 1.0 or abs(dist_open) >= 1.0 or vol_z >= 1.5
+        if not has_catalyst:
             return None
 
         # Shock bars that closed with wick-dominant rejection get faded next --
@@ -148,18 +155,20 @@ class NewsBreakout(Strategy):
 
         session_high_prev = float(today_df["high"].iloc[:-1].max()) if len(today_df) >= 3 else open_today
         session_low_prev = float(today_df["low"].iloc[:-1].min()) if len(today_df) >= 3 else open_today
+        recent_high_15m = float(today_df["high"].iloc[-15:].max()) if len(today_df) >= 5 else session_high_prev
+        recent_low_15m = float(today_df["low"].iloc[-15:].min()) if len(today_df) >= 5 else session_low_prev
 
-        # 2. Long Setup: Price above VWAP, Gap > 0 or Intraday Surge > 0, holding above open print, green trigger bar closing near highs, breaking session high
-        dist_open = ctx.facts.distance_from_open_pct or 0.0
-        gap_up = ctx.facts.gap_pct > 0 or dist_open > 0
+        # 2. Long Setup: Price above VWAP, Gap > 0 or Intraday Surge > 0, holding above open print, green trigger bar closing near highs, breaking session high or 15m high
+        gap_up = gap_pct > 0 or dist_open > 0
+        is_breakout_long = (close_px >= session_high_prev * 0.995) or (close_px >= recent_high_15m * 0.998)
         if (
             close_px > vwap
             and gap_up
             and long_ok
             and close_px >= open_today
             and is_green_bar
-            and close_ratio_long >= 0.50
-            and close_px >= session_high_prev * 0.998
+            and close_ratio_long >= 0.45
+            and is_breakout_long
         ):
             stop = close_px - self.params["atr_stop_mult"] * atr
             target = close_px + (close_px - stop) * rr
@@ -176,16 +185,17 @@ class NewsBreakout(Strategy):
                 trail_stop_dist=round(close_px - stop, 4),
             )
 
-        # 3. Short Setup: Price below VWAP, Gap < 0 or Intraday Dump < 0, holding below open print, red trigger bar closing near lows, breaking session low
-        gap_down = ctx.facts.gap_pct < 0 or dist_open < 0
+        # 3. Short Setup: Price below VWAP, Gap < 0 or Intraday Dump < 0, holding below open print, red trigger bar closing near lows, breaking session low or 15m low
+        gap_down = gap_pct < 0 or dist_open < 0
+        is_breakdown_short = (close_px <= session_low_prev * 1.005) or (close_px <= recent_low_15m * 1.002)
         if (
             close_px < vwap
             and gap_down
             and short_ok
             and close_px <= open_today
             and is_red_bar
-            and close_ratio_short >= 0.50
-            and close_px <= session_low_prev * 1.002
+            and close_ratio_short >= 0.45
+            and is_breakdown_short
         ):
             stop = close_px + self.params["atr_stop_mult"] * atr
             target = close_px - (stop - close_px) * rr
