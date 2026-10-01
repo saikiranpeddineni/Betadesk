@@ -412,12 +412,31 @@ class RiskManager:
         if bars.empty:
             return RiskDecision(False, "no market data")
         price = signal.price or float(bars["close"].iloc[-1])
+        # 4b. Anti-Squeeze Protection: Forbid shorting tickers with strong positive intraday momentum
+        if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
+            try:
+                dates = bars.index.tz_convert(ET).date
+                today_bars = bars[dates == dates[-1]]
+                if not today_bars.empty:
+                    open_today = float(today_bars.iloc[0]["open"])
+                    if open_today > 0:
+                        intraday_gain_pct = (price - open_today) / open_today * 100.0
+                        if intraday_gain_pct >= 2.0:
+                            return RiskDecision(
+                                False,
+                                f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally from open",
+                            )
+            except Exception:
+                pass
+
         # Live movers have a relaxed price floor ($0.10) to support penny stocks and small-cap momentum
         price_floor = min(0.10, cfg.min_price) if symbol in self.live_mover_symbols else cfg.min_price
         if price < price_floor:
             return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
 
         dvol_floor = min(10_000.0, cfg.min_avg_dollar_volume) if symbol in self.live_mover_symbols else cfg.min_avg_dollar_volume
+        if symbol in self.live_mover_symbols and price < 1.50:
+            dvol_floor = min(3_000.0, dvol_floor)
         if dvol_floor > 0:
             recent = bars.tail(30)
             avg_dollar_vol = float((recent["close"] * recent["volume"]).mean()) if not recent.empty else 0.0

@@ -144,8 +144,8 @@ class Settings(BaseSettings):
 
     # Risk defaults (seed RiskConfig)
     risk_per_trade_pct: float = Field(0.75, validation_alias="RISK_PER_TRADE_PCT")
-    max_dollar_risk: float = Field(750.0, validation_alias="MAX_DOLLAR_RISK")
-    min_dollar_risk: float = Field(0.0, validation_alias="MIN_DOLLAR_RISK")
+    max_dollar_risk: float = Field(500.0, validation_alias="MAX_DOLLAR_RISK")
+    min_dollar_risk: float = Field(100.0, validation_alias="MIN_DOLLAR_RISK")
     max_position_pct: float = Field(35.0, validation_alias="MAX_POSITION_PCT")
     max_order_shares: int = Field(20000, validation_alias="MAX_ORDER_SHARES")
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")

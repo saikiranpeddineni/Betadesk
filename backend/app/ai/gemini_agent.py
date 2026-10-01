@@ -666,7 +666,8 @@ Telemetry Data:
 
 Decision Criteria:
 1. TRAP DETECTION:
-   - Parabolic blow-off top: Longs extended > 2.5x ATR above VWAP with extreme RSI (>80) are exhaustion traps -> REJECT.
+   - Parabolic blow-off top: Longs extended > 3.0x ATR above VWAP with high RSI (>80) WITHOUT volume expansion (vol_z < 1.0) are exhaustion traps -> REJECT.
+   - Dynamic Momentum Runners: For momentum, relative_strength, and gap_and_go with surging volume (vol_z >= 1.0) and price above VWAP, higher RSI (75-88) and VWAP distance (3-6 ATR) is institutional continuation -> DO NOT REJECT as exhaustion; APPROVE.
    - Low-volume fakeouts: Volume Z-score < 0.0 or fighting SPY broad market downtrend -> REJECT.
    - Breakout Below VWAP Trap: For breakout strategies (orb, gap_and_go, news_breakout, momentum), a LONG breakout attempted while price is below VWAP (< -0.2 ATR) is a severe counter-trend trap -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
    - Falling knife / Dead-cat bounce: Shorting oversold bottom or buying into crashing market -> REJECT.
