@@ -102,12 +102,14 @@ class GeminiAgentCouncil:
         client = await self._get_client()
         models_to_try = [self.model] + self._fallback_models
         resp: httpx.Response | None = None
+        last_exc: Exception | None = None
 
         for i, model in enumerate(models_to_try):
             url = f"{GEMINI_API_URL.format(model=model)}?key={self.api_key}"
             try:
                 resp = await client.post(url, json=payload)
             except Exception as exc:  # noqa: BLE001
+                last_exc = exc
                 applog.warning("gemini_agent", f"[{label}] {model} connection error ({type(exc).__name__}): {exc}")
                 continue
 
@@ -133,8 +135,9 @@ class GeminiAgentCouncil:
             applog.warning("gemini_agent", f"[{label}] {model} returned {resp.status_code}: {resp.text[:120]}")
             return resp
 
-        # Should not be reached, but satisfy type-checker
-        return resp  # type: ignore[return-value]
+        if resp is None and last_exc is not None:
+            raise last_exc
+        return resp
 
     # ------------------------------------------------------------------
     # Entry Evaluation
@@ -183,7 +186,7 @@ class GeminiAgentCouncil:
 
             resp = await self._call_gemini(payload, label="entry")
 
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return self._deterministic_evaluate_entry(
                     signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
                 )
@@ -417,7 +420,7 @@ class GeminiAgentCouncil:
 
             resp = await self._call_gemini(payload, label="exit")
 
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r, strategy_reason)
 
             data = resp.json()
@@ -532,7 +535,7 @@ class GeminiAgentCouncil:
 
             resp = await self._call_gemini(payload, label="harvest")
 
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return self._deterministic_evaluate_profit_harvest(position, df, cur_r, peak_r, current_target_r)
 
             data = resp.json()

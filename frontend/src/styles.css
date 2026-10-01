@@ -221,32 +221,73 @@ input.num { font-family: var(--mono); }
 /* ============ watchlist ============ */
 
 .watch-row {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 2px 8px;
-  padding: 7px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 12px;
   cursor: pointer;
   border-left: 2px solid transparent;
   transition: background 0.1s;
 }
 .watch-row:hover { background: var(--panel-2); }
 .watch-row.selected { background: var(--panel-2); border-left-color: var(--accent); }
-.watch-row .sym { font-weight: 700; font-size: 12.5px; }
-.watch-row .px { text-align: right; font-weight: 600; }
-.watch-row .sub { font-size: 10.5px; color: var(--faint); }
-.watch-row .chg { text-align: right; font-size: 11px; font-weight: 600; }
-.watch-row .del { visibility: hidden; color: var(--faint); background: none; border: none; cursor: pointer; font-size: 11px; padding: 0 2px; }
+
+.watch-row .watch-top,
+.watch-row .watch-bot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+
+.watch-row .sym {
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: 0.2px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.watch-row .px {
+  text-align: right;
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--text);
+}
+.watch-row .sub {
+  font-size: 11px;
+  color: var(--faint);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.watch-row .chg {
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.watch-row .del {
+  visibility: hidden;
+  color: var(--faint);
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+  line-height: 1;
+}
 .watch-row:hover .del { visibility: visible; }
 .watch-row .del:hover { color: var(--red); }
 
 .mover-tag {
   display: inline-block;
-  margin-left: 4px;
-  padding: 0 4px;
+  margin-left: 2px;
+  padding: 1px 4px;
   border-radius: 3px;
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 700;
-  line-height: 14px;
+  line-height: 12px;
   vertical-align: middle;
 }
 .mover-gainer { color: var(--green); background: rgba(80, 200, 120, 0.12); }

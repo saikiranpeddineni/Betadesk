@@ -75,11 +75,18 @@ class Rsi2Reversion(Strategy):
                     price=close,
                 )
 
-            # Avoid premature exit: Only exit on RSI normalization IF trade has achieved structural profit target (>= 1.75R)
+            # Avoid premature exit: Only exit on RSI normalization IF trade has achieved structural profit target (>= 1.75 ATR)
             entry_px = ctx.position.avg_entry_price
             min_profit_r = p.get("rsi2_profit_r", 1.75)
             initial = ctx.position.initial_qty
             is_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
+
+            # True Financial Risk Unit (in sync with portfolio tracker's initial_risk_per_share)
+            stop_px = ctx.position.stop_loss
+            if stop_px is not None and abs(entry_px - stop_px) > 1e-4:
+                risk_unit = abs(entry_px - stop_px)
+            else:
+                risk_unit = max(entry_px * p.get("min_stop_pct", 0.006), p.get("atr_stop_mult", 1.5) * atr)
 
             # Active runners: Let them run with the progressive profit ladder!
             # Only exit runner if extreme exhaustion spike (RSI >= 95 or <= 5) or EOD (15:55 ET)
@@ -87,12 +94,13 @@ class Rsi2Reversion(Strategy):
                 if (ctx.position.qty > 0 and rsi2 >= 95.0 and (close - entry_px) >= 2.5 * atr) or \
                    (ctx.position.qty < 0 and rsi2 <= 5.0 and (entry_px - close) >= 2.5 * atr):
                     profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
+                    r_mult = profit_dist / risk_unit
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.EXIT,
                         confidence=1.0,
                         strategy=self.name,
-                        reason=f"Exhaustion peak harvest on runner (RSI2 {rsi2:.0f}, +{profit_dist/atr:.1f}R)",
+                        reason=f"Exhaustion peak harvest on runner (RSI2 {rsi2:.0f}, +{r_mult:.1f}R)",
                         price=close,
                     )
                 return None
@@ -106,12 +114,13 @@ class Rsi2Reversion(Strategy):
                     if action == SignalAction.SCALE_OUT_HALF:
                         self._scaled_out.add(symbol)
                     norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
+                    r_mult = profit_dist / risk_unit
                     return Signal(
                         symbol=symbol,
                         action=action,
                         confidence=0.9,
                         strategy=self.name,
-                        reason=f"RSI(2) profit normalization ({norm_label}, {rsi2:.0f}, +{profit_dist/atr:.1f}R)",
+                        reason=f"RSI(2) profit normalization ({norm_label}, {rsi2:.0f}, +{r_mult:.1f}R)",
                         price=close,
                     )
             elif ctx.position.qty < 0:
@@ -123,12 +132,13 @@ class Rsi2Reversion(Strategy):
                     if action == SignalAction.SCALE_OUT_HALF:
                         self._scaled_out.add(symbol)
                     norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
+                    r_mult = profit_dist / risk_unit
                     return Signal(
                         symbol=symbol,
                         action=action,
                         confidence=0.9,
                         strategy=self.name,
-                        reason=f"RSI(2) profit normalization ({norm_label}, {rsi2:.0f}, +{profit_dist/atr:.1f}R)",
+                        reason=f"RSI(2) profit normalization ({norm_label}, {rsi2:.0f}, +{r_mult:.1f}R)",
                         price=close,
                     )
             return None
