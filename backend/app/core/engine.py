@@ -919,6 +919,35 @@ class TradingEngine:
             # Strictly enforced: exactly ONE partial scale-out permitted per trade to eliminate odd-lot churn.
             if position is None or abs(position.qty) < 2 or symbol.upper() in self._scaled_out_symbols:
                 continue
+
+            all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
+            all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
+            if all_or_nothing:
+                # Under Option B, route through Gemini for all-or-nothing exit decision
+                gemini_council = getattr(self, "gemini_council", None)
+                if gemini_council and gemini_council.enabled and not is_eod:
+                    risk = getattr(lot, "initial_risk_per_share", 0.0) if lot else 0.0
+                    dir_mult = 1.0 if position.qty > 0 else -1.0
+                    cur_r = ((position.market_price - position.avg_entry_price) * dir_mult) / risk if risk > 0 else 0.0
+                    peak_r = max(self._peak_r.get(symbol.upper(), 0.0), cur_r)
+                    exit_dec = await gemini_council.evaluate_exit(
+                        position=position,
+                        df=df,
+                        age_minutes=trade_age_mins,
+                        cur_r=cur_r,
+                        peak_r=peak_r,
+                        strategy_reason=f"Scale-out proposed: {sig.reason}",
+                    )
+                    if not exit_dec.should_exit:
+                        applog.info("engine", f"GEMINI VETOED {symbol} scale-out ({sig.reason}): {exit_dec.reason} -- holding full position")
+                        continue
+                    else:
+                        applog.info("engine", f"GEMINI CONFIRMED {symbol} full harvest on scale-out signal: {exit_dec.reason}")
+                        await self.broker.close_position(symbol, reason=f"Gemini Full Harvest: {sig.reason}")
+                        await self._drain_fills(now)
+                        self._scaled_out_symbols.add(symbol.upper())
+                        continue
+
             pos_qty = abs(position.qty)
             scale_qty = float(int(pos_qty // 2))
             applog.info("engine", f"{symbol}: strategy scale out -- {sig.reason}")
