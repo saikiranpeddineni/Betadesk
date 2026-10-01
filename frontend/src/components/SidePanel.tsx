@@ -47,9 +47,17 @@ function InsightsPanel() {
               {gemini.has_key ? `Gemini: ${gemini.model}` : "Gemini Quant"}
             </span>
           )}
-          <span className="faint" style={{ textTransform: "none", letterSpacing: 0 }}>
+          <span className="faint" style={{ textTransform: "none", letterSpacing: 0, fontSize: 11 }}>
             {model?.trained ? "ML model" : "heuristic"}
           </span>
+          <button
+            className="btn xs"
+            onClick={train}
+            disabled={training}
+            title={model?.trained ? "Retrain Gradient Boosting ML model on latest 30-day bars" : "Train ML model"}
+          >
+            {training ? "Training…" : model?.trained ? "Retrain" : "Train"}
+          </button>
         </div>
       </div>
       <div className="panel-body">

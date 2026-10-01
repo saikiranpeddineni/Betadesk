@@ -178,6 +178,7 @@ body {
 .btn.danger:hover:not(:disabled) { background: #dc2f2f; }
 .btn.ghost { background: transparent; }
 .btn.sm { padding: 3px 9px; font-size: 11px; }
+.btn.xs { padding: 2px 7px; font-size: 10px; height: 20px; line-height: 1; border-radius: 4px; }
 .btn.icon { padding: 6px 8px; }
 
 select, input[type="text"], input[type="number"] {
