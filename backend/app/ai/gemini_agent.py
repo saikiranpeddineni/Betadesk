@@ -132,7 +132,7 @@ class GeminiAgentCouncil:
             resp = await client.post(url, json=payload)
             if resp.status_code in (503, 429):
                 # High-demand capacity spike on Google servers: immediate failover to alternative fast model
-                fallback_model = "gemini-3.5-flash-lite" if "flash-lite" not in self.model else "gemini-3.8-flash"
+                fallback_model = "gemini-3.1-flash-lite" if "3.5-flash-lite" in self.model else "gemini-3.5-flash-lite"
                 applog.info("gemini_agent", f"{self.model} returned {resp.status_code} (demand spike) -- failover to {fallback_model}")
                 fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
                 try:
@@ -378,7 +378,7 @@ class GeminiAgentCouncil:
             resp = await client.post(url, json=payload)
             if resp.status_code in (503, 429):
                 # High-demand capacity spike on Google servers: immediate failover to alternative fast model
-                fallback_model = "gemini-3.5-flash-lite" if "flash-lite" not in self.model else "gemini-3.8-flash"
+                fallback_model = "gemini-3.1-flash-lite" if "3.5-flash-lite" in self.model else "gemini-3.5-flash-lite"
                 applog.info("gemini_agent", f"{self.model} returned {resp.status_code} (demand spike) on exit check -- failover to {fallback_model}")
                 fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
                 try:
@@ -504,7 +504,7 @@ class GeminiAgentCouncil:
             client = await self._get_client()
             resp = await client.post(url, json=payload)
             if resp.status_code in (503, 429):
-                fallback_model = "gemini-3.5-flash-lite" if "flash-lite" not in self.model else "gemini-3.8-flash"
+                fallback_model = "gemini-3.1-flash-lite" if "3.5-flash-lite" in self.model else "gemini-3.5-flash-lite"
                 applog.info("gemini_agent", f"{self.model} returned {resp.status_code} on harvest check -- failover to {fallback_model}")
                 fb_url = f"{GEMINI_API_URL.format(model=fallback_model)}?key={self.api_key}"
                 try:
