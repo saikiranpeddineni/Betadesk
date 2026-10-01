@@ -37,8 +37,8 @@ class GapAndGo(Strategy):
     }
     default_params = {
         "min_gap_pct": 2.0,     # minimum gap percentage to qualify
-        "vol_z_min": 2.0,       # minimum volume Z-score for conviction (standard institutional threshold)
-        "max_ext_vwap_atr": 2.0,  # bidirectional anti-chase: max ATRs from VWAP (prevents chasing exhausted flushes or blowoffs)
+        "vol_z_min": 1.0,       # minimum volume Z-score for conviction (calibrated for momentum runners)
+        "max_ext_vwap_atr": 4.5,  # bidirectional anti-chase: max ATRs from VWAP (permits dynamic momentum runners)
         # Location floor for longs: gap-UP continuation requires proximity to the
         # session high. A close more than k * ATR below the high means the gap
         # already failed intraday and the entry is catching the fade, not the

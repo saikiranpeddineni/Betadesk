@@ -81,8 +81,11 @@ class RelativeStrength(Strategy):
         dist_vwap = ctx.facts.distance_from_vwap_pct
         atr = float(last_row.get("atr14", close_px * 0.015))
 
-        # Local 30-bar high/low for breakout confirmation
-        local_df = df.iloc[-30:-1]
+        # Local 30-bar high/low for breakout confirmation (adaptive slice for newly scanned symbols)
+        lookback = min(len(df) - 1, 30)
+        if lookback < 5:
+            return None
+        local_df = df.iloc[-lookback:-1]
         if local_df.empty:
             return None
 

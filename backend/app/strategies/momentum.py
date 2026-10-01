@@ -20,7 +20,7 @@ class MomentumCross(Strategy):
     description = "EMA9/EMA20 crossover aligned with VWAP and MACD momentum"
     default_params = {
         "rsi_min": 50.0,
-        "rsi_max": 78.0,
+        "rsi_max": 85.0,
         "vol_z_min": 0.0,
         "atr_stop_mult": 2.0,
         "reward_risk": 2.5,
@@ -216,8 +216,9 @@ class MomentumCross(Strategy):
             structural_uptrend = session_open > ema20_now
             structural_downtrend = session_open < ema20_now
 
+        max_long_stretch = 4.5 if (ctx.mover_bias == "gainer" or (ctx.mover_change_pct and ctx.mover_change_pct >= 5.0)) else 2.5
         is_long_structurally_sound, long_block_reason = _entry_location_assessment(
-            symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=2.5
+            symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=max_long_stretch
         )
         is_short_structurally_sound, short_block_reason = _entry_location_assessment(
             symbol, close, vwap_now, effective_atr, OrderSide.SELL, max_stretch_atr=2.5
@@ -264,11 +265,12 @@ class MomentumCross(Strategy):
         if getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
             short_trigger = False
 
+        eff_rsi_max = 88.0 if ctx.mover_bias == "gainer" else p["rsi_max"]
         if (
             long_trigger
             and close > vwap_now
             and (float(last["macd_hist"]) > float(prev["macd_hist"]) or continuation_long)
-            and p["rsi_min"] <= rsi <= p["rsi_max"]
+            and p["rsi_min"] <= rsi <= eff_rsi_max
             and not structural_downtrend  # Don't buy if EMA20 is still below VWAP (bearish regime)
             and is_long_structurally_sound
         ):
