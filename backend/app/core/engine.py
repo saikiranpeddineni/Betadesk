@@ -850,78 +850,82 @@ class TradingEngine:
 
         for sig in exits:
             position = await self._current_position(symbol)
-            if sig.action == SignalAction.EXIT:
-                if position is not None:
-                    # Runner Incubation & Anti-Panic Guard:
-                    # Do NOT panic exit during the incubation window unless it is an EOD exit (15:55 ET).
-                    now_et = now.astimezone(ET).time()
-                    is_eod = now_et >= time(15, 55)
-                    lot = self.portfolio._lots.get(symbol.upper()) if getattr(self, "portfolio", None) else None
-                    entry_ts = getattr(lot, "entry_ts", None) if lot else getattr(position, "opened_at", None)
-                    trade_age_mins = (now - entry_ts).total_seconds() / 60.0 if entry_ts else 999.0
-                    risk_cfg = getattr(self, "risk_config", None)
-                    incubation_min = float(getattr(risk_cfg, "bot_incubation_minutes", 15.0) or 15.0)
+            if position is None:
+                continue
 
-                    if not is_eod and trade_age_mins < incubation_min:
+            now_et = now.astimezone(ET).time()
+            is_eod = now_et >= time(15, 55)
+            lot = self.portfolio._lots.get(symbol.upper()) if getattr(self, "portfolio", None) else None
+            entry_ts = getattr(lot, "entry_ts", None) if lot else getattr(position, "opened_at", None)
+            trade_age_mins = (now - entry_ts).total_seconds() / 60.0 if entry_ts else 999.0
+
+            if sig.action == SignalAction.EXIT:
+                # Runner Incubation & Anti-Panic Guard:
+                # Do NOT panic exit during the incubation window unless it is an EOD exit (15:55 ET).
+                risk_cfg = getattr(self, "risk_config", None)
+                incubation_min = float(getattr(risk_cfg, "bot_incubation_minutes", 15.0) or 15.0)
+
+                if not is_eod and trade_age_mins < incubation_min:
+                    applog.info(
+                        "engine",
+                        f"{symbol}: trade age {trade_age_mins:.1f}m < {incubation_min:.0f}m incubation window -- "
+                        f"suppressing premature panic exit ({sig.reason}) to let long-running trade develop",
+                    )
+                    continue
+
+                # --- Gemini AI Exit Arbiter ---
+                gemini_council = getattr(self, "gemini_council", None)
+                if gemini_council and gemini_council.enabled and not is_eod:
+                    risk = getattr(lot, "initial_risk_per_share", 0.0) if lot else 0.0
+                    if not risk or risk <= 0:
+                        risk = abs(position.avg_entry_price * 0.01)
+                    dir_mult = 1.0 if position.qty > 0 else -1.0
+                    cur_r = ((position.market_price - position.avg_entry_price) * dir_mult) / risk if risk > 0 else 0.0
+                    peak_r = max(self._peak_r.get(symbol.upper(), 0.0), cur_r)
+
+                    exit_dec = await gemini_council.evaluate_exit(
+                        position=position,
+                        df=df,
+                        age_minutes=trade_age_mins,
+                        cur_r=cur_r,
+                        peak_r=peak_r,
+                        strategy_reason=sig.reason,
+                    )
+                    self.publish(
+                        "insight",
+                        self.insights.on_gemini_decision(
+                            symbol=symbol,
+                            verdict=exit_dec.urgency,
+                            reason=exit_dec.reason,
+                            trap_risk="HIGH" if exit_dec.should_exit else "LOW",
+                        ).model_dump(mode="json"),
+                    )
+                    if not exit_dec.should_exit:
                         applog.info(
                             "engine",
-                            f"{symbol}: trade age {trade_age_mins:.1f}m < {incubation_min:.0f}m incubation window -- "
-                            f"suppressing premature panic exit ({sig.reason}) to let long-running trade develop",
+                            f"GEMINI VETOED {symbol} strategy exit ({sig.reason}): {exit_dec.reason} (conf: {exit_dec.confidence:.2f}) -- holding runner",
                         )
                         continue
-
-                    # --- Gemini AI Exit Arbiter ---
-                    gemini_council = getattr(self, "gemini_council", None)
-                    if gemini_council and gemini_council.enabled and not is_eod:
-                        risk = getattr(lot, "initial_risk_per_share", 0.0) if lot else 0.0
-                        if not risk or risk <= 0:
-                            risk = abs(position.avg_entry_price * 0.01)
-                        dir_mult = 1.0 if position.qty > 0 else -1.0
-                        cur_r = ((position.market_price - position.avg_entry_price) * dir_mult) / risk if risk > 0 else 0.0
-                        peak_r = max(self._peak_r.get(symbol.upper(), 0.0), cur_r)
-
-                        exit_dec = await gemini_council.evaluate_exit(
-                            position=position,
-                            df=df,
-                            age_minutes=trade_age_mins,
-                            cur_r=cur_r,
-                            peak_r=peak_r,
-                            strategy_reason=sig.reason,
+                    else:
+                        applog.info(
+                            "engine",
+                            f"GEMINI CONFIRMED {symbol} strategy exit: {exit_dec.reason} (conf: {exit_dec.confidence:.2f})",
                         )
-                        self.publish(
-                            "insight",
-                            self.insights.on_gemini_decision(
-                                symbol=symbol,
-                                verdict=exit_dec.urgency,
-                                reason=exit_dec.reason,
-                                trap_risk="HIGH" if exit_dec.should_exit else "LOW",
-                            ).model_dump(mode="json"),
-                        )
-                        if not exit_dec.should_exit:
-                            applog.info(
-                                "engine",
-                                f"GEMINI VETOED {symbol} strategy exit ({sig.reason}): {exit_dec.reason} (conf: {exit_dec.confidence:.2f}) -- holding runner",
-                            )
-                            continue
-                        else:
-                            applog.info(
-                                "engine",
-                                f"GEMINI CONFIRMED {symbol} strategy exit: {exit_dec.reason} (conf: {exit_dec.confidence:.2f})",
-                            )
 
-                    applog.info("engine", f"{symbol}: strategy exit approved -- {sig.reason}")
-                    await self.broker.close_position(symbol, reason=sig.reason)
-                    await self._drain_fills(now)
-                    self._trail_water.pop(symbol.upper(), None)
-                    self._scaled_out_symbols.discard(symbol.upper())
+                applog.info("engine", f"{symbol}: strategy exit approved -- {sig.reason}")
+                await self.broker.close_position(symbol, reason=sig.reason)
+                await self._drain_fills(now)
+                self._trail_water.pop(symbol.upper(), None)
+                self._scaled_out_symbols.discard(symbol.upper())
                 continue
             # SCALE_OUT_HALF: sell an integer half, resize protection only after fill.
             # Strictly enforced: exactly ONE partial scale-out permitted per trade to eliminate odd-lot churn.
             if position is None or abs(position.qty) < 2 or symbol.upper() in self._scaled_out_symbols:
                 continue
 
+            settings = getattr(self, "settings", None)
             all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
-            all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
+            all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else (getattr(settings, "bot_all_or_nothing_exit", False) if settings else False)
             if all_or_nothing:
                 # Under Option B, route through Gemini for all-or-nothing exit decision
                 gemini_council = getattr(self, "gemini_council", None)
