@@ -213,10 +213,25 @@ class BearMomentum(Strategy):
             if stretch_pct > 15.0:
                 is_bnf_panic = True
 
+        # Trend continuation: in an intact downtrend, price tests EMA9 and confirms resistance
+        ema9_val = float(last["ema9"])
+        ema20_val = float(last["ema20"])
+        high_px = float(last["high"])
+        open_px = float(last["open"])
+
+        continuation_short = (
+            ema9_val < ema20_val
+            and high_px >= ema9_val * 0.998
+            and close < open_px
+            and close <= ema9_val
+            and float(last["macd_hist"]) < 0
+        )
+        short_trigger = crossed_down or continuation_short
+
         if (
-            crossed_down
+            short_trigger
             and close < vwap_now
-            and float(last["macd_hist"]) < float(prev["macd_hist"])
+            and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
             and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
             and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
             and is_short_structurally_sound
@@ -232,12 +247,13 @@ class BearMomentum(Strategy):
 
             stop = close + p["atr_stop_mult"] * effective_atr
 
+            trigger_reason = "EMA9<EMA20 cross" if crossed_down else "EMA9 rejection continuation"
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}",
+                reason=f"{trigger_reason} below VWAP, MACD falling, RSI {rsi:.0f}",
                 price=close,
                 stop_loss=stop,
                 omit_take_profit=True,

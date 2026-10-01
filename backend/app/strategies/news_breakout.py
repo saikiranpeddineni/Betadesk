@@ -118,7 +118,7 @@ class NewsBreakout(Strategy):
         atr = float(last_row.get("atr14", close_px * 0.01))
 
         # Only process high-conviction SHOCK events with volume confirmation
-        if ctx.event_type != EventType.SHOCK or vol_z < 2.0:
+        if ctx.event_type != EventType.SHOCK or vol_z < 1.2:
             return None
 
         # Shock bars that closed with wick-dominant rejection get faded next --
@@ -149,10 +149,12 @@ class NewsBreakout(Strategy):
         session_high_prev = float(today_df["high"].iloc[:-1].max()) if len(today_df) >= 3 else open_today
         session_low_prev = float(today_df["low"].iloc[:-1].min()) if len(today_df) >= 3 else open_today
 
-        # 2. Long Setup: Price above VWAP, Gap > 0, holding above open print, green trigger bar closing near highs, breaking session high
+        # 2. Long Setup: Price above VWAP, Gap > 0 or Intraday Surge > 0, holding above open print, green trigger bar closing near highs, breaking session high
+        dist_open = ctx.facts.distance_from_open_pct or 0.0
+        gap_up = ctx.facts.gap_pct > 0 or dist_open > 0
         if (
             close_px > vwap
-            and ctx.facts.gap_pct > 0
+            and gap_up
             and long_ok
             and close_px >= open_today
             and is_green_bar
@@ -167,17 +169,18 @@ class NewsBreakout(Strategy):
                 action=SignalAction.ENTER_LONG,
                 confidence=0.85,
                 strategy=self.name,
-                reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Gap Up",
+                reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge",
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(close_px - stop, 4),
             )
 
-        # 3. Short Setup: Price below VWAP, Gap < 0, holding below open print, red trigger bar closing near lows, breaking session low
+        # 3. Short Setup: Price below VWAP, Gap < 0 or Intraday Dump < 0, holding below open print, red trigger bar closing near lows, breaking session low
+        gap_down = ctx.facts.gap_pct < 0 or dist_open < 0
         if (
             close_px < vwap
-            and ctx.facts.gap_pct < 0
+            and gap_down
             and short_ok
             and close_px <= open_today
             and is_red_bar

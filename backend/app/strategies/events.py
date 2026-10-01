@@ -109,11 +109,13 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
 
     # 2. EXPANSION (Genuine Breakout)
     # Price breaking out outside opening range with volume and directional acceptance
-    if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 0.8:
+    if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 0.4:
         return EventType.EXPANSION, facts
 
-    # 3. SHOCK (News/Event Gap)
-    if abs(gap_pct) >= 2.0 and vol_z >= 2.0:
+    # 3. SHOCK (News Gap or Intraday Catalyst Surge)
+    is_gap_shock = abs(gap_pct) >= 1.5 and vol_z >= 1.2
+    is_intraday_surge = abs(dist_open) >= 1.5 and vol_z >= 1.5
+    if is_gap_shock or is_intraday_surge:
         return EventType.SHOCK, facts
 
     # 4. RELATIVE LAG / LEADER
