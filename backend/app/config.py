@@ -174,12 +174,13 @@ class Settings(BaseSettings):
     daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
 
     # Runner & Profit Protection
+    bot_all_or_nothing_exit: bool = Field(True, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
     bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
     bot_bank_1r: bool = Field(False, validation_alias="BOT_BANK_1R")
-    bot_green_floor_r: float = Field(0.35, validation_alias="BOT_GREEN_FLOOR_R")
-    bot_ladder_arm_r: float = Field(1.75, validation_alias="BOT_LADDER_ARM_R")
+    bot_green_floor_r: float = Field(0.80, validation_alias="BOT_GREEN_FLOOR_R")
+    bot_ladder_arm_r: float = Field(2.00, validation_alias="BOT_LADDER_ARM_R")
     bot_ladder_buffer_r: float = Field(0.75, validation_alias="BOT_LADDER_BUFFER_R")
-    bot_be_arm_r: float = Field(1.20, validation_alias="BOT_BE_ARM_R")
+    bot_be_arm_r: float = Field(1.60, validation_alias="BOT_BE_ARM_R")
     bot_time_stop_min: float = Field(0.0, validation_alias="BOT_TIME_STOP_MIN")
     bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")
     bot_trail_after_proof: bool = Field(True, validation_alias="BOT_TRAIL_AFTER_PROOF")

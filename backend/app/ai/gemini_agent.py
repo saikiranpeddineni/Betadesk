@@ -701,13 +701,14 @@ Position Telemetry:
 - Strategy Exit Signal Reason: {t['strategy_reason']}
 
 CORE TRADING PHILOSOPHY:
-1. MAXIMIZE RUNNER PROFITS & PREVENT PREMATURE PANIC EXITS:
-   - Routine pullbacks to EMA20 or VWAP with normal volume are NOT exit signals. They are normal trend continuation consolidations.
-   - Do NOT exit simply due to minor indicator dips or micro fluctuations if the broader trend is holding. Default to HOLD to let winners run.
+1. MAXIMIZE RUNNER PROFITS & STRICTLY FORBID PREMATURE / PANIC EXITS:
+   - Routine pullbacks to EMA20 or VWAP with normal/declining volume are HEALTHY CONSOLIDATIONS, NOT exit signals. Default to HOLD.
+   - Do NOT exit on minor indicator dips, temporary red bars, or micro fluctuations if the broader trend is holding.
+   - NEVER confirm an exit for trivial micro-profits (+0.1R to +0.3R / $2-$20) when the trade setup is still intact. Give winners room to reach peak R.
 2. WHEN TO CONFIRM AN EXIT:
-   - Severe institutional breakdown: Price persistently below VWAP on heavy selling pressure.
+   - Severe institutional breakdown: Price breaks and closes cleanly below VWAP on heavy selling volume (vol_z >= 1.5).
+   - Clear parabolic blow-off exhaustion climax at multi-R target (+2.5R+).
    - Dead-money stagnation: Trade has been open past the incubation window with collapsed volume and zero follow-through.
-   - Large profit milestone reached or clear parabolic exhaustion climax.
 
 Output STRICT JSON only:
 {{
@@ -754,10 +755,12 @@ Output STRICT JSON only:
     def _build_harvest_prompt(self, t: dict[str, Any]) -> str:
         return f"""You are the Chief Quantitative Portfolio Manager and Head of Trade Execution at a premier hedge fund.
 A profitable open trade has crossed an R-multiple milestone (+{t['peak_r']}R).
+Your mandate is ALL-OR-NOTHING PEAK PROFIT HARVESTING (no tiny partial bits and pieces).
+
 Decide whether to:
-1. "EXTEND_RUNNER": Momentum is accelerating with high volume and clean structure. DO NOT bank profits yet. Let 100% of the position ride to capture a massive +2.0R to +4.0R runner.
-2. "BANK_50": Momentum is showing normal deceleration, consolidation, or nearing resistance. Bank 50% shares now to lock in cash flow, while letting the remaining 50% runner trail.
-3. "HARVEST_ALL": Extreme parabolic climax, exhaustion wick, or severe blow-off volume. Close 100% of the position immediately to lock in the peak gain.
+1. "EXTEND_RUNNER": Momentum is strong, volume is healthy, or structure is intact. DO NOT exit yet. Let 100% of the position ride to capture a massive +2.0R to +5.0R peak runner.
+2. "HARVEST_ALL": The position has reached peak R expansion, hit multi-R target (+2.0R+), or exhibits clear parabolic climax / exhaustion. Close 100% of the position immediately in one clean trade to lock in maximum peak profit.
+3. "BANK_50": Only if intermediate scale-out is strictly needed; otherwise choose HARVEST_ALL when peak profit is achieved.
 
 Position & Momentum Telemetry:
 - Symbol: {t['symbol']} | Direction: {t['direction']} | Shares: {t['qty']}
@@ -769,14 +772,13 @@ Position & Momentum Telemetry:
 - RSI14: {t['rsi14']} | Trend EMA Alignment: {t['trend']}
 
 GUIDELINES:
-- If Volume Z-Score is >= 1.0, trend alignment is strong, and price is not overextended (> 2.5 ATR), PREFER "EXTEND_RUNNER" with a higher target_r (e.g. 2.0, 2.5, 3.0) so we capture big outlier winners without cutting them short.
-- If approaching key psychological levels (+2R, +3R) or volume is tapering off, choose "BANK_50" to bank profit and trail the rest.
-- If RSI > 80 (or < 20 for short) with extreme VWAP extension (> 2.5 ATR) or blow-off exhaustion, choose "HARVEST_ALL".
+- If Volume Z-Score is >= 1.0, trend alignment is strong, and price is not at a blow-off extreme, ALWAYS choose "EXTEND_RUNNER" with a higher target_r (e.g. 2.0, 2.5, 3.0, 4.0) so we capture the full explosive move.
+- When peak profit is reached (+2R to +4R+) or volume rolls over with clear exhaustion, choose "HARVEST_ALL" to lock in the full win in one shot.
 
 Output STRICT JSON only:
 {{
-  "action": "EXTEND_RUNNER" | "BANK_50" | "HARVEST_ALL",
-  "target_r": <float for next milestone target, e.g. 2.0, 2.5, 3.0>,
+  "action": "EXTEND_RUNNER" | "HARVEST_ALL" | "BANK_50",
+  "target_r": <float for next milestone target, e.g. 2.0, 2.5, 3.0, 4.0>,
   "confidence": <float between 0.0 and 1.0>,
   "reason": "<concise 1-sentence analytical justification>"
 }}"""

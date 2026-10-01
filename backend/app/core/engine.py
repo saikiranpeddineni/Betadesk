@@ -1396,6 +1396,19 @@ class TradingEngine:
                     continue
                 elif bank_1r_on or (harvest_dec and harvest_dec.action == "BANK_50"):
                     pos_qty = abs(pos.qty)
+                    all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
+                    all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
+
+                    if all_or_nothing:
+                        applog.info(
+                            "engine",
+                            f"{sym}: ALL-OR-NOTHING EXIT: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})",
+                        )
+                        await self.broker.close_position(sym, reason=f"Gemini Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
+                        self._banked_1r.add(sym)
+                        self._scaled_out_symbols.add(sym)
+                        continue
+
                     if pos_qty >= 2:
                         bank_qty = float(int(pos_qty // 2))
                         self._scaled_out_symbols.add(sym)
@@ -1436,7 +1449,13 @@ class TradingEngine:
                 )
                 if is_exhaustion and lot.strategy and lot.strategy != "manual":
                     cur_pos = await self._current_position(sym)
-                    if cur_pos is not None and abs(cur_pos.qty) >= 2:
+                    if cur_pos is not None and abs(cur_pos.qty) >= 1:
+                        all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
+                        all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
+                        if all_or_nothing or abs(cur_pos.qty) < 2:
+                            await self.broker.close_position(sym, reason=f"Exhaustion Peak Harvest: RSI2={rsi2:.0f}, {vwap_dist:.1f}x ATR VWAP stretch")
+                            harvested.add(sym)
+                            continue
                         harvest_qty = float(int(abs(cur_pos.qty) // 2))
                         try:
                             await self.broker.resize_protective_orders(sym, abs(cur_pos.qty) - harvest_qty)

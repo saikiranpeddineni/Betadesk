@@ -131,11 +131,34 @@ class PortfolioTracker:
             strategy=lot.strategy,
             exit_reason=fill.reason or "exit",
         )
-        self.trades.append(trade)
+
+        # Consolidate rapid broker partial fills (e.g. 104 sh + 109 sh within 5s at same exit px)
+        if (
+            self.trades
+            and self.trades[-1].symbol == symbol
+            and self.trades[-1].side == trade.side
+            and abs(self.trades[-1].exit_price - trade.exit_price) < 1e-4
+            and abs((trade.exit_at - self.trades[-1].exit_at).total_seconds()) <= 5.0
+            and self.trades[-1].exit_reason == trade.exit_reason
+        ):
+            prev = self.trades[-1]
+            tot_qty = prev.qty + trade.qty
+            tot_pnl = round(prev.pnl + trade.pnl, 2)
+            tot_basis = lot.avg_price * tot_qty
+            prev.qty = tot_qty
+            prev.pnl = tot_pnl
+            prev.pnl_pct = round(tot_pnl / tot_basis * 100.0, 3) if tot_basis else 0.0
+            if lot.initial_risk_per_share:
+                prev.r_multiple = round(tot_pnl / (lot.initial_risk_per_share * tot_qty), 2)
+            prev.exit_at = trade.exit_at
+            trade = prev
+        else:
+            self.trades.append(trade)
+            if trade.entry_at.date() == trade.exit_at.date():
+                self.day_trades_today += 1
+
         self.realized_pnl += pnl
         self.day_realized_pnl += pnl
-        if trade.entry_at.date() == trade.exit_at.date():
-            self.day_trades_today += 1
 
         remainder = lot.qty + signed
         if abs(remainder) < 1e-9:
