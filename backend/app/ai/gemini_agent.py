@@ -72,11 +72,10 @@ class GeminiAgentCouncil:
         self.enabled = enabled
         self._client: httpx.AsyncClient | None = None
         # Ordered waterfall of models to try when the primary returns 503/429.
-        # Each must be in a separate Google capacity pool.
+        # Only models confirmed accessible on this API key tier are listed.
+        # gemini-3.1-flash-lite: verified 200 OK — separate capacity pool from 3.5-flash-lite
         self._fallback_models: list[str] = [
-            "gemini-2.0-flash-lite",
-            "gemini-2.5-flash-lite",
-            "gemini-1.5-flash-lite",
+            "gemini-3.1-flash-lite",
         ]
 
     async def _get_client(self) -> httpx.AsyncClient:
