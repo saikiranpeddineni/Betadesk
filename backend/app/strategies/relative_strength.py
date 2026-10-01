@@ -75,7 +75,9 @@ class RelativeStrength(Strategy):
         # participation or during panic regimes almost never caught up.
         if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
             return None
-        if ctx.facts.volume_z < self.params["vol_z_min"]:
+        # Participation requirement: for known top movers (gainers), allow 0.3 vol_z, but maintain 1.0 standard floor for general pool
+        vol_z_min = 0.3 if getattr(ctx, "mover_bias", None) == "gainer" else float(self.params.get("vol_z_min", 1.0))
+        if ctx.facts.volume_z < vol_z_min:
             return None
 
         dist_vwap = ctx.facts.distance_from_vwap_pct
