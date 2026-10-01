@@ -52,21 +52,22 @@ if (Test-Path $envFile) {
 
 # 4. Quantitative Runtime Defaults for Feature Flags (if missing from .env)
 $defaults = [ordered]@{
-    "BOT_RUNNER_LADDER"      = "1"
-    "BOT_LADDER_ARM_R"       = "1.5"
-    "BOT_LADDER_BUFFER_R"    = "1.0"
-    "BOT_EXTRA_POOL"         = "1"
-    "BOT_BANK_1R"            = "1"
-    "BOT_RELOCK_MIN"         = "20"
-    "BOT_REGIME_SLOPE"       = "1"
-    "BOT_FULL_DISCOVERY"     = "1"
-    "BOT_INCUBATION_MINUTES" = "15.0"
-    "BOT_TIME_STOP_MIN"      = "30.0"
-    "BOT_PROOF_R"            = "0.50"
-    "BOT_GREEN_FLOOR_R"      = "0.35"
-    "BOT_BE_ARM_R"           = "1.20"
-    "BOT_ADAPTIVE_REENTRY"   = "1"
-    "BOT_TRAIL_AFTER_PROOF"  = "1"
+    "BOT_RUNNER_LADDER"       = "1"
+    "BOT_ALL_OR_NOTHING_EXIT" = "1"
+    "BOT_BANK_1R"             = "0"
+    "BOT_LADDER_ARM_R"        = "2.0"
+    "BOT_LADDER_BUFFER_R"     = "1.0"
+    "BOT_EXTRA_POOL"          = "1"
+    "BOT_RELOCK_MIN"          = "20"
+    "BOT_REGIME_SLOPE"        = "1"
+    "BOT_FULL_DISCOVERY"      = "1"
+    "BOT_INCUBATION_MINUTES"  = "15.0"
+    "BOT_TIME_STOP_MIN"       = "30.0"
+    "BOT_PROOF_R"             = "0.50"
+    "BOT_GREEN_FLOOR_R"       = "1.00"
+    "BOT_BE_ARM_R"            = "1.80"
+    "BOT_ADAPTIVE_REENTRY"    = "1"
+    "BOT_TRAIL_AFTER_PROOF"   = "1"
 }
 
 foreach ($k in $defaults.Keys) {
