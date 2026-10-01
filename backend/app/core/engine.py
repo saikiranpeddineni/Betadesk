@@ -1585,7 +1585,7 @@ class TradingEngine:
 
         settings = getattr(self, "settings", None)
         try:
-            min_def = getattr(settings, "bot_time_stop_min", 0.0) if settings else 0.0
+            min_def = getattr(settings, "bot_time_stop_min", 30.0) if settings else 30.0
             proof_def = getattr(settings, "bot_proof_r", 0.5) if settings else 0.5
             minutes = float(os.environ.get("BOT_TIME_STOP_MIN", str(min_def)) if os.environ.get("BOT_TIME_STOP_MIN") is not None else min_def)
             proof_r = float(os.environ.get("BOT_PROOF_R", str(proof_def)) if os.environ.get("BOT_PROOF_R") is not None else proof_def)
@@ -1610,18 +1610,46 @@ class TradingEngine:
 
             # Strategy-aware allowance: bb_squeeze gets 45m compression breathing room
             req_minutes = 45.0 if lot.strategy == "bb_squeeze" else minutes
+            hard_max_minutes = max(req_minutes, 35.0)
 
-            # --- Gemini AI Position Thesis Arbiter ---
+            # 1. Institutional Dead-Money early cut (Millennium Pod Rule):
+            # If a momentum/breakout/reversion trade stalls for >= 10m below 0.20R and loses VWAP, cut it immediately
+            if age_min >= 10.0 and peak_r < 0.20 and lot.strategy in ("momentum", "orb", "gap_and_go", "rsi2_reversion"):
+                vwap = None
+                if new_closed and sym in new_closed and not new_closed[sym].empty:
+                    vwap = float(new_closed[sym].iloc[-1].get("vwap", 0.0))
+                if vwap and vwap > 0:
+                    lost_vwap = (direction > 0 and pos.market_price < vwap) or (direction < 0 and pos.market_price > vwap)
+                    if lost_vwap:
+                        reason = f"Dead-Money Invalidation Cut ({age_min:.0f}m stalled <0.20R, lost VWAP)"
+                        applog.info("engine", f"{sym}: {reason}")
+                        await self.broker.close_position(sym, reason=reason)
+                        await self._drain_fills(now)
+                        self._peak_r.pop(sym, None)
+                        closed_any = True
+                        continue
+
+            # 2. Hard Structural Invalidation Ceiling:
+            # If trade has exceeded the maximum holding window without reaching proof_r,
+            # execute a mechanical structural cut. Quantitative risk limit cannot be vetoed by LLM.
+            if age_min >= hard_max_minutes and peak_r < proof_r:
+                reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
+                applog.info("engine", f"{sym}: {reason}")
+                await self.broker.close_position(sym, reason=reason)
+                await self._drain_fills(now)
+                self._peak_r.pop(sym, None)
+                closed_any = True
+                continue
+
+            # 3. Gemini AI Position Thesis Arbiter (Advisory evaluation during incubation/stalled window):
             gemini_council = getattr(self, "gemini_council", None)
             incubation_min = float(getattr(getattr(self, "risk_config", None), "bot_incubation_minutes", 15.0) or 15.0)
 
             if gemini_council and gemini_council.enabled:
-                # Do not cut prematurely during the incubation window
                 if age_min < incubation_min:
                     continue
 
                 bars_df = new_closed.get(sym) if new_closed else None
-                # If trade is stalled below proof_r or past time threshold, submit to Gemini for thesis evaluation
                 is_stalled = peak_r < 0.25 or (age_min >= req_minutes and peak_r < proof_r)
                 if is_stalled and bars_df is not None and not bars_df.empty:
                     exit_dec = await gemini_council.evaluate_exit(
@@ -1649,38 +1677,17 @@ class TradingEngine:
                         self._peak_r.pop(sym, None)
                         closed_any = True
                         continue
-                    else:
-                        # Gemini says HOLD: let the runner continue working
-                        continue
-                # If not stalled or Gemini evaluates intact, continue holding
                 continue
 
-            # Institutional Dead-Money early cut (Millennium Pod Rule) -- Offline fallback only:
-            if age_min >= 10.0 and peak_r < 0.25 and lot.strategy in ("momentum", "orb", "gap_and_go"):
-                vwap = None
-                if new_closed and sym in new_closed and not new_closed[sym].empty:
-                    vwap = float(new_closed[sym].iloc[-1].get("vwap", 0.0))
-                if vwap and vwap > 0:
-                    lost_vwap = (direction > 0 and pos.market_price < vwap) or (direction < 0 and pos.market_price > vwap)
-                    if lost_vwap:
-                        reason = f"Dead-Money Invalidation Cut ({age_min:.0f}m stalled <0.25R, lost VWAP)"
-                        applog.info("engine", f"{sym}: {reason}")
-                        await self.broker.close_position(sym, reason=reason)
-                        await self._drain_fills(now)
-                        self._peak_r.pop(sym, None)
-                        closed_any = True
-                        continue
-
-            if age_min < req_minutes:
+            # 4. Standard structural cut (when Gemini council is disabled / offline):
+            if age_min >= req_minutes and peak_r < proof_r:
+                reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
+                applog.info("engine", f"{sym}: {reason}")
+                await self.broker.close_position(sym, reason=reason)
+                await self._drain_fills(now)
+                self._peak_r.pop(sym, None)
+                closed_any = True
                 continue
-            if peak_r >= proof_r:
-                continue
-            reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
-            applog.info("engine", f"{sym}: {reason}")
-            await self.broker.close_position(sym, reason=reason)
-            await self._drain_fills(now)
-            self._peak_r.pop(sym, None)
-            closed_any = True
         return closed_any
 
     # ------------------------------------------------------------------

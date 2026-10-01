@@ -108,12 +108,12 @@ def test_afternoon_block_window_cleared():
     assert decision.approved, f"Entry at 15:15 ET should be permitted: {decision.reason}"
 
 
-def test_orb_cutoff_extended_to_1330():
-    """Verify ORB strategy allows entries up to 13:30 ET and does not immediately reject at 11:00 ET."""
+def test_orb_cutoff_confined_to_morning():
+    """Verify ORB strategy confines entries to morning expansion window (11:00 AM ET)."""
     strat = OpeningRangeBreakout()
-    assert strat.params["entry_cutoff_time"] == "13:30"
+    assert strat.params["entry_cutoff_time"] == "11:00"
     cutoff = time.fromisoformat(strat.params["entry_cutoff_time"])
-    assert cutoff >= time(13, 0)
+    assert cutoff == time(11, 0)
 
 
 def test_bb_squeeze_lunch_not_blocked_by_default():

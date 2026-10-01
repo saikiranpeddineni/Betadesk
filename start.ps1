@@ -22,6 +22,8 @@ $env:BOT_RELOCK_MIN    = "20"  # allow strategy re-entry 20 min after exit (TSLA
 $env:BOT_REGIME_SLOPE  = "1"   # low-ER + decisive slope = TREND, not RANGE (flush-day blindness)
 $env:BOT_FULL_DISCOVERY = "1"   # snapshot-scan ALL tradable symbols for daily movers (pennies included)
 $env:BOT_INCUBATION_MINUTES = "15.0" # minimum holding window (mins) before strategy indicator exits are permitted
+$env:BOT_TIME_STOP_MIN    = "30.0" # mechanical time-stop ceiling (mins) to eliminate stale underwater positions
+$env:BOT_PROOF_R          = "0.50" # minimum R follow-through required to avoid structural cut
 
 $bind = "127.0.0.1"; $port = "8788"
 if (Test-Path ".env") {

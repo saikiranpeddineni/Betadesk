@@ -355,3 +355,57 @@ async def test_dead_money_invalidation_cut():
     args, kwargs = eng.broker.close_position.call_args
     assert "Dead-Money Invalidation Cut" in kwargs["reason"]
 
+
+@pytest.mark.asyncio
+async def test_hard_structural_invalidation_ceiling_with_gemini_active():
+    """Verify that a position exceeding the hard max window (35m) without proof_r is cut mechanically even if Gemini votes HOLD."""
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+    from app.core.engine import TradingEngine
+    from app.ai.gemini_agent import GeminiExitDecision
+
+    eng = object.__new__(TradingEngine)
+    eng._peak_r = {"STALE": 0.20}  # Peak was only 0.20R (< 0.5R)
+    now = datetime(2026, 9, 30, 14, 0, tzinfo=UTC)
+    entry_ts = now - timedelta(minutes=36)  # 36 minutes old (> 35m hard ceiling)
+
+    pos = Position(
+        symbol="STALE",
+        qty=100,
+        avg_entry_price=100.0,
+        market_price=100.10,
+        stop_loss=98.0,
+    )
+    lot = SimpleNamespace(
+        initial_risk_per_share=2.0,
+        strategy="orb",
+        entry_ts=entry_ts,
+    )
+    eng.portfolio = SimpleNamespace(_lots={"STALE": lot})
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock(return_value=None)
+    eng._drain_fills = AsyncMock(return_value=None)
+    eng.settings = SimpleNamespace(bot_time_stop_min=30.0, bot_proof_r=0.5)
+
+    # Gemini council is enabled and votes HOLD
+    mock_gemini = MagicMock()
+    mock_gemini.enabled = True
+    mock_gemini.evaluate_exit = AsyncMock(return_value=GeminiExitDecision(
+        should_exit=False,
+        urgency="HOLD",
+        confidence=0.85,
+        reason="Gemini wants to hold indefinitely",
+    ))
+    eng.gemini_council = mock_gemini
+
+    new_closed = {
+        "STALE": pd.DataFrame([{"vwap": 100.0, "close": 100.10}])
+    }
+
+    closed = await eng._apply_time_stops([pos], now, new_closed)
+    assert closed is True
+    eng.broker.close_position.assert_called_once()
+    args, kwargs = eng.broker.close_position.call_args
+    assert "Structural Invalidation Cut" in kwargs["reason"]
+
+
