@@ -34,8 +34,8 @@ class BollingerBandSqueeze(Strategy):
     }
     default_params = {
         "width_percentile_lookback": 100,
-        "width_percentile_threshold": 0.15,
-        "vol_z_min": 1.0,
+        "width_percentile_threshold": 0.25,
+        "vol_z_min": 0.5,
         "atr_stop_mult": 2.0,
         "reward_risk": 2.0,
         "use_trend_filter": True,

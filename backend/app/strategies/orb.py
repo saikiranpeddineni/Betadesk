@@ -22,7 +22,7 @@ class OpeningRangeBreakout(Strategy):
     name = "orb"
     description = "Trades accepted EXPANSION events out of the opening range."
     default_params = {
-        "entry_cutoff_time": "11:00",          # Opening morning session only: 9:30 - 11:00 AM ET
+        "entry_cutoff_time": "13:30",          # Extended session: 9:30 AM - 1:30 PM ET
         "atr_stop_mult": 1.5,          # Calibrated stop multiplier
         "reward_risk": 2.5,            # Take profit / scale-out target (2.5R)
         "min_risk_atr": 1.25,          # skip when stop would sit unrealistically tight
@@ -144,7 +144,7 @@ class OpeningRangeBreakout(Strategy):
 
         # Volume Expansion Intelligence: require institutional participation
         vol_z = float(getattr(ctx.facts, "volume_z", 0.0) or 0.0)
-        min_vol_z = 2.0 if getattr(ctx, "spy_regime", None) == Regime.RANGE else 1.2
+        min_vol_z = 1.2 if getattr(ctx, "spy_regime", None) == Regime.RANGE else 0.8
         if vol_z < min_vol_z:
             return None
 

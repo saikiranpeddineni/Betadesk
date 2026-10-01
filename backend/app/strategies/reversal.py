@@ -89,9 +89,9 @@ class VwapReversion(Strategy):
         vwap = float(last.get("vwap", close))
         dist_vwap = ctx.facts.distance_from_vwap_pct
 
-        # On active trend days, only permit fading extreme overextensions (>= 2.5 ATR from VWAP)
+        # On active trend days, permit fading overextensions (>= 1.8 ATR from VWAP)
         if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
-            if abs(close - vwap) < 2.5 * atr:
+            if abs(close - vwap) < 1.8 * atr:
                 return None
 
         if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
@@ -100,8 +100,8 @@ class VwapReversion(Strategy):
         if self.params["max_entry_vol_z"] is not None and vol_z > self.params["max_entry_vol_z"]:
             return None
 
-        # Ensure we have enough room to target (at least 1.5 ATR from VWAP)
-        if abs(close - vwap) < 1.5 * atr:
+        # Ensure we have enough room to target (at least 1.0 ATR from VWAP)
+        if abs(close - vwap) < 1.0 * atr:
             return None
 
         prev = df.iloc[-2]
@@ -121,7 +121,7 @@ class VwapReversion(Strategy):
         stabilized_short = not self.params.get("require_stabilization", True) or float(last["high"]) <= float(prev_bar["high"])
 
         # Long Entry: Downside displacement + exhaustion wick + green rejection candle + stabilization
-        if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.25 and stabilized_long:
+        if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.20 and stabilized_long:
             stop = low_px - 0.25 * atr
             risk = close - stop
             if risk <= 0:
@@ -140,7 +140,7 @@ class VwapReversion(Strategy):
             )
 
         # Short Entry: Upside displacement + exhaustion wick + red rejection candle + stabilization
-        if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.25 and stabilized_short:
+        if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.20 and stabilized_short:
             stop = high_px + 0.25 * atr
             risk = stop - close
             if risk <= 0:

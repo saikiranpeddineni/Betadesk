@@ -75,16 +75,16 @@ class RelativeStrength(Strategy):
         # participation or during panic regimes almost never caught up.
         if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
             return None
-        # Participation requirement: for known top movers (gainers), allow 0.3 vol_z, but maintain 1.0 standard floor for general pool
-        vol_z_min = 0.3 if getattr(ctx, "mover_bias", None) == "gainer" else float(self.params.get("vol_z_min", 1.0))
+        # Participation requirement: for known top movers (gainers), allow 0.2 vol_z, but maintain 0.5 standard floor for general pool
+        vol_z_min = 0.2 if getattr(ctx, "mover_bias", None) == "gainer" else float(self.params.get("vol_z_min", 0.5))
         if ctx.facts.volume_z < vol_z_min:
             return None
 
         dist_vwap = ctx.facts.distance_from_vwap_pct
         atr = float(last_row.get("atr14", close_px * 0.015))
 
-        # Local 30-bar high/low for breakout confirmation (adaptive slice for newly scanned symbols)
-        lookback = min(len(df) - 1, 30)
+        # Local 20-bar high/low for breakout confirmation (adaptive slice for newly scanned symbols)
+        lookback = min(len(df) - 1, 20)
         if lookback < 5:
             return None
         local_df = df.iloc[-lookback:-1]
@@ -95,11 +95,11 @@ class RelativeStrength(Strategy):
         local_low = float(local_df["low"].min())
 
         # Long setup: High RS stock breaking local high (above VWAP leader or below VWAP catchup)
-        if ctx.rs_score is not None and ctx.rs_score > 0.8 and close_px > local_high:
+        if ctx.rs_score is not None and ctx.rs_score >= 0.65 and close_px > local_high:
             reason = (
-                f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} > 0.8, breaking local high"
+                f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} >= 0.65, breaking local high"
                 if dist_vwap >= 0
-                else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} > 0.8, breaking local high below VWAP"
+                else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} >= 0.65, breaking local high below VWAP"
             )
             risk = 1.5 * atr
             target = close_px + risk * self.params["reward_risk"]
@@ -116,11 +116,11 @@ class RelativeStrength(Strategy):
             )
 
         # Short setup: Low RS stock breaking local low (below VWAP leader breakdown or above VWAP failure)
-        if ctx.rs_score is not None and ctx.rs_score < 0.2 and close_px < local_low:
+        if ctx.rs_score is not None and ctx.rs_score <= 0.35 and close_px < local_low:
             reason = (
-                f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low"
+                f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low"
                 if dist_vwap <= 0
-                else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low above VWAP"
+                else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low above VWAP"
             )
             risk = 1.5 * atr
             target = close_px - risk * self.params["reward_risk"]
