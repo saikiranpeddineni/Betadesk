@@ -83,8 +83,13 @@ def configure_std_logging(level: int = logging.INFO) -> None:
     try:
         from logging.handlers import RotatingFileHandler
 
-        if any(isinstance(h, RotatingFileHandler) for h in _std.handlers):
-            return  # idempotent: uvicorn --reload re-imports the app
+        # Never pollute production log files when executing unit test suites
+        import os
+        import sys
+
+        if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+
         from app.config import DATA_DIR
 
         log_dir = DATA_DIR / "logs"
