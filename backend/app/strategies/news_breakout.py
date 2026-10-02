@@ -134,13 +134,18 @@ class NewsBreakout(Strategy):
             return None
 
         # Chasing an extended move inverts reward:risk; block by ATR-stretch.
+        # Tighten max stretch during the 10:00 AM Eastern Reversal window (09:55 to 10:05) to avoid top-wicks
+        effective_max_stretch = self.params["max_stretch_atr"]
+        if time(9, 55) <= now_time <= time(10, 5):
+            effective_max_stretch = min(2.5, effective_max_stretch)
+
         long_ok, _ = _entry_location_assessment(
             symbol, close_px, vwap, atr, OrderSide.BUY,
-            max_stretch_atr=self.params["max_stretch_atr"],
+            max_stretch_atr=effective_max_stretch,
         )
         short_ok, _ = _entry_location_assessment(
             symbol, close_px, vwap, atr, OrderSide.SELL,
-            max_stretch_atr=self.params["max_stretch_atr"],
+            max_stretch_atr=effective_max_stretch,
         )
 
         rr = self.params.get("reward_risk", 2.0)

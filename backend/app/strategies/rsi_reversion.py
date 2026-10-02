@@ -158,12 +158,16 @@ class Rsi2Reversion(Strategy):
         if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
             return None
 
+        # Do not buy panic dips on market trend-down days (avoid falling knives)
+        if ctx.regime == Regime.TREND_DOWN:
+            return None
+
         prev_bar = df.iloc[-2]
         prev_rsi2 = float(prev_bar.get("rsi2", 50.0))
         stabilized_long = not self.params["require_stabilization"] or float(last["low"]) >= float(prev_bar["low"])
         stabilized_short = not self.params["require_stabilization"] or float(last["high"]) <= float(prev_bar["high"])
 
-        # Macro Trend Filters: Strict VWAP alignment prevents fading runaway bull trends or longing falling knives
+        # Macro Trend Filters: Strict VWAP & EMA alignment prevents longing falling knives
         macro_uptrend = (close >= vwap_now) and (ema20_now >= ema50_now or close >= ema50_now)
         macro_downtrend = (close <= vwap_now) and (ema20_now <= ema50_now or close <= ema50_now)
 

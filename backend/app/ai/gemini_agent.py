@@ -254,9 +254,12 @@ class GeminiAgentCouncil:
         close = t["proposed_price"]
         vwap = t["vwap"]
 
-        # 1. PARABOLIC BLOW-OFF TOP (Long Trap)
+        # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
         if side == "LONG":
-            if vwap_dist > 3.0 or (vwap_dist > 2.5 and rsi14 > 75.0):
+            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
+
+            # Exhaustion rejection: Extended > 3.0 ATR with overbought RSI (>75) OR extreme extension > 15 ATR
+            if vwap_dist > 15.0 or (vwap_dist > 3.0 and rsi14 > 75.0) or (vwap_dist > 3.5 and not is_momentum_runner):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
@@ -273,6 +276,18 @@ class GeminiAgentCouncil:
                     reason=f"Extreme RSI14 overbought ({rsi14:.1f}) - elevated mean-reversion risk",
                     recommended_size_multiplier=0.0,
                     key_observation="Severe RSI exhaustion",
+                )
+
+        # 1B. COUNTER-TREND FALLING KNIFE (Mean Reversion into Market Downtrend)
+        if side == "LONG" and strategy in ("rsi2_reversion", "vwap_reversion"):
+            if t.get("spy_vwap_bias") == "BELOW_VWAP" or t.get("spy_regime") == "TREND_DOWN":
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.95,
+                    trap_risk="HIGH",
+                    reason=f"Counter-trend trap: long {strategy} attempted while SPY is in a downtrend below VWAP",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Macro downtrend liquidation risk",
                 )
 
         # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap)
@@ -687,10 +702,11 @@ Telemetry Data:
 - Prior Loss on this Symbol Today: ${t['prior_session_ticker_loss']}
 
 Decision Criteria:
-1. TRAP DETECTION:
-   - Parabolic blow-off top: Longs extended > 3.0x ATR above VWAP with high RSI (>80) WITHOUT volume expansion (vol_z < 1.0) are exhaustion traps -> REJECT.
-   - Dynamic Momentum Runners: For momentum, relative_strength, and gap_and_go with surging volume (vol_z >= 1.0) and price above VWAP, higher RSI (75-88) and VWAP distance (3-6 ATR) is institutional continuation -> DO NOT REJECT as exhaustion; APPROVE.
-   - Low-volume fakeouts: Volume Z-score < 0.0 or fighting SPY broad market downtrend -> REJECT.
+1. TRAP DETECTION & CAPITAL BLEED PREVENTION:
+   - Parabolic blow-off top: Longs extended > 4.0x ATR above VWAP with high RSI (>80) on a red rejection candle (current_bar_return_pct < -0.3%) or with heavy selling volume are exhaustion traps -> REJECT.
+   - Dynamic Momentum Runners (DO NOT MISS WINNERS): For leading momentum, relative_strength, gap_and_go, news_breakout, orb, and trend_pullback setups with strong trend structure (EMA9 > EMA20), higher RSI (70-88) and VWAP distance up to 15.0 ATR is institutional momentum continuation -> DO NOT REJECT as exhaustion; APPROVE.
+   - Bull-Flag Pullback Consolidations (DO NOT MISS WINNERS): When price is holding above VWAP or EMA9/EMA20, a slight negative 1-minute volume Z-score (-0.50 to 0.0) represents normal healthy order-book absorption -> DO NOT REJECT as a fakeout; APPROVE if trend is intact. True low-volume fakeouts require collapsed volume (vol_z < -0.80) while failing at resistance or breaking below VWAP.
+   - Falling Knife & Counter-Trend Long Trap (AVOID LOSSES): When broad market SPY context indicates a downtrend (spy_vwap_bias == "BELOW_VWAP" or spy_regime == "TREND_DOWN"), long dip-buying strategies (rsi2_reversion, vwap_reversion) face severe tech liquidation -> RUTHLESSLY REJECT. Long mean-reversion is strictly permitted only when SPY is at/above VWAP or in RANGE/BULLISH regime.
    - Breakout Below VWAP Trap: For breakout strategies (orb, gap_and_go, news_breakout, momentum), a LONG breakout attempted while price is below VWAP (< -0.2 ATR) is a severe counter-trend trap -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
    - Falling knife / Dead-cat bounce: Shorting oversold bottom or buying into crashing market -> REJECT.
 2. CONVICTION & LONG RUNNER ASYMMETRY:

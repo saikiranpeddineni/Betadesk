@@ -255,8 +255,8 @@ class MomentumCross(Strategy):
             and float(last["macd_hist"]) < 0
         )
 
-        long_trigger = crossed_up or continuation_long
-        short_trigger = crossed_down or continuation_short
+        long_trigger = (crossed_up or continuation_long) and (close >= open_px)
+        short_trigger = (crossed_down or continuation_short) and (close <= open_px)
 
         # Institutional Macro Alignment: Never buy long momentum when SPY is in confirmed downtrend below VWAP
         if getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:

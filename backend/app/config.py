@@ -80,7 +80,7 @@ class RiskConfig(BaseModel):
 
     # --- Profit Lock ---
     enable_daily_profit_lock: bool = Field(True)
-    daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1)
+    daily_profit_lock_arm_pct: float = Field(0.75, ge=0.1)
     daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0)
 
     # --- ML & Gemini AI Council Gate ---
@@ -170,17 +170,17 @@ class Settings(BaseSettings):
     enable_macro_spy_gate: bool = Field(False, validation_alias="ENABLE_MACRO_SPY_GATE")
     enable_ticker_derisking: bool = Field(False, validation_alias="ENABLE_TICKER_DERISKING")
     enable_daily_profit_lock: bool = Field(True, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
-    daily_profit_lock_arm_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
+    daily_profit_lock_arm_pct: float = Field(0.75, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
     daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
 
     # Runner & Profit Protection
     bot_all_or_nothing_exit: bool = Field(True, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
     bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
     bot_bank_1r: bool = Field(False, validation_alias="BOT_BANK_1R")
-    bot_green_floor_r: float = Field(0.80, validation_alias="BOT_GREEN_FLOOR_R")
-    bot_ladder_arm_r: float = Field(2.00, validation_alias="BOT_LADDER_ARM_R")
-    bot_ladder_buffer_r: float = Field(0.75, validation_alias="BOT_LADDER_BUFFER_R")
-    bot_be_arm_r: float = Field(1.60, validation_alias="BOT_BE_ARM_R")
+    bot_green_floor_r: float = Field(0.35, validation_alias="BOT_GREEN_FLOOR_R")
+    bot_ladder_arm_r: float = Field(1.50, validation_alias="BOT_LADDER_ARM_R")
+    bot_ladder_buffer_r: float = Field(0.70, validation_alias="BOT_LADDER_BUFFER_R")
+    bot_be_arm_r: float = Field(1.00, validation_alias="BOT_BE_ARM_R")
     bot_time_stop_min: float = Field(0.0, validation_alias="BOT_TIME_STOP_MIN")
     bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")
     bot_trail_after_proof: bool = Field(True, validation_alias="BOT_TRAIL_AFTER_PROOF")
