@@ -57,7 +57,7 @@ class StrategyContext:
         if pnl is None:
             return False
         import os
-        if os.environ.get("BOT_ADAPTIVE_REENTRY") == "1":
+        if os.environ.get("BOT_ADAPTIVE_REENTRY", "1") == "1":
             return pnl <= 0
         return True
 

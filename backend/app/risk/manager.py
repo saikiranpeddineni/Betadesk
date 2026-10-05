@@ -665,15 +665,22 @@ class RiskManager:
             )
 
         # 10. Take-profit synthesis and direction validation
+        # 10. Take-profit synthesis and direction validation
+        # WHY THIS CHANGE:
+        # Previously, synthesizing an artificial +2.0R take-profit forced Alpaca into a hard BRACKET
+        # limit sell. This capped mega-runners at +2.0R (e.g. XP was auto-sold at $28.70 before rallying
+        # to $29.00+; PAGS was capped at +2.05R).
+        # By omitting auto-synthesis on runner strategies (take_profit remains None), Alpaca submits
+        # an OTO (stop-loss only) order. Downside risk is 100% protected by the broker stop-loss,
+        # while upside remains completely uncapped so positions can compound into +3R, +5R, and +10R runners.
         side = OrderSide.BUY if signal.action == SignalAction.ENTER_LONG else OrderSide.SELL
         take_profit = signal.take_profit
-        # When a scale_out_target is set the strategy is using "bank half, trail half":
-        # the partial scale-out IS the intended partial exit, and the runner must have no
-        # hard ceiling.  Skip auto-synthesis so the trailing stop can let it run freely.
         if take_profit is None and not signal.omit_take_profit and signal.scale_out_target is None:
-            take_profit = (
-                price + 2.0 * stop_distance if side == OrderSide.BUY else price - 2.0 * stop_distance
-            )
+            runner_strategies = ("momentum", "news_breakout", "orb", "gap_and_go", "trend_pullback", "relative_strength", "bb_squeeze")
+            if signal.strategy not in runner_strategies:
+                take_profit = (
+                    price + 2.0 * stop_distance if side == OrderSide.BUY else price - 2.0 * stop_distance
+                )
         elif take_profit is not None:
             # Validate direction
             if side == OrderSide.BUY and take_profit <= price:

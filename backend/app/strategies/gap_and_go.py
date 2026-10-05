@@ -46,7 +46,7 @@ class GapAndGo(Strategy):
         # 0 = off.
         "max_dist_high_atr": 0.0,
         "start_time": "09:30",  # unrestricted from market open
-        "end_time": "14:30",    # allow morning drive and afternoon continuation drives
+        "end_time": "15:30",    # allow morning drive and afternoon continuation drives
         "reward_risk": 2.5,
         "use_daily_drift_filter": True, # don't short stocks in strong daily uptrends
     }

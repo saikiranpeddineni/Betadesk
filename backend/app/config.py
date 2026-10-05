@@ -47,9 +47,9 @@ class RiskConfig(BaseModel):
     # WHY: 0 = winning tickers must NOT be blocked from momentum continuation or add-on trades
     symbol_win_cooldown_minutes: int = Field(0, ge=0, le=1440)
     symbol_cooldown_escalation: bool = Field(False)
-    # WHY: Forensic audit showed repeat loss attempts on the same ticker (e.g. INTR trade 1 -$153, trade 2 -$229)
-    # create compound drawdowns. Locking out after 1 full stop-out protects session equity.
-    symbol_max_daily_losses: int = Field(1, ge=1, le=100)
+    # WHY: Repeat loss attempts on the same ticker (streak >= 2) create compound drawdowns.
+    # Locking out after 2 consecutive stop-outs protects session equity while allowing recovery after first trade.
+    symbol_max_daily_losses: int = Field(2, ge=1, le=100)
     # WHY: 60m quarantine ensures the failed ticker structure has completely cleared before any re-evaluation
     symbol_quarantine_minutes: int = Field(60, ge=0, le=1440)
     strategy_consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
@@ -200,6 +200,7 @@ class Settings(BaseSettings):
     bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")
     bot_trail_after_proof: bool = Field(True, validation_alias="BOT_TRAIL_AFTER_PROOF")
     bot_incubation_minutes: float = Field(15.0, validation_alias="BOT_INCUBATION_MINUTES")
+    bot_adaptive_reentry: bool = Field(True, validation_alias="BOT_ADAPTIVE_REENTRY")
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")

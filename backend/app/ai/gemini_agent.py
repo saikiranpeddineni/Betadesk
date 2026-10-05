@@ -324,7 +324,11 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Severe counter-trend short trap",
                 )
-            if vwap_dist < -3.0 or (vwap_dist < -2.5 and rsi14 < 25.0):
+            # Forensic refinement (2026-10-05): High-volume penny stock liquidation cascades (e.g. NAUT, ALEC)
+            # often dump an extra 5-10% without bouncing (+11.1R on NAUT, +6.3R on ALEC).
+            # Exempt penny stocks with surging volume (vol_z >= 1.5) from the oversold exhaustion guard.
+            is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
+            if not is_penny_liquidation and (vwap_dist < -3.0 or (vwap_dist < -2.5 and rsi14 < 25.0)):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.90,
@@ -588,6 +592,12 @@ class GeminiAgentCouncil:
             if action not in ("EXTEND_RUNNER", "BANK_50", "HARVEST_ALL"):
                 action = "BANK_50"
 
+            # Anti-Decapitation Rule: NEVER allow 100% full liquidation (HARVEST_ALL) below +3.0R!
+            # Forensic audit showed full liquidations at +1.0R / +1.2R (e.g. PICS at +1.19R)
+            # cut off massive +7.8R to +16R runners. At most BANK_50, letting the remaining 50% ride.
+            if action == "HARVEST_ALL" and peak_r < 3.0:
+                action = "BANK_50"
+
             target_r = float(result.get("target_r", current_target_r + 1.0))
             if target_r <= current_target_r:
                 target_r = current_target_r + 1.0
@@ -622,7 +632,8 @@ class GeminiAgentCouncil:
 
         atr14 = float(last.get("atr14", close * 0.01))
         vwap_dist = abs(close - vwap) / atr14 if atr14 > 0 else 0.0
-        if vwap_dist >= 3.0 and (rsi14 >= 85 if direction > 0 else rsi14 <= 15):
+        # True parabolic blow-off climax harvest requires at least +3.0R
+        if vwap_dist >= 3.0 and (rsi14 >= 85 if direction > 0 else rsi14 <= 15) and peak_r >= 3.0:
             return GeminiHarvestDecision("HARVEST_ALL", peak_r, 0.9, f"Exhaustion climax: {vwap_dist:.1f}x ATR stretch from VWAP")
 
         # Dynamic Runner Extension: let profitable trades run to multi-R milestones (+3R, +5R, +8R)
@@ -827,9 +838,9 @@ A profitable open trade has crossed an R-multiple milestone (+{t['peak_r']}R).
 Your mandate is to CAPTURE MASSIVE MULTI-R LONG RUNNERS (+3.0R to +10.0R+) and strictly avoid cutting winners prematurely.
 
 Decide whether to:
-1. "EXTEND_RUNNER": DEFAULT CHOICE FOR HEALTHY RUNNERS! If trend structure is intact (price holding above VWAP, EMA alignment bullish) and volume is supportive, DO NOT exit. Extend the target milestone higher (e.g. 3.0, 4.0, 5.0, 8.0, 10.0) so 100% of the position rides to compound massive asymmetrical gains.
-2. "HARVEST_ALL": ONLY when the trade has hit a true parabolic blow-off climax (>3.0x ATR stretch from VWAP, RSI > 85 with rejection wick) OR multi-R peak (+4.0R+) with volume rolling over. Close 100% of the position to lock in peak profit.
-3. "BANK_50": Only if intermediate scale-out is strictly necessary; otherwise favor EXTEND_RUNNER while trend holds.
+1. "EXTEND_RUNNER": DEFAULT CHOICE FOR HEALTHY RUNNERS! If trend structure is intact (price holding above VWAP) and volume is supportive, DO NOT exit. Extend the target milestone higher (e.g. 3.0, 4.0, 5.0, 8.0, 10.0) so 100% of the position rides to compound massive asymmetrical gains.
+2. "BANK_50": Bank half profit at early milestones (+1.0R to +2.5R) if momentum pauses, while keeping remaining 50% running with a breakeven stop to capture multi-R expansion.
+3. "HARVEST_ALL": STRICT RULE: FORBIDDEN when peak_r < 3.0R! Full 100% liquidation is ONLY permitted at true parabolic blow-off climaxes (>3.0x ATR stretch from VWAP, RSI > 85 with rejection wick) at +3.0R+ milestones. Never dump 100% of a trade below +3.0R.
 
 Position & Momentum Telemetry:
 - Symbol: {t['symbol']} | Direction: {t['direction']} | Shares: {t['qty']}
@@ -841,6 +852,7 @@ Position & Momentum Telemetry:
 - RSI14: {t['rsi14']} | Trend EMA Alignment: {t['trend']}
 
 GUIDELINES:
+- STRICT INSTRUCTION: If peak_r < 3.0R, you MUST NOT return "HARVEST_ALL". Choose "EXTEND_RUNNER" or "BANK_50".
 - When a runner has clean momentum and price is holding VWAP, ALWAYS choose "EXTEND_RUNNER" with higher target_r (3.0, 4.0, 5.0, 8.0, 10.0) so we never decapitate a multi-hour trend runner.
 - Never exit a winning position for trivial gains (+0.5R to +1.0R) when the underlying trend is intact.
 

@@ -1073,10 +1073,13 @@ class TradingEngine:
             #    ATR cushions, session range floors, and penny stock allowances), Gemini evaluates
             #    the actual institutional order geometry rather than an artificial indicator artifact.
             if hasattr(self.risk, "compute_effective_stop") and not df.empty:
-                entry_px = sig.price or float(df.iloc[-1]["close"])
-                eff_stop = self.risk.compute_effective_stop(sig, entry_px, df)
-                if eff_stop is not None and eff_stop > 0:
-                    sig.stop_loss = eff_stop
+                try:
+                    entry_px = sig.price or float(df.iloc[-1]["close"])
+                    eff_stop = self.risk.compute_effective_stop(sig, entry_px, df)
+                    if eff_stop is not None and isinstance(eff_stop, (int, float)) and eff_stop > 0:
+                        sig.stop_loss = float(eff_stop)
+                except Exception:
+                    pass
 
             # --- Gemini AI Agent Council Primary Gatekeeper ---
             gemini_council = getattr(self, "gemini_council", None)
@@ -1436,7 +1439,18 @@ class TradingEngine:
                         "target_r": next_target,
                         "reason": harvest_dec.reason,
                     })
-                elif harvest_dec and harvest_dec.action == "HARVEST_ALL":
+                # Enforce runner protection: NEVER full-liquidate (HARVEST_ALL) below +3.0R!
+                # Forensic audit (2026-10-05) showed full liquidations at +1.0R / +1.2R (e.g. PICS at +1.19R)
+                # dumped 100% of shares right before massive +7.8R explosions.
+                # If peak_r < 3.0, downgrade to BANK_50 so 50% is banked while 50% rides as a runner.
+                if harvest_dec and harvest_dec.action == "HARVEST_ALL" and peak_r < 3.0:
+                    applog.info(
+                        "engine",
+                        f"{sym}: Downgrading Gemini HARVEST_ALL at +{peak_r:.1f}R to BANK_50 to protect runner upside (Rule: No full liquidation below +3.0R)",
+                    )
+                    harvest_dec.action = "BANK_50"
+
+                if harvest_dec and harvest_dec.action == "HARVEST_ALL":
                     applog.info(
                         "engine",
                         f"{sym}: GEMINI HARVEST ALL at +{peak_r:.1f}R -- {harvest_dec.reason}",
@@ -1450,7 +1464,7 @@ class TradingEngine:
                     all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
                     all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
 
-                    if all_or_nothing:
+                    if all_or_nothing and peak_r >= 3.0:
                         applog.info(
                             "engine",
                             f"{sym}: ALL-OR-NOTHING EXIT: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})",
