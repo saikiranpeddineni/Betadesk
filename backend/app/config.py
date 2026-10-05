@@ -193,7 +193,7 @@ class Settings(BaseSettings):
     bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
     bot_bank_1r: bool = Field(False, validation_alias="BOT_BANK_1R")
     bot_green_floor_r: float = Field(0.35, validation_alias="BOT_GREEN_FLOOR_R")
-    bot_ladder_arm_r: float = Field(2.00, validation_alias="BOT_LADDER_ARM_R")
+    bot_ladder_arm_r: float = Field(1.50, validation_alias="BOT_LADDER_ARM_R")
     bot_ladder_buffer_r: float = Field(1.00, validation_alias="BOT_LADDER_BUFFER_R")
     bot_be_arm_r: float = Field(1.00, validation_alias="BOT_BE_ARM_R")
     bot_time_stop_min: float = Field(0.0, validation_alias="BOT_TIME_STOP_MIN")

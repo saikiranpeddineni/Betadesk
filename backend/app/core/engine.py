@@ -423,9 +423,15 @@ class TradingEngine:
                 # they bypass the min_price / min_avg_dollar_volume entry floors.
                 if self.risk is not None:
                     live = {
-                        sym
+                        sym.upper()
                         for sym, c in getattr(self.scanner, "_last_candidates", {}).items()
-                        if c.get("source") == "live"
+                        if (
+                            c.get("source") == "live"
+                            # WHY: 2026-10-05 NVAX (+27.8%) came from the static pool, so it was not
+                            # "live" and got blocked as illiquid ($7.8k/min) before its run.
+                            # Any >=1.5% intraday mover now gets the relaxed mover floors.
+                            or abs(float(c.get("intraday_pct", 0.0) or 0.0)) >= 1.5
+                        )
                     }
                     self.risk.live_mover_symbols = live
                     if live:
@@ -1555,6 +1561,9 @@ class TradingEngine:
             # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
             if ladder_on and peak_r >= arm_r:
                 locked_r = max(green_r, peak_r - buf_r)
+                # At peak_r >= 1.5R, lock at least 50% of peak gains
+                if peak_r >= 1.5:
+                    locked_r = max(locked_r, peak_r * 0.50)
                 # At peak_r >= 2.0R, lock at least 60% of peak gains
                 if peak_r >= 2.0:
                     locked_r = max(locked_r, peak_r * 0.60)

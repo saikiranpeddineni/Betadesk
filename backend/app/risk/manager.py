@@ -502,14 +502,21 @@ class RiskManager:
             except Exception:
                 pass
 
-        # Live movers have a relaxed price floor ($0.10) to support penny stocks and small-cap momentum
-        price_floor = min(0.10, cfg.min_price) if symbol in self.live_mover_symbols else cfg.min_price
+        # Live movers & active volume-surging stocks have a relaxed price floor ($0.05) and dollar volume floor ($5,000/min)
+        # to ensure high-velocity breakouts (like NVAX at $7,800/min, AGBK, DNA) are never falsely rejected as illiquid.
+        is_mover = symbol in self.live_mover_symbols
+        if not is_mover and not bars.empty:
+            last_bar = bars.iloc[-1]
+            if float(last_bar.get("vol_z", 0.0) or 0.0) >= 1.2:
+                is_mover = True
+
+        price_floor = min(0.05, cfg.min_price) if is_mover else cfg.min_price
         if price < price_floor:
             return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
 
-        dvol_floor = min(10_000.0, cfg.min_avg_dollar_volume) if symbol in self.live_mover_symbols else cfg.min_avg_dollar_volume
-        if symbol in self.live_mover_symbols and price < 1.50:
-            dvol_floor = min(3_000.0, dvol_floor)
+        dvol_floor = min(5_000.0, cfg.min_avg_dollar_volume) if is_mover else cfg.min_avg_dollar_volume
+        if is_mover and price < 2.00:
+            dvol_floor = min(2_000.0, dvol_floor)
         if dvol_floor > 0:
             recent = bars.tail(30)
             avg_dollar_vol = float((recent["close"] * recent["volume"]).mean()) if not recent.empty else 0.0

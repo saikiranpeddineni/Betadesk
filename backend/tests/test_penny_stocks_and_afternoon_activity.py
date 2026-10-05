@@ -123,9 +123,9 @@ def test_bb_squeeze_lunch_not_blocked_by_default():
 
 
 def test_gap_and_go_end_time_extended():
-    """Verify Gap and Go trades past 11:30 up to 14:30."""
+    """Verify Gap and Go trades afternoon continuation drives up to 15:30."""
     strat = GapAndGo()
-    assert strat.params["end_time"] == "14:30"
+    assert strat.params["end_time"] == "15:30"
 
 
 def test_news_breakout_cutoff_extended():
