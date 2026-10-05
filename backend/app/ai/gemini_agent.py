@@ -254,6 +254,29 @@ class GeminiAgentCouncil:
         close = t["proposed_price"]
         vwap = t["vwap"]
 
+        # 0A. REPEAT TICKER LOSS REVENGE TRADING GUARD
+        if t.get("prior_session_ticker_loss", 0.0) > 0.0 and vol_z < 2.0:
+            return GeminiDecision(
+                verdict="REJECTED",
+                confidence=0.92,
+                trap_risk="HIGH",
+                reason=f"Repeat ticker loss guard: {symbol} already lost ${t['prior_session_ticker_loss']:.2f} today; volume Z-score ({vol_z:.1f}) insufficient to override lockout",
+                recommended_size_multiplier=0.0,
+                key_observation="Repeat loss chop lockout",
+            )
+
+        # 0B. MICRO-STOP FRAGILITY GUARD
+        stop_dist_pct = t.get("stop_distance_pct")
+        if stop_dist_pct is not None and stop_dist_pct < 0.40:
+            return GeminiDecision(
+                verdict="REJECTED",
+                confidence=0.90,
+                trap_risk="HIGH",
+                reason=f"Micro-stop fragility trap: stop distance ({stop_dist_pct:.2f}%) is too narrow and will be harvested by market noise",
+                recommended_size_multiplier=0.0,
+                key_observation="Micro-stop fragility",
+            )
+
         # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
         if side == "LONG":
             is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
@@ -599,15 +622,17 @@ class GeminiAgentCouncil:
 
         atr14 = float(last.get("atr14", close * 0.01))
         vwap_dist = abs(close - vwap) / atr14 if atr14 > 0 else 0.0
-        if vwap_dist >= 2.5 and (rsi14 >= 80 if direction > 0 else rsi14 <= 20):
+        if vwap_dist >= 3.0 and (rsi14 >= 85 if direction > 0 else rsi14 <= 15):
             return GeminiHarvestDecision("HARVEST_ALL", peak_r, 0.9, f"Exhaustion climax: {vwap_dist:.1f}x ATR stretch from VWAP")
 
-        if cur_r < 1.8 and vol_z >= 1.0 and (close > vwap if direction > 0 else close < vwap) and (rsi14 < 72 if direction > 0 else rsi14 > 28):
-            next_t = max(2.0, current_target_r + 1.0)
-            return GeminiHarvestDecision("EXTEND_RUNNER", next_t, 0.85, f"Strong momentum (vol_z={vol_z:.1f}) -- letting 100% position run toward +{next_t:.1f}R")
+        # Dynamic Runner Extension: let profitable trades run to multi-R milestones (+3R, +5R, +8R)
+        is_trend_intact = (close >= vwap and rsi14 < 82) if direction > 0 else (close <= vwap and rsi14 > 18)
+        if is_trend_intact and vol_z >= -0.6:
+            next_t = max(current_target_r + 1.0, peak_r + 1.5, 3.0)
+            return GeminiHarvestDecision("EXTEND_RUNNER", next_t, 0.88, f"Strong trend structure intact (price vs VWAP, {vol_z:.1f} vol_z) -- extending runner toward +{next_t:.1f}R")
 
         next_t = max(current_target_r + 1.0, peak_r + 1.0)
-        return GeminiHarvestDecision("BANK_50", next_t, 0.80, f"Milestone reached at +{peak_r:.1f}R -- banking 50% cash flow, trailing remainder")
+        return GeminiHarvestDecision("BANK_50", next_t, 0.80, f"Milestone reached at +{peak_r:.1f}R -- banking gains, trailing remainder")
 
     # ------------------------------------------------------------------
     # Telemetry & Prompt Engineering
@@ -635,13 +660,17 @@ class GeminiAgentCouncil:
 
         vwap_dist_atr = (close - vwap) / atr if atr > 0 else 0.0
         bar_return_pct = (close - open_px) / open_px * 100.0 if open_px > 0 else 0.0
+        stop_dist_pct = (abs(close - float(signal.stop_loss)) / close * 100.0) if signal.stop_loss and close > 0 else None
+        tier = "PENNY_STOCK" if close < 5.0 else ("SMALL_CAP" if close < 10.0 else "MID_LARGE_CAP")
 
         return {
             "symbol": symbol,
             "strategy": signal.strategy,
             "side": "LONG" if signal.action == SignalAction.ENTER_LONG else "SHORT",
+            "stock_tier": tier,
             "proposed_price": round(close, 4),
             "stop_loss": round(signal.stop_loss, 4) if signal.stop_loss else None,
+            "stop_distance_pct": round(stop_dist_pct, 2) if stop_dist_pct is not None else None,
             "target": round(signal.scale_out_target, 4) if signal.scale_out_target else None,
             "vwap": round(vwap, 4),
             "vwap_distance_in_atr": round(vwap_dist_atr, 2),
@@ -689,31 +718,33 @@ class GeminiAgentCouncil:
 
     def _build_entry_prompt(self, t: dict[str, Any]) -> str:
         return f"""You are the Chief Risk Officer and Head of Quantitative Trading at an elite prop hedge fund.
-Your mission is to evaluate a candidate algorithmic trade setup and act as a ruthless trap detector to maximize net profit and prevent capital bleed.
+Your mission is to evaluate a candidate algorithmic trade setup: filter out premature chop and micro-stop traps, while approving high-conviction setups primed for long-running, multi-R profitable trends.
 
 Telemetry Data:
-- Symbol: {t['symbol']} | Side: {t['side']} | Strategy: {t['strategy']}
-- Current Price: ${t['proposed_price']} | Proposed Stop: ${t['stop_loss']} | Target: ${t['target']}
+- Symbol: {t['symbol']} | Side: {t['side']} | Strategy: {t['strategy']} | Tier: {t.get('stock_tier', 'STANDARD')}
+- Current Price: ${t['proposed_price']} | Proposed Stop: ${t['stop_loss']} (Distance: {t.get('stop_distance_pct', 'N/A')}%) | Target: ${t['target']}
 - VWAP: ${t['vwap']} | Distance from VWAP: {t['vwap_distance_in_atr']} ATR
-- Volume Z-Score: {t['volume_z_score']} (Surging > 1.5, Dead < 0.0)
+- Volume Z-Score: {t['volume_z_score']} (Surging > 1.5, Healthy > 0.5, Dead < 0.0)
 - RSI14: {t['rsi14']} | Trend: {t['ema9_vs_ema20']}
 - Current Bar Change: {t['current_bar_return_pct']}%
 - Macro SPY Market Context: Regime={t['spy_regime']}, Bias={t['spy_vwap_bias']}
 - Prior Loss on this Symbol Today: ${t['prior_session_ticker_loss']}
 
 Decision Criteria:
-1. TRAP DETECTION & CAPITAL BLEED PREVENTION:
+1. STRICT CAPITAL BLEED & TRAP PREVENTION:
+   - Repeat Ticker Loss Lockout (ZERO TOLERANCE): If prior_session_ticker_loss > $0, this symbol already stopped out today. REJECT repeat attempts unless volume is surging aggressively (volume_z_score >= 2.0) and price has formed a clear new breakout above VWAP. Never approve re-entries on chopped tickers with negative or neutral volume.
+   - Micro-Stop Fragility Trap: If stop_distance_pct < 0.45% on mid/large caps or < 0.80% on small/penny caps, REJECT. Micro-stops are guaranteed to be stopped out by normal bid-ask noise before any trend can develop.
    - Parabolic blow-off top: Longs extended > 4.0x ATR above VWAP with high RSI (>80) on a red rejection candle (current_bar_return_pct < -0.3%) or with heavy selling volume are exhaustion traps -> REJECT.
-   - Dynamic Momentum Runners (DO NOT MISS WINNERS): For leading momentum, relative_strength, gap_and_go, news_breakout, orb, and trend_pullback setups with strong trend structure (EMA9 > EMA20), higher RSI (70-88) and VWAP distance up to 15.0 ATR is institutional momentum continuation -> DO NOT REJECT as exhaustion; APPROVE.
-   - Bull-Flag Pullback Consolidations (DO NOT MISS WINNERS): When price is holding above VWAP or EMA9/EMA20, a slight negative 1-minute volume Z-score (-0.50 to 0.0) represents normal healthy order-book absorption -> DO NOT REJECT as a fakeout; APPROVE if trend is intact. True low-volume fakeouts require collapsed volume (vol_z < -0.80) while failing at resistance or breaking below VWAP.
-   - Falling Knife & Counter-Trend Long Trap (AVOID LOSSES): When broad market SPY context indicates a downtrend (spy_vwap_bias == "BELOW_VWAP" or spy_regime == "TREND_DOWN"), long dip-buying strategies (rsi2_reversion, vwap_reversion) face severe tech liquidation -> RUTHLESSLY REJECT. Long mean-reversion is strictly permitted only when SPY is at/above VWAP or in RANGE/BULLISH regime.
-   - Breakout Below VWAP Trap: For breakout strategies (orb, gap_and_go, news_breakout, momentum), a LONG breakout attempted while price is below VWAP (< -0.2 ATR) is a severe counter-trend trap -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
-   - Falling knife / Dead-cat bounce: Shorting oversold bottom or buying into crashing market -> REJECT.
-2. CONVICTION & LONG RUNNER ASYMMETRY:
-   - High institutional conviction: Volume surging (Z > 1.0), clean trend structure, SPY alignment, strong upside expansion potential (reward-to-risk >= 2.0) -> APPROVED (multiplier 1.0).
-3. DIRECTIONAL SETUP CRITERIA (LONG & SHORT):
-   - LONG TRADES: Valid on bullish pullback or breakout at or above VWAP with volume expansion -> APPROVED.
-   - SHORT TRADES: Valid on clean breakdown below VWAP with bearish EMA alignment and selling volume. BUT shorting an oversold stock (> 2.0x ATR below VWAP or RSI < 30) into support has extreme squeeze risk -> REJECT.
+   - Falling Knife & Counter-Trend Long Trap: When broad market SPY is in a downtrend (BELOW_VWAP or TREND_DOWN), long dip-buying strategies (rsi2_reversion, vwap_reversion) face severe tech liquidation -> REJECT. Long mean-reversion is strictly permitted only when SPY is at/above VWAP or in RANGE/BULLISH regime.
+   - Breakout Below VWAP Trap: Long breakouts attempted while price is below VWAP (< -0.2 ATR) are counter-trend traps -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
+
+2. PENNY STOCK & SMALL CAP DYNAMIC RUNNER CRITERIA:
+   - Penny stocks (<$5) and small caps can produce massive multi-R long runners. APPROVE them when volume is surging (volume_z_score >= 0.8) and price is breaking out or pulling back above VWAP with clean upside reward-to-risk (>= 2.0). BUT if volume is dead (volume_z_score < 0.2) or price is slipping below VWAP, REJECT as an illiquid trap.
+
+3. CONVICTION & LONG RUNNER ASYMMETRY:
+   - High institutional conviction: Volume healthy/surging (Z >= 0.5), clean trend structure (price >= VWAP, EMA9 >= EMA20), sensible stop cushion, strong multi-R expansion potential -> APPROVED (multiplier 1.0).
+   - If technical structure is sound but borderline volume -> DERISK (multiplier 0.5).
+   - If trap criteria are met -> REJECT (multiplier 0.0).
 
 Output STRICT JSON only:
 {{
@@ -793,12 +824,12 @@ Output STRICT JSON only:
     def _build_harvest_prompt(self, t: dict[str, Any]) -> str:
         return f"""You are the Chief Quantitative Portfolio Manager and Head of Trade Execution at a premier hedge fund.
 A profitable open trade has crossed an R-multiple milestone (+{t['peak_r']}R).
-Your mandate is ALL-OR-NOTHING PEAK PROFIT HARVESTING (no tiny partial bits and pieces).
+Your mandate is to CAPTURE MASSIVE MULTI-R LONG RUNNERS (+3.0R to +10.0R+) and strictly avoid cutting winners prematurely.
 
 Decide whether to:
-1. "EXTEND_RUNNER": Momentum is strong, volume is healthy, or structure is intact. DO NOT exit yet. Let 100% of the position ride to capture a massive +2.0R to +5.0R peak runner.
-2. "HARVEST_ALL": The position has reached peak R expansion, hit multi-R target (+2.0R+), or exhibits clear parabolic climax / exhaustion. Close 100% of the position immediately in one clean trade to lock in maximum peak profit.
-3. "BANK_50": Only if intermediate scale-out is strictly needed; otherwise choose HARVEST_ALL when peak profit is achieved.
+1. "EXTEND_RUNNER": DEFAULT CHOICE FOR HEALTHY RUNNERS! If trend structure is intact (price holding above VWAP, EMA alignment bullish) and volume is supportive, DO NOT exit. Extend the target milestone higher (e.g. 3.0, 4.0, 5.0, 8.0, 10.0) so 100% of the position rides to compound massive asymmetrical gains.
+2. "HARVEST_ALL": ONLY when the trade has hit a true parabolic blow-off climax (>3.0x ATR stretch from VWAP, RSI > 85 with rejection wick) OR multi-R peak (+4.0R+) with volume rolling over. Close 100% of the position to lock in peak profit.
+3. "BANK_50": Only if intermediate scale-out is strictly necessary; otherwise favor EXTEND_RUNNER while trend holds.
 
 Position & Momentum Telemetry:
 - Symbol: {t['symbol']} | Direction: {t['direction']} | Shares: {t['qty']}
@@ -810,13 +841,13 @@ Position & Momentum Telemetry:
 - RSI14: {t['rsi14']} | Trend EMA Alignment: {t['trend']}
 
 GUIDELINES:
-- If Volume Z-Score is >= 1.0, trend alignment is strong, and price is not at a blow-off extreme, ALWAYS choose "EXTEND_RUNNER" with a higher target_r (e.g. 2.0, 2.5, 3.0, 4.0) so we capture the full explosive move.
-- When peak profit is reached (+2R to +4R+) or volume rolls over with clear exhaustion, choose "HARVEST_ALL" to lock in the full win in one shot.
+- When a runner has clean momentum and price is holding VWAP, ALWAYS choose "EXTEND_RUNNER" with higher target_r (3.0, 4.0, 5.0, 8.0, 10.0) so we never decapitate a multi-hour trend runner.
+- Never exit a winning position for trivial gains (+0.5R to +1.0R) when the underlying trend is intact.
 
 Output STRICT JSON only:
 {{
   "action": "EXTEND_RUNNER" | "HARVEST_ALL" | "BANK_50",
-  "target_r": <float for next milestone target, e.g. 2.0, 2.5, 3.0, 4.0>,
+  "target_r": <float for next milestone target, e.g. 3.0, 4.0, 5.0, 8.0, 10.0>,
   "confidence": <float between 0.0 and 1.0>,
   "reason": "<concise 1-sentence analytical justification>"
 }}"""
