@@ -41,12 +41,12 @@ class RiskConfig(BaseModel):
 
     # --- Cooldowns (global + per-symbol + per-strategy) ---
     consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
-    cooldown_minutes: int = Field(0, ge=0, le=1440)
-    symbol_cooldown_minutes: int = Field(0, ge=0, le=1440)       # per-ticker cooldown (0 = disabled)
+    cooldown_minutes: int = Field(5, ge=0, le=1440)
+    symbol_cooldown_minutes: int = Field(30, ge=0, le=1440)       # per-ticker cooldown (30m to prevent repeat chop)
     symbol_win_cooldown_minutes: int = Field(0, ge=0, le=1440)    # 0 = do not restrict winning tickers from continuation trades
     symbol_cooldown_escalation: bool = Field(False)              # do not penalize repeat attempts with compounding lockouts
-    symbol_max_daily_losses: int = Field(10, ge=1, le=100)       # lockout ticker after N repeat losses in a session
-    symbol_quarantine_minutes: int = Field(0, ge=0, le=1440)     # 0 = disabled (allows trading without ticker quarantine)
+    symbol_max_daily_losses: int = Field(1, ge=1, le=100)        # lockout ticker after 1 full stop-out in a session
+    symbol_quarantine_minutes: int = Field(60, ge=0, le=1440)     # quarantine failing ticker for 60m to prevent revenge entries
     strategy_consecutive_loss_limit: int = Field(1000, ge=1, le=10000) # per-strategy consecutive loss limit
     strategy_cooldown_minutes: int = Field(0, ge=0, le=1440)     # per-strategy pause duration (0 = disabled)
     max_daily_trades: int = Field(1000, ge=1, le=100000)         # entries per session
@@ -56,17 +56,17 @@ class RiskConfig(BaseModel):
     # --- Session Windows ---
     no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
     flatten_minutes_before_close: int = Field(3, ge=0, le=390)
-    # ET windows where new entries are blocked, e.g. "10:05-10:40" (empty by default to allow afternoon trading)
+    # ET windows where new entries are blocked, e.g. "09:30-09:45" blocks opening auction whipsaw
     entry_block_windows: str = Field(
-        "",
+        "09:30-09:45",
         description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
         max_length=500,
     )
 
     # --- Instrument Quality ---
     min_price: float = Field(0.01, ge=0.0)  # allow all penny stocks down to $0.01
-    min_avg_dollar_volume: float = Field(25000.0, ge=0.0)
-    min_stop_pct: float = Field(0.0, ge=0.0)
+    min_avg_dollar_volume: float = Field(15000.0, ge=0.0)
+    min_stop_pct: float = Field(0.60, ge=0.0)
     max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled
     min_stop_range_pct: float = Field(0.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
@@ -80,8 +80,8 @@ class RiskConfig(BaseModel):
 
     # --- Profit Lock ---
     enable_daily_profit_lock: bool = Field(True)
-    daily_profit_lock_arm_pct: float = Field(0.75, ge=0.1)
-    daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0)
+    daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1)
+    daily_profit_lock_giveback_pct: float = Field(35.0, ge=1.0, le=90.0)
 
     # --- ML & Gemini AI Council Gate ---
     ml_confidence_threshold: float = Field(0.0, ge=0.0, le=1.0)
@@ -170,16 +170,16 @@ class Settings(BaseSettings):
     enable_macro_spy_gate: bool = Field(False, validation_alias="ENABLE_MACRO_SPY_GATE")
     enable_ticker_derisking: bool = Field(False, validation_alias="ENABLE_TICKER_DERISKING")
     enable_daily_profit_lock: bool = Field(True, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
-    daily_profit_lock_arm_pct: float = Field(0.75, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
-    daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
+    daily_profit_lock_arm_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
+    daily_profit_lock_giveback_pct: float = Field(35.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
 
     # Runner & Profit Protection
     bot_all_or_nothing_exit: bool = Field(True, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
     bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
     bot_bank_1r: bool = Field(False, validation_alias="BOT_BANK_1R")
     bot_green_floor_r: float = Field(0.35, validation_alias="BOT_GREEN_FLOOR_R")
-    bot_ladder_arm_r: float = Field(1.50, validation_alias="BOT_LADDER_ARM_R")
-    bot_ladder_buffer_r: float = Field(0.70, validation_alias="BOT_LADDER_BUFFER_R")
+    bot_ladder_arm_r: float = Field(2.00, validation_alias="BOT_LADDER_ARM_R")
+    bot_ladder_buffer_r: float = Field(1.00, validation_alias="BOT_LADDER_BUFFER_R")
     bot_be_arm_r: float = Field(1.00, validation_alias="BOT_BE_ARM_R")
     bot_time_stop_min: float = Field(0.0, validation_alias="BOT_TIME_STOP_MIN")
     bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")
