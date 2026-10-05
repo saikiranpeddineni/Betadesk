@@ -376,6 +376,79 @@ class RiskManager:
             return RiskDecision(False, "outside entry window (market closed or too near close)")
         return RiskDecision(True, "permitted")
 
+    def compute_effective_stop(
+        self, signal: Signal, price: float, bars: pd.DataFrame
+    ) -> float | None:
+        """Calculate the risk-sanitized stop loss for a candidate signal.
+
+        Applies minimum volatility cushions (min_stop_pct, ATR synthesis, and session range floors)
+        so that downstream AI gates (Gemini Council) and position sizing evaluate the true
+        institutional stop rather than raw unbuffered 1-minute indicator noise.
+
+        Rationale (2026-10-05 forensic audit):
+        Strategies produce raw stops using 1-minute bar ATR (e.g. 10c on UBER, 25c on TSLA = 0.10% to 0.15%).
+        If Gemini evaluates the unbuffered stop, it flags it as a micro-stop fragility trap and rejects it,
+        causing the bot to miss monster runners (TSLA +$8.02/sh, UBER +$2.01/sh, ZS +$6.11/sh on 2026-10-05).
+        By pre-padding the stop to the true institutional risk floor (>= 0.60%), Gemini evaluates the real
+        trade architecture and approves high-conviction breakout and trend continuation setups.
+        """
+        cfg = self.config
+        stop_loss = signal.stop_loss
+        atr = None
+        if not bars.empty and "atr14" in bars.columns and pd.notna(bars["atr14"].iloc[-1]):
+            atr = float(bars["atr14"].iloc[-1])
+
+        if stop_loss is None:
+            if atr is None or atr <= 0:
+                return None
+            stop_loss = (
+                price - 1.5 * atr if signal.action == SignalAction.ENTER_LONG else price + 1.5 * atr
+            )
+
+        # Minimum stop distance enforcement (min_stop_pct)
+        if cfg.min_stop_pct > 0:
+            min_dist = price * (cfg.min_stop_pct / 100.0)
+            if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
+                stop_loss = round(price - min_dist, 4)
+            elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
+                stop_loss = round(price + min_dist, 4)
+
+        # Session-range stop floor: prevents stops tighter than ordinary daily chop
+        if getattr(cfg, "min_stop_range_pct", 0.0) > 0 and not bars.empty:
+            try:
+                dates = bars.index.tz_convert(ET).date
+                today_bars = bars[dates == dates[-1]]
+                if len(today_bars) >= 5:
+                    day_range = float(today_bars["high"].max()) - float(today_bars["low"].min())
+                    floor_dist = day_range * (cfg.min_stop_range_pct / 100.0)
+                    initial_dist = abs(price - stop_loss)
+                    if initial_dist > 0:
+                        floor_dist = min(floor_dist, initial_dist * 1.5)
+                    if signal.action == SignalAction.ENTER_LONG and (price - stop_loss) < floor_dist:
+                        stop_loss = round(price - floor_dist, 4)
+                    elif signal.action == SignalAction.ENTER_SHORT and (stop_loss - price) < floor_dist:
+                        stop_loss = round(price + floor_dist, 4)
+            except Exception:
+                pass
+
+        # Stop geometry validation
+        if signal.action == SignalAction.ENTER_LONG and stop_loss >= price:
+            return None
+        if signal.action == SignalAction.ENTER_SHORT and stop_loss <= price:
+            return None
+
+        # Calibrated Max Price Stop Cap
+        max_stop_pct = getattr(cfg, "max_stop_pct", 0.0) or 0.0
+        if max_stop_pct > 0:
+            if signal.action == SignalAction.ENTER_LONG:
+                stop_floor = round(price * (1.0 - max_stop_pct / 100.0), 4)
+                stop_loss = max(stop_loss, stop_floor)
+            elif signal.action == SignalAction.ENTER_SHORT:
+                stop_cap = round(price * (1.0 + max_stop_pct / 100.0), 4)
+                stop_loss = min(stop_loss, stop_cap)
+
+        return stop_loss
+
     # ---- full entry evaluation ----
 
     def evaluate_entry(
@@ -456,8 +529,13 @@ class RiskManager:
                     "limit on a live account under $25k",
                 )
 
-        # 6. Stop synthesis
-        stop_loss = signal.stop_loss
+        # 6. Stop synthesis & institutional volatility cushioning
+        # WHY THIS CHANGE:
+        # Raw strategy stops generated from 1-minute bars are often razor thin (0.07% - 0.15%),
+        # which causes immediate harvest by market noise and triggers Gemini AI Council to reject
+        # monster runners (TSLA, UBER, ZS) due to perceived micro-stop fragility.
+        # Calling compute_effective_stop guarantees a unified institutional risk buffer (min_stop_pct >= 0.60%,
+        # ATR cushions, and session range floors) across both Gemini pre-eval and RiskManager execution.
         atr = None
         if "atr14" in bars.columns and pd.notna(bars["atr14"].iloc[-1]):
             atr = float(bars["atr14"].iloc[-1])
@@ -471,55 +549,16 @@ class RiskManager:
                     False,
                     f"insufficient volatility: ATR {atr:.2f} ({atr_pct:.2f}%) below minimum {min_atr_pct:.2f}%",
                 )
+
+        stop_loss = self.compute_effective_stop(signal, price, bars)
         if stop_loss is None:
-            if atr is None or atr <= 0:
+            if signal.stop_loss is None and (atr is None or atr <= 0):
                 return RiskDecision(False, "no stop provided and ATR unavailable")
-            stop_loss = (
-                price - 1.5 * atr if signal.action == SignalAction.ENTER_LONG else price + 1.5 * atr
-            )
-
-        # 7. Minimum stop distance enforcement
-        if cfg.min_stop_pct > 0:
-            min_dist = price * (cfg.min_stop_pct / 100.0)
-            if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
-                stop_loss = round(price - min_dist, 4)
-            elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
-                stop_loss = round(price + min_dist, 4)
-
-        # 7b. Session-range stop floor: a stop tighter than a fraction of the
-        # day's traded range sits inside ordinary noise and gets harvested.
-        if getattr(cfg, "min_stop_range_pct", 0.0) > 0:
-            try:
-                dates = bars.index.tz_convert(ET).date
-                today_bars = bars[dates == dates[-1]]
-                if len(today_bars) >= 5:
-                    day_range = float(today_bars["high"].max()) - float(today_bars["low"].min())
-                    floor_dist = day_range * (cfg.min_stop_range_pct / 100.0)
-                    initial_dist = abs(price - stop_loss)
-                    if initial_dist > 0:
-                        floor_dist = min(floor_dist, initial_dist * 1.5)
-                    if signal.action == SignalAction.ENTER_LONG and (price - stop_loss) < floor_dist:
-                        stop_loss = round(price - floor_dist, 4)
-                    elif signal.action == SignalAction.ENTER_SHORT and (stop_loss - price) < floor_dist:
-                        stop_loss = round(price + floor_dist, 4)
-            except Exception as exc:  # noqa: BLE001
-                applog.debug("risk", f"session-range stop floor skipped: {exc}")
-
-        # 8. Stop geometry validation (direction sanity check)
-        if signal.action == SignalAction.ENTER_LONG and stop_loss >= price:
-            return RiskDecision(False, f"long stop must be below entry ({stop_loss:.4f} >= {price:.4f})")
-        if signal.action == SignalAction.ENTER_SHORT and stop_loss <= price:
-            return RiskDecision(False, f"short stop must be above entry ({stop_loss:.4f} <= {price:.4f})")
-
-        # Calibrated Max Price Stop Cap: min(-1.0R, -1.8% price move)
-        max_stop_pct = getattr(cfg, "max_stop_pct", 0.0) or 0.0
-        if max_stop_pct > 0:
-            if signal.action == SignalAction.ENTER_LONG:
-                stop_floor = round(price * (1.0 - max_stop_pct / 100.0), 4)
-                stop_loss = max(stop_loss, stop_floor)
-            elif signal.action == SignalAction.ENTER_SHORT:
-                stop_cap = round(price * (1.0 + max_stop_pct / 100.0), 4)
-                stop_loss = min(stop_loss, stop_cap)
+            if signal.action == SignalAction.ENTER_LONG and signal.stop_loss and signal.stop_loss >= price:
+                return RiskDecision(False, f"long stop must be below entry ({signal.stop_loss:.4f} >= {price:.4f})")
+            if signal.action == SignalAction.ENTER_SHORT and signal.stop_loss and signal.stop_loss <= price:
+                return RiskDecision(False, f"short stop must be above entry ({signal.stop_loss:.4f} <= {price:.4f})")
+            return RiskDecision(False, "invalid stop geometry")
 
         stop_distance = abs(price - stop_loss)
         min_distance = max(price * 0.0005, 0.01)

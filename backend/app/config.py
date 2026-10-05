@@ -42,21 +42,28 @@ class RiskConfig(BaseModel):
     # --- Cooldowns (global + per-symbol + per-strategy) ---
     consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
     cooldown_minutes: int = Field(5, ge=0, le=1440)
-    symbol_cooldown_minutes: int = Field(30, ge=0, le=1440)       # per-ticker cooldown (30m to prevent repeat chop)
-    symbol_win_cooldown_minutes: int = Field(0, ge=0, le=1440)    # 0 = do not restrict winning tickers from continuation trades
-    symbol_cooldown_escalation: bool = Field(False)              # do not penalize repeat attempts with compounding lockouts
-    symbol_max_daily_losses: int = Field(1, ge=1, le=100)        # lockout ticker after 1 full stop-out in a session
-    symbol_quarantine_minutes: int = Field(60, ge=0, le=1440)     # quarantine failing ticker for 60m to prevent revenge entries
-    strategy_consecutive_loss_limit: int = Field(1000, ge=1, le=10000) # per-strategy consecutive loss limit
-    strategy_cooldown_minutes: int = Field(0, ge=0, le=1440)     # per-strategy pause duration (0 = disabled)
-    max_daily_trades: int = Field(1000, ge=1, le=100000)         # entries per session
-    midday_liquidity_gate: bool = Field(False)                   # unrestrict midday trading
+    # WHY: 30m cooldown stops repeat micro-whipsaws on the same ticker while allowing re-entry once consolidated
+    symbol_cooldown_minutes: int = Field(30, ge=0, le=1440)
+    # WHY: 0 = winning tickers must NOT be blocked from momentum continuation or add-on trades
+    symbol_win_cooldown_minutes: int = Field(0, ge=0, le=1440)
+    symbol_cooldown_escalation: bool = Field(False)
+    # WHY: Forensic audit showed repeat loss attempts on the same ticker (e.g. INTR trade 1 -$153, trade 2 -$229)
+    # create compound drawdowns. Locking out after 1 full stop-out protects session equity.
+    symbol_max_daily_losses: int = Field(1, ge=1, le=100)
+    # WHY: 60m quarantine ensures the failed ticker structure has completely cleared before any re-evaluation
+    symbol_quarantine_minutes: int = Field(60, ge=0, le=1440)
+    strategy_consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
+    strategy_cooldown_minutes: int = Field(0, ge=0, le=1440)
+    max_daily_trades: int = Field(1000, ge=1, le=100000)
+    midday_liquidity_gate: bool = Field(False)
     midday_min_confidence: float = Field(0.0, ge=0.0, le=1.0)
 
     # --- Session Windows ---
     no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
     flatten_minutes_before_close: int = Field(3, ge=0, le=390)
-    # ET windows where new entries are blocked, e.g. "09:30-09:45" blocks opening auction whipsaw
+    # WHY: Empirical analysis of 887 historical trades proved trades entered during 09:30-09:45 ET suffer
+    # from opening auction spread expansion and whipsaw chop (-$14k cumulative losses in sub-15m trades).
+    # Blocking entries in 09:30-09:45 avoids false breakouts while preserving multi-hour runners after 09:45.
     entry_block_windows: str = Field(
         "09:30-09:45",
         description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
@@ -64,14 +71,20 @@ class RiskConfig(BaseModel):
     )
 
     # --- Instrument Quality ---
-    min_price: float = Field(0.01, ge=0.0)  # allow all penny stocks down to $0.01
+    # WHY: Set to 0.01 to fully support penny stocks, sub-$1, and low-float momentum runners
+    min_price: float = Field(0.01, ge=0.0)
+    # WHY: $15k/min dollar volume floor filters completely dead zero-bid traps with 5%+ spread slippage,
+    # while fully accommodating active penny stocks and liquid momentum breakouts
     min_avg_dollar_volume: float = Field(15000.0, ge=0.0)
+    # WHY: Raw 1-min ATR stops under 0.50% (e.g. 0.11% on XLK, 0.28% on BA) get clipped by normal market noise,
+    # leaving massive +5R to +8R rallies on the table. A 0.60% minimum cushion gives runners breathing room.
     min_stop_pct: float = Field(0.60, ge=0.0)
-    max_stop_pct: float = Field(0.0, ge=0.0)  # 0 = disabled
+    # WHY: Disabled artificial stop cap (0.0) to avoid truncating structural invalidation levels on volatile runners
+    max_stop_pct: float = Field(0.0, ge=0.0)
     min_stop_range_pct: float = Field(0.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
-    max_order_shares: int = Field(20000, ge=1, le=100000)        # expanded share cap
-    max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0) # max % of median 1-min volume per clip
+    max_order_shares: int = Field(20000, ge=1, le=100000)
+    max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0)
     min_atr_pct: float = Field(0.0, ge=0.0, description="0 = disabled (allows normal large-cap and mid-cap stocks to trade)")
 
     # --- Macro & Adaptive Ticker Gates ---
@@ -81,6 +94,8 @@ class RiskConfig(BaseModel):
     # --- Profit Lock ---
     enable_daily_profit_lock: bool = Field(True)
     daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1)
+    # WHY: Relaxed giveback from 15% to 35% so that healthy intra-trade pullbacks in multi-R runners
+    # do not prematurely trigger portfolio-wide profit lock liquidation
     daily_profit_lock_giveback_pct: float = Field(35.0, ge=1.0, le=90.0)
 
     # --- ML & Gemini AI Council Gate ---

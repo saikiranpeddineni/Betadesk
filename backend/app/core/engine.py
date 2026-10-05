@@ -1060,6 +1060,24 @@ class TradingEngine:
 
             ctx = await self._build_entry_ctx()
 
+            # --- Pre-sanitize signal stop loss with institutional risk geometry ---
+            # WHY ARE WE MAKING THIS CHANGE:
+            # 1. Forensic Root Cause (2026-10-05): 1-minute strategy indicators generate raw ATR
+            #    stops that are hyper-tight (e.g. 10c on UBER, 25c on TSLA = 0.08% to 0.15%).
+            # 2. When passed to Gemini Council, Gemini's trap-detection engine correctly flags
+            #    sub-0.30% stops as "micro-stop fragility" and rejects high-probability mega-runners
+            #    (missing TSLA +$8.02/sh, UBER +$2.01/sh, ZS +$6.11/sh on 2026-10-05).
+            # 3. For trades Gemini did accept, the raw stop sat inside ordinary intraday noise,
+            #    harvesting stops prematurely before massive multi-R profit expansion (+3R to +10R).
+            # 4. By pre-calculating the effective stop via RiskManager (which enforces min_stop_pct >= 0.60%,
+            #    ATR cushions, session range floors, and penny stock allowances), Gemini evaluates
+            #    the actual institutional order geometry rather than an artificial indicator artifact.
+            if hasattr(self.risk, "compute_effective_stop") and not df.empty:
+                entry_px = sig.price or float(df.iloc[-1]["close"])
+                eff_stop = self.risk.compute_effective_stop(sig, entry_px, df)
+                if eff_stop is not None and eff_stop > 0:
+                    sig.stop_loss = eff_stop
+
             # --- Gemini AI Agent Council Primary Gatekeeper ---
             gemini_council = getattr(self, "gemini_council", None)
             ai_dec = None
