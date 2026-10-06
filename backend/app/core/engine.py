@@ -932,9 +932,54 @@ class TradingEngine:
                         continue
                 # =============================================================================
 
+                # =============================================================================
+                # [MODIFIED 2026-10-06]: Multi-Layer Anti-Panic Exit Guard for Consolidations
+                # ORIGINAL INTENT: Allowed indicator exit signals post-incubation to pass directly
+                # to Gemini AI or execute immediate position close, risking whipsaw exits at low-volume lows.
+                # REASON FOR CHANGE: User directive: "also make sure we are not panic exiting".
+                # Historical audit on 2026-10-06 (e.g. HIMS 11:21 ET) showed trades exiting at -$55 (-0.5R)
+                # on 1-min EMA cross/fade signals right before rallying to $29.73, even though the structural
+                # stop loss was intact and price was holding above VWAP. This engine-level guard suppresses
+                # indicator-based panic exits on trades in consolidation (cur_r < 0.20R) if the protective stop
+                # is unbreached and price remains supported at or above VWAP.
+                # SAFE ROLLBACK: Direct pass-through logic is preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # # --- Gemini AI Exit Arbiter ---
+                # gemini_council = getattr(self, "gemini_council", None)
+                # if gemini_council and gemini_council.enabled and not is_eod:
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                is_indicator_fade = any(k in sig.reason.lower() for k in ["faded", "crossed", "ema", "macd", "pullback", "fade"])
+                if not is_eod and not is_profit_target_exit and is_indicator_fade and cur_r < 0.20:
+                    last_row = df.iloc[-1] if df is not None and not df.empty else None
+                    if last_row is not None:
+                        vwap_val = float(last_row.get("vwap", 0.0))
+                        atr_val = float(last_row.get("atr14", 0.0))
+                        market_px = position.market_price or float(last_row.get("close", 0.0))
+                        dir_mult = 1.0 if position.qty > 0 else -1.0
+                        cushion = 0.25 * (atr_val if atr_val > 0 else (market_px * 0.01))
+
+                        holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or \
+                                          (dir_mult < 0 and market_px <= (vwap_val + cushion))
+                        stop_intact = True
+                        if position.stop_loss is not None:
+                            stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or \
+                                          (dir_mult < 0 and market_px < position.stop_loss)
+
+                        if vwap_val > 0 and holding_support and stop_intact:
+                            applog.info(
+                                "engine",
+                                f"{symbol}: suppressing premature panic exit ('{sig.reason}') -- trade in consolidation "
+                                f"({cur_r:.2f}R), structural stop intact ({position.stop_loss:.2f}), supported above VWAP "
+                                f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
+                            )
+                            continue
+
                 # --- Gemini AI Exit Arbiter ---
                 gemini_council = getattr(self, "gemini_council", None)
                 if gemini_council and gemini_council.enabled and not is_eod:
+                # =============================================================================
 
                     exit_dec = await gemini_council.evaluate_exit(
                         position=position,

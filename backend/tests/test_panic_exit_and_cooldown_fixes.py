@@ -189,3 +189,81 @@ async def test_profit_floor_breach_precision():
     )
     await eng._protect_open_winners([pos_below_floor], {})
     eng.broker.close_position.assert_awaited_once_with("SOFI", reason="profit_floor_breached")
+
+
+@pytest.mark.asyncio
+async def test_engine_anti_panic_exit_guard_on_consolidation():
+    """Verify that engine blocks indicator fade panic-exits when trade is in minor consolidation,
+    stop loss is intact, and price holds VWAP support."""
+    eng = object.__new__(TradingEngine)
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock(return_value=None)
+    eng.broker.positions = AsyncMock(return_value=[])
+    eng.data = MagicMock()
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+    eng.publish = MagicMock()
+    eng.insights = MagicMock()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.clock = MagicMock(session_date=lambda now: "2026-10-06")
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+    eng._peak_r = {}
+    eng.gemini_council = None  # Council offline to test engine deterministic defense
+
+    now = datetime(2026, 10, 6, 15, 20, tzinfo=UTC)
+    # Trade age: 20 mins (past 15m incubation)
+    opened_at = now - timedelta(minutes=20)
+    # Entry at 29.69, stop at 29.39 ($0.30 risk). Market price is 29.54 (-0.50R, in minor pullback)
+    pos = Position(
+        symbol="HIMS",
+        qty=300,
+        avg_entry_price=29.69,
+        market_price=29.54,
+        stop_loss=29.39,
+        opened_at=opened_at,
+    )
+    eng._current_position = AsyncMock(return_value=pos)
+    eng.portfolio = SimpleNamespace(
+        _lots={"HIMS": SimpleNamespace(entry_ts=opened_at, strategy="momentum", qty=300, initial_risk_per_share=0.30)}
+    )
+
+    # Strategy emits an indicator fade exit signal (e.g. EMA9 crossed back below EMA20)
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "momentum"
+    fade_sig = Signal(
+        symbol="HIMS",
+        action=SignalAction.EXIT,
+        confidence=0.8,
+        strategy="momentum",
+        reason="EMA9 crossed back below EMA20 -- momentum faded",
+        price=29.54,
+    )
+    mock_strat.on_bar = MagicMock(return_value=fade_sig)
+    eng.strategies = [mock_strat]
+
+    # Bar data: VWAP is 29.50 (price 29.54 is holding VWAP!), ATR is 0.15
+    df = pd.DataFrame(
+        {
+            "open": [29.60] * 50,
+            "high": [29.70] * 50,
+            "low": [29.50] * 50,
+            "close": [29.54] * 50,
+            "vwap": [29.50] * 50,
+            "atr14": [0.15] * 50,
+            "volume": [5000.0] * 50,
+        },
+        index=pd.date_range("2026-10-06 14:00", periods=50, freq="1min", tz="UTC"),
+    )
+    eng.data.frame = MagicMock(return_value=df)
+
+    await eng._evaluate_symbol("HIMS", pos, 100_000.0, now)
+
+    # Engine must SUPPRESS the panic exit because stop is intact and VWAP is holding!
+    eng.broker.close_position.assert_not_called()
+

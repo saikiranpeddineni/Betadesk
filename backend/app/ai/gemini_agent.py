@@ -711,6 +711,36 @@ class GeminiAgentCouncil:
         rsi = float(last.get("rsi14", 50.0))
         ema9 = float(last.get("ema9", close))
         ema20 = float(last.get("ema20", close))
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Enrich exit telemetry with stop-loss and VWAP context
+        # ORIGINAL INTENT: Only extracted entry, current, vwap, R-multiples, and indicators.
+        # REASON FOR CHANGE: Gemini confirmed premature exit on HIMS at -0.45R because it was
+        # unaware of the active stop loss price and remaining risk cushion.
+        # SAFE ROLLBACK: Original dictionary preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return {
+        #     "symbol": pos.symbol,
+        #     "qty": pos.qty,
+        #     "direction": "LONG" if pos.qty > 0 else "SHORT",
+        #     "entry_price": round(pos.avg_entry_price, 4),
+        #     "current_price": round(close, 4),
+        #     "vwap": round(vwap, 4),
+        #     "age_minutes": round(age_min, 1),
+        #     "current_r": round(cur_r, 2),
+        #     "peak_r": round(peak_r, 2),
+        #     "volume_z_score": round(vol_z, 2),
+        #     "rsi14": round(rsi, 1),
+        #     "trend": "BULLISH_TREND" if ema9 >= ema20 else "BEARISH_TREND",
+        #     "strategy_reason": strategy_reason or "None (Routine Thesis Monitor)",
+        # }
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        stop_px = pos.stop_loss
+        risk_per_share = abs(pos.avg_entry_price - stop_px) if stop_px is not None else (pos.avg_entry_price * 0.01)
+        dist_to_stop_r = round(abs(close - stop_px) / risk_per_share, 2) if (stop_px is not None and risk_per_share > 0) else None
+        holding_vwap = (close >= vwap) if pos.qty > 0 else (close <= vwap)
+
         return {
             "symbol": pos.symbol,
             "qty": pos.qty,
@@ -718,6 +748,9 @@ class GeminiAgentCouncil:
             "entry_price": round(pos.avg_entry_price, 4),
             "current_price": round(close, 4),
             "vwap": round(vwap, 4),
+            "stop_loss": round(stop_px, 4) if stop_px is not None else None,
+            "dist_to_stop_r": dist_to_stop_r,
+            "holding_vwap": holding_vwap,
             "age_minutes": round(age_min, 1),
             "current_r": round(cur_r, 2),
             "peak_r": round(peak_r, 2),
@@ -726,6 +759,7 @@ class GeminiAgentCouncil:
             "trend": "BULLISH_TREND" if ema9 >= ema20 else "BEARISH_TREND",
             "strategy_reason": strategy_reason or "None (Routine Thesis Monitor)",
         }
+        # =============================================================================
 
     def _build_entry_prompt(self, t: dict[str, Any]) -> str:
         return f"""You are the Chief Risk Officer and Head of Quantitative Trading at an elite prop hedge fund.
@@ -774,6 +808,8 @@ Evaluate whether this live open trade should be EXITED now or HELD as a long-run
 Position Telemetry:
 - Symbol: {t['symbol']} | Direction: {t['direction']} | Shares: {t['qty']}
 - Entry Price: ${t['entry_price']} | Current Price: ${t['current_price']} | VWAP: ${t['vwap']}
+- Stop Loss: ${t.get('stop_loss', 'N/A')} | Remaining Buffer to Stop: {t.get('dist_to_stop_r', 'N/A')}R
+- Institutional VWAP Support: {"HOLDING_SUPPORT" if t.get('holding_vwap') else "BROKEN_BELOW_SUPPORT"}
 - Trade Age: {t['age_minutes']} minutes
 - Current Profit: {t['current_r']}R | Peak Profit (MFE): {t['peak_r']}R
 - Volume Z-Score: {t['volume_z_score']} (Surging > 1.5, Dead < 0.0)
@@ -785,8 +821,9 @@ CORE TRADING PHILOSOPHY:
    - Routine pullbacks to EMA20 or VWAP with normal/declining volume are HEALTHY CONSOLIDATIONS, NOT exit signals. Default to HOLD.
    - Do NOT exit on minor indicator dips, temporary red bars, or micro fluctuations if the broader trend is holding.
    - NEVER confirm an exit for trivial micro-profits (+0.1R to +0.3R / $2-$20) when the trade setup is still intact. Give winners room to reach peak R.
+   - STRICT ANTI-PANIC RULE ON NORMAL PULLBACKS: If the position is within normal breathing room (-0.05R to -0.65R), price is holding VWAP support, and the protective stop loss is NOT breached, DEFAULT TO HOLD (urgency: "HOLD", should_exit: false). Cutting trades on normal noise churns capital, locks in avoidable paper losses, and triggers repeat-loss lockouts.
 2. WHEN TO CONFIRM AN EXIT:
-   - Severe institutional breakdown: Price breaks and closes cleanly below VWAP on heavy selling volume (vol_z >= 1.5).
+   - Severe institutional breakdown: Price breaks and closes cleanly below VWAP on heavy selling volume (vol_z >= 1.5) or breaches protective stop.
    - Clear parabolic blow-off exhaustion climax at multi-R target (+2.5R+).
    - Dead-money stagnation: Trade has been open past the incubation window with collapsed volume and zero follow-through.
 

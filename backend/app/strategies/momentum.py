@@ -161,8 +161,41 @@ class MomentumCross(Strategy):
                     price=close,
                 )
 
-            # Secondary post-incubation check: EMA reversal after full incubation
+            # =============================================================================
+            # [MODIFIED 2026-10-06]: Anti-Panic Exit Guard for Secondary EMA Reversals
+            # ORIGINAL INTENT: Exited on the very first 1-min EMA9 cross below EMA20 post-incubation.
+            # REASON FOR CHANGE: On 2026-10-06, HIMS (11:21 ET) panic-exited on a 1-min EMA cross at 29.54
+            # for a -$55.35 loss while holding safely above its stop loss and VWAP, right before surging to 29.73.
+            # When a trade is in mild drawdown (close < entry_px), a 1-min EMA cross while price is holding
+            # above VWAP is a routine consolidation/flag, NOT an institutional breakdown.
+            # Require that price has also broken below VWAP support before cutting.
+            # SAFE ROLLBACK: Original code preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if ctx.position.qty > 0 and crossed_down:
+            #     return Signal(
+            #         symbol=symbol,
+            #         action=SignalAction.EXIT,
+            #         confidence=0.9,
+            #         strategy=self.name,
+            #         reason="EMA9 crossed back below EMA20 -- momentum faded",
+            #         price=close,
+            #     )
+            # if ctx.position.qty < 0 and crossed_up:
+            #     return Signal(
+            #         symbol=symbol,
+            #         action=SignalAction.EXIT,
+            #         confidence=0.9,
+            #         strategy=self.name,
+            #         reason="EMA9 crossed back above EMA20 -- momentum faded",
+            #         price=close,
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if ctx.position.qty > 0 and crossed_down:
+                # If trade is below entry, do NOT panic exit while price remains supported above VWAP
+                if close < entry_px and close >= (vwap_val - 0.25 * effective_atr):
+                    return None  # Normal healthy pullback to VWAP support; let trade breathe!
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
@@ -172,6 +205,9 @@ class MomentumCross(Strategy):
                     price=close,
                 )
             if ctx.position.qty < 0 and crossed_up:
+                # Symmetrical short guard: do not panic exit if price remains capped below VWAP
+                if close > entry_px and close <= (vwap_val + 0.25 * effective_atr):
+                    return None  # Normal healthy short pullback to VWAP resistance; let trade breathe!
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
@@ -180,6 +216,7 @@ class MomentumCross(Strategy):
                     reason="EMA9 crossed back above EMA20 -- momentum faded",
                     price=close,
                 )
+            # =============================================================================
 
             return None
 
