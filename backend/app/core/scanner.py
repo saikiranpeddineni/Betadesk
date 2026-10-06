@@ -110,6 +110,9 @@ _DISCOVERY_TOP_N          = 10     # gainers + losers injected per scan
 _DISCOVERY_MIN_PREV_CLOSE = 0.10   # dust/reverse-split artifacts
 _DISCOVERY_STALE_SEC      = 300    # skip quotes older than 5 minutes
 _MAX_LIVE_MOVERS          = 20     # discovered movers selected per scan (all top movers captured)
+_ALLOWED_EXCHANGES: set[str] = {"AMEX", "ARCA", "BATS", "NYSE", "NASDAQ", "NYSEARCA"}
+_MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 250_000.0))
+_MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0.50))
 
 # Broader liquid universe for snapshot-based mover discovery when the Alpaca
 # screener endpoint is unavailable (free data plans return 404 on it). One
@@ -213,13 +216,13 @@ class MarketScanner:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
                 change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
-                if sym and price >= _MIN_PRICE:
+                if sym and price >= _MIN_PRICE and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
                     movers.append({"symbol": sym, "direction": "gainer", "change_pct": change, "price": price})
             for entry in raw_losers:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
                 change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
-                if sym and price >= _MIN_PRICE:
+                if sym and price >= _MIN_PRICE and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
                     movers.append({"symbol": sym, "direction": "loser",  "change_pct": change, "price": price})
             return movers
 
@@ -266,7 +269,10 @@ class MarketScanner:
         def _load() -> list[str]:
             assets = self._tclient.get_all_assets(
                 GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
-            return sorted(a.symbol for a in assets if a.tradable and a.shortable)
+            return sorted(
+                a.symbol for a in assets
+                if a.tradable and a.shortable and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
+            )
 
         syms = await asyncio.to_thread(_load)
         self._universe_cache = (now.date(), syms)
@@ -453,9 +459,28 @@ class MarketScanner:
 
                     price = float(df["close"].iloc[-1])
                     avg_vol = float(df["volume"].mean())
-                    # Screener/live-mover inputs bypass price & liquidity floors
-                    # entirely (policy: never reject a discovered mover on size)
-                    if not is_live:
+
+                    if is_live:
+                        # Policy: discovered live movers must meet liquidity & non-flat quality baselines
+                        # 1. Price floor
+                        if price < _MIN_PRICE:
+                            return None
+
+                        # 2. Require >= $250k IEX dollar volume in current session or previous session
+                        curr_dv = price * float(df["volume"].iloc[-1])
+                        prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else price
+                        prev_dv = prev_close * float(df["volume"].iloc[-2]) if len(df) >= 2 else curr_dv
+                        if max(curr_dv, prev_dv) < _MIN_LIVE_MOVER_DOLLAR_VOL:
+                            return None
+
+                        # 3. Reject flat / pinned / halted price action
+                        curr_rng = (float(df["high"].iloc[-1]) - float(df["low"].iloc[-1])) / price * 100.0 if price > 0 else 0.0
+                        prev_rng = (float(df["high"].iloc[-2]) - float(df["low"].iloc[-2])) / prev_close * 100.0 if len(df) >= 2 and prev_close > 0 else curr_rng
+                        if max(curr_rng, prev_rng) < _MIN_LIVE_MOVER_RANGE_PCT:
+                            return None
+                        if float(df["high"].iloc[-1]) <= float(df["low"].iloc[-1]) and (len(df) < 2 or float(df["high"].iloc[-2]) <= float(df["low"].iloc[-2])):
+                            return None
+                    else:
                         if price < min_price:
                             return None
                         if avg_vol * price < min_dv:

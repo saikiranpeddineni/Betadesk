@@ -446,4 +446,98 @@ async def test_cross_strategy_ticker_memory_blocks_reentry():
     eng.risk.evaluate_entry.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_scanner_blocks_otc_assets_in_discovery():
+    """Verify _all_tradable_symbols strictly excludes OTC, Crypto, and non-major exchanges."""
+    from app.core.scanner import MarketScanner
+
+    scanner = object.__new__(MarketScanner)
+    scanner._universe_cache = None
+    scanner._tclient = MagicMock()
+
+    class DummyAsset:
+        def __init__(self, symbol, exchange, tradable=True, shortable=True):
+            self.symbol = symbol
+            self.exchange = exchange
+            self.tradable = tradable
+            self.shortable = shortable
+
+    scanner._tclient.get_all_assets.return_value = [
+        DummyAsset("AAPL", "NASDAQ"),
+        DummyAsset("GME", "NYSE"),
+        DummyAsset("SPY", "ARCA"),
+        DummyAsset("BATS_SYM", "BATS"),
+        DummyAsset("OTC_TRASH", "OTC"),
+        DummyAsset("CRYPTO_DOGE", "CRYPTO"),
+        DummyAsset("PINK_SHEET", ""),
+    ]
+
+    symbols = await scanner._all_tradable_symbols()
+    assert "AAPL" in symbols
+    assert "GME" in symbols
+    assert "SPY" in symbols
+    assert "BATS_SYM" in symbols
+    assert "OTC_TRASH" not in symbols
+    assert "CRYPTO_DOGE" not in symbols
+    assert "PINK_SHEET" not in symbols
+
+
+@pytest.mark.asyncio
+async def test_scanner_stage1_filters_illiquid_and_flat_movers():
+    """Verify _stage1 drops discovered live movers that have < $250k dollar vol or flat price action."""
+    from app.core.scanner import MarketScanner
+
+    scanner = object.__new__(MarketScanner)
+    scanner.risk_config = None
+    scanner.core_watchlist = []
+    scanner.use_screener = True
+    scanner.data = MagicMock()
+    scanner._daily_cache = {}
+
+    # 3 discovered live movers:
+    # 1. ILLIQ: 10,000 shares * $5 = $50k volume (< $250k) -> must be rejected
+    # 2. FLAT: 200,000 shares * $5 = $1M volume, but high == low (0% range) -> must be rejected
+    # 3. MOVER: 100,000 shares * $5 = $500k volume, 5% range -> must be accepted
+    scanner._fetch_alpaca_movers = AsyncMock(return_value=[
+        {"symbol": "ILLIQ", "direction": "gainer", "change_pct": 10.0, "price": 5.0},
+        {"symbol": "FLAT", "direction": "gainer", "change_pct": 5.0, "price": 5.0},
+        {"symbol": "MOVER", "direction": "gainer", "change_pct": 12.0, "price": 5.0},
+    ])
+
+    dates = pd.date_range(end=datetime.now(UTC), periods=10, freq="D")
+
+    df_illiq = pd.DataFrame({
+        "open": [5.0] * 10, "high": [5.5] * 10, "low": [4.8] * 10, "close": [5.0] * 10,
+        "volume": [10_000.0] * 10,
+    }, index=dates)
+
+    df_flat = pd.DataFrame({
+        "open": [5.0] * 10, "high": [5.0] * 10, "low": [5.0] * 10, "close": [5.0] * 10,
+        "volume": [200_000.0] * 10,
+    }, index=dates)
+
+    df_mover = pd.DataFrame({
+        "open": [5.0] * 10, "high": [5.5] * 10, "low": [4.9] * 10, "close": [5.2] * 10,
+        "volume": [100_000.0] * 10,
+    }, index=dates)
+
+    async def mock_history(sym, *args, **kwargs):
+        if sym == "ILLIQ":
+            return df_illiq
+        if sym == "FLAT":
+            return df_flat
+        if sym == "MOVER":
+            return df_mover
+        return None
+
+    scanner.data.history = AsyncMock(side_effect=mock_history)
+
+    passed = await scanner._stage1(datetime.now(UTC))
+    passed_symbols = [c["symbol"] for c in passed]
+
+    assert "MOVER" in passed_symbols
+    assert "ILLIQ" not in passed_symbols
+    assert "FLAT" not in passed_symbols
+
+
 

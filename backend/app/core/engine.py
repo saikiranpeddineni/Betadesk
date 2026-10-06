@@ -1987,6 +1987,8 @@ class TradingEngine:
             if s not in self._base_watchlist:
                 self._base_watchlist.append(s)
         self.db.set_setting("watchlist", cleaned, mode=self.mode)
+        if self.scanner is not None:
+            self.scanner.core_watchlist = list(self._base_watchlist)
         if self.data is not None and added:
             await self.data.warmup(added)
         self.publish("status", self.status())
