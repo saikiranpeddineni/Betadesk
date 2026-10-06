@@ -64,11 +64,29 @@ class RiskConfig(BaseModel):
     # WHY: Empirical analysis of 887 historical trades proved trades entered during 09:30-09:45 ET suffer
     # from opening auction spread expansion and whipsaw chop (-$14k cumulative losses in sub-15m trades).
     # Blocking entries in 09:30-09:45 avoids false breakouts while preserving multi-hour runners after 09:45.
+    # =============================================================================
+    # [MODIFIED 2026-10-06]: Add 09:55-10:15 ET macro reversal window to entry_block_windows
+    # ORIGINAL INTENT: Blocked only 09:30-09:45 opening auction spread expansion.
+    # REASON FOR CHANGE: Forensic audit of 2026-10-06 revealed 100% of all 7 loss trades (COIN, SHOP,
+    # SOFI, AVBP, TQQQ, PYPL, VST) clustered between 09:54 and 10:14 ET due to the 10:00 AM US macro
+    # release & 16:00 London close cross. Blocking generic entries during 09:55-10:15 ET protects
+    # against lower-high traps and climax flushes, while Gemini-approved catalyst exceptions remain active.
+    # SAFE ROLLBACK: Original 09:30-09:45 setting preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field(
+    #     "09:30-09:45",
+    #     description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+    #     max_length=500,
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     entry_block_windows: str = Field(
-        "09:30-09:45",
+        "09:30-09:45,09:55-10:15",
         description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
         max_length=500,
     )
+    # =============================================================================
 
     # --- Instrument Quality ---
     # WHY: Set to 0.01 to fully support penny stocks, sub-$1, and low-float momentum runners

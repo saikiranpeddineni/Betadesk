@@ -133,11 +133,24 @@ class NewsBreakout(Strategy):
         if not ctx.facts.is_accepted:
             return None
 
-        # Chasing an extended move inverts reward:risk; block by ATR-stretch.
-        # Tighten max stretch during the 10:00 AM Eastern Reversal window (09:55 to 10:05) to avoid top-wicks
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Extend 10:00 AM Reversal window to 10:15 ET and tighten max stretch
+        # ORIGINAL INTENT: Window was 09:55 to 10:05 with 2.5 ATR stretch.
+        # REASON FOR CHANGE: At 10:07 ET, AVBP shorted on a panic climax bar stretched 3.25 ATR from VWAP,
+        # which reversed immediately into a short squeeze. Expanding window to 10:15 ET and capping stretch
+        # to 2.0 ATR prevents shorting the climax bottom and buying parabolic top wicks.
+        # SAFE ROLLBACK: Original 09:55-10:05 code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # effective_max_stretch = self.params["max_stretch_atr"]
+        # if time(9, 55) <= now_time <= time(10, 5):
+        #     effective_max_stretch = min(2.5, effective_max_stretch)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         effective_max_stretch = self.params["max_stretch_atr"]
-        if time(9, 55) <= now_time <= time(10, 5):
-            effective_max_stretch = min(2.5, effective_max_stretch)
+        if time(9, 55) <= now_time <= time(10, 15):
+            effective_max_stretch = min(2.0, effective_max_stretch)
+        # =============================================================================
 
         long_ok, _ = _entry_location_assessment(
             symbol, close_px, vwap, atr, OrderSide.BUY,
