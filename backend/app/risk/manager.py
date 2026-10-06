@@ -576,8 +576,25 @@ class RiskManager:
             return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
 
         dvol_floor = min(5_000.0, cfg.min_avg_dollar_volume) if is_mover else cfg.min_avg_dollar_volume
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Allow active penny stocks (OLOX, JAGX, APUS) by calibrating dollar volume floor
+        # ORIGINAL INTENT: Enforced min(2_000.0, dvol_floor) for sub-$2 stocks.
+        # REASON FOR CHANGE: On 2026-10-06, OLOX ($1.64) was rejected in Betadesk because its average dollar
+        # volume was $1,061/min (< $2,000/min), whereas Alpha-Bot Master accepted it and banked +$675.76 profit (+3.66%).
+        # Calibrating the dollar volume floor to $500/min for sub-$2.00 active movers permits genuine penny
+        # stock breakouts while still guarding against zero-bid dead traps (<$500/min).
+        # SAFE ROLLBACK: Original 2_000.0 setting preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if is_mover and price < 2.00:
+        #     dvol_floor = min(2_000.0, dvol_floor)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if is_mover and price < 2.00:
-            dvol_floor = min(2_000.0, dvol_floor)
+            dvol_floor = min(500.0, dvol_floor)
+        elif price < 2.00:
+            dvol_floor = min(1_000.0, dvol_floor)
+        # =============================================================================
         if dvol_floor > 0:
             recent = bars.tail(30)
             avg_dollar_vol = float((recent["close"] * recent["volume"]).mean()) if not recent.empty else 0.0
@@ -689,14 +706,32 @@ class RiskManager:
 
         qty = min(qty, int(max_notional / price))
 
-        # Enforce maximum order shares ceiling: allow up to 20k shares for penny stocks (<$1)
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Share ceiling and volume participation floor for sub-$2.00 penny stocks
+        # ORIGINAL INTENT: Capped sub-$5 stocks at 5,000 shares, and sub-$1 at 20,000 shares.
+        # REASON FOR CHANGE: Microcaps between $1.00 and $2.00 (e.g. OLOX @ $1.64) require up to
+        # 15,000-20,000 shares to achieve intended notional allocation (matching Alpha-Bot Master's +$675 trade).
+        # Raising the cap to 20k for sub-$2 stocks and volume floor to 1,000 shares prevents truncation.
+        # SAFE ROLLBACK: Original code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_shares = getattr(cfg, "max_order_shares", 3000)
+        # if price < 1.0:
+        #     max_shares = max(max_shares, 20000)
+        # elif price < 5.0:
+        #     max_shares = max(max_shares, 5000)
+        # if max_shares > 0:
+        #     qty = min(qty, max_shares)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         max_shares = getattr(cfg, "max_order_shares", 3000)
-        if price < 1.0:
+        if price < 2.0:
             max_shares = max(max_shares, 20000)
         elif price < 5.0:
-            max_shares = max(max_shares, 5000)
+            max_shares = max(max_shares, 10000)
         if max_shares > 0:
             qty = min(qty, max_shares)
+        # =============================================================================
 
         # Volume participation cap: order size should not exceed max_volume_participation_pct of median 1-min volume
         recent_vol = bars["volume"].tail(15)
@@ -704,7 +739,7 @@ class RiskManager:
             med_vol = float(recent_vol.median())
             if med_vol > 0:
                 part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
-                vol_cap = max(500 if price < 1.0 else 100, int(med_vol * part_pct))
+                vol_cap = max(1000 if price < 2.0 else 100, int(med_vol * part_pct))
                 if qty > vol_cap:
                     applog.info(
                         "risk",
