@@ -91,6 +91,7 @@ class RiskManager:
         self.hard_halt_reason: str = ""
         self.daily_halted: bool = False
         self.daily_halt_date: date | None = None
+        self.daily_halt_reason: str = ""
         self.consecutive_losses: int = 0
         self.cooldown_until: datetime | None = None
         # Per-strategy tracking
@@ -245,6 +246,7 @@ class RiskManager:
         self.symbol_cooldowns.clear()
         self.symbol_loss_streaks.clear()
         self._session_peak_pnl = 0.0
+        self.daily_halt_reason = ""
 
     def reset_hard_halt(self) -> None:
         self.hard_halted = False
@@ -269,6 +271,7 @@ class RiskManager:
             if loss_pct >= self.config.max_daily_loss_pct:
                 self.daily_halted = True
                 self.daily_halt_date = self.clock.session_date(now)
+                self.daily_halt_reason = f"Daily loss limit hit: day loss {loss_pct:.2f}% >= {self.config.max_daily_loss_pct}%"
                 applog.error(
                     "risk",
                     f"DAILY HALT: day loss {loss_pct:.2f}% >= {self.config.max_daily_loss_pct}% "
@@ -276,13 +279,46 @@ class RiskManager:
                 )
                 return "daily"
 
-            # High-Watermark Daily Profit Lock (Guarantees banking 75%+ of peak green days)
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: High-Watermark Daily Profit Lock with Dollar & Percent Arming
+            # ORIGINAL INTENT: Required session_start_equity * (arm_pct / 100.0) where arm_pct=2.0% ($2,000).
+            # On 2026-10-06, day peaked at $1,200 (+4R) and decayed to $500 because 2.0% ($2,000) never armed.
+            # REASON FOR CHANGE: Support daily_profit_lock_arm_dollars (default $750 / +2.5R) so profit lock
+            # arms once +2.5R is reached, and locks >= 75% of peak gains on giveback pullbacks.
+            # SAFE ROLLBACK: Original arming logic preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if getattr(self.config, "enable_daily_profit_lock", True):
+            #     if ctx.day_pnl > self._session_peak_pnl:
+            #         self._session_peak_pnl = ctx.day_pnl
+            #
+            #     arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 2.0)
+            #     arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
+            #     if self._session_peak_pnl >= arm_dollar:
+            #         giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
+            #         giveback_mult = giveback_pct / 100.0
+            #         floor = self._session_peak_pnl * (1.0 - giveback_mult)
+            #         if ctx.day_pnl <= floor:
+            #             self.daily_halted = True
+            #             self.daily_halt_date = self.clock.session_date(now)
+            #             applog.warning(
+            #                 "risk",
+            #                 f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+            #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
+            #             )
+            #             return "daily"
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if getattr(self.config, "enable_daily_profit_lock", True):
                 if ctx.day_pnl > self._session_peak_pnl:
                     self._session_peak_pnl = ctx.day_pnl
 
-                arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 2.0)
+                arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
+                arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
                 arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
+                if arm_dollars_cap > 0:
+                    arm_dollar = min(arm_dollar, arm_dollars_cap)
+
                 if self._session_peak_pnl >= arm_dollar:
                     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
                     giveback_mult = giveback_pct / 100.0
@@ -290,12 +326,17 @@ class RiskManager:
                     if ctx.day_pnl <= floor:
                         self.daily_halted = True
                         self.daily_halt_date = self.clock.session_date(now)
+                        self.daily_halt_reason = (
+                            f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+                            f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
+                        )
                         applog.warning(
                             "risk",
                             f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
                             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
                         )
                         return "daily"
+            # =============================================================================
         return None
 
     def in_cooldown(self, now: datetime | None = None) -> bool:

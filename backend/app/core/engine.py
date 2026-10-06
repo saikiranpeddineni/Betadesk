@@ -668,14 +668,35 @@ class TradingEngine:
             )
             self.publish("status", self.status())
         elif halt == "daily":
-            await self.broker.flatten_all(reason="daily loss halt")
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Daily Profit Lock Flatten Reason & Severity
+            # ORIGINAL INTENT: Hardcoded reason="daily loss halt" and severity="danger".
+            # REASON FOR CHANGE: When the daily profit lock trips, flattening is a capital-preserving
+            # profit victory (locking >= 75% of peak green day), not a loss catastrophe.
+            # SAFE ROLLBACK: Original code preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # await self.broker.flatten_all(reason="daily loss halt")
+            # await self._drain_fills(now)
+            # positions = await self.broker.positions()
+            # self.insights.on_risk_event(
+            #     "Daily loss limit hit",
+            #     f"Trading paused until the next session (day P&L {ctx.day_pnl:+,.2f}).",
+            #     severity="danger",
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            reason = getattr(self.risk, "daily_halt_reason", "") or "daily loss halt"
+            await self.broker.flatten_all(reason=reason)
             await self._drain_fills(now)
             positions = await self.broker.positions()
+            is_profit_lock = "profit" in reason.lower()
             self.insights.on_risk_event(
-                "Daily loss limit hit",
-                f"Trading paused until the next session (day P&L {ctx.day_pnl:+,.2f}).",
-                severity="danger",
+                "Daily profit locked" if is_profit_lock else "Daily loss limit hit",
+                f"Preserving gains: {reason}." if is_profit_lock else f"Trading paused until the next session (day P&L {ctx.day_pnl:+,.2f}).",
+                severity="warning" if is_profit_lock else "danger",
             )
+            # =============================================================================
 
         # 4. end-of-day flatten
         if (
@@ -1699,10 +1720,55 @@ class TradingEngine:
                 # Forensic audit (2026-10-05) showed full liquidations at +1.0R / +1.2R (e.g. PICS at +1.19R)
                 # dumped 100% of shares right before massive +7.8R explosions.
                 # If peak_r < 3.0, downgrade to BANK_50 so 50% is banked while 50% rides as a runner.
-                if harvest_dec and harvest_dec.action == "HARVEST_ALL" and peak_r < 3.0:
+                # =============================================================================
+                # [MODIFIED 2026-10-07]: Peak R Harvest & All-or-Nothing Profit Capture
+                # ORIGINAL INTENT: Forcibly downgraded HARVEST_ALL below 3.0R to BANK_50, and
+                # only exited 100% in All-or-Nothing mode if peak_r >= 3.0R. On 2026-10-06,
+                # AMD and NBIS peaked at +$600+ (2.2R - 2.75R) but could not full-harvest,
+                # decaying back to ~$400.
+                # REASON FOR CHANGE: Allow full 100% liquidation on Gemini HARVEST_ALL once peak_r >= 2.0R,
+                # and allow All-or-Nothing mode to execute full 100% profit exit when harvest is signaled at >= 2.0R.
+                # Preserves 100% position riding below 2.0R without taking 50% partial crumbs.
+                # SAFE ROLLBACK: Original logic preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if harvest_dec and harvest_dec.action == "HARVEST_ALL" and peak_r < 3.0:
+                #     applog.info(
+                #         "engine",
+                #         f"{sym}: Downgrading Gemini HARVEST_ALL at +{peak_r:.1f}R to BANK_50 to protect runner upside (Rule: No full liquidation below +3.0R)",
+                #     )
+                #     harvest_dec.action = "BANK_50"
+                #
+                # if harvest_dec and harvest_dec.action == "HARVEST_ALL":
+                #     applog.info(
+                #         "engine",
+                #         f"{sym}: GEMINI HARVEST ALL at +{peak_r:.1f}R -- {harvest_dec.reason}",
+                #     )
+                #     await self.broker.close_position(sym, reason=f"Gemini Peak Harvest: {harvest_dec.reason}")
+                #     self._banked_1r.add(sym)
+                #     self._scaled_out_symbols.add(sym)
+                #     continue
+                # elif bank_1r_on or (harvest_dec and harvest_dec.action == "BANK_50"):
+                #     pos_qty = abs(pos.qty)
+                #     all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
+                #     all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
+                #
+                #     if all_or_nothing and peak_r >= 3.0:
+                #         applog.info(
+                #             "engine",
+                #             f"{sym}: ALL-OR-NOTHING EXIT: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})",
+                #         )
+                #         await self.broker.close_position(sym, reason=f"Gemini Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
+                #         self._banked_1r.add(sym)
+                #         self._scaled_out_symbols.add(sym)
+                #         continue
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                # Protect early runner development below +2.0R, but honor full harvest at >= 2.0R
+                if harvest_dec and harvest_dec.action == "HARVEST_ALL" and peak_r < 2.0:
                     applog.info(
                         "engine",
-                        f"{sym}: Downgrading Gemini HARVEST_ALL at +{peak_r:.1f}R to BANK_50 to protect runner upside (Rule: No full liquidation below +3.0R)",
+                        f"{sym}: Downgrading Gemini HARVEST_ALL at +{peak_r:.1f}R to BANK_50 to protect runner upside (Rule: No full liquidation below +2.0R)",
                     )
                     harvest_dec.action = "BANK_50"
 
@@ -1720,15 +1786,21 @@ class TradingEngine:
                     all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
                     all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
 
-                    if all_or_nothing and peak_r >= 3.0:
-                        applog.info(
-                            "engine",
-                            f"{sym}: ALL-OR-NOTHING EXIT: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})",
-                        )
-                        await self.broker.close_position(sym, reason=f"Gemini Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
-                        self._banked_1r.add(sym)
-                        self._scaled_out_symbols.add(sym)
-                        continue
+                    if all_or_nothing:
+                        if peak_r >= 2.0:
+                            applog.info(
+                                "engine",
+                                f"{sym}: ALL-OR-NOTHING EXIT: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})",
+                            )
+                            await self.broker.close_position(sym, reason=f"Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
+                            self._banked_1r.add(sym)
+                            self._scaled_out_symbols.add(sym)
+                            continue
+                        else:
+                            # Below +2.0R in All-or-Nothing mode, keep 100% shares riding without taking 50% crumbs
+                            applog.info("engine", f"{sym}: All-or-Nothing mode active -- skipping 50% partial scale at +{peak_r:.1f}R to let full position ride")
+                            continue
+                # =============================================================================
 
                     if pos_qty >= 2:
                         bank_qty = float(int(pos_qty // 2))

@@ -125,10 +125,25 @@ class RiskConfig(BaseModel):
 
     # --- Profit Lock ---
     enable_daily_profit_lock: bool = Field(True)
-    daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1)
-    # WHY: Relaxed giveback from 15% to 35% so that healthy intra-trade pullbacks in multi-R runners
-    # do not prematurely trigger portfolio-wide profit lock liquidation
-    daily_profit_lock_giveback_pct: float = Field(35.0, ge=1.0, le=90.0)
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Calibrate Daily Profit Lock Arm to +2.5R ($750 / 0.75%) & 25% Giveback
+    # ORIGINAL INTENT: daily_profit_lock_arm_pct=2.0% required $2,000 on a $100k account,
+    # and giveback was 35%. Consequently, on 2026-10-06 when account peaked at $1,200 (+4R),
+    # the profit lock never armed and allowed PnL to decay down to $500 (giving back $700).
+    # REASON FOR CHANGE: Calibrating arm_pct to 0.75% ($750 / +2.5R) and adding dollar cap ($750)
+    # ensures the profit lock arms once session reaches +2.5R, and tightening giveback to 25.0%
+    # guarantees banking >= 75% of the day's peak profit (locking in >= $900 on a $1,200 peak).
+    # SAFE ROLLBACK: Original 2.0% arm and 35.0% giveback settings preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # daily_profit_lock_arm_pct: float = Field(2.0, ge=0.1)
+    # daily_profit_lock_giveback_pct: float = Field(35.0, ge=1.0, le=90.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    daily_profit_lock_arm_pct: float = Field(0.75, ge=0.05)
+    daily_profit_lock_arm_dollars: float = Field(750.0, ge=0.0)
+    daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0)
+    # =============================================================================
 
     # --- ML & Gemini AI Council Gate ---
     ml_confidence_threshold: float = Field(0.0, ge=0.0, le=1.0)
@@ -246,8 +261,21 @@ class Settings(BaseSettings):
     enable_macro_spy_gate: bool = Field(False, validation_alias="ENABLE_MACRO_SPY_GATE")
     enable_ticker_derisking: bool = Field(False, validation_alias="ENABLE_TICKER_DERISKING")
     enable_daily_profit_lock: bool = Field(True, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
-    daily_profit_lock_arm_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
-    daily_profit_lock_giveback_pct: float = Field(35.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Settings Daily Profit Lock Parity
+    # ORIGINAL INTENT: daily_profit_lock_arm_pct=2.0, daily_profit_lock_giveback_pct=35.0.
+    # REASON FOR CHANGE: Arm at 0.75% / $750 (+2.5R) and lock 75% of day's peak profit.
+    # SAFE ROLLBACK: Original settings preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # daily_profit_lock_arm_pct: float = Field(2.0, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
+    # daily_profit_lock_giveback_pct: float = Field(35.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    daily_profit_lock_arm_pct: float = Field(0.75, validation_alias="DAILY_PROFIT_LOCK_ARM_PCT")
+    daily_profit_lock_arm_dollars: float = Field(750.0, validation_alias="DAILY_PROFIT_LOCK_ARM_DOLLARS")
+    daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
+    # =============================================================================
 
     # Runner & Profit Protection
     bot_all_or_nothing_exit: bool = Field(True, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
