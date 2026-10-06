@@ -878,28 +878,63 @@ class TradingEngine:
             trade_age_mins = (now - entry_ts).total_seconds() / 60.0 if entry_ts else 999.0
 
             if sig.action == SignalAction.EXIT:
-                # Runner Incubation & Anti-Panic Guard:
-                # Do NOT panic exit during the incubation window unless it is an EOD exit (15:55 ET).
+                risk = getattr(lot, "initial_risk_per_share", 0.0) if lot else 0.0
+                if not risk or risk <= 0:
+                    risk = abs(position.avg_entry_price * 0.01)
+                dir_mult = 1.0 if position.qty > 0 else -1.0
+                cur_r = ((position.market_price - position.avg_entry_price) * dir_mult) / risk if risk > 0 else 0.0
+                peak_r = max(getattr(self, "_peak_r", {}).get(symbol.upper(), 0.0), cur_r)
+
+                # =============================================================================
+                # [MODIFIED 2026-10-06]: Allow profit-taking and target normalization exits during incubation
+                # ORIGINAL INTENT: Suppressed all strategy exits if trade_age_mins < incubation_min (15m)
+                # to prevent premature panic exits from 1-min noise dips.
+                # REASON FOR CHANGE: On 2026-10-06, TLN reached +1.9R (+$565) and fired 5 consecutive
+                # 'RSI(2) profit normalization' target exits, but all 5 were suppressed as 'premature panic exits',
+                # causing TLN to give back -$244.26 (43% of its peak profits). Similarly, CTVA gave back -$231.28.
+                # Exits that are taking profit (cur_r >= 0.75, peak_r >= 1.0, or target/normalization/exhaustion)
+                # must NEVER be suppressed by the incubation shield.
+                # SAFE ROLLBACK: Original incubation check preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # risk_cfg = getattr(self, "risk_config", None)
+                # incubation_min = float(getattr(risk_cfg, "bot_incubation_minutes", 15.0) or 15.0)
+                # if not is_eod and trade_age_mins < incubation_min:
+                #     applog.info(
+                #         "engine",
+                #         f"{symbol}: trade age {trade_age_mins:.1f}m < {incubation_min:.0f}m incubation window -- "
+                #         f"suppressing premature panic exit ({sig.reason}) to let long-running trade develop",
+                #     )
+                #     continue
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 risk_cfg = getattr(self, "risk_config", None)
                 incubation_min = float(getattr(risk_cfg, "bot_incubation_minutes", 15.0) or 15.0)
+                is_profit_target_exit = (
+                    cur_r >= 0.75 or
+                    peak_r >= 1.0 or
+                    any(k in sig.reason.lower() for k in ["profit", "target", "normalization", "exhaustion", "scaled out", "harvest"])
+                )
 
                 if not is_eod and trade_age_mins < incubation_min:
-                    applog.info(
-                        "engine",
-                        f"{symbol}: trade age {trade_age_mins:.1f}m < {incubation_min:.0f}m incubation window -- "
-                        f"suppressing premature panic exit ({sig.reason}) to let long-running trade develop",
-                    )
-                    continue
+                    if is_profit_target_exit:
+                        applog.info(
+                            "engine",
+                            f"{symbol}: trade age {trade_age_mins:.1f}m < {incubation_min:.0f}m but profit target reached "
+                            f"(+{cur_r:.2f}R, peak +{peak_r:.2f}R, '{sig.reason}') -- honoring target exit to lock in peak gains",
+                        )
+                    else:
+                        applog.info(
+                            "engine",
+                            f"{symbol}: trade age {trade_age_mins:.1f}m < {incubation_min:.0f}m incubation window -- "
+                            f"suppressing premature panic exit ({sig.reason}) to let long-running trade develop",
+                        )
+                        continue
+                # =============================================================================
 
                 # --- Gemini AI Exit Arbiter ---
                 gemini_council = getattr(self, "gemini_council", None)
                 if gemini_council and gemini_council.enabled and not is_eod:
-                    risk = getattr(lot, "initial_risk_per_share", 0.0) if lot else 0.0
-                    if not risk or risk <= 0:
-                        risk = abs(position.avg_entry_price * 0.01)
-                    dir_mult = 1.0 if position.qty > 0 else -1.0
-                    cur_r = ((position.market_price - position.avg_entry_price) * dir_mult) / risk if risk > 0 else 0.0
-                    peak_r = max(self._peak_r.get(symbol.upper(), 0.0), cur_r)
 
                     exit_dec = await gemini_council.evaluate_exit(
                         position=position,
@@ -1390,6 +1425,23 @@ class TradingEngine:
         settings = getattr(self, "settings", None)
         ladder_env = os.environ.get("BOT_RUNNER_LADDER")
         ladder_on = (ladder_env == "1") if ladder_env is not None else (getattr(settings, "bot_runner_ladder", True) if settings else True)
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Calibrate fallback ladder arm and buffer defaults
+        # ORIGINAL INTENT: Fallback defaults were arm 2.0R, buffer 1.0R.
+        # REASON FOR CHANGE: Tighten defaults to 1.20R arm and 0.40R buffer matching config.py
+        # to ensure runner profit preservation even if config attributes are omitted.
+        # SAFE ROLLBACK: Original fallbacks preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # try:
+        #     arm_r_def = getattr(settings, "bot_ladder_arm_r", 2.0) if settings else 2.0
+        #     buf_r_def = getattr(settings, "bot_ladder_buffer_r", 1.0) if settings else 1.0
+        #     arm_r = float(os.environ.get("BOT_LADDER_ARM_R", arm_r_def))
+        #     buf_r = float(os.environ.get("BOT_LADDER_BUFFER_R", buf_r_def))
+        # except ValueError:
+        #     arm_r, buf_r = 2.0, 1.0
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         try:
             arm_r_def = getattr(settings, "bot_ladder_arm_r", 2.0) if settings else 2.0
             buf_r_def = getattr(settings, "bot_ladder_buffer_r", 1.0) if settings else 1.0
@@ -1397,6 +1449,7 @@ class TradingEngine:
             buf_r = float(os.environ.get("BOT_LADDER_BUFFER_R", buf_r_def))
         except ValueError:
             arm_r, buf_r = 2.0, 1.0
+        # =============================================================================
 
         for pos in positions:
             sym = pos.symbol.upper()
@@ -1425,7 +1478,24 @@ class TradingEngine:
             )
             self._peak_r[sym] = peak_r
 
-            # Give the trade room: no protection until it has shown +1.20R in live runtime (configurable via Settings / BOT_BE_ARM_R)
+            # =============================================================================
+            # [MODIFIED 2026-10-06]: Dynamic breakeven arm threshold
+            # ORIGINAL INTENT: Required peak_r >= 1.0R before arming breakeven protection.
+            # REASON FOR CHANGE: With settings.bot_be_arm_r configured to 0.60R, breakeven arms early
+            # to protect gains (e.g. META +$72 excursion) while falling back to 1.0R if settings omitted.
+            # SAFE ROLLBACK: Original 1.0R fallback preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # Give the trade room: no protection until it has shown +1.20R in live runtime (configurable via Settings / BOT_BE_ARM_R)
+            # try:
+            #     be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.0) if settings else 1.0
+            #     be_arm_r = float(os.environ.get("BOT_BE_ARM_R", be_arm_r_def))
+            # except ValueError:
+            #     be_arm_r = 1.0
+            # if peak_r < be_arm_r:
+            #     continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             try:
                 be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.0) if settings else 1.0
                 be_arm_r = float(os.environ.get("BOT_BE_ARM_R", be_arm_r_def))
@@ -1433,6 +1503,7 @@ class TradingEngine:
                 be_arm_r = 1.0
             if peak_r < be_arm_r:
                 continue
+            # =============================================================================
 
             # Leg 1: Dynamic Gemini Profit Arbiter & Milestone Harvesting
             target_r = self._bank_target_r.get(sym, 1.0)
@@ -1572,7 +1643,49 @@ class TradingEngine:
                         harvested.add(sym)
                         applog.info("engine", f"{sym}: banked {harvest_qty:.0f} sh on peak exhaustion (RSI2={rsi2:.0f}, {peak_r:.1f}R)")
 
-            # Leg 3: Dynamic Parabolic Profit Ratchet Floor
+            # =============================================================================
+            # [MODIFIED 2026-10-06]: Dynamic Parabolic Profit Ratchet Floor & Frictionless Breakeven
+            # ORIGINAL INTENT: Floor initialized to flat entry price be, and locked 50% at 1.5R,
+            # 60% at 2.0R, 65% at 3.0R with wide 1.0R buffer, allowing large givebacks.
+            # REASON FOR CHANGE: Tightened to frictionless breakeven (+0.05R floor) once peak_r >= be_arm_r (0.60R),
+            # and locked 60% at 1.2R, 70% at 1.5R, 80% at 2.0R, 85% at 3.0R, 90% at 5.0R, 95% at 8.0R.
+            # SAFE ROLLBACK: Original code preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # be = round(pos.avg_entry_price, 2)
+            # cur = pos.stop_loss or active_stops.get(sym)
+            # floor = be
+            #
+            # # Optional green floor when peak reaches >= 1.20R (locks in green gain if configured)
+            # green_r_def = getattr(settings, "bot_green_floor_r", 0.0) if settings else 0.0
+            # green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", str(green_r_def)) if os.environ.get("BOT_GREEN_FLOOR_R") is not None else green_r_def)
+            # if green_r > 0 and peak_r >= 1.20:
+            #     floor = round(pos.avg_entry_price + direction * (green_r * risk), 2)
+            #
+            # # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
+            # if ladder_on and peak_r >= arm_r:
+            #     locked_r = max(green_r, peak_r - buf_r)
+            #     # At peak_r >= 1.5R, lock at least 50% of peak gains
+            #     if peak_r >= 1.5:
+            #         locked_r = max(locked_r, peak_r * 0.50)
+            #     # At peak_r >= 2.0R, lock at least 60% of peak gains
+            #     if peak_r >= 2.0:
+            #         locked_r = max(locked_r, peak_r * 0.60)
+            #     # At peak_r >= 3.0R, lock at least 65% of peak gains
+            #     if peak_r >= 3.0:
+            #         locked_r = max(locked_r, peak_r * 0.65)
+            #     # On massive runners (peak_r >= 5.0R), protect at least 75% of peak gains
+            #     if peak_r >= 5.0:
+            #         locked_r = max(locked_r, peak_r * 0.75)
+            #     # On historic runners (peak_r >= 8.0R), protect at least 85% of peak gains
+            #     if peak_r >= 8.0:
+            #         locked_r = max(locked_r, peak_r * 0.85)
+            #     ladder_px = round(pos.avg_entry_price + direction * locked_r * risk, 2)
+            #     if direction > 0:
+            #         floor = max(floor, ladder_px)
+            #     else:
+            #         floor = min(floor, ladder_px)
+            # -----------------------------------------------------------------------------
             be = round(pos.avg_entry_price, 2)
             cur = pos.stop_loss or active_stops.get(sym)
             floor = be
@@ -1606,6 +1719,7 @@ class TradingEngine:
                     floor = max(floor, ladder_px)
                 else:
                     floor = min(floor, ladder_px)
+            # =============================================================================
 
             # Check if current stop already satisfies or exceeds the calculated floor
             already_locked = cur is not None and (

@@ -55,8 +55,23 @@ $defaults = [ordered]@{
     "BOT_RUNNER_LADDER"       = "1"
     "BOT_ALL_OR_NOTHING_EXIT" = "1"
     "BOT_BANK_1R"             = "0"
-    "BOT_LADDER_ARM_R"        = "2.0"
-    "BOT_LADDER_BUFFER_R"     = "1.0"
+    # =============================================================================
+    # [MODIFIED 2026-10-06]: Calibrate runner ladder and breakeven arm thresholds
+    # ORIGINAL INTENT: BOT_LADDER_ARM_R was 2.0, BUFFER_R was 1.0, BE_ARM_R was 1.00.
+    # REASON FOR CHANGE: Tightened to protect peak gains: arm at 1.20R, buffer 0.40R,
+    # arm breakeven at 0.60R. Retained BOT_ALL_OR_NOTHING_EXIT = 1 as requested.
+    # SAFE ROLLBACK: Original defaults preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # "BOT_LADDER_ARM_R"        = "2.0"
+    # "BOT_LADDER_BUFFER_R"     = "1.0"
+    # "BOT_BE_ARM_R"            = "1.00"
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    "BOT_LADDER_ARM_R"        = "1.20"
+    "BOT_LADDER_BUFFER_R"     = "0.40"
+    "BOT_BE_ARM_R"            = "0.60"
+    # =============================================================================
     "BOT_EXTRA_POOL"          = "1"
     "BOT_RELOCK_MIN"          = "20"
     "BOT_REGIME_SLOPE"        = "1"
@@ -65,7 +80,6 @@ $defaults = [ordered]@{
     "BOT_TIME_STOP_MIN"       = "30.0"
     "BOT_PROOF_R"             = "0.50"
     "BOT_GREEN_FLOOR_R"       = "0.35"
-    "BOT_BE_ARM_R"            = "1.00"
     "BOT_ADAPTIVE_REENTRY"    = "1"
     "BOT_TRAIL_AFTER_PROOF"   = "1"
 }
