@@ -514,4 +514,61 @@ async def test_engine_gemini_confirms_strategy_exit(sample_df):
     eng.broker.close_position.assert_called_once_with("SHOP", reason="Institutional breakdown")
 
 
+def test_gemini_catalyst_opening_window_exemption():
+    """Verify that only Gemini-approved catalysts with LOW trap risk bypass opening blackout."""
+    from datetime import datetime, UTC
+    from app.config import RiskConfig
+    from app.core.clock import MarketClock
+    from app.core.domain import Signal, SignalAction
+    from app.risk.manager import RiskManager
+
+    clock = MarketClock()
+    cfg = RiskConfig(entry_block_windows="09:30-09:45")
+    rm = RiskManager(cfg, clock)
+
+    # 09:35 ET (inside 09:30-09:45 window)
+    now_0935 = datetime(2026, 10, 6, 13, 35, tzinfo=UTC)
+
+    # 1. Generic signal without Gemini catalyst approval -> BLOCKED
+    generic_sig = Signal(
+        symbol="APUS",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.80,
+        strategy="momentum",
+        reason="EMA cross",
+    )
+    d1 = rm.is_entry_permitted(generic_sig, now=now_0935)
+    assert not d1.approved
+    assert "inside blocked entry window" in d1.reason
+
+    # 2. Gemini-approved catalyst with LOW trap risk -> PERMITTED
+    catalyst_sig = Signal(
+        symbol="APUS",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.80,
+        strategy="news_breakout",
+        reason="SHOCK Event: Massive volume rip (z 3.1) + Catalyst Surge",
+        ai_verdict="APPROVED",
+        ai_trap_risk="LOW",
+        ai_confidence=0.85,
+    )
+    d2 = rm.is_entry_permitted(catalyst_sig, now=now_0935)
+    assert d2.approved, f"Expected catalyst to be permitted but got: {d2.reason}"
+
+    # 3. Gemini-approved catalyst with MEDIUM trap risk -> BLOCKED as potential opening trap noise
+    trap_sig = Signal(
+        symbol="TRAP",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.80,
+        strategy="news_breakout",
+        reason="SHOCK Event",
+        ai_verdict="APPROVED",
+        ai_trap_risk="MEDIUM",
+        ai_confidence=0.85,
+    )
+    d3 = rm.is_entry_permitted(trap_sig, now=now_0935)
+    assert not d3.approved
+    assert "inside blocked entry window" in d3.reason
+
+
 

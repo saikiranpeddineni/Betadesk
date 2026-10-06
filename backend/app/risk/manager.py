@@ -315,7 +315,19 @@ class RiskManager:
         return cooldown_until is not None and now < cooldown_until
 
     def should_flatten(self, now: datetime | None = None) -> bool:
-        return self.clock.in_flatten_window(self.config.flatten_minutes_before_close, now)
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Defensive fallback for flatten_minutes_before_close
+        # ORIGINAL INTENT: Direct attribute lookup on self.config.flatten_minutes_before_close
+        # REASON FOR CHANGE: If any config object lacks this attribute, avoid engine tick crash / halt.
+        # SAFE ROLLBACK: Original code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return self.clock.in_flatten_window(self.config.flatten_minutes_before_close, now)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        flatten_mins = int(getattr(self.config, "flatten_minutes_before_close", 3) or 3)
+        return self.clock.in_flatten_window(flatten_mins, now)
+        # =============================================================================
 
     # ---- lightweight pre-check (no market data needed) ----
 
@@ -360,7 +372,37 @@ class RiskManager:
             local_t = now_dt.astimezone(ET).time()
             for start_t, end_t in self._blocked_entry_windows():
                 if start_t <= local_t <= end_t:
-                    return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+                    # =============================================================================
+                    # [MODIFIED 2026-10-06]: Allow Gemini-approved high-conviction catalysts during opening window
+                    # ORIGINAL INTENT: Unconditionally block ALL entries between start_t and end_t (e.g. 09:30-09:45 ET).
+                    # REASON FOR CHANGE: Real catalyst breakouts (like APUS z=3.15 rip) with verified Gemini approval
+                    # and LOW trap risk were blocked alongside opening noise.
+                    # SAFE ROLLBACK: Previous unconditional block preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    is_gemini_catalyst = (
+                        getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
+                        and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
+                        and float(getattr(signal, "ai_confidence", 0.0) or 0.0) >= 0.70
+                        and (
+                            signal.strategy in {"news_breakout", "gap_and_go", "orb"}
+                            or "catalyst" in str(signal.reason).lower()
+                            or "shock" in str(signal.reason).lower()
+                        )
+                    )
+                    if is_gemini_catalyst:
+                        applog.info(
+                            "risk",
+                            f"EXEMPTING {symbol} from opening blackout window {start_t}-{end_t} ET: "
+                            f"Gemini verified catalyst ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
+                            f"conf={signal.ai_confidence:.2f})"
+                        )
+                    else:
+                        return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+                    # =============================================================================
 
             # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
             if getattr(cfg, "midday_liquidity_gate", False):
@@ -485,6 +527,25 @@ class RiskManager:
         if bars.empty:
             return RiskDecision(False, "no market data")
         price = signal.price or float(bars["close"].iloc[-1])
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Anti-Opening-Noise Protection for 09:30-09:45 ET Catalysts
+        # ORIGINAL INTENT: Unconditionally block all trades during 09:30-09:45 ET.
+        # REASON FOR CHANGE: Allow Gemini-approved catalysts only if they hold institutional VWAP support
+        # with zero opening noise or fade chop.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        now_dt = now or datetime.now(UTC)
+        local_t = now_dt.astimezone(ET).time()
+        in_opening_window = any(st <= local_t <= et for st, et in self._blocked_entry_windows())
+        if in_opening_window and not bars.empty:
+            last_bar = bars.iloc[-1]
+            vwap_val = float(last_bar.get("vwap") or 0.0)
+            if vwap_val > 0:
+                if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
+                    return RiskDecision(False, f"opening noise veto: long price below VWAP ({price:.2f} < {vwap_val:.2f})")
+                if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
+                    return RiskDecision(False, f"opening noise veto: short price above VWAP ({price:.2f} > {vwap_val:.2f})")
+        # =============================================================================
         # 4b. Anti-Squeeze Protection: Forbid shorting tickers with strong positive intraday momentum
         if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
             try:

@@ -73,6 +73,11 @@ class Signal(BaseModel):
     ml_gate_decision: str | None = None
     regime: Regime | None = None
     score: float | None = None
+    # Enriched by Gemini AI Council:
+    ai_verdict: str | None = None
+    ai_confidence: float | None = None
+    ai_reason: str | None = None
+    ai_trap_risk: str | None = None
 
 
 class OrderRequest(BaseModel):

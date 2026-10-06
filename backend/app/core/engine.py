@@ -413,7 +413,19 @@ class TradingEngine:
                     protected = {p.symbol.upper() for p in await self.broker.positions()}
                 except Exception:  # noqa: BLE001 - broker hiccup must not block refresh
                     protected = set()
-                symbols = list(dict.fromkeys(list(symbols) + sorted(protected)))
+                # =============================================================================
+                # [MODIFIED 2026-10-06]: Preserve user-entered base watchlist across scanner refreshes
+                # ORIGINAL INTENT: Scanner run output + protected open positions replaced self.watchlist.
+                # REASON FOR CHANGE: User-entered symbols from the UI were dropped when the scanner ran
+                # if they were not in the scanner's top N output.
+                # SAFE ROLLBACK: Previous code preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # symbols = list(dict.fromkeys(list(symbols) + sorted(protected)))
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                symbols = list(dict.fromkeys(list(self._base_watchlist) + list(symbols) + sorted(protected)))
+                # =============================================================================
                 new_syms = [s for s in symbols if s not in self.watchlist]
                 self.watchlist = symbols
                 if new_syms:
@@ -1112,6 +1124,19 @@ class TradingEngine:
                 if ai_dec.verdict == "REJECTED":
                     applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason} (Trap risk: {ai_dec.trap_risk})")
                     continue
+
+                # =============================================================================
+                # [MODIFIED 2026-10-06]: Pass Gemini Council assessment to signal for downstream risk gating
+                # ORIGINAL INTENT: ai_dec was only published to insights and not stored on sig.
+                # REASON FOR CHANGE: RiskManager needs ai_verdict and ai_trap_risk to permit genuine
+                # catalyst breakouts during opening windows while filtering out opening noise.
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                sig.ai_verdict = ai_dec.verdict
+                sig.ai_confidence = ai_dec.confidence
+                sig.ai_reason = ai_dec.reason
+                sig.ai_trap_risk = ai_dec.trap_risk
+                # =============================================================================
 
             decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
             if not decision.approved or decision.order is None:
