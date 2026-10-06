@@ -642,7 +642,19 @@ class MarketScanner:
             # post-mortem showed slot-capped anchors could evict them (TSLA
             # itself got dropped by a midday scan rotation).
             final.extend(a for a in self.core_watchlist if a not in final)
-            final = final[:50]  # expanded ceiling to capture full market opportunities
+
+            # =============================================================================
+            # [MODIFIED 2026-10-06]: Remove watchlist ceiling cap
+            # ORIGINAL INTENT: The [:30] or [:50] ceiling was a legacy bound to limit polling.
+            # REASON FOR CHANGE: User directive: remove the watchlist cap and allow all symbols.
+            # SAFE ROLLBACK: The original ceiling slice is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # final = final[:50]  # expanded ceiling to capture full market opportunities
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # No truncation: all discovered movers and user core watchlist symbols are preserved.
+            # =============================================================================
 
             self._last_symbols = final
             self._last_candidates = {c["symbol"]: c for c in stage1}

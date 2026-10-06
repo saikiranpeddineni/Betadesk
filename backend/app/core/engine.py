@@ -1989,8 +1989,24 @@ class TradingEngine:
         self.db.set_setting("watchlist", cleaned, mode=self.mode)
         if self.scanner is not None:
             self.scanner.core_watchlist = list(self._base_watchlist)
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Robust warmup for UI watchlist additions
+        # ORIGINAL INTENT: Direct await self.data.warmup(added) without exception handling.
+        # REASON FOR CHANGE: If a new symbol had network latency or missing data, an uncaught
+        # error would fail the PUT request and show an error toast in the UI.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if self.data is not None and added:
+        #     await self.data.warmup(added)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if self.data is not None and added:
-            await self.data.warmup(added)
+            try:
+                await self.data.warmup(added)
+            except Exception as exc:
+                applog.warning("engine", f"Warmup for added symbols {added} caught gracefully: {exc}")
+        # =============================================================================
         self.publish("status", self.status())
         self.publish("quotes", self.quotes_payload())
         return cleaned
