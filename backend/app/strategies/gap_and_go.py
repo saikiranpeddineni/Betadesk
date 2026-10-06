@@ -39,12 +39,22 @@ class GapAndGo(Strategy):
         "min_gap_pct": 2.0,     # minimum gap percentage to qualify
         "vol_z_min": 1.0,       # minimum volume Z-score for conviction (calibrated for momentum runners)
         "max_ext_vwap_atr": 4.5,  # bidirectional anti-chase: max ATRs from VWAP (permits dynamic momentum runners)
-        # Location floor for longs: gap-UP continuation requires proximity to the
-        # session high. A close more than k * ATR below the high means the gap
-        # already failed intraday and the entry is catching the fade, not the
-        # drive (measured root cause of the 2026-08-25 MAIR-style loss).
-        # 0 = off.
-        "max_dist_high_atr": 0.0,
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Activate session high/low proximity floor to prevent lower-high fade traps
+        # ORIGINAL INTENT: max_dist_high_atr was added on 2026-08-25 after MAIR loss to avoid catching
+        # fades, but was left disabled at 0.0.
+        # REASON FOR CHANGE: On 2026-10-06, COIN (09:54 ET) and SHOP (10:00 ET) took -$280 losses by entering
+        # weak secondary bounces that failed below morning highs into the 10:00 AM reversal window.
+        # Setting max_dist_high_atr = 1.25 enforces that gap continuations must be within 1.25 ATR of
+        # the session extreme, filtering out dead fades while keeping genuine runners.
+        # SAFE ROLLBACK: Original 0.0 setting preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "max_dist_high_atr": 0.0,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "max_dist_high_atr": 1.25,
+        # =============================================================================
         "start_time": "09:30",  # unrestricted from market open
         "end_time": "15:30",    # allow morning drive and afternoon continuation drives
         "reward_risk": 2.5,
@@ -154,15 +164,36 @@ class GapAndGo(Strategy):
             if is_gap_up and (close_px - vwap) / atr > max_ext:
                 return None
 
-        # Long location floor: skip gap-UP continuations priced far off the
-        # session high (the drive already died; entry would be catching the fade).
-        max_dist_high = float(p.get("max_dist_high_atr") or 0.0)
-        if max_dist_high > 0 and atr > 0 and is_gap_up:
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Bidirectional location floor for gap continuations
+        # ORIGINAL INTENT: Only filtered gap-UP longs against session high.
+        # REASON FOR CHANGE: Symmetrically prevent shorting gap-down setups that have already
+        # bounced far off the session low, and reject long lower-high traps (COIN, SHOP).
+        # SAFE ROLLBACK: Original long-only check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_dist_high = float(p.get("max_dist_high_atr") or 0.0)
+        # if max_dist_high > 0 and atr > 0 and is_gap_up:
+        #     today_df = df[et_dates == today]
+        #     if len(today_df) >= 5:
+        #         day_high = float(today_df["high"].max())
+        #         if (day_high - close_px) / atr > max_dist_high:
+        #             return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_dist_extreme = float(p.get("max_dist_high_atr") or 0.0)
+        if max_dist_extreme > 0 and atr > 0:
             today_df = df[et_dates == today]
             if len(today_df) >= 5:
-                day_high = float(today_df["high"].max())
-                if (day_high - close_px) / atr > max_dist_high:
-                    return None
+                if is_gap_up:
+                    day_high = float(today_df["high"].max())
+                    if (day_high - close_px) / atr > max_dist_extreme:
+                        return None
+                elif is_gap_down:
+                    day_low = float(today_df["low"].min())
+                    if (close_px - day_low) / atr > max_dist_extreme:
+                        return None
+        # =============================================================================
 
         # Confidence scales with volume and EMA spread
         ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0

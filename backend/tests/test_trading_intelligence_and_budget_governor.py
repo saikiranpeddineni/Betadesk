@@ -409,3 +409,38 @@ async def test_hard_structural_invalidation_ceiling_with_gemini_active():
     assert "Structural Invalidation Cut" in kwargs["reason"]
 
 
+def test_gap_and_go_rejects_lower_high_fade_trap():
+    """Verify GapAndGo rejects candidates that drop far below the session high (like COIN/SHOP on Oct 6)."""
+    strat = GapAndGo()
+
+    start = datetime(2026, 10, 6, 9, 30, tzinfo=ET)
+    times = [start + timedelta(minutes=i) for i in range(25)]
+
+    # Stock gapped up at 09:30, ran to 191.86 high at bar 5, then collapsed to 189.40.
+    # At bar 24 (09:54 ET), price bounces to 190.64.
+    # High of day = 191.86. Current price = 190.64. Distance = 1.22.
+    # ATR = 0.65. Distance in ATR = 1.88 ATR (> 1.25 max_dist_high_atr floor).
+    highs = [188.8, 189.5, 190.2, 190.6, 191.2, 191.86] + [191.3, 191.3, 190.6, 190.2, 190.8, 191.0, 190.2, 190.3, 190.3, 190.0, 190.1, 190.0, 189.9, 190.1, 190.1, 190.4, 190.7, 190.7, 190.89]
+    closes = [188.6, 189.3, 190.1, 190.5, 190.8, 191.4] + [191.2, 191.0, 189.6, 190.2, 190.8, 190.7, 190.1, 190.2, 190.2, 189.8, 190.1, 189.9, 189.7, 190.0, 190.1, 190.3, 190.7, 190.6, 190.64]
+    opens = [187.9, 188.7, 189.3, 189.9, 190.9, 191.8] + [191.3, 191.3, 190.6, 189.7, 190.3, 190.9, 190.0, 189.9, 190.3, 190.0, 189.9, 190.0, 189.3, 189.6, 190.1, 190.3, 190.6, 190.4, 190.40]
+    lows = [187.9, 188.7, 189.3, 189.3, 190.8, 191.4] + [191.1, 191.0, 189.6, 189.7, 190.3, 190.7, 190.0, 189.9, 190.2, 189.8, 189.7, 189.7, 189.3, 189.6, 190.1, 190.3, 190.6, 190.4, 190.40]
+
+    df_trap = pd.DataFrame({
+        "open": opens,
+        "high": highs,
+        "low": lows,
+        "close": closes,
+        "volume": [1000.0] * 25,
+        "vwap": [190.0] * 25,
+        "atr14": [0.65] * 25,
+        "ema9": [190.3] * 25,
+        "ema20": [190.1] * 25,
+        "vol_z": [2.5] * 25,
+    }, index=times)
+
+    ctx = _make_strategy_ctx(mover_change_pct=5.0)
+    sig = strat.on_bar(ctx, "COIN", df_trap)
+    assert sig is None, "GapAndGo must reject lower-high fade bounce (> 1.25 ATR below session high)"
+
+
+
