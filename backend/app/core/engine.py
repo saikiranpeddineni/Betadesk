@@ -306,7 +306,28 @@ class TradingEngine:
         start_equity = today_points[0] if today_points else account.equity
         self.portfolio.roll_session(today, start_equity)
 
-        # 2. Restore Past Trades
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Rebuild Session Ticker Losses, Loss Streaks, and Peak R across Restarts
+        # ORIGINAL INTENT: _restore_state only restored realized PnL and open lots. It did not rebuild
+        # self._session_ticker_losses, self.risk.symbol_loss_streaks, or open position self._peak_r.
+        # REASON FOR CHANGE: Forensic audit proved that mid-session process restarts wiped ticker
+        # quarantines (causing VST to take a second -$297 loss after Gemini thought it had 0 prior losses)
+        # and wiped peak R records (causing NBIS to lower its trailing floor from $251.54 to $250.81).
+        # SAFE ROLLBACK: Original restoration logic preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 2. Restore Past Trades
+        # recent = self.db.recent_trades(mode, limit=500)
+        # for t_dict in reversed(recent):
+        #     t = TradeRecord(**t_dict)
+        #     self.portfolio.trades.append(t)
+        #     self.portfolio.realized_pnl += t.pnl
+        #     if t.exit_at.astimezone(ET).date() == today:
+        #         self.portfolio.day_realized_pnl += t.pnl
+        #         self.portfolio.day_trades_today += 1
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # 2. Restore Past Trades and Reconstruct Session Ticker Loss Memory
         recent = self.db.recent_trades(mode, limit=500)
         for t_dict in reversed(recent):
             t = TradeRecord(**t_dict)
@@ -315,13 +336,23 @@ class TradingEngine:
             if t.exit_at.astimezone(ET).date() == today:
                 self.portfolio.day_realized_pnl += t.pnl
                 self.portfolio.day_trades_today += 1
+                if t.pnl < 0:
+                    sym_upper = t.symbol.upper()
+                    loss_info = self._session_ticker_losses.get(sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": t.exit_at})
+                    loss_info["loss_count"] += 1
+                    loss_info["total_loss"] += t.pnl
+                    if t.exit_at > loss_info["last_loss_at"]:
+                        loss_info["last_loss_at"] = t.exit_at
+                    self._session_ticker_losses[sym_upper] = loss_info
+                    if hasattr(self, "risk") and self.risk is not None:
+                        self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]
 
         # 3. Restore Past Orders
         db_orders = self.db.recent_orders(mode, limit=200)
         for o_dict in reversed(db_orders):
             self.recent_orders.appendleft(Order(**o_dict))
 
-        # 4. Reconstruct Open Lots with risk metadata
+        # 4. Reconstruct Open Lots with risk metadata and Peak R Preservation
         for pos in await self.broker.positions():
             sym_key = pos.symbol.upper()
             strat = pos.strategy
@@ -335,10 +366,35 @@ class TradingEngine:
                         stop_loss = o.stop_loss
                         break
 
+            # [MODIFIED 2026-10-07]: Accurate Initial Risk Per Share from Entry Orders
+            # ORIGINAL INTENT: initial_risk = abs(pos.avg_entry_price - stop_loss)
+            # REASON FOR CHANGE: If the stop has already trailed into profit (e.g., long stop > entry price),
+            # using abs(entry - stop) treats the paper profit buffer as initial risk, falsely deflating
+            # R-multiples and breaking trailing stop tier progression across restarts.
+            # SAFE ROLLBACK: Original fallback preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # initial_risk = None
+            # if stop_loss is not None and stop_loss > 0:
+            #     initial_risk = max(1e-4, abs(pos.avg_entry_price - stop_loss))
+            #     self._active_stops[sym_key] = stop_loss
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             initial_risk = None
-            if stop_loss is not None and stop_loss > 0:
+            # Scan recent_orders for the original entry order's stop loss
+            for o in self.recent_orders:
+                if o.symbol.upper() == sym_key and o.stop_loss and o.stop_loss > 0:
+                    # Entry stop for long is below entry; for short is above entry
+                    if (pos.qty > 0 and o.stop_loss < pos.avg_entry_price) or (pos.qty < 0 and o.stop_loss > pos.avg_entry_price):
+                        initial_risk = max(1e-4, abs(pos.avg_entry_price - o.stop_loss))
+                        break
+
+            if initial_risk is None and stop_loss is not None and stop_loss > 0:
                 initial_risk = max(1e-4, abs(pos.avg_entry_price - stop_loss))
+
+            if stop_loss is not None and stop_loss > 0:
                 self._active_stops[sym_key] = stop_loss
+            # =============================================================================
 
             self.portfolio._lots[sym_key] = _OpenLot(
                 qty=pos.qty,
@@ -348,6 +404,30 @@ class TradingEngine:
                 stop_loss=stop_loss,
                 initial_risk_per_share=initial_risk,
             )
+
+            # Reconstruct _peak_r for open runners to protect trailing stops across restarts
+            direction = 1.0 if pos.qty > 0 else -1.0
+            cur_r = 0.0
+            if initial_risk and initial_risk > 0:
+                cur_r = ((pos.market_price - pos.avg_entry_price) * direction) / initial_risk
+
+            hist_peak_r = cur_r
+            if hasattr(self, "data") and self.data is not None and pos.opened_at is not None:
+                try:
+                    df_bars = self.data.frame(sym_key)
+                    if df_bars is not None and not df_bars.empty:
+                        bars_since = df_bars[df_bars.index >= pos.opened_at]
+                        if not bars_since.empty and initial_risk and initial_risk > 0:
+                            if direction > 0:
+                                max_high = float(bars_since["high"].max())
+                                hist_peak_r = max(cur_r, ((max_high - pos.avg_entry_price) * direction) / initial_risk)
+                            else:
+                                min_low = float(bars_since["low"].min())
+                                hist_peak_r = max(cur_r, ((min_low - pos.avg_entry_price) * direction) / initial_risk)
+                except Exception:
+                    pass
+            self._peak_r[sym_key] = max(self._peak_r.get(sym_key, 0.0), cur_r, hist_peak_r)
+        # =============================================================================
 
         self.portfolio.peak_equity = max(self.portfolio.peak_equity, account.equity)
         self.portfolio.mark_equity(account.equity, utcnow())
@@ -1106,14 +1186,43 @@ class TradingEngine:
         approved_names: set[str] = set()
         for sig in accepted:
             sym_key = symbol.upper()
-            # Long-Only Mandate: Prevent short entries to protect against asymmetric short-squeeze losses
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Allow Short Trades with Anti-Squeeze VWAP Discipline
+            # ORIGINAL INTENT: Unconditionally blocked all short entries when allow_shorts was False.
+            # REASON FOR CHANGE: User directive: "dont disable short trades fully and start implementing the fixes".
+            # Short entries are permitted if allow_shorts is True, but strictly protected against
+            # runaway counter-trend squeezes by requiring price to be at or below VWAP.
+            # SAFE ROLLBACK: Original pass-through logic preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # risk_cfg = getattr(self, "risk_config", None)
+            # allow_shorts = getattr(risk_cfg, "allow_short_trades", False) if risk_cfg else False
+            # if not allow_shorts and sig.action == SignalAction.ENTER_SHORT:
+            #     reason = "Short entries disabled (Long-only profitable mode active)"
+            #     applog.info("engine", f"{sym_key}: {reason}")
+            #     self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+            #     continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             risk_cfg = getattr(self, "risk_config", None)
-            allow_shorts = getattr(risk_cfg, "allow_short_trades", False) if risk_cfg else False
-            if not allow_shorts and sig.action == SignalAction.ENTER_SHORT:
-                reason = "Short entries disabled (Long-only profitable mode active)"
-                applog.info("engine", f"{sym_key}: {reason}")
-                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                continue
+            allow_shorts = getattr(risk_cfg, "allow_short_trades", True) if risk_cfg else True
+            if sig.action == SignalAction.ENTER_SHORT:
+                if not allow_shorts:
+                    reason = "Short entries disabled (Long-only profitable mode active)"
+                    applog.info("engine", f"{sym_key}: {reason}")
+                    self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                    continue
+                # Anti-Squeeze Discipline: Never short a stock extending above VWAP into bullish momentum
+                if df is not None and not df.empty and "vwap" in df.columns:
+                    c_px = float(df["close"].iloc[-1])
+                    v_px = float(df["vwap"].iloc[-1])
+                    a_px = float(df["atr14"].iloc[-1]) if "atr14" in df.columns else (c_px * 0.01)
+                    if c_px > (v_px + 0.25 * a_px):
+                        reason = f"Short entry blocked: price extended above VWAP ({c_px:.2f} > {v_px:.2f}) -- counter-trend squeeze risk"
+                        applog.info("engine", f"{sym_key}: {reason}")
+                        self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                        continue
+            # =============================================================================
 
             # Cross-Strategy Ticker Health Gate: Prevent double-dipping on broken tickers across different strategies
             loss_info = self._session_ticker_losses.get(sym_key)

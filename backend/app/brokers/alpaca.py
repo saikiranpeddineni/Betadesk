@@ -586,11 +586,43 @@ class AlpacaBroker(Broker):
                     )
                     return False
 
-            # Case 1: Existing stop order already at requested price
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Strict Monotonic Ratchet Guard
+            # ORIGINAL INTENT: Only checked if current_stop == stop_price. Did not prevent lowering
+            # a long stop or raising a short stop if a lower/worse floor was passed by caller.
+            # REASON FOR CHANGE: Forensic audit proved that during process restarts, NBIS's stop on
+            # Alpaca was downgraded from $251.54 to $250.81, surrendering $150 of peak gains.
+            # Stops must ONLY ratchet in the trader's favor (upwards for longs, downwards for shorts).
+            # SAFE ROLLBACK: Original equality check preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # Case 1: Existing stop order already at requested price
+            # for o in stop_orders:
+            #     current_stop = float(o.stop_price) if getattr(o, "stop_price", None) else None
+            #     if current_stop is not None and abs(current_stop - stop_price) < 0.01:
+            #         return True
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Case 1: Existing stop order already at or more favorable than requested price
             for o in stop_orders:
                 current_stop = float(o.stop_price) if getattr(o, "stop_price", None) else None
-                if current_stop is not None and abs(current_stop - stop_price) < 0.01:
-                    return True
+                if current_stop is not None:
+                    if abs(current_stop - stop_price) < 0.01:
+                        return True
+                    # Refuse downgrades: never lower a long stop, never raise a short stop
+                    if is_long and stop_price < current_stop - 0.01:
+                        applog.warning(
+                            "broker.alpaca",
+                            f"{symbol}: Refusing to downgrade stop for long: requested {stop_price:.2f} < existing active {current_stop:.2f}. Retaining higher stop.",
+                        )
+                        return True
+                    elif not is_long and stop_price > current_stop + 0.01:
+                        applog.warning(
+                            "broker.alpaca",
+                            f"{symbol}: Refusing to downgrade stop for short: requested {stop_price:.2f} > existing active {current_stop:.2f}. Retaining lower stop.",
+                        )
+                        return True
+            # =============================================================================
 
             # Case 2: Try replacing existing stop order directly
             needs_bracket_unlock = False

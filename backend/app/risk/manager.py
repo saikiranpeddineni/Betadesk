@@ -679,9 +679,36 @@ class RiskManager:
             # Size new trade to at most 80% of remaining buffer to absorb potential slippage
             risk_amount = min(risk_amount, remaining_budget * 0.80)
 
-        # Adaptive Ticker De-Risking:
-        # If ticker has an active loss today, cut risk in half and verify it has reclaimed VWAP
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Hard Ticker Bleed Lockout & Dollar Risk Ceiling
+        # ORIGINAL INTENT: Allowed endless repeat trades on failing symbols, only cutting risk
+        # in half, leading to 44 losses on MU, 28 on SMR, and 17 on ASST.
+        # REASON FOR CHANGE: Forensic audit proved repeat losses on the top 20 tickers destroyed
+        # -$55,000+. Enforce a hard day lockout once symbol reaches symbol_max_daily_losses (2 losses).
+        # Also ensure max_dollar_risk ceiling ($300) is strictly respected.
+        # SAFE ROLLBACK: Original de-risking logic preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
+        # if symbol_losses >= 1:
+        #     de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
+        #     risk_amount = min(risk_amount, de_risk_cap)
+        #     if not bars.empty and "vwap" in bars.columns:
+        #         vwap_val = float(bars["vwap"].iloc[-1])
+        #         if pd.notna(vwap_val) and vwap_val > 0:
+        #             if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
+        #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading below VWAP ({price:.2f} < {vwap_val:.2f})")
+        #             if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
+        #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
+        max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
+        if symbol_losses >= max_ticker_losses:
+            return RiskDecision(
+                False,
+                f"{symbol} reached maximum daily loss limit ({symbol_losses} losses today >= limit {max_ticker_losses}) -- locked out for session",
+            )
         if symbol_losses >= 1:
             de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
             risk_amount = min(risk_amount, de_risk_cap)
@@ -692,6 +719,7 @@ class RiskManager:
                         return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading below VWAP ({price:.2f} < {vwap_val:.2f})")
                     if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
                         return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
+        # =============================================================================
 
         # For sub-$5 microcaps and penny stocks, allow viable trade sizing while preventing blowups
         if price < 5.0:
