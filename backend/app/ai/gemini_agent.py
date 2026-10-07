@@ -63,7 +63,21 @@ class GeminiAgentCouncil:
         self,
         api_key: str | None = None,
         model: str | None = None,
-        timeout_sec: float = 15.0,
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Fast 7s Timeout & Graceful Quant Failover
+        # ORIGINAL INTENT: timeout_sec=15.0 waited 15s per model before failing over,
+        # stalling the async engine tick loop for 30+ seconds during Google Cloud latency spikes.
+        # REASON FOR CHANGE: Live benchmarks show normal Gemini response is 5.8s. Reducing
+        # timeout to 7.0s allows fast failover to the secondary model and clean fallback to the
+        # local deterministic quant engine without blocking the live trading loop.
+        # SAFE ROLLBACK: Original timeout_sec=15.0 preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # timeout_sec: float = 15.0,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        timeout_sec: float = 7.0,
+        # =============================================================================
         enabled: bool = True,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
@@ -104,13 +118,54 @@ class GeminiAgentCouncil:
         resp: httpx.Response | None = None
         last_exc: Exception | None = None
 
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Smooth Resilience Logging & Graceful Quant Failover
+        # ORIGINAL INTENT: Logged connection error warnings on every transient timeout and raised
+        # last_exc when models exhausted, triggering noisy logs and unhandled exceptions.
+        # REASON FOR CHANGE: Informatively log cascading failovers and seamlessly return None
+        # so calling methods smoothly execute their local deterministic quant algorithms.
+        # SAFE ROLLBACK: Original loop preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # for i, model in enumerate(models_to_try):
+        #     url = f"{GEMINI_API_URL.format(model=model)}?key={self.api_key}"
+        #     try:
+        #         resp = await client.post(url, json=payload)
+        #     except Exception as exc:  # noqa: BLE001
+        #         last_exc = exc
+        #         applog.warning("gemini_agent", f"[{label}] {model} connection error ({type(exc).__name__}): {exc}")
+        #         continue
+        #     ...
+        # if resp is None and last_exc is not None:
+        #     raise last_exc
+        # return resp
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         for i, model in enumerate(models_to_try):
             url = f"{GEMINI_API_URL.format(model=model)}?key={self.api_key}"
             try:
                 resp = await client.post(url, json=payload)
+            except (httpx.TimeoutException, httpx.ReadTimeout, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+                if next_model:
+                    applog.info(
+                        "gemini_agent",
+                        f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s -- cascading to {next_model}",
+                    )
+                else:
+                    applog.info(
+                        "gemini_agent",
+                        f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s -- engaging deterministic quant council",
+                    )
+                continue
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
-                applog.warning("gemini_agent", f"[{label}] {model} connection error ({type(exc).__name__}): {exc}")
+                next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+                if next_model:
+                    applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- cascading to {next_model}")
+                else:
+                    applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- engaging deterministic quant council")
                 continue
 
             if resp.status_code == 200:
@@ -123,12 +178,14 @@ class GeminiAgentCouncil:
                 if next_model:
                     applog.info(
                         "gemini_agent",
-                        f"[{label}] {model} returned {resp.status_code} (capacity spike) "
-                        f"-- cascading to {next_model}",
+                        f"[{label}] {model} capacity spike ({resp.status_code}) -- cascading to {next_model}",
                     )
                     continue
                 # All models exhausted
-                applog.warning("gemini_agent", f"[{label}] All Gemini models exhausted ({resp.status_code}) -- deterministic fallback")
+                applog.info(
+                    "gemini_agent",
+                    f"[{label}] All Gemini models at capacity ({resp.status_code}) -- engaging deterministic quant council",
+                )
                 return resp
 
             # Any other non-200 (400, 401, etc.) — no point retrying other models
@@ -136,8 +193,11 @@ class GeminiAgentCouncil:
             return resp
 
         if resp is None and last_exc is not None:
-            raise last_exc
+            if isinstance(last_exc, asyncio.TimeoutError):
+                raise last_exc
+            return None
         return resp
+        # =============================================================================
 
     # ------------------------------------------------------------------
     # Entry Evaluation

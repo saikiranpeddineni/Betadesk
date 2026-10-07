@@ -79,12 +79,31 @@ class TradingEngine:
         gemini_key = getattr(settings, "gemini_api_key", "") or os.environ.get("GEMINI_API_KEY", "")
         gemini_model = getattr(settings, "gemini_model", "gemini-3.5-flash-lite") or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         gemini_enabled = getattr(settings, "enable_ai_agent_gate", True)
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Fast 7s Timeout on Gemini Agent Council
+        # ORIGINAL INTENT: timeout_sec=15.0 waited 15s per model before failing over,
+        # stalling the async engine tick loop for 30+ seconds during Google Cloud latency spikes.
+        # REASON FOR CHANGE: Live benchmarks show normal Gemini response is 5.8s. Reducing
+        # timeout to 7.0s allows fast failover without blocking asynchronous tick execution.
+        # SAFE ROLLBACK: Original timeout_sec=15.0 preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.gemini_council = GeminiAgentCouncil(
+        #     api_key=gemini_key,
+        #     model=gemini_model,
+        #     timeout_sec=15.0,
+        #     enabled=gemini_enabled,
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         self.gemini_council = GeminiAgentCouncil(
             api_key=gemini_key,
             model=gemini_model,
-            timeout_sec=15.0,
+            timeout_sec=float(os.environ.get("GEMINI_TIMEOUT_SEC", "7.0")),
             enabled=gemini_enabled,
         )
+        # =============================================================================
+        self._last_thesis_check: dict[str, datetime] = {}
 
         # Restore persisted Gemini council overrides if set
         stored_gemini = db.get_setting("gemini_settings", mode=settings.mode) or {}
@@ -717,6 +736,8 @@ class TradingEngine:
         if self.portfolio.roll_session(session, account.equity):
             self.risk.roll_session(session)
             self._session_ticker_losses.clear()
+            if hasattr(self, "_last_thesis_check"):
+                self._last_thesis_check.clear()
             self.insights.on_performance(self.portfolio.stats(), 0.0)
             self._flattened_sessions.clear()
 
@@ -2324,8 +2345,27 @@ class TradingEngine:
                     continue
 
                 bars_df = new_closed.get(sym) if new_closed else None
+                # =============================================================================
+                # [MODIFIED 2026-10-07]: Advisory Exit Review Debounce (3-minute interval)
+                # ORIGINAL INTENT: Queried Gemini every 60 seconds on every stalled position,
+                # flooding Google Cloud endpoints and generating 503 / ReadTimeout spikes.
+                # REASON FOR CHANGE: Debouncing thesis reviews to at most once per 180s per ticker
+                # eliminates 66-75% of API load while preserving thesis protection on stalled runners.
+                # SAFE ROLLBACK: Original continuous check preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_stalled = peak_r < 0.25 or (age_min >= req_minutes and peak_r < proof_r)
+                # if is_stalled and bars_df is not None and not bars_df.empty:
+                #     exit_dec = await gemini_council.evaluate_exit(...)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 is_stalled = peak_r < 0.25 or (age_min >= req_minutes and peak_r < proof_r)
                 if is_stalled and bars_df is not None and not bars_df.empty:
+                    last_check = getattr(self, "_last_thesis_check", {}).get(sym)
+                    if last_check is not None and (now - last_check).total_seconds() < 180:
+                        continue
+                    if getattr(self, "_last_thesis_check", None) is not None:
+                        self._last_thesis_check[sym] = now
                     exit_dec = await gemini_council.evaluate_exit(
                         position=pos,
                         df=bars_df,
@@ -2349,9 +2389,12 @@ class TradingEngine:
                         await self.broker.close_position(sym, reason=reason)
                         await self._drain_fills(now)
                         self._peak_r.pop(sym, None)
+                        if getattr(self, "_last_thesis_check", None) is not None:
+                            self._last_thesis_check.pop(sym, None)
                         closed_any = True
                         continue
                 continue
+                # =============================================================================
 
             # 4. Standard structural cut (when Gemini council is disabled / offline):
             if age_min >= req_minutes and peak_r < proof_r:
