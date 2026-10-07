@@ -322,8 +322,46 @@ class GapAndGo(Strategy):
         ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
         confidence = min(0.95, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)) + pm_bonus)
 
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Bound Stop Geometry for Penny Stocks in GapAndGo
+        # ORIGINAL INTENT: stop computed from EMA20/ATR without lower bound check.
+        # REASON FOR CHANGE: On microcaps, stop can drop <= 0, causing broker rejection.
+        # SAFE ROLLBACK: Original signal emission preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
+        #     stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_LONG,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap up continuation breakout{pm_long_tag} (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px + (close_px - stop) * effective_rr_long, 4),
+        #         trail_stop_dist=round(close_px - stop, 4),
+        #     )
+        # 
+        # if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
+        #     stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_SHORT,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap down continuation breakdown{pm_short_tag} (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px - (stop - close_px) * effective_rr_short, 4),
+        #         trail_stop_dist=round(stop - close_px, 4),
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
             stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+            if close_px < 5.0 and stop <= 0:
+                stop = max(0.01, round(close_px * 0.85, 4))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -338,6 +376,8 @@ class GapAndGo(Strategy):
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
             stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
+            if close_px < 5.0 and (stop - close_px) > close_px * 0.25:
+                stop = round(close_px * 1.20, 4)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

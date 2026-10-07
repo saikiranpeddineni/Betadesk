@@ -223,8 +223,24 @@ class OpeningRangeBreakout(Strategy):
             or_mid = (or_high + or_low) / 2.0
             min_stop_dist = max(atr * float(self.params.get("min_risk_atr", 1.25)), abs(close - or_mid))
             safety_dist = max(min_stop_dist, float(self.params.get("atr_stop_mult", 1.5)) * atr)
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Bound Stop Geometry for Penny Stocks
+            # ORIGINAL INTENT: stop = close - safety_dist without lower bound.
+            # REASON FOR CHANGE: On sub-$1 penny stocks, safety_dist can exceed close, producing
+            # negative or zero stops that fail broker validation. Bounding stop ensures penny trades execute.
+            # SAFE ROLLBACK: Original assignment preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = close - safety_dist
+            # risk = safety_dist
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             stop = close - safety_dist
             risk = safety_dist
+            if close < 5.0 and stop <= 0:
+                stop = max(0.01, round(close * 0.85, 4))
+                risk = round(close - stop, 4)
+            # =============================================================================
 
             # =============================================================================
             # [MODIFIED 2026-10-07]: Premarket High Resistance Guard & Multi-R Expansion
@@ -297,8 +313,23 @@ class OpeningRangeBreakout(Strategy):
             or_mid = (or_high + or_low) / 2.0
             min_stop_dist = max(atr * float(self.params.get("min_risk_atr", 1.25)), abs(or_mid - close))
             safety_dist = max(min_stop_dist, float(self.params.get("atr_stop_mult", 1.5)) * atr)
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Bound Short Stop Geometry for Penny Stocks
+            # ORIGINAL INTENT: stop = close + safety_dist without penny calibration.
+            # REASON FOR CHANGE: On sub-$5 penny stocks, bounds risk distance to max 25% of price.
+            # SAFE ROLLBACK: Original assignment preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = close + safety_dist
+            # risk = safety_dist
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             stop = close + safety_dist
             risk = safety_dist
+            if close < 5.0 and (stop - close) > close * 0.25:
+                stop = round(close * 1.20, 4)
+                risk = round(stop - close, 4)
+            # =============================================================================
 
             # =============================================================================
             # [MODIFIED 2026-10-07]: Premarket Low Support Guard & Multi-R Breakdown

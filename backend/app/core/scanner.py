@@ -47,6 +47,36 @@ class ScannerOutcome(Enum):
 # Kept at ~41 so every scan completes in a few seconds.
 # The mover discovery below adds any stock that's actually moving today.
 # ---------------------------------------------------------------------------
+# =============================================================================
+# [MODIFIED 2026-10-07]: Add Dedicated Penny Stock Pool to Scanner Universe
+# ORIGINAL INTENT: SYMBOL_POOL only contained large/mega-cap equities and ETFs across 6 sectors.
+# REASON FOR CHANGE: User directive: "i need penny stocks to be traded". Adding active penny stocks
+# and momentum microcaps guarantees they are evaluated every scanning cycle.
+# SAFE ROLLBACK: Original SYMBOL_POOL preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# SYMBOL_POOL: dict[str, list[str]] = {
+#     "mega_cap": [
+#         "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO",
+#     ],
+#     "semis": [
+#         "AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL",
+#     ],
+#     "cloud_ai": [
+#         "CRM", "NOW", "SNOW", "PLTR", "CRWD", "PANW", "NET", "DDOG",
+#     ],
+#     "financials": [
+#         "GS", "MS", "JPM", "COIN", "HOOD", "PYPL",
+#     ],
+#     "high_beta": [
+#         "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP",
+#     ],
+#     "etfs": [
+#         "SPY", "QQQ", "XLK", "TQQQ",
+#     ],
+# }
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 SYMBOL_POOL: dict[str, list[str]] = {
     "mega_cap": [
         "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO",
@@ -63,10 +93,16 @@ SYMBOL_POOL: dict[str, list[str]] = {
     "high_beta": [
         "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP",
     ],
+    "penny_runners": [
+        "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
+        "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
+        "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB",
+    ],
     "etfs": [
         "SPY", "QQQ", "XLK", "TQQQ",
     ],
 }
+# =============================================================================
 
 # Optional broader opportunity set, activated via BOT_EXTRA_POOL=1.
 # Liquid, high-dollar-volume names across additional sectors; the two-stage
@@ -117,6 +153,33 @@ _MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0
 # Broader liquid universe for snapshot-based mover discovery when the Alpaca
 # screener endpoint is unavailable (free data plans return 404 on it). One
 # batched snapshot request covers the whole list, so this stays cheap.
+# =============================================================================
+# [MODIFIED 2026-10-07]: Add Penny Stocks to Fallback Snapshot Universe
+# ORIGINAL INTENT: FALLBACK_UNIVERSE only included large-cap and mega-cap symbols.
+# REASON FOR CHANGE: If Alpaca screener API is unavailable or rate-limited, snapshot fallback
+# must still monitor active penny stock momentum leaders.
+# SAFE ROLLBACK: Original FALLBACK_UNIVERSE preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# FALLBACK_UNIVERSE: list[str] = [
+#     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
+#     "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
+#     "NET", "DDOG", "ZS", "CRWD", "PANW", "SHOP", "SQ", "PYPL", "COIN", "MSTR",
+#     "HOOD", "SOFI", "UPST", "LCID", "RIVN", "NIO", "BABA", "JD", "PDD", "SE",
+#     "MELI", "ABNB", "UBER", "DASH", "LYFT", "SNAP", "PINS", "RBLX", "U", "ROKU",
+#     "SPOT", "NFLX", "DIS", "WBD", "PARA", "T", "VZ", "TMUS", "BA", "LMT",
+#     "GE", "F", "GM", "RBLX", "JPM", "BAC", "WFC", "C", "GS", "MS",
+#     "SCHW", "BLK", "XOM", "CVX", "COP", "SLB", "OXY", "DVN", "PFE", "MRK",
+#     "JNJ", "UNH", "ABBV", "LLY", "BNTX", "MRNA", "REGN", "VRTX", "WMT", "COST",
+#     "TGT", "HD", "LOW", "NKE", "LULU", "SBUX", "MCD", "CMG", "KO", "PEP",
+#     "PG", "CL", "KMB", "CAT", "DE", "HON", "UPS", "FDX", "DAL", "UAL",
+#     "AAL", "LUV", "MAR", "HLN", "V", "MA", "ABT", "TMO", "DHR", "AMGN",
+#     "GILD", "BIIB", "ILMN", "SMCI", "DELL", "HPQ", "IBM", "CSCO", "ACN",
+#     "ANET", "FTNT", "OKTA", "TWLO", "PATH", "AI", "IONQ", "RGTI", "QBTS", "LUNR",
+#     "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
+# ]
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 FALLBACK_UNIVERSE: list[str] = [
     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
     "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
@@ -133,7 +196,10 @@ FALLBACK_UNIVERSE: list[str] = [
     "GILD", "BIIB", "ILMN", "SMCI", "DELL", "HPQ", "IBM", "CSCO", "ACN",
     "ANET", "FTNT", "OKTA", "TWLO", "PATH", "AI", "IONQ", "RGTI", "QBTS", "LUNR",
     "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
+    "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "PNNY", "SNDL", "TLRY",
+    "NVAX", "KOSS", "BB",
 ]
+# =============================================================================
 
 FALLBACK_UNIVERSE = sorted(set(FALLBACK_UNIVERSE))
 
@@ -487,10 +553,33 @@ class MarketScanner:
                             return None
 
                         # 2. Require >= $250k IEX dollar volume in current session or previous session
+                        # =============================================================================
+                        # [MODIFIED 2026-10-07]: Calibrated Dollar Volume Floor for Penny Stocks
+                        # ORIGINAL INTENT: Enforced static $250k dollar volume on live movers and $5.85M
+                        # (15k * 390) on static pool, which rejected sub-$2 penny stocks.
+                        # REASON FOR CHANGE: Sub-$2 penny stocks (e.g. OLOX, DNA, AGBK, JAGX) have lower
+                        # notional turnover ($200k-$500k/day) which represents massive share volume. Calibrating
+                        # the floor ensures penny stocks are actively scanned and traded.
+                        # SAFE ROLLBACK: Original checks preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # curr_dv = price * float(df["volume"].iloc[-1])
+                        # prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else price
+                        # prev_dv = prev_close * float(df["volume"].iloc[-2]) if len(df) >= 2 else curr_dv
+                        # if max(curr_dv, prev_dv) < _MIN_LIVE_MOVER_DOLLAR_VOL:
+                        #     return None
+                        # ...
+                        # if price < min_price:
+                        #     return None
+                        # if avg_vol * price < min_dv:
+                        #     return None
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
                         curr_dv = price * float(df["volume"].iloc[-1])
                         prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else price
                         prev_dv = prev_close * float(df["volume"].iloc[-2]) if len(df) >= 2 else curr_dv
-                        if max(curr_dv, prev_dv) < _MIN_LIVE_MOVER_DOLLAR_VOL:
+                        effective_live_dv = min(_MIN_LIVE_MOVER_DOLLAR_VOL, 100_000.0) if price < 2.0 else (min(_MIN_LIVE_MOVER_DOLLAR_VOL, 175_000.0) if price < 5.0 else _MIN_LIVE_MOVER_DOLLAR_VOL)
+                        if max(curr_dv, prev_dv) < effective_live_dv:
                             return None
 
                         # 3. Reject flat / pinned / halted price action
@@ -503,8 +592,10 @@ class MarketScanner:
                     else:
                         if price < min_price:
                             return None
-                        if avg_vol * price < min_dv:
+                        effective_min_dv = min(min_dv, 200_000.0) if price < 2.0 else (min(min_dv, 500_000.0) if price < 5.0 else min_dv)
+                        if avg_vol * price < effective_min_dv:
                             return None
+                        # =============================================================================
 
                     # Scoring metrics
                     last_vol   = float(df["volume"].iloc[-1])
