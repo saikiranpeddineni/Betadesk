@@ -548,13 +548,33 @@ class TradingEngine:
             return
         changes = sorted(c["intraday_pct"] for c in cands.values())
         n = len(changes)
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Enrich Mover Metadata with Gap & Relative Volume
+        # ORIGINAL INTENT: meta dictionary only stored change_pct and rs_score.
+        # REASON FOR CHANGE: Expose rvol (relative volume), gap_pct, and live source
+        # to strategies and risk manager for high-conviction catalyst sizing.
+        # SAFE ROLLBACK: Original meta assignment preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # for sym, c in cands.items():
+        #     rank = sum(1 for x in changes if x <= c["intraday_pct"]) - 1
+        #     meta[sym.upper()] = {
+        #         "change_pct": float(c["intraday_pct"]),
+        #         "rs_score": round(rank / max(n - 1, 1), 3),
+        #     }
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         meta: dict[str, dict] = {}
         for sym, c in cands.items():
             rank = sum(1 for x in changes if x <= c["intraday_pct"]) - 1
             meta[sym.upper()] = {
                 "change_pct": float(c["intraday_pct"]),
                 "rs_score": round(rank / max(n - 1, 1), 3),
+                "gap_pct": float(c.get("gap_pct", 0.0) or 0.0),
+                "rvol": float(c.get("rvol", 1.0) or 1.0),
+                "source": str(c.get("source", "static")),
             }
+        # =============================================================================
         self._mover_meta = meta
 
     async def _run_loop(self) -> None:
@@ -991,6 +1011,7 @@ class TradingEngine:
             pm_volume=float(pm_levels.get("pm_volume", 0.0) or 0.0),
             pm_vwap=pm_levels.get("pm_vwap"),
             is_premarket=is_pm,
+            mover_rvol=float(mover.get("rvol", 1.0) or 1.0),
         )
         # =============================================================================
 
@@ -1395,6 +1416,7 @@ class TradingEngine:
                 sig.ai_confidence = ai_dec.confidence
                 sig.ai_reason = ai_dec.reason
                 sig.ai_trap_risk = ai_dec.trap_risk
+                sig.ai_size_multiplier = ai_dec.recommended_size_multiplier
                 # =============================================================================
 
             decision = self.risk.evaluate_entry(sig, ctx, df, now=now)

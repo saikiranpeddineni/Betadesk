@@ -228,19 +228,95 @@ class GapAndGo(Strategy):
         #         trail_stop_dist=round(close_px - stop, 4),
         #     )
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket High/Low Continuation Boost & Profit Target Expansion
+        # ORIGINAL INTENT: Confidence only evaluated volume Z-score and EMA spread with static 2.5R target.
+        # REASON FOR CHANGE: (1) Filter out overhead resistance traps where price is within 0.35 ATR of PMH.
+        # (2) For unencumbered breakouts clearing PMH with heavy volume (>= 50k shares), dynamically expand
+        # target to 3.5R or 4.0R so high-velocity runners generate maximum profit.
+        # SAFE ROLLBACK: Original signal emission preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # pm_bonus = 0.0
+        # pm_long_tag = ""
+        # pm_short_tag = ""
+        # if p.get("use_premarket_levels", True):
+        #     if ctx.pm_high is not None and is_gap_up:
+        #         if close_px >= ctx.pm_high * 0.995:
+        #             pm_bonus = 0.05
+        #             pm_long_tag = f" above PMH ${ctx.pm_high:.2f}"
+        #     if ctx.pm_low is not None and is_gap_down:
+        #         if close_px <= ctx.pm_low * 1.005:
+        #             pm_bonus = 0.05
+        #             pm_short_tag = f" below PML ${ctx.pm_low:.2f}"
+        # 
+        # ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
+        # confidence = min(0.95, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)) + pm_bonus)
+        # 
+        # if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
+        #     stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_LONG,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap up continuation breakout{pm_long_tag} (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+        #         trail_stop_dist=round(close_px - stop, 4),
+        #     )
+        # 
+        # if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
+        #     stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_SHORT,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap down continuation breakdown{pm_short_tag} (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
+        #         trail_stop_dist=round(stop - close_px, 4),
+        #     )
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         pm_bonus = 0.0
         pm_long_tag = ""
         pm_short_tag = ""
+        effective_rr_long = reward_risk
+        effective_rr_short = reward_risk
+
         if p.get("use_premarket_levels", True):
+            # Guard against overhead resistance trap into PMH
             if ctx.pm_high is not None and is_gap_up:
+                if close_px < ctx.pm_high and (ctx.pm_high - close_px) < 0.35 * atr:
+                    return None  # overhead resistance trap right under PMH
                 if close_px >= ctx.pm_high * 0.995:
                     pm_bonus = 0.05
                     pm_long_tag = f" above PMH ${ctx.pm_high:.2f}"
+                    # Dynamic Multi-R Expansion for high-volume catalyst runners
+                    if ctx.pm_volume >= 100_000 or getattr(ctx, "mover_rvol", 1.0) >= 3.0:
+                        effective_rr_long = max(effective_rr_long, 4.0)
+                    elif ctx.pm_volume >= 50_000 or getattr(ctx, "mover_rvol", 1.0) >= 2.0:
+                        effective_rr_long = max(effective_rr_long, 3.5)
+                    else:
+                        effective_rr_long = max(effective_rr_long, 3.0)
+
+            # Guard against bounce support trap into PML
             if ctx.pm_low is not None and is_gap_down:
+                if close_px > ctx.pm_low and (close_px - ctx.pm_low) < 0.35 * atr:
+                    return None  # bounce support trap right above PML
                 if close_px <= ctx.pm_low * 1.005:
                     pm_bonus = 0.05
                     pm_short_tag = f" below PML ${ctx.pm_low:.2f}"
+                    if ctx.pm_volume >= 100_000 or getattr(ctx, "mover_rvol", 1.0) >= 3.0:
+                        effective_rr_short = max(effective_rr_short, 4.0)
+                    elif ctx.pm_volume >= 50_000 or getattr(ctx, "mover_rvol", 1.0) >= 2.0:
+                        effective_rr_short = max(effective_rr_short, 3.5)
+                    else:
+                        effective_rr_short = max(effective_rr_short, 3.0)
 
         # Confidence scales with volume, EMA spread, and premarket auction clearance
         ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
@@ -256,7 +332,7 @@ class GapAndGo(Strategy):
                 reason=f"Gap up continuation breakout{pm_long_tag} (vol z {vol_z:.1f})",
                 price=close_px,
                 stop_loss=round(stop, 4),
-                scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+                scale_out_target=round(close_px + (close_px - stop) * effective_rr_long, 4),
                 trail_stop_dist=round(close_px - stop, 4),
             )
 
@@ -270,7 +346,7 @@ class GapAndGo(Strategy):
                 reason=f"Gap down continuation breakdown{pm_short_tag} (vol z {vol_z:.1f})",
                 price=close_px,
                 stop_loss=round(stop, 4),
-                scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
+                scale_out_target=round(close_px - (stop - close_px) * effective_rr_short, 4),
                 trail_stop_dist=round(stop - close_px, 4),
             )
         # =============================================================================

@@ -73,11 +73,26 @@ class Signal(BaseModel):
     ml_gate_decision: str | None = None
     regime: Regime | None = None
     score: float | None = None
-    # Enriched by Gemini AI Council:
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Enrich Signal with Gemini Size Multiplier
+    # ORIGINAL INTENT: Signal carried ai_verdict, ai_confidence, ai_reason, and ai_trap_risk.
+    # REASON FOR CHANGE: Expose ai_size_multiplier (1.0 for full conviction, 0.5 for de-risked trades)
+    # to RiskManager.evaluate_entry() for dynamic position sizing.
+    # SAFE ROLLBACK: Original attribute list preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ai_verdict: str | None = None
+    # ai_confidence: float | None = None
+    # ai_reason: str | None = None
+    # ai_trap_risk: str | None = None
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     ai_verdict: str | None = None
     ai_confidence: float | None = None
     ai_reason: str | None = None
     ai_trap_risk: str | None = None
+    ai_size_multiplier: float | None = None
+    # =============================================================================
 
 
 class OrderRequest(BaseModel):

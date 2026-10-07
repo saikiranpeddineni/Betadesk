@@ -188,20 +188,55 @@ class NewsBreakout(Strategy):
             and close_ratio_long >= 0.45
             and is_breakout_long
         ):
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Premarket High Resistance Guard & Multi-R Shock Expansion
+            # ORIGINAL INTENT: Entered immediately upon breaking session/15m high with static 2.0R target.
+            # REASON FOR CHANGE: If entry is trapped < 0.35 ATR under PMH, price hits heavy premarket
+            # supply and reverses into stop. If price clears PMH, expand target to 3.25R for higher profit.
+            # SAFE ROLLBACK: Original signal emission preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = close_px - self.params["atr_stop_mult"] * atr
+            # target = close_px + (close_px - stop) * rr
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_LONG,
+            #     confidence=0.85,
+            #     strategy=self.name,
+            #     reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge",
+            #     price=close_px,
+            #     stop_loss=round(stop, 4),
+            #     scale_out_target=round(target, 4),
+            #     trail_stop_dist=round(close_px - stop, 4),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            pm_tag = ""
+            conf_long = 0.85
+            rr_long = rr
+            if getattr(ctx, "pm_high", None) is not None:
+                if close_px < ctx.pm_high and (ctx.pm_high - close_px) < 0.35 * atr:
+                    return None  # overhead resistance trap under PMH
+                if close_px >= ctx.pm_high * 0.998:
+                    conf_long = 0.90
+                    rr_long = max(rr_long, 3.25)
+                    pm_tag = f" + cleared PMH ${ctx.pm_high:.2f}"
+
             stop = close_px - self.params["atr_stop_mult"] * atr
-            target = close_px + (close_px - stop) * rr
+            target = close_px + (close_px - stop) * rr_long
 
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=0.85,
+                confidence=conf_long,
                 strategy=self.name,
-                reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge",
+                reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge{pm_tag}",
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(close_px - stop, 4),
             )
+            # =============================================================================
 
         # 3. Short Setup: Price below VWAP, Gap < 0 or Intraday Dump < 0, holding below open print, red trigger bar closing near lows, breaking session low or 15m low
         gap_down = gap_pct < 0 or dist_open < 0
@@ -215,19 +250,54 @@ class NewsBreakout(Strategy):
             and close_ratio_short >= 0.45
             and is_breakdown_short
         ):
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Premarket Low Support Guard & Multi-R Breakdown
+            # ORIGINAL INTENT: Entered short with static 2.0R target.
+            # REASON FOR CHANGE: Reject shorting into premarket buy walls (<0.35 ATR above PML);
+            # expand target to 3.25R when breaking below PML.
+            # SAFE ROLLBACK: Original signal emission preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = close_px + self.params["atr_stop_mult"] * atr
+            # target = close_px - (stop - close_px) * rr
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_SHORT,
+            #     confidence=0.85,
+            #     strategy=self.name,
+            #     reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down",
+            #     price=close_px,
+            #     stop_loss=round(stop, 4),
+            #     scale_out_target=round(target, 4),
+            #     trail_stop_dist=round(stop - close_px, 4),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            pm_short_tag = ""
+            conf_short = 0.85
+            rr_short = rr
+            if getattr(ctx, "pm_low", None) is not None:
+                if close_px > ctx.pm_low and (close_px - ctx.pm_low) < 0.35 * atr:
+                    return None  # bounce support trap above PML
+                if close_px <= ctx.pm_low * 1.002:
+                    conf_short = 0.90
+                    rr_short = max(rr_short, 3.25)
+                    pm_short_tag = f" + broke PML ${ctx.pm_low:.2f}"
+
             stop = close_px + self.params["atr_stop_mult"] * atr
-            target = close_px - (stop - close_px) * rr
+            target = close_px - (stop - close_px) * rr_short
 
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=0.85,
+                confidence=conf_short,
                 strategy=self.name,
-                reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down",
+                reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down{pm_short_tag}",
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(stop - close_px, 4),
             )
+            # =============================================================================
 
         return None

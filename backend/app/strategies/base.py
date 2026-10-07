@@ -60,6 +60,7 @@ class StrategyContext:
     pm_volume: float = 0.0
     pm_vwap: float | None = None
     is_premarket: bool = False
+    mover_rvol: float = 1.0
     # =============================================================================
 
     def strategy_traded_today(self, strategy_name: str, symbol: str) -> bool:

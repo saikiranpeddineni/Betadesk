@@ -277,6 +277,38 @@ class GeminiAgentCouncil:
                 key_observation="Micro-stop fragility",
             )
 
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket Overhead Resistance & Support Bounce Trap Guards
+        # ORIGINAL INTENT: Breakout strategies (ORB, Gap & Go, Momentum) did not evaluate
+        # proximity to Premarket High (PMH) or Premarket Low (PML).
+        # REASON FOR CHANGE: Buying long within 0.35 ATR beneath PMH hits immediate institutional
+        # premarket supply/profit taking, causing sharp pullbacks into stop losses. Conversely,
+        # shorting right above PML hits premarket buy walls. Rejecting these eliminates false breakouts.
+        # SAFE ROLLBACK: This is an additive guard; removing this block restores previous behavior.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if side == "LONG" and t.get("overhead_pm_resistance") and strategy in ("orb", "gap_and_go", "news_breakout", "momentum"):
+            pm_h_val = t.get("pm_high", 0.0)
+            return GeminiDecision(
+                verdict="REJECTED",
+                confidence=0.90,
+                trap_risk="HIGH",
+                reason=f"Overhead resistance trap: entry ${close:.2f} is within {abs(pm_h_val - close):.2f} of Premarket High ${pm_h_val:.2f} (< 0.35 ATR)",
+                recommended_size_multiplier=0.0,
+                key_observation="Premarket supply ceiling trap",
+            )
+        if side == "SHORT" and t.get("bounce_pm_support") and strategy in ("orb", "gap_and_go", "news_breakout", "momentum"):
+            pm_l_val = t.get("pm_low", 0.0)
+            return GeminiDecision(
+                verdict="REJECTED",
+                confidence=0.90,
+                trap_risk="HIGH",
+                reason=f"Premarket buy-wall trap: short entry ${close:.2f} is within {abs(close - pm_l_val):.2f} of Premarket Low ${pm_l_val:.2f} (< 0.35 ATR)",
+                recommended_size_multiplier=0.0,
+                key_observation="Premarket demand floor trap",
+            )
+        # =============================================================================
+
         # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
         if side == "LONG":
             is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
@@ -402,7 +434,60 @@ class GeminiAgentCouncil:
                 key_observation="Broad market divergence",
             )
 
-        # 7. HIGH CONVICTION INSTITUTIONAL ALIGNMENT
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: High Conviction Premarket Breakout & Institutional Alignment
+        # ORIGINAL INTENT: Only evaluated standard intraday VWAP, EMA cross, and vol_z.
+        # REASON FOR CHANGE: Breakouts that clear Premarket High (PMH) with verified premarket
+        # volume (>= 25k shares or vol_z >= 1.0) have unencumbered room to run; approving with
+        # 1.0x size multiplier and 0.94 confidence maximizes session profit capture.
+        # SAFE ROLLBACK: Original rule 7 preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z > 1.0 and 45.0 <= rsi14 <= 70.0:
+        #     return GeminiDecision(
+        #         verdict="APPROVED",
+        #         confidence=0.90,
+        #         trap_risk="LOW",
+        #         reason="Institutional momentum confirmed: clean trend structure above VWAP with volume expansion",
+        #         recommended_size_multiplier=1.0,
+        #         key_observation="Prime momentum continuation",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if (
+            side == "LONG"
+            and t.get("is_pm_breakout")
+            and (t.get("pm_volume", 0.0) >= 25_000.0 or vol_z >= 1.0)
+            and close > vwap
+            and ema_cross == "BULLISH_CROSS"
+        ):
+            pm_vol_val = t.get("pm_volume", 0.0)
+            pm_h_val = t.get("pm_high", 0.0)
+            return GeminiDecision(
+                verdict="APPROVED",
+                confidence=0.94,
+                trap_risk="LOW",
+                reason=f"Institutional premarket breakout: cleared PMH ${pm_h_val:.2f} with {pm_vol_val:,.0f} PM volume and clean trend above VWAP",
+                recommended_size_multiplier=1.0,
+                key_observation="Unencumbered premarket catalyst breakout",
+            )
+        if (
+            side == "SHORT"
+            and t.get("is_pm_breakdown")
+            and (t.get("pm_volume", 0.0) >= 25_000.0 or vol_z >= 1.0)
+            and close < vwap
+            and ema_cross == "BEARISH_CROSS"
+        ):
+            pm_vol_val = t.get("pm_volume", 0.0)
+            pm_l_val = t.get("pm_low", 0.0)
+            return GeminiDecision(
+                verdict="APPROVED",
+                confidence=0.94,
+                trap_risk="LOW",
+                reason=f"Institutional premarket breakdown: broke PML ${pm_l_val:.2f} with {pm_vol_val:,.0f} PM volume and clean trend below VWAP",
+                recommended_size_multiplier=1.0,
+                key_observation="Unencumbered premarket catalyst breakdown",
+            )
         if side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z > 1.0 and 45.0 <= rsi14 <= 70.0:
             return GeminiDecision(
                 verdict="APPROVED",
@@ -412,6 +497,7 @@ class GeminiAgentCouncil:
                 recommended_size_multiplier=1.0,
                 key_observation="Prime momentum continuation",
             )
+        # =============================================================================
 
         # 8. DEFAULT CLEAN SETUP
         return GeminiDecision(
@@ -674,6 +760,65 @@ class GeminiAgentCouncil:
         stop_dist_pct = (abs(close - float(signal.stop_loss)) / close * 100.0) if signal.stop_loss and close > 0 else None
         tier = "PENNY_STOCK" if close < 5.0 else ("SMALL_CAP" if close < 10.0 else "MID_LARGE_CAP")
 
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket Auction Telemetry Extraction
+        # ORIGINAL INTENT: Telemetry only included standard bar values without premarket context.
+        # REASON FOR CHANGE: Expose PMH, PML, PM Volume, and PM breakout/trap status to
+        # Gemini AI Council and deterministic rules to filter traps and size breakouts.
+        # SAFE ROLLBACK: Original dictionary preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return {
+        #     "symbol": symbol,
+        #     "strategy": signal.strategy,
+        #     "side": "LONG" if signal.action == SignalAction.ENTER_LONG else "SHORT",
+        #     "stock_tier": tier,
+        #     "proposed_price": round(close, 4),
+        #     "stop_loss": round(signal.stop_loss, 4) if signal.stop_loss else None,
+        #     "stop_distance_pct": round(stop_dist_pct, 2) if stop_dist_pct is not None else None,
+        #     "target": round(signal.scale_out_target, 4) if signal.scale_out_target else None,
+        #     "vwap": round(vwap, 4),
+        #     "vwap_distance_in_atr": round(vwap_dist_atr, 2),
+        #     "volume_z_score": round(vol_z, 2),
+        #     "rsi14": round(rsi, 1),
+        #     "ema9_vs_ema20": "BULLISH_CROSS" if ema9 > ema20 else "BEARISH_CROSS",
+        #     "current_bar_return_pct": round(bar_return_pct, 2),
+        #     "spy_regime": str(spy_regime or "UNKNOWN"),
+        #     "spy_vwap_bias": str(spy_vwap_bias or "UNKNOWN"),
+        #     "prior_session_ticker_loss": round(prior_ticker_loss, 2),
+        #     "account_equity": round(account_equity, 2),
+        # }
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        from app.indicators.ta import extract_premarket_levels
+        pm_info = extract_premarket_levels(df)
+        pm_h = pm_info.get("pm_high")
+        pm_l = pm_info.get("pm_low")
+        pm_vol = float(pm_info.get("pm_volume", 0.0) or 0.0)
+        pm_vwap = pm_info.get("pm_vwap")
+
+        pm_status = "NO_PM_DATA"
+        overhead_pm_resistance = False
+        bounce_pm_support = False
+        is_pm_breakout = False
+        is_pm_breakdown = False
+
+        if pm_h is not None and pm_l is not None:
+            if close >= pm_h * 0.998:
+                pm_status = "ABOVE_PM_HIGH"
+                is_pm_breakout = True
+            elif close <= pm_l * 1.002:
+                pm_status = "BELOW_PM_LOW"
+                is_pm_breakdown = True
+            elif close < pm_h and atr > 0 and (pm_h - close) < 0.35 * atr:
+                pm_status = "TRAPPED_UNDER_PM_HIGH"
+                overhead_pm_resistance = True
+            elif close > pm_l and atr > 0 and (close - pm_l) < 0.35 * atr:
+                pm_status = "TRAPPED_ABOVE_PM_LOW"
+                bounce_pm_support = True
+            else:
+                pm_status = "INSIDE_PM_RANGE"
+
         return {
             "symbol": symbol,
             "strategy": signal.strategy,
@@ -693,7 +838,17 @@ class GeminiAgentCouncil:
             "spy_vwap_bias": str(spy_vwap_bias or "UNKNOWN"),
             "prior_session_ticker_loss": round(prior_ticker_loss, 2),
             "account_equity": round(account_equity, 2),
+            "pm_high": round(pm_h, 4) if pm_h is not None else None,
+            "pm_low": round(pm_l, 4) if pm_l is not None else None,
+            "pm_volume": pm_vol,
+            "pm_vwap": round(pm_vwap, 4) if pm_vwap is not None else None,
+            "pm_status": pm_status,
+            "overhead_pm_resistance": overhead_pm_resistance,
+            "bounce_pm_support": bounce_pm_support,
+            "is_pm_breakout": is_pm_breakout,
+            "is_pm_breakdown": is_pm_breakdown,
         }
+        # =============================================================================
 
     def _extract_exit_telemetry(
         self,
@@ -761,9 +916,36 @@ class GeminiAgentCouncil:
         }
         # =============================================================================
 
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Embed Premarket Auction Intelligence in Gemini Prompt
+    # ORIGINAL INTENT: Prompt only contained real-time bar metrics and macro context.
+    # REASON FOR CHANGE: Inform Gemini about Premarket High/Low auction levels so the LLM
+    # rejects supply ceiling traps and approves unencumbered breakout runners.
+    # SAFE ROLLBACK: Original prompt template preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def _build_entry_prompt(self, t: dict[str, Any]) -> str:
+    #     return f"""You are the Chief Risk Officer and Head of Quantitative Trading at an elite prop hedge fund.
+    # Your mission is to evaluate a candidate algorithmic trade setup: filter out premature chop and micro-stop traps, while approving high-conviction setups primed for long-running, multi-R profitable trends.
+    # 
+    # Telemetry Data:
+    # - Symbol: {t['symbol']} | Side: {t['side']} | Strategy: {t['strategy']} | Tier: {t.get('stock_tier', 'STANDARD')}
+    # - Current Price: ${t['proposed_price']} | Proposed Stop: ${t['stop_loss']} (Distance: {t.get('stop_distance_pct', 'N/A')}%) | Target: ${t['target']}
+    # - VWAP: ${t['vwap']} | Distance from VWAP: {t['vwap_distance_in_atr']} ATR
+    # - Volume Z-Score: {t['volume_z_score']} (Surging > 1.5, Healthy > 0.5, Dead < 0.0)
+    # - RSI14: {t['rsi14']} | Trend: {t['ema9_vs_ema20']}
+    # - Current Bar Change: {t['current_bar_return_pct']}%
+    # - Macro SPY Market Context: Regime={t['spy_regime']}, Bias={t['spy_vwap_bias']}
+    # - Prior Loss on this Symbol Today: ${t['prior_session_ticker_loss']}
+    # 
+    # Decision Criteria:
+    # ...
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def _build_entry_prompt(self, t: dict[str, Any]) -> str:
+        pm_vol_str = f"{t.get('pm_volume', 0.0):,.0f}" if t.get('pm_volume') else "0"
         return f"""You are the Chief Risk Officer and Head of Quantitative Trading at an elite prop hedge fund.
-Your mission is to evaluate a candidate algorithmic trade setup: filter out premature chop and micro-stop traps, while approving high-conviction setups primed for long-running, multi-R profitable trends.
+Your mission is to evaluate a candidate algorithmic trade setup: filter out premature chop, premarket supply traps, and micro-stop traps, while approving high-conviction setups primed for long-running, multi-R profitable trends.
 
 Telemetry Data:
 - Symbol: {t['symbol']} | Side: {t['side']} | Strategy: {t['strategy']} | Tier: {t.get('stock_tier', 'STANDARD')}
@@ -772,11 +954,13 @@ Telemetry Data:
 - Volume Z-Score: {t['volume_z_score']} (Surging > 1.5, Healthy > 0.5, Dead < 0.0)
 - RSI14: {t['rsi14']} | Trend: {t['ema9_vs_ema20']}
 - Current Bar Change: {t['current_bar_return_pct']}%
+- Premarket Auction: PM High=${t.get('pm_high')}, PM Low=${t.get('pm_low')}, PM Volume={pm_vol_str}, PM VWAP=${t.get('pm_vwap')}, Status={t.get('pm_status', 'N/A')}
 - Macro SPY Market Context: Regime={t['spy_regime']}, Bias={t['spy_vwap_bias']}
 - Prior Loss on this Symbol Today: ${t['prior_session_ticker_loss']}
 
 Decision Criteria:
 1. STRICT CAPITAL BLEED & TRAP PREVENTION:
+   - Premarket Supply/Demand Ceilings: If status is TRAPPED_UNDER_PM_HIGH (long entry within 0.35 ATR beneath PM High), REJECT. Price is slamming into premarket sellers and will likely reverse into stop loss. Similarly, if status is TRAPPED_ABOVE_PM_LOW on a short, REJECT.
    - Repeat Ticker Loss Lockout (ZERO TOLERANCE): If prior_session_ticker_loss > $0, this symbol already stopped out today. REJECT repeat attempts unless volume is surging aggressively (volume_z_score >= 2.0) and price has formed a clear new breakout above VWAP. Never approve re-entries on chopped tickers with negative or neutral volume.
    - Micro-Stop Fragility Trap: If stop_distance_pct < 0.45% on mid/large caps or < 0.80% on small/penny caps, REJECT. Micro-stops are guaranteed to be stopped out by normal bid-ask noise before any trend can develop.
    - Parabolic blow-off top: Longs extended > 4.0x ATR above VWAP with high RSI (>80) on a red rejection candle (current_bar_return_pct < -0.3%) or with heavy selling volume are exhaustion traps -> REJECT.
@@ -787,6 +971,7 @@ Decision Criteria:
    - Penny stocks (<$5) and small caps can produce massive multi-R long runners. APPROVE them when volume is surging (volume_z_score >= 0.8) and price is breaking out or pulling back above VWAP with clean upside reward-to-risk (>= 2.0). BUT if volume is dead (volume_z_score < 0.2) or price is slipping below VWAP, REJECT as an illiquid trap.
 
 3. CONVICTION & LONG RUNNER ASYMMETRY:
+   - Premarket Catalyst Breakouts: When price has cleared PM High (ABOVE_PM_HIGH) with substantial premarket volume (>= 25,000 shares) and holds above VWAP, this is an unencumbered institutional momentum runner with blue-sky potential -> APPROVED (multiplier 1.0, high confidence).
    - High institutional conviction: Volume healthy/surging (Z >= 0.5), clean trend structure (price >= VWAP, EMA9 >= EMA20), sensible stop cushion, strong multi-R expansion potential -> APPROVED (multiplier 1.0).
    - If technical structure is sound but borderline volume -> DERISK (multiplier 0.5).
    - If trap criteria are met -> REJECT (multiplier 0.0).
@@ -800,6 +985,7 @@ Output STRICT JSON only:
   "recommended_size_multiplier": <1.0 for APPROVED, 0.5 for DERISK, 0.0 for REJECTED>,
   "key_observation": "<most critical technical or macro factor>"
 }}"""
+    # =============================================================================
 
     def _build_exit_prompt(self, t: dict[str, Any]) -> str:
         return f"""You are the Chief Trade Execution Specialist and Lead Quantitative Risk Officer at an elite prop hedge fund.

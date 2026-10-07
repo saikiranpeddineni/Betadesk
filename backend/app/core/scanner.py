@@ -20,7 +20,7 @@ No SPY crash guard — risk manager already handles drawdown limits.
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from enum import Enum
 
 try:
@@ -376,13 +376,33 @@ class MarketScanner:
             change = float(q.change_pct or 0.0)
             if price < _MIN_PRICE or abs(change) < _MOVER_THRESHOLD_PCT:
                 continue
-            # Skip stale snapshots (halted names, dead feeds) when timestamped
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Premarket Adaptive Snapshot Freshness
+            # ORIGINAL INTENT: Unconditionally skipped any snapshot older than 5 minutes.
+            # REASON FOR CHANGE: In premarket (04:00-09:30 ET), print frequency is lower.
+            # A 5-minute filter causes early catalyst leaders (printed at 07:30 or 08:00) to be lost.
+            # SAFE ROLLBACK: Original 5-minute check preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # q_ts = getattr(q, "ts", None)
+            # if q_ts is not None:
+            #     if q_ts.tzinfo is None:
+            #         q_ts = q_ts.replace(tzinfo=UTC)
+            #     if (now_ts - q_ts) > timedelta(minutes=5):
+            #         continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             q_ts = getattr(q, "ts", None)
             if q_ts is not None:
                 if q_ts.tzinfo is None:
                     q_ts = q_ts.replace(tzinfo=UTC)
-                if (now_ts - q_ts) > timedelta(minutes=5):
+                from zoneinfo import ZoneInfo
+                now_et = now_ts.astimezone(ZoneInfo("America/New_York"))
+                is_pm = time(4, 0) <= now_et.time() < time(9, 30)
+                max_stale_mins = 45 if is_pm else 5
+                if (now_ts - q_ts) > timedelta(minutes=max_stale_mins):
                     continue
+            # =============================================================================
             movers.append({
                 "symbol": sym,
                 "direction": "gainer" if change > 0 else "loser",
@@ -498,15 +518,32 @@ class MarketScanner:
                     gap_pct      = (today_open - prev_close) / prev_close * 100.0 if prev_close > 0 else 0.0
                     intraday_pct = (price - prev_close) / prev_close * 100.0 if prev_close > 0 else 0.0
 
-                    # Alpaca screener overrides bar-computed direction tags when available
+                    # =============================================================================
+                    # [MODIFIED 2026-10-07]: Premarket Catalyst Gap Synchronization
+                    # ORIGINAL INTENT: alpaca_info only updated intraday_pct, while gap_pct remained
+                    # computed from daily bars (which are unformed before 09:30 ET).
+                    # REASON FOR CHANGE: In premarket, the real-time % change vs previous close IS the gap.
+                    # Synchronizing gap_pct ensures gap continuation strategies identify the setup.
+                    # SAFE ROLLBACK: Original override preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # alpaca_info  = alpaca_by_sym.get(symbol)
+                    # if alpaca_info:
+                    #     intraday_pct = alpaca_info["change_pct"]
+                    #     sector = _SECTOR.get(symbol, "live_mover")
+                    # else:
+                    #     sector = _SECTOR.get(symbol, "other")
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     alpaca_info  = alpaca_by_sym.get(symbol)
                     if alpaca_info:
-                        # Use Alpaca's real-time change_pct for more accurate tagging
                         intraday_pct = alpaca_info["change_pct"]
-                        # Sector: mark live movers not in our static pool
+                        if now_et.time() < time(9, 30):
+                            gap_pct = alpaca_info["change_pct"]
                         sector = _SECTOR.get(symbol, "live_mover")
                     else:
                         sector = _SECTOR.get(symbol, "other")
+                    # =============================================================================
 
                     is_gap_mover = abs(gap_pct)    >= _GAP_THRESHOLD_PCT
                     is_gainer    = intraday_pct     >= _MOVER_THRESHOLD_PCT

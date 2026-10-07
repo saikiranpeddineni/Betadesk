@@ -423,6 +423,25 @@ class RiskManager:
                     # [PREVIOUS CODE - PRESERVED]:
                     # return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
                     # -----------------------------------------------------------------------------
+                    # =============================================================================
+                    # [MODIFIED 2026-10-07]: Premarket Catalyst Recognition in Opening Window Exemption
+                    # ORIGINAL INTENT: Only recognized "catalyst" or "shock" in signal reason.
+                    # REASON FOR CHANGE: Breakouts clearing PMH or breaking PML during the opening drive
+                    # are prime catalyst events; recognizing "pmh", "pml", "premarket" prevents false lockouts.
+                    # SAFE ROLLBACK: Original catalyst check preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # is_gemini_catalyst = (
+                    #     getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
+                    #     and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
+                    #     and float(getattr(signal, "ai_confidence", 0.0) or 0.0) >= 0.70
+                    #     and (
+                    #         signal.strategy in {"news_breakout", "gap_and_go", "orb"}
+                    #         or "catalyst" in str(signal.reason).lower()
+                    #         or "shock" in str(signal.reason).lower()
+                    #     )
+                    # )
+                    # -----------------------------------------------------------------------------
                     # [NEW CODE]:
                     is_gemini_catalyst = (
                         getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
@@ -432,8 +451,12 @@ class RiskManager:
                             signal.strategy in {"news_breakout", "gap_and_go", "orb"}
                             or "catalyst" in str(signal.reason).lower()
                             or "shock" in str(signal.reason).lower()
+                            or "pmh" in str(signal.reason).lower()
+                            or "pml" in str(signal.reason).lower()
+                            or "premarket" in str(signal.reason).lower()
                         )
                     )
+                    # =============================================================================
                     if is_gemini_catalyst:
                         applog.info(
                             "risk",
@@ -443,7 +466,6 @@ class RiskManager:
                         )
                     else:
                         return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # =============================================================================
 
             # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
             if getattr(cfg, "midday_liquidity_gate", False):
@@ -815,7 +837,23 @@ class RiskManager:
             sub5_cap = 250.0 if max_dollar_risk <= 0 else min(max_dollar_risk, 250.0)
             risk_amount = min(risk_amount, max(150.0, ctx.equity * 0.01), sub5_cap)
 
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Dynamic AI Conviction Sizing Multiplier
+        # ORIGINAL INTENT: Sized directly from risk_amount without AI conviction scaling.
+        # REASON FOR CHANGE: When Gemini AI Council recommends de-risking (0.5x), scale the
+        # dollar risk budget accordingly to protect capital on borderline setups.
+        # SAFE ROLLBACK: Original sizing calculation preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # qty = int(risk_amount / stop_distance)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        ai_mult = getattr(signal, "ai_size_multiplier", None)
+        if ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+            risk_amount = risk_amount * float(ai_mult)
+
         qty = int(risk_amount / stop_distance)
+        # =============================================================================
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
         # Microcap volatility parity: cap sub-$5 stocks to max 10% of equity
         if price < 5.0:
