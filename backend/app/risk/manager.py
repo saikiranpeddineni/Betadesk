@@ -455,9 +455,29 @@ class RiskManager:
                             f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
                         )
 
-        if cfg.no_entry_minutes_before_close > 0 and not self.clock.in_entry_window(cfg.no_entry_minutes_before_close, now):
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket Session Gating in Precheck
+        # ORIGINAL INTENT: If outside regular session (09:30-16:00 ET), unconditionally returned outside entry window.
+        # REASON FOR CHANGE: Support premarket trades when enable_premarket_trading is True,
+        # otherwise provide explicit premarket gating rejection reason.
+        # SAFE ROLLBACK: Original window check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if cfg.no_entry_minutes_before_close > 0 and not self.clock.in_entry_window(cfg.no_entry_minutes_before_close, now):
+        #     return RiskDecision(False, "outside entry window (market closed or too near close)")
+        # return RiskDecision(True, "permitted")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
+        if self.clock.is_premarket(now) and not allow_pm:
+            return RiskDecision(False, "outside entry window (premarket trading disabled)")
+
+        if cfg.no_entry_minutes_before_close > 0 and not self.clock.in_entry_window(
+            cfg.no_entry_minutes_before_close, now, allow_premarket=allow_pm
+        ):
             return RiskDecision(False, "outside entry window (market closed or too near close)")
         return RiskDecision(True, "permitted")
+        # =============================================================================
 
     def compute_effective_stop(
         self, signal: Signal, price: float, bars: pd.DataFrame
@@ -603,6 +623,34 @@ class RiskManager:
                             )
             except Exception:
                 pass
+
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket Liquidity & Spread Protection
+        # ORIGINAL INTENT: Liquidity checks were calibrated for regular hours (min_avg_dollar_volume).
+        # REASON FOR CHANGE: Thin premarket action requires explicit cumulative premarket volume
+        # verification (>= 25,000 shares) and spread sanity (<= 0.75% range) to prevent severe slippage.
+        # SAFE ROLLBACK: This is an additive block; rolling back is removing this check.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if self.clock.is_premarket(now):
+            allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
+            if not allow_pm:
+                return RiskDecision(False, "premarket trading disabled in risk configuration")
+            min_pm_vol = float(getattr(cfg, "premarket_min_volume", 25000.0) or 25000.0)
+            if not bars.empty:
+                try:
+                    et_times = bars.index.tz_convert(ET).time
+                    pm_vol = float(bars[et_times < time(9, 30)]["volume"].sum())
+                    if pm_vol < min_pm_vol:
+                        return RiskDecision(False, f"premarket cumulative volume {pm_vol:,.0f} below floor {min_pm_vol:,.0f}")
+                except Exception:
+                    pass
+                max_spread = float(getattr(cfg, "premarket_max_spread_pct", 0.75) or 0.75)
+                last_b = bars.iloc[-1]
+                bar_rng = (float(last_b["high"]) - float(last_b["low"])) / price * 100.0 if price > 0 else 0.0
+                if bar_rng > max_spread:
+                    return RiskDecision(False, f"premarket spread/range {bar_rng:.2f}% exceeds max {max_spread:.2f}%")
+        # =============================================================================
 
         # Live movers & active volume-surging stocks have a relaxed price floor ($0.05) and dollar volume floor ($5,000/min)
         # to ensure high-velocity breakouts (like NVAX at $7,800/min, AGBK, DNA) are never falsely rejected as illiquid.
@@ -872,15 +920,34 @@ class RiskManager:
         if executable_stop <= 0:
             return RiskDecision(False, "broker-valid bracket geometry unavailable at current price")
 
-        # 12. Order type selection
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket Order Type & Slippage Discipline
+        # ORIGINAL INTENT: entry_type selected MARKET unless cfg.entry_order_type was "limit".
+        # REASON FOR CHANGE: Exchanges (and Alpaca) strictly prohibit Market Orders during
+        # extended/premarket hours. Forcing Limit orders prevents immediate broker API 422 errors.
+        # SAFE ROLLBACK: Original selection preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # entry_type = str(getattr(cfg, "entry_order_type", "market") or "market").lower().strip()
+        # if entry_type == "limit":
+        #     order_type = OrderType.LIMIT
+        #     max_slippage_pct = 0.0015
+        #     limit_price = round(price * (1 + max_slippage_pct), 2) if side == OrderSide.BUY else round(price * (1 - max_slippage_pct), 2)
+        # else:
+        #     order_type = OrderType.MARKET
+        #     limit_price = None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         entry_type = str(getattr(cfg, "entry_order_type", "market") or "market").lower().strip()
-        if entry_type == "limit":
+        is_pm = self.clock.is_premarket(now)
+        if entry_type == "limit" or is_pm:
             order_type = OrderType.LIMIT
-            max_slippage_pct = 0.0015
+            max_slippage_pct = 0.0025 if is_pm else 0.0015
             limit_price = round(price * (1 + max_slippage_pct), 2) if side == OrderSide.BUY else round(price * (1 - max_slippage_pct), 2)
         else:
             order_type = OrderType.MARKET
             limit_price = None
+        # =============================================================================
 
         # Trailing stop distance: prioritize strategy value, otherwise default to 1.25x ATR when available
         effective_trail = signal.trail_stop_dist

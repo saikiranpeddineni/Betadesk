@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 
 from app.brokers.base import Broker, Fill
 from app.core.domain import (
@@ -211,6 +211,45 @@ class AlpacaBroker(Broker):
                 f"{req.symbol}: trailing stop dist {req.trail_stop_dist:g} will be ratcheted "
                 f"engine-side via stop replacements",
             )
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Alpaca Extended-Hours & Premarket Compatibility
+        # ORIGINAL INTENT: Always passed standard DAY orders with BRACKET/OTO order classes.
+        # REASON FOR CHANGE: Alpaca API rejects BRACKET and OTO orders in extended hours (4:00-9:30 ET),
+        # and requires extended_hours=True and LimitOrderRequest.
+        # SAFE ROLLBACK: Original parameter construction preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # kwargs: dict = {
+        #     "symbol": req.symbol.upper(),
+        #     "qty": qty,
+        #     "side": side,
+        #     "time_in_force": TimeInForce.DAY,
+        #     "client_order_id": req.client_order_id,
+        # }
+        # if req.stop_loss is not None or req.take_profit is not None:
+        #     from alpaca.trading.enums import OrderClass
+        #     if req.stop_loss is not None and req.take_profit is not None:
+        #         kwargs["order_class"] = OrderClass.BRACKET
+        #     else:
+        #         kwargs["order_class"] = OrderClass.OTO
+        #     is_subdollar = (req.limit_price is not None and req.limit_price < 1.0) or (req.stop_loss is not None and req.stop_loss < 1.0)
+        #     dec = 4 if is_subdollar else 2
+        #     if req.stop_loss is not None:
+        #         kwargs["stop_loss"] = StopLossRequest(stop_price=round(req.stop_loss, dec))
+        #     if req.take_profit is not None:
+        #         kwargs["take_profit"] = TakeProfitRequest(limit_price=round(req.take_profit, dec))
+        # if req.order_type == OrderType.LIMIT:
+        #     dec = 4 if (req.limit_price is not None and req.limit_price < 1.0) else 2
+        #     request = LimitOrderRequest(limit_price=round(req.limit_price, dec), **kwargs)
+        # else:
+        #     request = MarketOrderRequest(**kwargs)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        from zoneinfo import ZoneInfo
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+        is_extended = (time(4, 0) <= now_et.time() < time(9, 30)) or (time(16, 0) <= now_et.time() < time(20, 0))
+        is_extended_limit = is_extended and req.limit_price is not None
+
         kwargs: dict = {
             "symbol": req.symbol.upper(),
             "qty": qty,
@@ -218,7 +257,10 @@ class AlpacaBroker(Broker):
             "time_in_force": TimeInForce.DAY,
             "client_order_id": req.client_order_id,
         }
-        if req.stop_loss is not None or req.take_profit is not None:
+        if is_extended_limit:
+            kwargs["extended_hours"] = True
+
+        if not is_extended_limit and (req.stop_loss is not None or req.take_profit is not None):
             from alpaca.trading.enums import OrderClass
 
             if req.stop_loss is not None and req.take_profit is not None:
@@ -232,12 +274,20 @@ class AlpacaBroker(Broker):
                 kwargs["stop_loss"] = StopLossRequest(stop_price=round(req.stop_loss, dec))
             if req.take_profit is not None:
                 kwargs["take_profit"] = TakeProfitRequest(limit_price=round(req.take_profit, dec))
+        elif is_extended_limit and req.stop_loss is not None:
+            applog.info(
+                "broker.alpaca",
+                f"{req.symbol}: Extended-hours order (extended_hours=True) -- Alpaca prohibits bracket/OTO in premarket. "
+                f"Stop loss ${req.stop_loss:.2f} is guarded engine-side by synthetic stop monitor.",
+            )
 
-        if req.order_type == OrderType.LIMIT:
-            dec = 4 if (req.limit_price is not None and req.limit_price < 1.0) else 2
-            request = LimitOrderRequest(limit_price=round(req.limit_price, dec), **kwargs)
+        if req.order_type == OrderType.LIMIT or is_extended_limit:
+            lim_px = req.limit_price
+            dec = 4 if (lim_px is not None and lim_px < 1.0) else 2
+            request = LimitOrderRequest(limit_price=round(lim_px, dec), **kwargs)
         else:
             request = MarketOrderRequest(**kwargs)
+        # =============================================================================
 
         effective_stop = req.stop_loss
         try:

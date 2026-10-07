@@ -10,12 +10,88 @@ AI feature pipeline. It is idempotent and safe on short frames (NaN warmup).
 
 from __future__ import annotations
 
+from datetime import date, time
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
 ET = ZoneInfo("America/New_York")
+
+
+# =============================================================================
+# [MODIFIED 2026-10-07]: Premarket Session Level & Volume Extraction
+# ORIGINAL INTENT: The system only computed session-wide indicators (e.g. session_vwap)
+# across the entire calendar day without separating premarket (04:00-09:30 ET) from regular hours.
+# REASON FOR CHANGE: Required for premarket analysis to track Premarket High (PMH),
+# Premarket Low (PML), Premarket Volume, and Premarket VWAP for opening drive strategies.
+# SAFE ROLLBACK: This is an additive function; rolling back is removing this block.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+def extract_premarket_levels(df: pd.DataFrame, session_date: date | None = None) -> dict[str, float | int | None]:
+    """Extract key premarket auction & trading levels between 04:00 and 09:30 ET.
+
+    Returns:
+        dict with keys:
+            pm_high: Highest high during 04:00 - 09:29:59 ET
+            pm_low: Lowest low during 04:00 - 09:29:59 ET
+            pm_volume: Cumulative volume traded in premarket
+            pm_vwap: Volume-weighted average price of premarket action
+            pm_bars: Number of 1-minute bars recorded in premarket
+    """
+    empty_result: dict[str, float | int | None] = {
+        "pm_high": None,
+        "pm_low": None,
+        "pm_volume": 0.0,
+        "pm_vwap": None,
+        "pm_bars": 0,
+    }
+    if df.empty:
+        return empty_result
+
+    idx = df.index
+    if not isinstance(idx, pd.DatetimeIndex):
+        return empty_result
+
+    try:
+        if idx.tz is None:
+            et_idx = idx.tz_localize("UTC").tz_convert(ET)
+        else:
+            et_idx = idx.tz_convert(ET)
+    except Exception:
+        return empty_result
+
+    target_date = session_date or et_idx[-1].date()
+    et_dates = et_idx.date
+    et_times = et_idx.time
+
+    pm_mask = (et_dates == target_date) & (et_times >= time(4, 0)) & (et_times < time(9, 30))
+    pm_df = df[pm_mask]
+
+    if pm_df.empty:
+        return empty_result
+
+    high = pd.to_numeric(pm_df["high"], errors="coerce")
+    low = pd.to_numeric(pm_df["low"], errors="coerce")
+    close = pd.to_numeric(pm_df["close"], errors="coerce")
+    vol = pd.to_numeric(pm_df["volume"], errors="coerce").fillna(0.0)
+
+    pm_high = float(high.max()) if not high.dropna().empty else None
+    pm_low = float(low.min()) if not low.dropna().empty else None
+    pm_vol = float(vol.sum())
+
+    typical = (high + low + close) / 3.0
+    pm_vwap = float((typical * vol).sum() / pm_vol) if pm_vol > 0 else (float(close.iloc[-1]) if not close.empty else None)
+
+    return {
+        "pm_high": pm_high,
+        "pm_low": pm_low,
+        "pm_volume": pm_vol,
+        "pm_vwap": pm_vwap,
+        "pm_bars": len(pm_df),
+    }
+# =============================================================================
+
 
 
 def sma(series: pd.Series, period: int) -> pd.Series:

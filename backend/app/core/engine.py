@@ -48,7 +48,7 @@ from app.core.logging import applog
 from app.core.scanner import CANDIDATE_POOL, MarketScanner, ScannerOutcome
 from app.data.manager import DataManager, make_provider
 from app.db.database import Database
-from app.indicators.ta import enrich
+from app.indicators.ta import enrich, extract_premarket_levels
 from app.portfolio.tracker import PortfolioTracker, _OpenLot
 from app.risk.manager import AccountContext, RiskManager
 from app.strategies import SignalPipeline, Strategy, create_strategies
@@ -710,12 +710,28 @@ class TradingEngine:
             await self.broker.flatten_all(reason="end of day")
             await self._drain_fills(now)
 
-        # 5. strategy evaluation on newly closed bars
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket Strategy Evaluation Support
+        # ORIGINAL INTENT: can_trade evaluated strictly against self.clock.is_open(now) (09:30-16:00 ET).
+        # REASON FOR CHANGE: Support optional premarket strategy execution when
+        # enable_premarket_trading is True.
+        # SAFE ROLLBACK: Original evaluation preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # can_trade = (
+        #     self.state == EngineState.RUNNING
+        #     and not self.risk.daily_halted
+        #     and (self.clock.is_open(now) or self.mode == "demo")
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        allow_pm = bool(getattr(getattr(self, "settings", None), "enable_premarket_trading", False))
         can_trade = (
             self.state == EngineState.RUNNING
             and not self.risk.daily_halted
-            and (self.clock.is_open(now) or self.mode == "demo")
+            and (self.clock.is_open(now, allow_premarket=allow_pm) or self.mode == "demo")
         )
+        # =============================================================================
         if can_trade and new_closed:
             pos_by_symbol = {p.symbol.upper(): p for p in positions}
             for symbol in new_closed:
@@ -930,6 +946,33 @@ class TradingEngine:
             if spy_vwap > 0:
                 spy_vwap_bias = "above" if spy_close >= spy_vwap else "below"
 
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Inject Premarket Auction Intelligence into StrategyContext
+        # ORIGINAL INTENT: StrategyContext only held session trades, mover change %, and daily SMA20.
+        # REASON FOR CHANGE: Feed exact premarket high/low (PMH/PML), volume, and VWAP so
+        # opening drive breakout and gap strategies can evaluate premarket conviction.
+        # SAFE ROLLBACK: Original StrategyContext initialization preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # sctx = StrategyContext(
+        #     position=position,
+        #     equity=equity,
+        #     regime=regime,
+        #     now=now,
+        #     daily_sma20=sma20[1] if sma20 else None,
+        #     spy_regime=spy_reg if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
+        #     spy_vwap_bias=spy_vwap_bias if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
+        #     trades_today_by_strategy=self._session_trade_map(session),
+        #     last_trade_exit_at=self._last_exits,
+        #     mover_change_pct=change_pct,
+        #     mover_bias=("gainer" if change_pct >= 0.5 else "loser" if change_pct <= -0.5 else None),
+        #     rs_score=mover.get("rs_score"),
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        pm_levels = extract_premarket_levels(df, session)
+        is_pm = self.clock.is_premarket(now)
+
         sctx = StrategyContext(
             position=position,
             equity=equity,
@@ -943,7 +986,13 @@ class TradingEngine:
             mover_change_pct=change_pct,
             mover_bias=("gainer" if change_pct >= 0.5 else "loser" if change_pct <= -0.5 else None),
             rs_score=mover.get("rs_score"),
+            pm_high=pm_levels.get("pm_high"),
+            pm_low=pm_levels.get("pm_low"),
+            pm_volume=float(pm_levels.get("pm_volume", 0.0) or 0.0),
+            pm_vwap=pm_levels.get("pm_vwap"),
+            is_premarket=is_pm,
         )
+        # =============================================================================
 
         # --- Event Detection ---
         event_type, facts = detect_event_and_facts(symbol, df, rs_score=sctx.rs_score)

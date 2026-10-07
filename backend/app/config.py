@@ -168,6 +168,20 @@ class RiskConfig(BaseModel):
     # =============================================================================
     bot_incubation_minutes: float = Field(15.0, ge=0.0, le=120.0, description="Minimum trade holding window (mins) before indicator thesis exits are permitted")
 
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Premarket Analysis and Trade Configuration
+    # ORIGINAL INTENT: The platform only operated during regular market hours (09:30-16:00 ET).
+    # REASON FOR CHANGE: Support premarket level tracking (PMH, PML, PM Volume) and optional
+    # premarket trading with liquidity and spread safeguards.
+    # SAFE ROLLBACK: Additive settings; defaults keep premarket execution off.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enable_premarket_analysis: bool = Field(True, description="Enable premarket level extraction, RVOL tracking, and PMH/PML levels")
+    enable_premarket_trading: bool = Field(False, description="Enable active trade execution during premarket hours (04:00-09:30 ET)")
+    premarket_min_volume: float = Field(25000.0, ge=0.0, description="Minimum premarket cumulative volume required before entering premarket trades")
+    premarket_max_spread_pct: float = Field(0.75, ge=0.0, description="Maximum bid-ask / bar volatility spread permitted in premarket")
+    # =============================================================================
+
     model_config = {"validate_assignment": True}
 
 
@@ -355,6 +369,12 @@ class Settings(BaseSettings):
     allow_short_trades: bool = Field(True, validation_alias="ALLOW_SHORT_TRADES")
     # =============================================================================
 
+    # Premarket
+    enable_premarket_analysis: bool = Field(True, validation_alias=AliasChoices("ENABLE_PREMARKET_ANALYSIS", "BOT_PREMARKET_ANALYSIS"))
+    enable_premarket_trading: bool = Field(False, validation_alias=AliasChoices("ENABLE_PREMARKET_TRADING", "BOT_PREMARKET_TRADING"))
+    premarket_min_volume: float = Field(25000.0, validation_alias=AliasChoices("PREMARKET_MIN_VOLUME", "BOT_PREMARKET_MIN_VOLUME"))
+    premarket_max_spread_pct: float = Field(0.75, validation_alias=AliasChoices("PREMARKET_MAX_SPREAD_PCT", "BOT_PREMARKET_MAX_SPREAD_PCT"))
+
     # Storage
     db_path: str = Field("", validation_alias="ALPHADESK_DB_PATH")
 
@@ -421,6 +441,10 @@ class Settings(BaseSettings):
             gemini_model=self.gemini_model,
             allow_short_trades=self.allow_short_trades,
             entry_block_windows=self.entry_block_windows,
+            enable_premarket_analysis=self.enable_premarket_analysis,
+            enable_premarket_trading=self.enable_premarket_trading,
+            premarket_min_volume=self.premarket_min_volume,
+            premarket_max_spread_pct=self.premarket_max_spread_pct,
         )
 
 

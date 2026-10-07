@@ -55,6 +55,15 @@ class GapAndGo(Strategy):
         # [NEW CODE]:
         "max_dist_high_atr": 1.25,
         # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket Levels Confirmation
+        # ORIGINAL INTENT: Evaluated gap continuation only off day open and intraday extreme.
+        # REASON FOR CHANGE: Cross-validate against Premarket High (PMH) / Low (PML) to ensure
+        # breakouts have cleared the premarket auction ceiling/floor.
+        # SAFE ROLLBACK: Default True; can be disabled with use_premarket_levels: False.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "use_premarket_levels": True,
+        # =============================================================================
         "start_time": "09:30",  # unrestricted from market open
         "end_time": "15:30",    # allow morning drive and afternoon continuation drives
         "reward_risk": 2.5,
@@ -195,9 +204,47 @@ class GapAndGo(Strategy):
                         return None
         # =============================================================================
 
-        # Confidence scales with volume and EMA spread
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket High/Low Continuation Boost
+        # ORIGINAL INTENT: Confidence only evaluated volume Z-score and EMA spread.
+        # REASON FOR CHANGE: Breakouts that simultaneously clear the premarket auction ceiling (PMH)
+        # or floor (PML) have higher institutional follow-through.
+        # SAFE ROLLBACK: Original signal emission preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
+        # confidence = min(0.90, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)))
+        # if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
+        #     stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_LONG,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap up continuation breakout (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+        #         trail_stop_dist=round(close_px - stop, 4),
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        pm_bonus = 0.0
+        pm_long_tag = ""
+        pm_short_tag = ""
+        if p.get("use_premarket_levels", True):
+            if ctx.pm_high is not None and is_gap_up:
+                if close_px >= ctx.pm_high * 0.995:
+                    pm_bonus = 0.05
+                    pm_long_tag = f" above PMH ${ctx.pm_high:.2f}"
+            if ctx.pm_low is not None and is_gap_down:
+                if close_px <= ctx.pm_low * 1.005:
+                    pm_bonus = 0.05
+                    pm_short_tag = f" below PML ${ctx.pm_low:.2f}"
+
+        # Confidence scales with volume, EMA spread, and premarket auction clearance
         ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
-        confidence = min(0.90, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)))
+        confidence = min(0.95, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)) + pm_bonus)
 
         if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
             stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
@@ -206,7 +253,7 @@ class GapAndGo(Strategy):
                 action=SignalAction.ENTER_LONG,
                 confidence=round(confidence, 4),
                 strategy=self.name,
-                reason=f"Gap up continuation breakout (vol z {vol_z:.1f})",
+                reason=f"Gap up continuation breakout{pm_long_tag} (vol z {vol_z:.1f})",
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
@@ -220,11 +267,12 @@ class GapAndGo(Strategy):
                 action=SignalAction.ENTER_SHORT,
                 confidence=round(confidence, 4),
                 strategy=self.name,
-                reason=f"Gap down continuation breakdown (vol z {vol_z:.1f})",
+                reason=f"Gap down continuation breakdown{pm_short_tag} (vol z {vol_z:.1f})",
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
                 trail_stop_dist=round(stop - close_px, 4),
             )
+        # =============================================================================
 
         return None
