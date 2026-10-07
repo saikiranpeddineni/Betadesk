@@ -43,9 +43,15 @@ export const api = {
     request<Status>("/api/engine/stop", { method: "POST", body: JSON.stringify({ flatten }) }),
   resetHalt: () => request<Status>("/api/engine/reset-halt", { method: "POST" }),
 
-  watchlist: () => request<{ symbols: string[] }>("/api/watchlist"),
+  watchlist: () => request<{ symbols: string[]; pinned_symbols?: string[] }>("/api/watchlist"),
   setWatchlist: (symbols: string[]) =>
     request<{ symbols: string[] }>("/api/watchlist", { method: "PUT", body: JSON.stringify({ symbols }) }),
+  togglePin: (symbol: string, pinned: boolean) =>
+    request<{ symbol: string; pinned: boolean; pinned_symbols: string[] }>("/api/watchlist/pin", {
+      method: "POST",
+      body: JSON.stringify({ symbol, pinned }),
+    }),
+  purgeWatchlist: () => request<{ purged: string[]; remaining: string[] }>("/api/watchlist/purge", { method: "POST" }),
 
   bars: (symbol: string, timeframe = "1Min", limit = 500) =>
     request<{ symbol: string; timeframe: string; bars: Bar[] }>(

@@ -67,6 +67,7 @@ export interface Status {
   broker: string | null;
   market: MarketStatus;
   watchlist: string[];
+  pinned_symbols?: string[];
   risk: RiskStatus;
   model: ModelInfo;
   gemini?: GeminiStatus;

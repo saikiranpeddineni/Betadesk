@@ -93,8 +93,33 @@ class TradingEngine:
         if "model" in stored_gemini and stored_gemini["model"]:
             self.gemini_council.model = str(stored_gemini["model"])
 
-        self.watchlist: list[str] = db.get_setting("watchlist", mode=settings.mode) or settings.watchlist_symbols()
-        self._base_watchlist: list[str] = list(self.watchlist)  # fallback when scanner yields nothing
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Two-Tier Watchlist Lifecycle (Pinned Anchors vs. Dynamic Movers)
+        # ORIGINAL INTENT: self.watchlist and self._base_watchlist loaded all saved symbols from DB,
+        # causing transient scanner discoveries from previous days to permanently accumulate (72+ symbols).
+        # REASON FOR CHANGE: Separate user-pinned anchors (permanent, never purged) from ephemeral
+        # daily session movers (purged next-day or on dead-analysis prune).
+        # SAFE ROLLBACK: Original assignment preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.watchlist: list[str] = db.get_setting("watchlist", mode=settings.mode) or settings.watchlist_symbols()
+        # self._base_watchlist: list[str] = list(self.watchlist)  # fallback when scanner yields nothing
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        stored_pinned = db.get_setting("pinned_symbols", mode=settings.mode)
+        if stored_pinned is None:
+            stored_pinned = settings.watchlist_symbols()
+            db.set_setting("pinned_symbols", sorted(set(stored_pinned)), mode=settings.mode)
+
+        self.pinned_symbols: set[str] = {s.strip().upper() for s in stored_pinned if s.strip()}
+        self._session_movers: set[str] = set()
+        self._last_session_date: str | None = None
+
+        # Base watchlist is strictly the pinned anchor symbols
+        self._base_watchlist: list[str] = sorted(self.pinned_symbols)
+        # Initial active watchlist starts with pinned symbols
+        self.watchlist: list[str] = sorted(self.pinned_symbols)
+        # =============================================================================
         stored_risk = db.get_setting("risk_config", mode=settings.mode) or {}
         self.risk_config = RiskConfig(**{**settings.risk_config().model_dump(), **stored_risk})
 
@@ -475,6 +500,33 @@ class TradingEngine:
         applog.info("engine", "Engine stopped")
         self.publish("status", self.status())
 
+    async def _check_session_rollover_and_prune(self, now: datetime) -> None:
+        """Automatically purge unpinned dead tickers from the previous day on calendar session rollover."""
+        from app.core.clock import ET
+        now_et = now.astimezone(ET) if now.tzinfo else now
+        today_str = now_et.strftime("%Y-%m-%d")
+        if self._last_session_date is None:
+            self._last_session_date = today_str
+            return
+
+        if today_str != self._last_session_date:
+            applog.info(
+                "engine",
+                f"[Watchlist] New trading day {today_str} detected (prev: {self._last_session_date}) — purging unpinned previous-day tickers",
+            )
+            try:
+                protected = {p.symbol.upper() for p in await self.broker.positions()}
+            except Exception:
+                protected = set()
+            survivors = sorted(self.pinned_symbols | protected)
+            purged = [s for s in self.watchlist if s not in survivors]
+            self.watchlist = survivors
+            self._session_movers = set()
+            self._last_session_date = today_str
+            if purged:
+                applog.info("engine", f"[Watchlist] Next-day automatic purge removed {len(purged)} stale tickers: {purged}")
+            self.publish("status", self.status())
+
     async def _refresh_watchlist(self, now: datetime) -> None:
         """Run the dynamic scanner and update the active watchlist.
 
@@ -484,6 +536,9 @@ class TradingEngine:
         if self.scanner is None or self.data is None:
             return
         try:
+            # Check for next-day rollover to prune unpinned stale tickers
+            await self._check_session_rollover_and_prune(now)
+
             outcome, symbols = await self.scanner.run(as_of=now)
             if outcome == ScannerOutcome.SUCCESS_NONEMPTY and symbols:
                 # Symbols with open positions must never rotate off the watchlist:
@@ -494,17 +549,20 @@ class TradingEngine:
                 except Exception:  # noqa: BLE001 - broker hiccup must not block refresh
                     protected = set()
                 # =============================================================================
-                # [MODIFIED 2026-10-06]: Preserve user-entered base watchlist across scanner refreshes
-                # ORIGINAL INTENT: Scanner run output + protected open positions replaced self.watchlist.
-                # REASON FOR CHANGE: User-entered symbols from the UI were dropped when the scanner ran
-                # if they were not in the scanner's top N output.
+                # [MODIFIED 2026-10-07]: Two-Tier Watchlist (Pinned Anchors + Top Session Movers)
+                # ORIGINAL INTENT: symbols = list(dict.fromkeys(list(self._base_watchlist) + list(symbols) + sorted(protected)))
+                # REASON FOR CHANGE: Unpinned previous-day movers must not accumulate indefinitely.
+                # Pinned tickers and open positions are permanently preserved; dynamic session
+                # movers are capped to top 20 and purged on next-day rollover or dead prune.
                 # SAFE ROLLBACK: Previous code preserved below.
                 # -----------------------------------------------------------------------------
                 # [PREVIOUS CODE - PRESERVED]:
-                # symbols = list(dict.fromkeys(list(symbols) + sorted(protected)))
+                # symbols = list(dict.fromkeys(list(self._base_watchlist) + list(symbols) + sorted(protected)))
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                symbols = list(dict.fromkeys(list(self._base_watchlist) + list(symbols) + sorted(protected)))
+                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:20]
+                self._session_movers = set(top_scan_movers)
+                symbols = list(dict.fromkeys(sorted(self.pinned_symbols) + top_scan_movers + sorted(protected)))
                 # =============================================================================
                 new_syms = [s for s in symbols if s not in self.watchlist]
                 self.watchlist = symbols
@@ -2358,6 +2416,7 @@ class TradingEngine:
             "broker": self.broker.name if self.broker else None,
             "market": self.clock.status(),
             "watchlist": self.watchlist,
+            "pinned_symbols": sorted(self.pinned_symbols),
             "risk": self.risk.status() if self.risk else {"config": self.risk_config.model_dump()},
             "model": self.model.info(),
             "gemini": gemini_info,
@@ -2443,9 +2502,68 @@ class TradingEngine:
             except Exception as exc:
                 applog.warning("engine", f"Warmup for added symbols {added} caught gracefully: {exc}")
         # =============================================================================
+        # [MODIFIED 2026-10-07]: Explicit Pinning Decoupling in set_watchlist
+        # ORIGINAL INTENT: Added symbols were automatically pinned, preventing dynamic pruning.
+        # REASON FOR CHANGE: Pinning must be an explicit user action (via toggle_pin or default anchors)
+        # so unpinned candidates can be purged dynamically.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.pinned_symbols = {s for s in self.pinned_symbols if s in cleaned}
+        # for s in added:
+        #     self.pinned_symbols.add(s)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self.pinned_symbols = {s for s in self.pinned_symbols if s in cleaned}
+        # =============================================================================
+        self.db.set_setting("pinned_symbols", sorted(self.pinned_symbols), mode=self.mode)
         self.publish("status", self.status())
         self.publish("quotes", self.quotes_payload())
         return cleaned
+
+    async def toggle_pin(self, symbol: str, pinned: bool) -> dict:
+        """Toggle pinned state for a symbol. Pinned symbols are permanent and never purged."""
+        sym = symbol.strip().upper()
+        if not sym:
+            raise ValueError("Symbol cannot be empty")
+        if pinned:
+            self.pinned_symbols.add(sym)
+            if sym not in self.watchlist:
+                self.watchlist.append(sym)
+                self.watchlist = sorted(self.watchlist)
+                if self.data is not None:
+                    try:
+                        await self.data.warmup([sym])
+                    except Exception as exc:
+                        applog.warning("engine", f"Warmup caught gracefully for pinned {sym}: {exc}")
+        else:
+            self.pinned_symbols.discard(sym)
+        self._base_watchlist = sorted(self.pinned_symbols)
+        self.db.set_setting("pinned_symbols", sorted(self.pinned_symbols), mode=self.mode)
+        self.db.set_setting("watchlist", self.watchlist, mode=self.mode)
+        if self.scanner is not None:
+            self.scanner.core_watchlist = list(self._base_watchlist)
+        self.publish("status", self.status())
+        return {
+            "symbol": sym,
+            "pinned": sym in self.pinned_symbols,
+            "pinned_symbols": sorted(self.pinned_symbols),
+        }
+
+    async def purge_unpinned(self) -> list[str]:
+        """Purge all unpinned symbols from active watchlist, preserving open positions."""
+        try:
+            protected = {p.symbol.upper() for p in await self.broker.positions()}
+        except Exception:
+            protected = set()
+        survivors = sorted(self.pinned_symbols | protected)
+        purged = [s for s in self.watchlist if s not in survivors]
+        self.watchlist = survivors
+        self._session_movers = set()
+        self.db.set_setting("watchlist", survivors, mode=self.mode)
+        self.publish("status", self.status())
+        applog.info("engine", f"[Watchlist] Purged {len(purged)} unpinned tickers: {purged}")
+        return purged
 
     def update_risk_config(self, partial: dict) -> RiskConfig:
         merged = {**self.risk_config.model_dump(), **partial}

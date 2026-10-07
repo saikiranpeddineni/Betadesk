@@ -76,7 +76,11 @@ class WatchlistBody(BaseModel):
 
 @router.get("/watchlist")
 async def get_watchlist(request: Request) -> dict:
-    return {"symbols": _engine(request).watchlist}
+    engine = _engine(request)
+    return {
+        "symbols": engine.watchlist,
+        "pinned_symbols": sorted(getattr(engine, "pinned_symbols", set())),
+    }
 
 
 @router.put("/watchlist")
@@ -86,6 +90,25 @@ async def put_watchlist(body: WatchlistBody, request: Request) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"symbols": symbols}
+
+
+class WatchlistPinBody(BaseModel):
+    symbol: str
+    pinned: bool
+
+
+@router.post("/watchlist/pin")
+async def post_watchlist_pin(body: WatchlistPinBody, request: Request) -> dict:
+    try:
+        return await _engine(request).toggle_pin(body.symbol, body.pinned)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/watchlist/purge")
+async def post_watchlist_purge(request: Request) -> dict:
+    purged = await _engine(request).purge_unpinned()
+    return {"purged": purged, "remaining": _engine(request).watchlist}
 
 
 # ------------------------------------------------------------------ data --

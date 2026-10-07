@@ -311,6 +311,32 @@ input.num { font-family: var(--mono); }
 .watch-row:hover .del { visibility: visible; }
 .watch-row .del:hover { color: var(--red); }
 
+.watch-row .pin-btn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px 0 0;
+  line-height: 1;
+  opacity: 0.35;
+  transition: opacity 0.15s, transform 0.15s;
+}
+.watch-row:hover .pin-btn { opacity: 0.8; }
+.watch-row .pin-btn.is-pinned {
+  opacity: 1;
+  filter: drop-shadow(0 0 3px rgba(245, 166, 35, 0.6));
+}
+.watch-row .pin-btn:hover {
+  transform: scale(1.2);
+  opacity: 1;
+}
+.watch-row.pinned-row {
+  border-left-color: rgba(245, 166, 35, 0.35);
+}
+.watch-row.pinned-row.selected {
+  border-left-color: var(--accent);
+}
+
 .mover-tag {
   display: inline-flex;
   align-items: center;

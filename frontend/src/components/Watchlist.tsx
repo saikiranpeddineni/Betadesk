@@ -25,7 +25,16 @@ export function Watchlist() {
   const [draft, setDraft] = useState("");
 
   const watchlist = status?.watchlist ?? [];
-  const sortedWatchlist = [...watchlist].sort((a, b) => a.localeCompare(b));
+  const pinnedSymbols = new Set(status?.pinned_symbols ?? []);
+
+  // Pinned symbols sort to top, followed by dynamic session movers
+  const sortedWatchlist = [...watchlist].sort((a, b) => {
+    const aPin = pinnedSymbols.has(a);
+    const bPin = pinnedSymbols.has(b);
+    if (aPin !== bPin) return aPin ? -1 : 1;
+    return a.localeCompare(b);
+  });
+
   const quoteBySymbol = new Map(quotes.map((q) => [q.symbol, q]));
 
   async function addSymbol() {
@@ -47,28 +56,67 @@ export function Watchlist() {
     }
   }
 
+  async function togglePin(e: React.MouseEvent, sym: string) {
+    e.stopPropagation();
+    const isPinned = pinnedSymbols.has(sym);
+    try {
+      await api.togglePin(sym, !isPinned);
+      showToast("info", !isPinned ? `Pinned ${sym} (will not be purged)` : `Unpinned ${sym}`);
+    } catch (e) {
+      showToast("error", (e as Error).message);
+    }
+  }
+
+  async function purgeDead(e: React.MouseEvent) {
+    e.stopPropagation();
+    try {
+      const res = await api.purgeWatchlist();
+      showToast("info", `Purged ${res.purged.length} unpinned tickers (${res.remaining.length} remaining)`);
+    } catch (e) {
+      showToast("error", (e as Error).message);
+    }
+  }
+
   return (
     <div className="panel">
-      <div className="panel-head">
+      <div className="panel-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <span>Watchlist</span>
-        <span className="faint">{watchlist.length}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+          <span className="faint">{watchlist.length}</span>
+          <button
+            className="btn xs purge-btn"
+            title="Purge unpinned dead tickers from today's watchlist"
+            onClick={purgeDead}
+            style={{ fontSize: "10px", padding: "1px 5px" }}
+          >
+            Purge Dead
+          </button>
+        </div>
       </div>
       <div className="panel-body">
         {watchlist.length === 0 && <div className="empty-state">Add symbols below</div>}
         {sortedWatchlist.map((sym) => {
           const q = quoteBySymbol.get(sym);
+          const isPinned = pinnedSymbols.has(sym);
           const tooltip = q
-            ? `${sym}: $${q.price.toFixed(2)} | Day: ${fmtPct(q.change_pct)} | Gap: ${fmtPct(q.gap_pct ?? null)} | Vol: ${fmtCompact(q.volume)}`
-            : sym;
+            ? `${sym} (${isPinned ? "Pinned" : "Dynamic Mover"}): $${q.price.toFixed(2)} | Day: ${fmtPct(q.change_pct)} | Gap: ${fmtPct(q.gap_pct ?? null)} | Vol: ${fmtCompact(q.volume)}`
+            : `${sym} (${isPinned ? "Pinned" : "Dynamic Mover"})`;
           return (
             <div
               key={sym}
-              className={`watch-row ${selected === sym ? "selected" : ""}`}
+              className={`watch-row ${selected === sym ? "selected" : ""} ${isPinned ? "pinned-row" : ""}`}
               onClick={() => selectSymbol(sym)}
               title={tooltip}
             >
               <div className="watch-top">
                 <span className="sym">
+                  <button
+                    className={`pin-btn ${isPinned ? "is-pinned" : ""}`}
+                    title={isPinned ? `Pinned (permanent, never purged) — click to unpin` : `Click to pin ${sym} to permanent watchlist`}
+                    onClick={(e) => togglePin(e, sym)}
+                  >
+                    {isPinned ? "📌" : "⚲"}
+                  </button>
                   {sym}{" "}
                   {q?.regime && (
                     <span className="faint" title={q.regime}>
