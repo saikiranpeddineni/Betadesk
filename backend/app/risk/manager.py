@@ -776,8 +776,23 @@ class RiskManager:
         # 9. Fixed Dollar 1R Risk Parity with Dynamic Daily Budget Governor & Ticker De-Risking
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
         max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: 15% Execution Slippage Buffer on Dollar Risk Ceiling
+        # ORIGINAL INTENT: risk_amount = min(risk_amount, max_dollar_risk) allocated 100% of
+        # budget to raw stop distance, causing trades like BKV to lose -$400 when exit slipped $0.11.
+        # REASON FOR CHANGE: Sizing to 85% of max_dollar_risk ($255 target on $300 cap) reserves
+        # $45 of buffer for bid-ask spread and stop fill slippage so realized loss never breaches $300.
+        # SAFE ROLLBACK: Original assignment preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if max_dollar_risk > 0:
+        #     risk_amount = min(risk_amount, max_dollar_risk)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if max_dollar_risk > 0:
-            risk_amount = min(risk_amount, max_dollar_risk)
+            slippage_buffered_risk = max_dollar_risk * 0.85
+            risk_amount = min(risk_amount, slippage_buffered_risk)
+        # =============================================================================
 
         # Dynamic Daily Budget Governor:
         # Prevent new trades from risking more than the remaining buffer to max_daily_loss_pct

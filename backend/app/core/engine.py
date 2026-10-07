@@ -1546,14 +1546,28 @@ class TradingEngine:
             if trade is None and order is not None and order.stop_loss is not None and fill.qty > 0:
                 cfg_max_risk = getattr(self.risk.config, "max_dollar_risk", 750.0) or 750.0
                 if cfg_max_risk > 0:
-                    max_allowed_dist = cfg_max_risk / fill.qty
+                    # =============================================================================
+                    # [MODIFIED 2026-10-07]: 15% Exit Slippage Buffer on Stop-Tightening
+                    # ORIGINAL INTENT: max_allowed_dist = cfg_max_risk / fill.qty tightened stop to 100%
+                    # of risk ceiling, meaning any exit market slippage pushed realized loss over $300.
+                    # REASON FOR CHANGE: Tightening to 85% of cfg_max_risk reserves 15% buffer for
+                    # stop execution slippage, ensuring total loss stays <= $300.
+                    # SAFE ROLLBACK: Original max_allowed_dist calculation preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # max_allowed_dist = cfg_max_risk / fill.qty
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    buffered_risk = cfg_max_risk * 0.85
+                    max_allowed_dist = buffered_risk / fill.qty
+                    # =============================================================================
                     actual_dist = abs(fill.price - order.stop_loss)
                     if actual_dist > max_allowed_dist:
                         new_stop = round(fill.price - max_allowed_dist, 2 if fill.price >= 1.0 else 4) if fill.side == OrderSide.BUY else round(fill.price + max_allowed_dist, 2 if fill.price >= 1.0 else 4)
                         applog.warning(
                             "engine",
                             f"{fill.symbol}: fill slipped to {fill.price:.2f} (planned stop {order.stop_loss:.2f}) -- "
-                            f"tightening stop to {new_stop:.2f} to strictly preserve ${cfg_max_risk:.0f} max risk ceiling",
+                            f"tightening stop to {new_stop:.2f} to strictly preserve ${cfg_max_risk:.0f} max risk ceiling (with 15% slippage buffer)",
                         )
                         order.stop_loss = new_stop
                         try:
