@@ -144,7 +144,19 @@ def test_risk_manager_dynamic_daily_budget_governor(open_clock):
     cfg = RiskConfig(
         max_daily_loss_pct=3.0,
         risk_per_trade_pct=0.75,
-        max_dollar_risk=750.0,
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Ensure max_dollar_risk does not undercut budget governor
+        # ORIGINAL INTENT: max_dollar_risk=750.0 was above $640 budget governor limit.
+        # REASON FOR CHANGE: With 15% slippage buffer, 750*0.85 = $637.5, undercutting $640.
+        # Setting max_dollar_risk=1000.0 preserves $850 buffered risk so $640 governor binds.
+        # SAFE ROLLBACK: Original max_dollar_risk=750.0 preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_dollar_risk=750.0,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_dollar_risk=1000.0,
+        # =============================================================================
     )
     rm = RiskManager(cfg, open_clock)
     

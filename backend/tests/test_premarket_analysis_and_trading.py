@@ -380,10 +380,25 @@ def test_risk_manager_ai_size_multiplier():
     )
     dec_full = rm.evaluate_entry(sig_full, ctx, bars)
     assert dec_full.approved is True
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: 15% Execution Slippage Buffer Accommodation
+    # ORIGINAL INTENT: Tested sizing without slippage buffer (1000 / 4 = 250 shares).
+    # REASON FOR CHANGE: With 15% slippage buffer on $1000 ceiling, risk is clamped
+    # to $850 ($850 / 4 = 212 shares for 1.0x, 106 shares for 0.5x).
+    # SAFE ROLLBACK: Original assertions preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # qty_full = dec_full.order.qty
+    # assert qty_full == 250
+    # ...
+    # qty_half = dec_half.order.qty
+    # assert qty_half == 125
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     qty_full = dec_full.order.qty
-    assert qty_full == 250
+    assert qty_full == 212  # $850 buffered risk / $4.00 stop distance
 
-    # Signal with 0.5x size multiplier (DERISK) -> 125 shares
+    # Signal with 0.5x size multiplier (DERISK) -> 106 shares
     sig_half = Signal(
         symbol="MSFT",
         action=SignalAction.ENTER_LONG,
@@ -397,5 +412,142 @@ def test_risk_manager_ai_size_multiplier():
     dec_half = rm.evaluate_entry(sig_half, ctx, bars)
     assert dec_half.approved is True
     qty_half = dec_half.order.qty
-    assert qty_half == 125
+    assert qty_half == 106  # 212 * 0.5 = 106 shares
+    # =============================================================================
+
+
+# =============================================================================
+# [ADDED 2026-10-07]: Regression Tests for Protective Safeguards 1, 2, & 3
+# -----------------------------------------------------------------------------
+def test_opening_auction_uncrossing_blackout():
+    """Safeguard 1: First 5 minutes of regular market hours (09:30-09:35 ET) are strictly
+    blacked out against ALL entries with zero exemptions to eliminate opening cross traps."""
+    clock = MarketClock()
+    cfg = RiskConfig(entry_block_windows="09:30-09:45")
+    rm = RiskManager(cfg, clock)
+
+    catalyst_sig = Signal(
+        symbol="KARD",
+        action=SignalAction.ENTER_SHORT,
+        confidence=0.85,
+        strategy="news_breakout",
+        reason="SHOCK Event: Massive volume breakdown",
+        ai_verdict="APPROVED",
+        ai_trap_risk="LOW",
+        ai_confidence=0.90,
+    )
+
+    # 09:32 ET (13:32 UTC) -> inside opening auction uncrossing blackout -> MUST BE REJECTED
+    now_0932 = datetime(2026, 10, 7, 13, 32, tzinfo=UTC)
+    d1 = rm.is_entry_permitted(catalyst_sig, now=now_0932)
+    assert not d1.approved
+    assert "opening auction uncrossing blackout" in d1.reason
+
+    # 09:35 ET (13:35 UTC) -> outside uncrossing blackout -> Gemini catalyst EXEMPTION PERMITTED
+    now_0935 = datetime(2026, 10, 7, 13, 35, tzinfo=UTC)
+    d2 = rm.is_entry_permitted(catalyst_sig, now=now_0935)
+    assert d2.approved
+
+
+@pytest.mark.asyncio
+async def test_emergency_market_exit_on_unhedged_stop_failure():
+    """Safeguard 2: If live broker refuses/fails to place or update protective stop,
+    engine must immediately execute an emergency market close to prevent runaway unhedged losses."""
+    from unittest.mock import AsyncMock, MagicMock
+    from collections import deque
+    from app.core.engine import TradingEngine
+    from app.core.domain import Order, OrderSide, OrderStatus, OrderType
+    from app.brokers.base import Fill
+
+    eng = object.__new__(TradingEngine)
+    eng.mode = "live"
+    eng.settings = MagicMock()
+    eng.risk = MagicMock()
+    eng.risk.config.max_dollar_risk = 300.0
+    eng.portfolio = MagicMock()
+    eng.portfolio._orders = {}
+    eng.portfolio._trades = []
+    eng.portfolio.on_fill = MagicMock(return_value=None)
+    eng.portfolio.has_lot = MagicMock(return_value=True)
+    eng.portfolio.note_stop = MagicMock()
+    eng.publish = MagicMock()
+    eng.orders_payload = MagicMock(return_value={})
+    eng.db = MagicMock()
+    eng.strategies = []
+
+    order = Order(
+        id="ord_1",
+        symbol="KARD",
+        side=OrderSide.SELL,
+        qty=100,
+        order_type=OrderType.LIMIT,
+        status=OrderStatus.SUBMITTED,
+        stop_loss=12.50,
+        strategy="news_breakout",
+    )
+    eng.recent_orders = deque([order])
+
+    fill = Fill(
+        order_id="ord_1",
+        symbol="KARD",
+        side=OrderSide.SELL,
+        qty=100,
+        price=12.35,
+        strategy="news_breakout",
+    )
+
+    broker = MagicMock()
+    broker.drain_fills = MagicMock(return_value=[fill])
+    broker.update_stop_loss = AsyncMock(return_value=False)  # Broker rejects stop!
+    broker.close_position = AsyncMock(return_value=None)
+    broker.account = AsyncMock(return_value=MagicMock(equity=100000.0, cash=100000.0, buying_power=400000.0))
+    broker.positions = AsyncMock(return_value=[])
+    eng.broker = broker
+
+    await eng._drain_fills(datetime.now(UTC))
+
+    # Verify that broker.close_position was immediately called with emergency reason
+    broker.close_position.assert_called_once_with("KARD", reason="emergency_unhedged_stop_failure")
+
+
+def test_marketable_limit_orders_for_breakout_strategies():
+    """Safeguard 3: Breakout and momentum entries must use Marketable Limit Orders
+    with a tight slippage collar to prevent adverse entry fills (e.g. BKV +$0.11 slip)."""
+    clock = MarketClock(always_open=True)
+    cfg = RiskConfig(entry_order_type="marketable_limit")
+    rm = RiskManager(cfg, clock)
+
+    ctx = AccountContext(
+        equity=100000.0,
+        cash=100000.0,
+        positions=[],
+        day_pnl=0.0,
+        session_start_equity=100000.0,
+        peak_equity=100000.0,
+        day_trades_today=0,
+        buying_power=400000.0,
+        is_paper=True,
+    )
+    idx = pd.date_range("2026-10-07 10:00", periods=5, freq="1min", tz=ET).tz_convert(UTC)
+    bars = pd.DataFrame(
+        {"open": [24.0]*5, "high": [24.2]*5, "low": [23.9]*5, "close": [24.10]*5, "volume": [10000.0]*5, "atr14": [0.3]*5, "vwap": [24.05]*5},
+        index=idx,
+    )
+
+    sig = Signal(
+        symbol="BKV",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.80,
+        strategy="relative_strength",
+        price=24.10,
+        stop_loss=23.75,
+    )
+    decision = rm.evaluate_entry(sig, ctx, bars)
+    assert decision.approved is True
+    assert decision.order.order_type == OrderType.LIMIT
+    assert decision.order.limit_price is not None
+    # Buy limit price collar: price (24.10) + max(0.02, 24.10 * 0.0015 = 0.04) = 24.14
+    assert decision.order.limit_price == 24.14
+    assert decision.order.limit_price < 24.19  # Prevents paying 24.19 slip!
+# =============================================================================
 

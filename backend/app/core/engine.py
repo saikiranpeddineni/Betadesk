@@ -1570,10 +1570,34 @@ class TradingEngine:
                             f"tightening stop to {new_stop:.2f} to strictly preserve ${cfg_max_risk:.0f} max risk ceiling (with 15% slippage buffer)",
                         )
                         order.stop_loss = new_stop
+                        # =============================================================================
+                        # [MODIFIED 2026-10-07]: Emergency Close on Tightened Stop Ratchet Failure
+                        # ORIGINAL INTENT: Swallowed failure if update_stop_loss failed on slippage tightening.
+                        # REASON FOR CHANGE: If the broker refuses the tightened stop, the position's risk
+                        # remains above the strictly enforced max dollar risk ceiling. Trigger emergency exit.
+                        # SAFE ROLLBACK: Original try/except block preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # try:
+                        #     await self.broker.update_stop_loss(fill.symbol, new_stop)
+                        # except Exception as exc:  # noqa: BLE001
+                        #     applog.error("engine", f"{fill.symbol}: update_stop_loss failed: {exc}")
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
                         try:
-                            await self.broker.update_stop_loss(fill.symbol, new_stop)
+                            ok = await self.broker.update_stop_loss(fill.symbol, new_stop)
+                            if not ok and not isinstance(self.broker, PaperBroker):
+                                applog.error(
+                                    "engine",
+                                    f"CRITICAL: Failed to ratchet tightened stop {new_stop:.2f} for {fill.symbol} on broker! "
+                                    f"Risk ceiling breached. Triggering emergency market exit.",
+                                )
+                                await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
                         except Exception as exc:  # noqa: BLE001
                             applog.error("engine", f"{fill.symbol}: update_stop_loss failed: {exc}")
+                            if not isinstance(self.broker, PaperBroker):
+                                await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                        # =============================================================================
             if trade is not None:
                 self.risk.on_trade_closed(trade, now=now)
                 self.db.save_trade(trade, self.mode)
@@ -1617,6 +1641,38 @@ class TradingEngine:
 
                 if stop is not None:
                     is_long = fill.side == OrderSide.BUY
+                    # =============================================================================
+                    # [MODIFIED 2026-10-07]: Emergency Market Exit on Unhedged Stop Failure
+                    # ORIGINAL INTENT: Swallowed stop update errors or ignored False return value.
+                    # REASON FOR CHANGE: Forensic audit proved that on KARD, Alpaca rejected the buy stop
+                    # because price had already breached the stop. The engine logged and did nothing, leaving
+                    # the short position completely unhedged for 18 minutes to lose -5.7R (-$264).
+                    # If a live broker refuses or fails to place/update a protective stop, trigger an
+                    # immediate emergency market exit to prevent runaway multi-R catastrophe.
+                    # SAFE ROLLBACK: Original try/except blocks preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if is_long and stop >= fill.price:
+                    #     ...
+                    #     if self.broker is not None:
+                    #         try:
+                    #             await self.broker.update_stop_loss(fill.symbol, stop)
+                    #         except Exception:
+                    #             pass
+                    # elif not is_long and stop <= fill.price:
+                    #     ...
+                    #     if self.broker is not None:
+                    #         try:
+                    #             await self.broker.update_stop_loss(fill.symbol, stop)
+                    #         except Exception:
+                    #             pass
+                    # elif self.broker is not None and not isinstance(self.broker, PaperBroker):
+                    #     try:
+                    #         await self.broker.update_stop_loss(fill.symbol, stop)
+                    #     except Exception:
+                    #         pass
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     if is_long and stop >= fill.price:
                         planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else round(0.015 * fill.price, 2)
                         stop = round(fill.price - max(planned_risk, 0.01), 2)
@@ -1624,11 +1680,6 @@ class TradingEngine:
                             "engine",
                             f"{fill.symbol}: fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f}",
                         )
-                        if self.broker is not None:
-                            try:
-                                await self.broker.update_stop_loss(fill.symbol, stop)
-                            except Exception:
-                                pass
                     elif not is_long and stop <= fill.price:
                         planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else round(0.015 * fill.price, 2)
                         stop = round(fill.price + max(planned_risk, 0.01), 2)
@@ -1636,17 +1687,25 @@ class TradingEngine:
                             "engine",
                             f"{fill.symbol}: short fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f}",
                         )
-                        if self.broker is not None:
-                            try:
-                                await self.broker.update_stop_loss(fill.symbol, stop)
-                            except Exception:
-                                pass
-                    elif self.broker is not None and not isinstance(self.broker, PaperBroker):
-                        # Ensure protective stop order is active at the broker if entry filled without OTO
+
+                    if self.broker is not None and not isinstance(self.broker, PaperBroker):
                         try:
-                            await self.broker.update_stop_loss(fill.symbol, stop)
-                        except Exception:
-                            pass
+                            ok = await self.broker.update_stop_loss(fill.symbol, stop)
+                            if not ok:
+                                applog.error(
+                                    "engine",
+                                    f"CRITICAL: Failed to place/update protective stop ({stop:.2f}) for {fill.symbol} on broker! "
+                                    f"Position is UNHEDGED on exchange. Triggering immediate emergency market exit.",
+                                )
+                                await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                        except Exception as exc:
+                            applog.error(
+                                "engine",
+                                f"CRITICAL: Exception while placing protective stop ({stop:.2f}) for {fill.symbol}: {exc}. "
+                                f"Position is UNHEDGED. Triggering immediate emergency market exit.",
+                            )
+                            await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                    # =============================================================================
 
                 self.portfolio.note_stop(fill.symbol, stop)
         self.publish("orders", self.orders_payload())

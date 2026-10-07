@@ -28,7 +28,18 @@ class RiskConfig(BaseModel):
     """Runtime-tunable risk parameters. All settings are fully user-configurable without hardcoded clamping."""
 
     # --- Order Execution ---
-    entry_order_type: str = Field("market", pattern="^(market|limit)$")
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Add marketable_limit to entry_order_type pattern
+    # ORIGINAL INTENT: Allowed only market or limit.
+    # REASON FOR CHANGE: Enable marketable_limit as first-class order type with slippage ceiling.
+    # SAFE ROLLBACK: Original Field definition preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_order_type: str = Field("market", pattern="^(market|limit)$")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    entry_order_type: str = Field("marketable_limit", pattern="^(market|limit|marketable_limit)$")
+    # =============================================================================
 
     # --- Core Risk ---
     risk_per_trade_pct: float = Field(0.50, ge=0.001)
@@ -266,7 +277,18 @@ class Settings(BaseSettings):
     max_daily_trades: int = Field(1000, validation_alias="MAX_DAILY_TRADES")
     no_entry_minutes_before_close: int = Field(0, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
     entry_block_windows: str = Field("", validation_alias="ENTRY_BLOCK_WINDOWS")
-    entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Default Settings entry_order_type to marketable_limit
+    # ORIGINAL INTENT: Defaulted to raw "market".
+    # REASON FOR CHANGE: Enforce marketable limit order discipline by default.
+    # SAFE ROLLBACK: Original Field definition preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    entry_order_type: str = Field("marketable_limit", validation_alias="ENTRY_ORDER_TYPE")
+    # =============================================================================
     min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
     min_stop_range_pct: float = Field(0.0, validation_alias="MIN_STOP_RANGE_PCT")
     max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")

@@ -457,6 +457,31 @@ class RiskManager:
                         )
                     )
                     # =============================================================================
+                    # [MODIFIED 2026-10-07]: Opening Auction Uncrossing Blackout (09:30 - 09:35 ET)
+                    # ORIGINAL INTENT: Allowed Gemini catalysts to be exempted throughout 09:30-09:45.
+                    # REASON FOR CHANGE: Forensic audit proved the first 5 minutes (09:30-09:35 ET)
+                    # suffer from exchange opening cross volume dumps that fool AI into approving
+                    # false 'shock' breakdowns at the dead low (MU -$177, KARD -$264).
+                    # Strictly prohibit ALL entries during 09:30-09:35 ET with ZERO exemptions.
+                    # SAFE ROLLBACK: Original exemption check preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if is_gemini_catalyst:
+                    #     applog.info(
+                    #         "risk",
+                    #         f"EXEMPTING {symbol} from opening blackout window {start_t}-{end_t} ET: "
+                    #         f"Gemini verified catalyst ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
+                    #         f"conf={signal.ai_confidence:.2f})"
+                    #     )
+                    # else:
+                    #     return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    if time(9, 30) <= local_t < time(9, 35):
+                        return RiskDecision(
+                            False,
+                            f"inside opening auction uncrossing blackout (09:30-09:35 ET): no entries permitted during opening bell whip",
+                        )
                     if is_gemini_catalyst:
                         applog.info(
                             "risk",
@@ -466,6 +491,7 @@ class RiskManager:
                         )
                     else:
                         return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+                    # =============================================================================
 
             # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
             if getattr(cfg, "midday_liquidity_gate", False):
@@ -990,13 +1016,46 @@ class RiskManager:
         #     order_type = OrderType.MARKET
         #     limit_price = None
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Marketable Limit Orders for Momentum Breakouts & Premarket
+        # ORIGINAL INTENT: Sent raw MARKET orders during regular hours for all strategies.
+        # REASON FOR CHANGE: Forensic audit proved raw market orders on fast movers suffer severe
+        # entry slippage (BKV slipped +$0.11, causing -$400 loss instead of $300 cap; KARD filled
+        # 34s late at unfavorable prints). Marketable Limit orders with tight collar (0.15% / $0.02-0.04)
+        # execute immediately at the market spread while strictly capping adverse fill price slippage.
+        # SAFE ROLLBACK: Previous entry order selection preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # entry_type = str(getattr(cfg, "entry_order_type", "market") or "market").lower().strip()
+        # is_pm = self.clock.is_premarket(now)
+        # if entry_type == "limit" or is_pm:
+        #     order_type = OrderType.LIMIT
+        #     max_slippage_pct = 0.0025 if is_pm else 0.0015
+        #     limit_price = round(price * (1 + max_slippage_pct), 2) if side == OrderSide.BUY else round(price * (1 - max_slippage_pct), 2)
+        # else:
+        #     order_type = OrderType.MARKET
+        #     limit_price = None
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         entry_type = str(getattr(cfg, "entry_order_type", "market") or "market").lower().strip()
         is_pm = self.clock.is_premarket(now)
-        if entry_type == "limit" or is_pm:
+        is_breakout_strategy = signal.strategy in {
+            "news_breakout",
+            "momentum",
+            "relative_strength",
+            "orb",
+            "gap_and_go",
+        }
+        if entry_type in {"limit", "marketable_limit"} or is_pm or is_breakout_strategy:
             order_type = OrderType.LIMIT
             max_slippage_pct = 0.0025 if is_pm else 0.0015
-            limit_price = round(price * (1 + max_slippage_pct), 2) if side == OrderSide.BUY else round(price * (1 - max_slippage_pct), 2)
+            step = 0.005 if price < 1.0 else 0.02
+            cushion = max(step, round(price * max_slippage_pct, 4 if price < 1.0 else 2))
+            limit_price = (
+                round(price + cushion, 4 if price < 1.0 else 2)
+                if side == OrderSide.BUY
+                else round(price - cushion, 4 if price < 1.0 else 2)
+            )
         else:
             order_type = OrderType.MARKET
             limit_price = None
