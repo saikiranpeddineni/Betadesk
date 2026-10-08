@@ -861,9 +861,27 @@ class RiskManager:
                 False,
                 f"{symbol} reached maximum daily loss limit ({symbol_losses} losses today >= limit {max_ticker_losses}) -- locked out for session",
             )
+        # =============================================================================
+        # [MODIFIED 2026-10-09]: Remove 0.5x Repeat-Loss Risk Halving to Prevent $20-$30 Churn
+        # ORIGINAL INTENT: Sized subsequent trades on the same ticker to 50% risk ($150 / $127).
+        # REASON FOR CHANGE: Forensic audit proved 50% derisking produced $15-$30 crumb profits that
+        # could not offset 1R losses. Maintain full planned sizing unless locked out by symbol_max_daily_losses.
+        # SAFE ROLLBACK: Original de-risking logic preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if symbol_losses >= 1:
+        #     de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
+        #     risk_amount = min(risk_amount, de_risk_cap)
+        #     if not bars.empty and "vwap" in bars.columns:
+        #         vwap_val = float(bars["vwap"].iloc[-1])
+        #         if pd.notna(vwap_val) and vwap_val > 0:
+        #             if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
+        #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading below VWAP ({price:.2f} < {vwap_val:.2f})")
+        #             if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
+        #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if symbol_losses >= 1:
-            de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
-            risk_amount = min(risk_amount, de_risk_cap)
             if not bars.empty and "vwap" in bars.columns:
                 vwap_val = float(bars["vwap"].iloc[-1])
                 if pd.notna(vwap_val) and vwap_val > 0:
@@ -879,20 +897,19 @@ class RiskManager:
             risk_amount = min(risk_amount, max(150.0, ctx.equity * 0.01), sub5_cap)
 
         # =============================================================================
-        # [MODIFIED 2026-10-07]: Dynamic AI Conviction Sizing Multiplier
-        # ORIGINAL INTENT: Sized directly from risk_amount without AI conviction scaling.
-        # REASON FOR CHANGE: When Gemini AI Council recommends de-risking (0.5x), scale the
-        # dollar risk budget accordingly to protect capital on borderline setups.
-        # SAFE ROLLBACK: Original sizing calculation preserved below.
+        # [MODIFIED 2026-10-09]: Remove 0.5x AI Conviction Scaling to Eliminate Micro-Dollar Churn
+        # ORIGINAL INTENT: Sized down by ai_mult (0.5x) on borderline setups.
+        # REASON FOR CHANGE: 0.5x scaling directly created $20-$30 profit churn. Setups should
+        # either be traded at full standard risk ($250-$300) or rejected by AI/risk filters.
+        # SAFE ROLLBACK: Original AI scaling logic preserved below.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
+        # ai_mult = getattr(signal, "ai_size_multiplier", None)
+        # if ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        #     risk_amount = risk_amount * float(ai_mult)
         # qty = int(risk_amount / stop_distance)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        ai_mult = getattr(signal, "ai_size_multiplier", None)
-        if ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
-            risk_amount = risk_amount * float(ai_mult)
-
         qty = int(risk_amount / stop_distance)
         # =============================================================================
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
@@ -953,15 +970,33 @@ class RiskManager:
         if qty < 1:
             return RiskDecision(False, "computed size below 1 share (risk budget, cash, or buying power too small)")
 
-        # Enforce Minimum Dollar Risk Floor: scaled to $50 for penny stocks (<$5.0) and volume-capped orders
+        # =============================================================================
+        # [MODIFIED 2026-10-09]: Uniform Minimum Dollar Risk Floor (Zero Tolerance for $20-$30 Churn)
+        # ORIGINAL INTENT: Reduced effective floor to $50 for penny stocks (<$5.0).
+        # REASON FOR CHANGE: Sizing trades down to $50 risk guaranteed tiny $10-$25 profits on
+        # winners, which could never offset 1R losses. Enforce full min_dollar_risk floor ($150+)
+        # across all tickers to guarantee every trade has substantial profit potential.
+        # SAFE ROLLBACK: Original scaling preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # actual_dollar_risk = round(qty * stop_distance, 2)
+        # min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
+        # effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0 else min_dollar_risk
+        # if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
+        #     return RiskDecision(
+        #         False,
+        #         f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents single/double-digit pnl churn",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         actual_dollar_risk = round(qty * stop_distance, 2)
         min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
-        effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0 else min_dollar_risk
-        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
+        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < min_dollar_risk:
             return RiskDecision(
                 False,
-                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents single/double-digit pnl churn",
+                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${min_dollar_risk:.2f}) -- prevents small-dollar return churn",
             )
+        # =============================================================================
 
         # 10. Take-profit synthesis and direction validation
         # 10. Take-profit synthesis and direction validation

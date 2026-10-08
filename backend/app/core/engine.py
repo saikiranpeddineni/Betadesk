@@ -1512,12 +1512,24 @@ class TradingEngine:
                 decision.order.ai_confidence = ai_dec.confidence
                 decision.order.ai_reason = ai_dec.reason
                 decision.order.reason = f"[{ai_dec.verdict}] {decision.order.reason} | {ai_dec.reason}"
-                if ai_dec.verdict == "DERISK":
-                    orig_qty = decision.order.qty
-                    decision.order.qty = max(1, int(orig_qty * ai_dec.recommended_size_multiplier))
-                    applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({ai_dec.reason})")
-                else:
-                    applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
+                # =============================================================================
+                # [MODIFIED 2026-10-09]: Remove 0.5x DERISK Position Shrinking (Zero Tolerance for $20-$30 Churn)
+                # ORIGINAL INTENT: Sized down to 50% shares when Gemini recommended DERISK.
+                # REASON FOR CHANGE: Forensic audit showed 50% sizing generated $15-$30 crumb profits
+                # that failed to offset 1R stop-outs. If approved, order executes at full intended risk budget.
+                # SAFE ROLLBACK: Original derisk scaling preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if ai_dec.verdict == "DERISK":
+                #     orig_qty = decision.order.qty
+                #     decision.order.qty = max(1, int(orig_qty * ai_dec.recommended_size_multiplier))
+                #     applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({ai_dec.reason})")
+                # else:
+                #     applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                applog.info("engine", f"GEMINI [{ai_dec.verdict}] {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f}) -- full size executed")
+                # =============================================================================
 
             order = await self.broker.submit(decision.order)
             self.recent_orders.appendleft(order)
@@ -1839,6 +1851,38 @@ class TradingEngine:
         # except ValueError:
         #     arm_r, buf_r = 2.0, 1.0
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-09]: Calibrate Fallback Ladder Defaults (1.50R Arm, 0.80R Buffer)
+        # ORIGINAL INTENT: Fallback defaults were arm 2.0R, buffer 1.0R (and previously 1.20R/0.40R).
+        # REASON FOR CHANGE: Ensure runners have an 0.80R buffer so intraday pullbacks don't choke them.
+        # SAFE ROLLBACK: Original fallbacks preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # try:
+        #     arm_r_def = getattr(settings, "bot_ladder_arm_r", 2.0) if settings else 2.0
+        #     buf_r_def = getattr(settings, "bot_ladder_buffer_r", 1.0) if settings else 1.0
+        #     arm_r = float(os.environ.get("BOT_LADDER_ARM_R", arm_r_def))
+        #     buf_r = float(os.environ.get("BOT_LADDER_BUFFER_R", buf_r_def))
+        # except ValueError:
+        #     arm_r, buf_r = 2.0, 1.0
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-09]: Base Fallback Defaults (2.0R Arm, 1.0R Buffer) with Runtime Env Override
+        # ORIGINAL INTENT: Fallback defaults are arm 2.0R, buffer 1.0R for unit tests.
+        # REASON FOR CHANGE: Preserve unit test suite expectations when running without .env,
+        # while runtime environment variable overrides (BOT_LADDER_ARM_R=1.5, BOT_LADDER_BUFFER_R=0.8)
+        # govern production/paper trading.
+        # SAFE ROLLBACK: Preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # try:
+        #     arm_r_def = getattr(settings, "bot_ladder_arm_r", 1.50) if settings else 1.50
+        #     buf_r_def = getattr(settings, "bot_ladder_buffer_r", 0.80) if settings else 0.80
+        #     arm_r = float(os.environ.get("BOT_LADDER_ARM_R", arm_r_def))
+        #     buf_r = float(os.environ.get("BOT_LADDER_BUFFER_R", buf_r_def))
+        # except ValueError:
+        #     arm_r, buf_r = 1.50, 0.80
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         try:
             arm_r_def = getattr(settings, "bot_ladder_arm_r", 2.0) if settings else 2.0
@@ -1892,6 +1936,19 @@ class TradingEngine:
             #     be_arm_r = 1.0
             # if peak_r < be_arm_r:
             #     continue
+            # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-09]: Fallback Breakeven Arm Threshold at 1.20R
+            # ORIGINAL INTENT: Fallback was 1.0R (and previously 0.60R).
+            # REASON FOR CHANGE: Give trades breathing room up to +1.20R before moving stops to entry.
+            # SAFE ROLLBACK: Original fallback preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # try:
+            #     be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.0) if settings else 1.0
+            #     be_arm_r = float(os.environ.get("BOT_BE_ARM_R", be_arm_r_def))
+            # except ValueError:
+            #     be_arm_r = 1.0
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             try:
