@@ -240,8 +240,8 @@ async def test_engine_gates_trade_when_gemini_rejects(sample_df):
 
 
 @pytest.mark.asyncio
-async def test_deterministic_quant_blocks_bear_trap_short(sample_df):
-    """Council must reject shorting above VWAP with bullish EMAs when offline."""
+async def test_missing_key_fails_closed_for_bear_trap_candidate(sample_df):
+    """Without the Gemini API, no local heuristic may approve an entry."""
     council = GeminiAgentCouncil(api_key="", enabled=True)
     # sample_df has close=101.5, vwap=100.5, ema9=101.2, ema20=100.8 (bullish structure)
     short_sig = Signal(symbol="HOOD", action=SignalAction.ENTER_SHORT, confidence=0.8, strategy="rsi2_reversion", reason="Overbought", price=101.5)
@@ -250,12 +250,12 @@ async def test_deterministic_quant_blocks_bear_trap_short(sample_df):
     assert decision.verdict == "REJECTED"
     assert decision.trap_risk == "HIGH"
     assert decision.recommended_size_multiplier == 0.0
-    assert "bear trap" in decision.reason.lower()
+    assert "api key unavailable" in decision.reason.lower()
 
 
 @pytest.mark.asyncio
-async def test_deterministic_quant_blocks_parabolic_blowoff(sample_df):
-    """Council must reject longs extended > 3.0 ATR above VWAP."""
+async def test_missing_key_fails_closed_for_parabolic_candidate(sample_df):
+    """Without Gemini, candidates fail closed instead of local scoring."""
     council = GeminiAgentCouncil(api_key="", enabled=True)
     blown_df = sample_df.copy()
     blown_df["close"] = 105.0  # 4.5 ATR above VWAP (100.5)
@@ -267,7 +267,7 @@ async def test_deterministic_quant_blocks_parabolic_blowoff(sample_df):
     assert decision.verdict == "REJECTED"
     assert decision.trap_risk == "HIGH"
     assert decision.recommended_size_multiplier == 0.0
-    assert "parabolic" in decision.reason.lower() or "overbought" in decision.reason.lower()
+    assert "api key unavailable" in decision.reason.lower()
 
 
 @pytest.mark.asyncio
