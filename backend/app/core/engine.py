@@ -510,11 +510,9 @@ class TradingEngine:
                 if sym_key in self._active_stops:
                     pos.stop_loss = self._active_stops[sym_key]
 
-        # 1c. Time stop: exit trades that never proved themselves (no follow-
-        # through within N minutes). Strategy-aware + dead-money liquidation.
-        if await self._apply_time_stops(positions, now, new_closed):
-            positions = await self.broker.positions()
-
+        # Discretionary exits belong to Gemini. Strategy exit signals and fixed
+        # time-stop heuristics are advisory only; hard stops and account kill
+        # switches remain independent safety controls.
         # 2. session roll
         session = self.clock.session_date(now)
         if self.portfolio.roll_session(session, account.equity):
@@ -523,8 +521,15 @@ class TradingEngine:
             self.insights.on_performance(self.portfolio.stats(), 0.0)
             self._flattened_sessions.clear()
 
-        # 2b. ratchet trailing stops on newly closed bars universally across all brokers
+        # 2b. Protective stop maintenance. These stops are execution/risk safeguards,
+        # not discretionary take-profit decisions.
         await self._ratchet_trails(new_closed, positions)
+
+        # 2c. Gemini is the sole discretionary exit decision-maker, reviewed on
+        # every newly closed bar for each open position (not only after a time stop).
+        if await self._review_open_positions_with_gemini(positions, new_closed, now):
+            positions = await self.broker.positions()
+            account = await self.broker.account()
 
         # 3. kill switches
         ctx = AccountContext(
@@ -827,43 +832,11 @@ class TradingEngine:
         exits = [s for s in signals if s.action in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF)]
         entries = [s for s in signals if s.action not in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF)]
 
+        # Strategy exits/scale-outs are advisory signals only. Gemini reviews
+        # the actual open position independently and is the only discretionary
+        # authority allowed to close or scale it. Never submit these signals directly.
         for sig in exits:
-            position = await self._current_position(symbol)
-            if sig.action == SignalAction.EXIT:
-                if position is not None:
-                    applog.info("engine", f"{symbol}: strategy exit -- {sig.reason}")
-                    await self.broker.close_position(symbol, reason=sig.reason)
-                    await self._drain_fills(now)
-                    self._trail_water.pop(symbol.upper(), None)
-                    self._scaled_out_symbols.discard(symbol.upper())
-                continue
-            # SCALE_OUT_HALF: sell an integer half, resize protection only after fill.
-            # Strictly enforced: exactly ONE partial scale-out permitted per trade to eliminate odd-lot churn.
-            if position is None or abs(position.qty) < 2 or symbol.upper() in self._scaled_out_symbols:
-                continue
-            pos_qty = abs(position.qty)
-            scale_qty = float(int(pos_qty // 2))
-            applog.info("engine", f"{symbol}: strategy scale out -- {sig.reason}")
-            self._scaled_out_symbols.add(symbol.upper())
-            # Free the shares BEFORE selling: Alpaca holds the full position
-            # against the protective stop, so a reducing sell submitted first
-            # is rejected 40310000 "insufficient qty available" (2026-08-25 RXRX).
-            try:
-                await self.broker.resize_protective_orders(symbol, pos_qty - scale_qty)
-            except Exception as exc:  # noqa: BLE001
-                applog.warning("engine", f"{symbol}: protective resize before scale-out failed: {exc}")
-            req = OrderRequest(
-                symbol=symbol,
-                side=OrderSide.SELL if position.qty > 0 else OrderSide.BUY,
-                qty=scale_qty,
-                order_type=OrderType.MARKET,
-                strategy=sig.strategy,
-                reason=sig.reason,
-            )
-            order = await self.broker.submit(req)
-            self.recent_orders.appendleft(order)
-            self.db.save_order(order, self.mode)
-            await self._drain_fills(now)
+            applog.debug("engine", f"{symbol}: strategy exit proposal deferred to Gemini: {sig.reason}")
 
         if entries:
             await self._handle_entries(symbol, entries, df, regime, now)
@@ -886,85 +859,73 @@ class TradingEngine:
         self, symbol: str, entries: list[Signal], df, regime: Regime, now: datetime  # noqa: ANN001
     ) -> None:
         session = self.clock.session_date(now)
-        accepted, rejected = self.pipeline.process(symbol, df, list(entries), regime)
-        for sig, why in rejected:
+        # Strategies are candidate generators only. Do not let the ML pipeline,
+        # regime weighting, or "best score" conflict resolver veto a candidate
+        # before Gemini has evaluated it.
+        all_entries = list(entries)
+        gemini_council = getattr(self, "gemini_council", None)
+        gemini_decisions: dict[int, Any] = {}
+        if gemini_council is None:
+            applog.error("engine", f"{symbol}: Gemini council missing; all entries failed closed")
+            self._note_entry_results(symbol, session, all_entries, set())
+            return
+
+        entry_ctx = await self._build_entry_ctx()
+        loss_info = self._session_ticker_losses.get(symbol.upper())
+        prior_loss = abs(loss_info["total_loss"]) if loss_info else 0.0
+        async def _evaluate_candidate(sig: Signal):
+            return await gemini_council.evaluate_entry(
+                signal=sig,
+                symbol=symbol,
+                df=df,
+                account_equity=entry_ctx.equity if entry_ctx else 100_000.0,
+                spy_regime=str(self._regimes.get("SPY")) if self._regimes.get("SPY") is not None else None,
+                spy_vwap_bias=None,
+                prior_ticker_loss=prior_loss,
+            )
+        results = await asyncio.gather(*[_evaluate_candidate(sig) for sig in all_entries], return_exceptions=True)
+        ranked_entries: list[Signal] = []
+        for sig, result in zip(all_entries, results):
+            if isinstance(result, Exception):
+                applog.warning("engine", f"{symbol}: Gemini evaluation raised for {sig.strategy}; rejecting entry")
+                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason="Gemini unavailable; entry failed closed").model_dump(mode="json"))
+                continue
+            gemini_decisions[id(sig)] = result
             self.publish(
                 "insight",
-                self.insights.on_signal(sig, gated=True, gate_reason=why).model_dump(mode="json"),
+                self.insights.on_gemini_decision(
+                    symbol=symbol,
+                    verdict=result.verdict,
+                    reason=result.reason,
+                    trap_risk=result.trap_risk,
+                ).model_dump(mode="json"),
             )
+            if result.verdict == "REJECTED":
+                applog.info("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {result.reason}")
+                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=f"Gemini rejected: {result.reason}").model_dump(mode="json"))
+                continue
+            ranked_entries.append(sig)
 
+        # When multiple strategies propose the same ticker, Gemini conviction
+        # decides which candidate gets first access to the execution/risk checks.
+        ranked_entries.sort(
+            key=lambda sig: (
+                gemini_decisions[id(sig)].confidence
+                * max(0.0, gemini_decisions[id(sig)].recommended_size_multiplier),
+                gemini_decisions[id(sig)].confidence,
+            ),
+            reverse=True,
+        )
         approved_names: set[str] = set()
-        for sig in accepted:
+        for sig in ranked_entries:
             sym_key = symbol.upper()
-            # Cross-Strategy Ticker Health Gate: Prevent double-dipping on broken tickers across different strategies
-            loss_info = self._session_ticker_losses.get(sym_key)
-            if loss_info is not None:
-                loss_count = loss_info.get("loss_count", 0)
-                last_loss = loss_info.get("last_loss_at")
-                if loss_count >= 2:
-                    elapsed = (now - last_loss).total_seconds() / 60.0 if last_loss is not None else 999.0
-                    quarantine_val = getattr(getattr(self.risk, "config", None), "symbol_quarantine_minutes", 0)
-                    try:
-                        quarantine_min = float(quarantine_val)
-                    except (TypeError, ValueError):
-                        quarantine_min = 0.0
-                    if quarantine_min > 0 and elapsed < quarantine_min:
-                        reason = f"Cross-strategy ticker quarantine: {sym_key} has {loss_count} losses today -- locked out for {quarantine_min:.0f}m ({elapsed:.0f}m elapsed) to eliminate chop"
-                        applog.warning("engine", reason)
-                        self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                        continue
-                if last_loss is not None:
-                    elapsed = (now - last_loss).total_seconds() / 60.0
-                    cooldown_val = getattr(getattr(self.risk, "config", None), "symbol_cooldown_minutes", 0)
-                    try:
-                        cooldown_threshold = float(cooldown_val)
-                    except (TypeError, ValueError):
-                        cooldown_threshold = 0.0
-                    if cooldown_threshold > 0 and elapsed < cooldown_threshold:
-                        if sig.confidence < 0.70:
-                            reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires {cooldown_threshold:.0f}m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
-                            applog.info("engine", f"{sym_key}: {reason}")
-                            self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                            continue
-                        # If confidence >= 0.70, still require that the ticker is not overextended from VWAP (> 2.0 ATR)
-                        if not df.empty and "vwap" in df.columns and "atr14" in df.columns:
-                            c_px = float(df["close"].iloc[-1])
-                            v_px = float(df["vwap"].iloc[-1])
-                            a_px = float(df["atr14"].iloc[-1])
-                            if a_px > 0 and v_px > 0 and abs(c_px - v_px) / a_px > 2.0:
-                                reason = f"Cross-strategy failed-ticker gate: {sym_key} lost earlier; cannot re-enter within {cooldown_threshold:.0f}m while extended {abs(c_px - v_px) / a_px:.1f}x ATR from VWAP"
-                                applog.info("engine", f"{sym_key}: {reason}")
-                                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                                continue
-
+            # Prior ticker losses are passed to Gemini for judgment; there is no
+            # separate discretionary cross-strategy quarantine gate here.
+            # Hard execution/risk validation remains in RiskManager.
             ctx = await self._build_entry_ctx()
 
-            # --- Gemini AI Agent Council Primary Gatekeeper ---
-            gemini_council = getattr(self, "gemini_council", None)
-            ai_dec = None
-            if gemini_council and gemini_council.enabled:
-                ai_dec = await gemini_council.evaluate_entry(
-                    signal=sig,
-                    symbol=symbol,
-                    df=df,
-                    account_equity=ctx.equity if ctx else 100_000.0,
-                    spy_regime=getattr(ctx, "spy_regime", None),
-                    spy_vwap_bias=getattr(ctx, "spy_vwap_bias", None),
-                    prior_ticker_loss=abs(loss_info["total_loss"]) if loss_info else 0.0,
-                )
-                self.publish(
-                    "insight",
-                    self.insights.on_gemini_decision(
-                        symbol=symbol,
-                        verdict=ai_dec.verdict,
-                        reason=ai_dec.reason,
-                        trap_risk=ai_dec.trap_risk,
-                    ).model_dump(mode="json"),
-                )
-                if ai_dec.verdict == "REJECTED":
-                    applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason} (Trap risk: {ai_dec.trap_risk})")
-                    continue
-
+            # Gemini already made the discretionary decision for this candidate.
+            ai_dec = gemini_decisions[id(sig)]
             decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
             if not decision.approved or decision.order is None:
                 applog.info("engine", f"{symbol}: risk rejected {sig.strategy} -- {decision.reason}")
@@ -992,7 +953,7 @@ class TradingEngine:
             approved_names.add(sig.strategy)
             self.publish("insight", self.insights.on_signal(sig, gated=False).model_dump(mode="json"))
             self.publish("orders", self.orders_payload())
-        self._note_entry_results(symbol, session, accepted, approved_names)
+        self._note_entry_results(symbol, session, all_entries, approved_names)
 
     async def _drain_fills(self, now: datetime) -> None:
         assert self.broker and self.portfolio and self.risk
@@ -1438,6 +1399,71 @@ class TradingEngine:
 
         if closed_any:
             await self._drain_fills(now)
+        return closed_any
+
+    async def _review_open_positions_with_gemini(self, positions: list, new_closed: dict, now: datetime) -> bool:
+        """Ask Gemini for the discretionary exit decision on every open position with a new bar.
+
+        Broker-side protective stops, synthetic hard-stop enforcement, account
+        kill switches and end-of-day flattening remain non-overridable safety controls.
+        """
+        council = getattr(self, "gemini_council", None)
+        if not positions or not new_closed or council is None:
+            return False
+
+        closed_any = False
+        for pos in list(positions):
+            sym = pos.symbol.upper()
+            bars = new_closed.get(sym)
+            if bars is None or bars.empty:
+                continue
+
+            lot = self.portfolio._lots.get(sym) if self.portfolio else None
+            if lot is None or lot.entry_ts is None:
+                age_min = 0.0
+                risk = abs(pos.avg_entry_price - pos.stop_loss) if pos.stop_loss else 0.0
+            else:
+                age_min = max(0.0, (now - lot.entry_ts).total_seconds() / 60.0)
+                risk = lot.initial_risk_per_share or 0.0
+            if risk <= 0:
+                # Do not invent R values from a stop that may already have ratcheted.
+                applog.warning("engine", f"{sym}: Gemini exit review skipped because immutable initial risk is unavailable; protective stop remains active")
+                continue
+
+            direction = 1.0 if pos.qty > 0 else -1.0
+            current_px = float(pos.market_price or bars.iloc[-1].get("close", pos.avg_entry_price))
+            cur_r = ((current_px - pos.avg_entry_price) * direction) / risk
+            last = bars.iloc[-1]
+            favorable_extreme = float(last.get("high", current_px)) if direction > 0 else float(last.get("low", current_px))
+            peak_r = max(
+                self._peak_r.get(sym, 0.0),
+                ((favorable_extreme - pos.avg_entry_price) * direction) / risk,
+                cur_r,
+            )
+            self._peak_r[sym] = peak_r
+
+            decision = await council.evaluate_exit(pos, bars, age_min, cur_r, peak_r)
+            if not decision.should_exit or decision.urgency == "HOLD":
+                applog.debug("engine", f"{sym}: Gemini HOLD ({decision.reason}; current={cur_r:.2f}R peak={peak_r:.2f}R)")
+                continue
+
+            reason = f"Gemini {decision.urgency}: {decision.reason}"
+            applog.info("engine", f"{sym}: {reason} (current={cur_r:.2f}R peak={peak_r:.2f}R)")
+            self.publish(
+                "insight",
+                self.insights.on_gemini_decision(
+                    symbol=sym,
+                    verdict=decision.urgency,
+                    reason=decision.reason,
+                    trap_risk="MEDIUM" if cur_r < 0 else "LOW",
+                ).model_dump(mode="json"),
+            )
+            await self.broker.close_position(sym, reason=reason)
+            await self._drain_fills(now)
+            self._trail_water.pop(sym, None)
+            self._scaled_out_symbols.discard(sym)
+            closed_any = True
+
         return closed_any
 
     async def _apply_time_stops(self, positions: list, now: datetime, new_closed: dict | None = None) -> bool:  # noqa: ANN001
