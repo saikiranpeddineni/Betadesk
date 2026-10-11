@@ -80,7 +80,7 @@ class TradingEngine:
         self.gemini_council = GeminiAgentCouncil(
             api_key=gemini_key,
             model=gemini_model,
-            timeout_sec=1.5,
+            timeout_sec=5.0,
             enabled=gemini_enabled,
         )
 
@@ -874,7 +874,7 @@ class TradingEngine:
                 symbol=symbol,
                 df=df,
                 account_equity=entry_ctx.equity if entry_ctx else 100_000.0,
-                spy_regime=str(self._regimes.get("SPY")) if self._regimes.get("SPY") is not None else None,
+                spy_regime=str(getattr(self, "_regimes", {}).get("SPY")) if getattr(self, "_regimes", {}).get("SPY") is not None else None,
                 spy_vwap_bias=None,
                 prior_ticker_loss=prior_loss,
             )
@@ -1361,19 +1361,17 @@ class TradingEngine:
             else:
                 age_min = max(0.0, (now - lot.entry_ts).total_seconds() / 60.0)
                 risk = lot.initial_risk_per_share or 0.0
-            if risk <= 0:
-                # Do not invent R values from a stop that may already have ratcheted.
-                applog.warning("engine", f"{sym}: Gemini exit review skipped because immutable initial risk is unavailable; protective stop remains active")
-                continue
-
             direction = 1.0 if pos.qty > 0 else -1.0
             current_px = float(pos.market_price or bars.iloc[-1].get("close", pos.avg_entry_price))
-            cur_r = ((current_px - pos.avg_entry_price) * direction) / risk
+            # If initial R metadata is missing, still let Gemini inspect the
+            # price/volume/VWAP thesis; pass neutral R telemetry rather than
+            # handing discretionary exits back to a local rule.
+            cur_r = ((current_px - pos.avg_entry_price) * direction) / risk if risk > 0 else 0.0
             last = bars.iloc[-1]
             favorable_extreme = float(last.get("high", current_px)) if direction > 0 else float(last.get("low", current_px))
             peak_r = max(
                 self._peak_r.get(sym, 0.0),
-                ((favorable_extreme - pos.avg_entry_price) * direction) / risk,
+                ((favorable_extreme - pos.avg_entry_price) * direction) / risk if risk > 0 else 0.0,
                 cur_r,
             )
             self._peak_r[sym] = peak_r
