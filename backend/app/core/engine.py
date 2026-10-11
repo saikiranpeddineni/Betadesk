@@ -1338,7 +1338,7 @@ class TradingEngine:
         return closed_any
 
     async def _review_open_positions_with_gemini(self, positions: list, new_closed: dict, now: datetime) -> bool:
-        """Ask Gemini for the discretionary exit decision on every open position with a new bar.
+        """Ask Gemini for discretionary exits on open positions with a newly closed bar.
 
         Broker-side protective stops, synthetic hard-stop enforcement, account
         kill switches and end-of-day flattening remain non-overridable safety controls.
@@ -1347,7 +1347,7 @@ class TradingEngine:
         if not positions or not new_closed or council is None:
             return False
 
-        closed_any = False
+        reviews: list[tuple[Any, Any, float, float, float, float]] = []
         for pos in list(positions):
             sym = pos.symbol.upper()
             bars = new_closed.get(sym)
@@ -1361,11 +1361,9 @@ class TradingEngine:
             else:
                 age_min = max(0.0, (now - lot.entry_ts).total_seconds() / 60.0)
                 risk = lot.initial_risk_per_share or 0.0
+
             direction = 1.0 if pos.qty > 0 else -1.0
             current_px = float(pos.market_price or bars.iloc[-1].get("close", pos.avg_entry_price))
-            # If initial R metadata is missing, still let Gemini inspect the
-            # price/volume/VWAP thesis; pass neutral R telemetry rather than
-            # handing discretionary exits back to a local rule.
             cur_r = ((current_px - pos.avg_entry_price) * direction) / risk if risk > 0 else 0.0
             last = bars.iloc[-1]
             favorable_extreme = float(last.get("high", current_px)) if direction > 0 else float(last.get("low", current_px))
@@ -1375,8 +1373,27 @@ class TradingEngine:
                 cur_r,
             )
             self._peak_r[sym] = peak_r
+            reviews.append((pos, bars, age_min, cur_r, peak_r, current_px))
 
-            decision = await council.evaluate_exit(pos, bars, age_min, cur_r, peak_r)
+        if not reviews:
+            return False
+
+        # Review positions concurrently so a slow model call for one symbol does
+        # not serially delay decisions for every other open position.
+        results = await asyncio.gather(
+            *[
+                council.evaluate_exit(pos, bars, age_min, cur_r, peak_r)
+                for pos, bars, age_min, cur_r, peak_r, _ in reviews
+            ],
+            return_exceptions=True,
+        )
+
+        closed_any = False
+        for (pos, _bars, _age_min, cur_r, peak_r, _current_px), decision in zip(reviews, results):
+            sym = pos.symbol.upper()
+            if isinstance(decision, Exception):
+                applog.warning("engine", f"{sym}: Gemini exit review failed; holding under protective stop ({type(decision).__name__})")
+                continue
             if not decision.should_exit or decision.urgency == "HOLD":
                 applog.debug("engine", f"{sym}: Gemini HOLD ({decision.reason}; current={cur_r:.2f}R peak={peak_r:.2f}R)")
                 continue
