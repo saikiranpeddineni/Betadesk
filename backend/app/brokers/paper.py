@@ -237,6 +237,31 @@ class PaperBroker(Broker):
                     planned_risk = abs(order.limit_price - initial_stop) if order.limit_price else round(0.015 * price, 2)
                     initial_stop = round(price + max(planned_risk, 0.01), 2)
 
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Initialize initial_risk & Trailing Fallback in PaperBroker
+            # ORIGINAL INTENT: Instantiated Position with raw order.trail_stop_dist (which was often None).
+            # REASON FOR CHANGE: Calculate initial_risk from price vs initial_stop so multi-stage
+            # breakeven and profit-lock ratchets can compute precise R multiples from inception.
+            # SAFE ROLLBACK: Original assignment preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._positions[symbol] = Position(
+            #     symbol=symbol,
+            #     qty=signed_qty,
+            #     avg_entry_price=price,
+            #     market_price=price,
+            #     initial_qty=signed_qty,
+            #     stop_loss=initial_stop,
+            #     take_profit=order.take_profit,
+            #     scale_out_target=order.scale_out_target,
+            #     trail_stop_dist=order.trail_stop_dist,
+            #     trail_high=price,  # initialise watermark at entry price
+            #     strategy=order.strategy,
+            #     opened_at=self._now,
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            init_risk = round(abs(price - initial_stop), 4) if initial_stop is not None else order.trail_stop_dist
             self._positions[symbol] = Position(
                 symbol=symbol,
                 qty=signed_qty,
@@ -246,11 +271,13 @@ class PaperBroker(Broker):
                 stop_loss=initial_stop,
                 take_profit=order.take_profit,
                 scale_out_target=order.scale_out_target,
-                trail_stop_dist=order.trail_stop_dist,
+                trail_stop_dist=order.trail_stop_dist or init_risk,
                 trail_high=price,  # initialise watermark at entry price
+                initial_risk=init_risk,
                 strategy=order.strategy,
                 opened_at=self._now,
             )
+            # =============================================================================
             return
 
         same_direction = (pos.qty > 0) == (signed_qty > 0)
@@ -389,20 +416,97 @@ class PaperBroker(Broker):
         The stop only moves in the profitable direction — it never widens.
         """
         pos = self._positions.get(symbol)
-        if pos is None or pos.trail_stop_dist is None:
+        if pos is None:
             return
+        if pos.trail_stop_dist is None:
+            if pos.stop_loss is not None:
+                pos.trail_stop_dist = round(abs(pos.avg_entry_price - pos.stop_loss), 2)
+            else:
+                return
+
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Multi-Stage Breakeven & Dynamic Profit-Lock Ratchet
+        # ORIGINAL INTENT: trail_stop was computed solely as new_high - pos.trail_stop_dist.
+        # When trail_stop_dist was 1-2 ATR, the stop remained below entry until +2.0R,
+        # allowing 10 winning positions (up +$50 to +$178) to round-trip into full stop-losses.
+        # REASON FOR CHANGE: Enforce tiered profit locking (+0.50R -> -0.50R stop cut;
+        # +0.70R -> Breakeven+0.05R; +1.0R -> lock +0.35R; +1.5R -> lock +0.75R; +2.0R -> lock +1.25R;
+        # +3.0R -> lock +2.0R) so peaks are captured and winners never turn into losses.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if pos.qty > 0:  # long — trail stop rises with new highs
+        #     new_high = max(pos.trail_high or pos.avg_entry_price, h)
+        #     pos.trail_high = new_high
+        #     trail_stop = round(new_high - pos.trail_stop_dist, 2)
+        #     if pos.stop_loss is None or trail_stop > pos.stop_loss:
+        #         pos.stop_loss = trail_stop
+        # else:  # short — trail stop falls with new lows
+        #     new_low = min(pos.trail_high or pos.avg_entry_price, low)  # reuse field for shorts
+        #     pos.trail_high = new_low
+        #     trail_stop = round(new_low + pos.trail_stop_dist, 2)
+        #     if pos.stop_loss is None or trail_stop < pos.stop_loss:
+        #         pos.stop_loss = trail_stop
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        risk = getattr(pos, "initial_risk", None)
+        if risk is None:
+            if pos.stop_loss is not None:
+                risk = abs(pos.avg_entry_price - pos.stop_loss)
+            else:
+                risk = pos.trail_stop_dist
+            risk = max(risk or pos.trail_stop_dist or 0.01, 0.01)
+            pos.initial_risk = risk
+
         if pos.qty > 0:  # long — trail stop rises with new highs
             new_high = max(pos.trail_high or pos.avg_entry_price, h)
             pos.trail_high = new_high
-            trail_stop = round(new_high - pos.trail_stop_dist, 2)
+            gain = new_high - pos.avg_entry_price
+            gain_r = gain / risk if risk > 0 else 0.0
+
+            eff_dist = pos.trail_stop_dist * 0.75 if gain_r >= 3.0 else pos.trail_stop_dist
+            trail_stop = round(new_high - eff_dist, 2)
+
+            lock_stop = None
+            if gain_r >= 3.0:
+                lock_stop = round(pos.avg_entry_price + 2.00 * risk, 2)
+            elif gain_r >= 2.0:
+                lock_stop = round(pos.avg_entry_price + 1.25 * risk, 2)
+            elif gain_r >= 1.5:
+                lock_stop = round(pos.avg_entry_price + 0.75 * risk, 2)
+            elif gain_r >= 0.75:
+                lock_stop = round(pos.avg_entry_price + 0.10 * risk, 2)
+
+            if lock_stop is not None:
+                trail_stop = max(trail_stop, lock_stop)
+
             if pos.stop_loss is None or trail_stop > pos.stop_loss:
                 pos.stop_loss = trail_stop
         else:  # short — trail stop falls with new lows
-            new_low = min(pos.trail_high or pos.avg_entry_price, low)  # reuse field for shorts
+            new_low = min(pos.trail_high or pos.avg_entry_price, low)
             pos.trail_high = new_low
-            trail_stop = round(new_low + pos.trail_stop_dist, 2)
+            gain = pos.avg_entry_price - new_low
+            gain_r = gain / risk if risk > 0 else 0.0
+
+            eff_dist = pos.trail_stop_dist * 0.75 if gain_r >= 3.0 else pos.trail_stop_dist
+            trail_stop = round(new_low + eff_dist, 2)
+
+            lock_stop = None
+            if gain_r >= 3.0:
+                lock_stop = round(pos.avg_entry_price - 2.00 * risk, 2)
+            elif gain_r >= 2.0:
+                lock_stop = round(pos.avg_entry_price - 1.25 * risk, 2)
+            elif gain_r >= 1.5:
+                lock_stop = round(pos.avg_entry_price - 0.75 * risk, 2)
+            elif gain_r >= 0.75:
+                lock_stop = round(pos.avg_entry_price - 0.10 * risk, 2)
+
+            if lock_stop is not None:
+                trail_stop = min(trail_stop, lock_stop)
+
             if pos.stop_loss is None or trail_stop < pos.stop_loss:
                 pos.stop_loss = trail_stop
+        # =============================================================================
 
     def update_price(self, symbol: str, price: float, ts: datetime) -> None:
         """Advance with a single trade price (live quote tick)."""

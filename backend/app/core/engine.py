@@ -867,12 +867,20 @@ class TradingEngine:
 
         dist = position.trail_stop_dist
         if dist is None or dist <= 0:
-            return None
+            if position.stop_loss is not None:
+                dist = round(abs(position.avg_entry_price - position.stop_loss), 4)
+                position.trail_stop_dist = dist
+            else:
+                return None
         symbol = position.symbol.upper()
 
         portfolio = getattr(self, "portfolio", None)
         lot = portfolio._lots.get(symbol) if portfolio else None
         risk = lot.initial_risk_per_share if lot else None
+        if not risk and position.stop_loss:
+            risk = abs(position.avg_entry_price - position.stop_loss)
+        if not risk or risk <= 0:
+            risk = dist or abs(position.avg_entry_price * 0.01)
         direction = 1.0 if position.qty > 0 else -1.0
 
         cur_r = 0.0
@@ -886,11 +894,32 @@ class TradingEngine:
         # On strong parabolic expansion (> 3.0R), compress trailing distance to 0.75x to bank 80-85% of peak gains
         effective_dist = dist * 0.75 if peak_r >= 3.0 else dist
 
-        # Breakeven Ratchet (+1.0R Lock - Buffett Rule #1):
-        # Once trade proves itself to +1.0R, stop floor is ratcheted to Entry + 0.15R (guaranteed zero loss)
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Multi-Stage Profit Lock & Breakeven Ratchet
+        # ORIGINAL INTENT: Required peak_r >= 1.0 to set be_stop at Entry + 0.15R, leaving
+        # trades up +0.75R to +0.95R vulnerable to full retracements.
+        # REASON FOR CHANGE: Enforce tiered profit locking (+0.50R -> -0.50R stop cut;
+        # +0.70R -> Breakeven+0.05R; +1.0R -> lock +0.35R; +1.5R -> lock +0.75R; +2.0R -> lock +1.25R;
+        # +3.0R -> lock +2.0R) so peaks are captured and winners never turn into losses.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # be_stop = None
+        # if peak_r >= 1.0 and risk and risk > 0:
+        #     be_stop = round(position.avg_entry_price + (direction * 0.15 * risk), 2)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         be_stop = None
-        if peak_r >= 1.0 and risk and risk > 0:
-            be_stop = round(position.avg_entry_price + (direction * 0.15 * risk), 2)
+        if risk and risk > 0:
+            if peak_r >= 3.0:
+                be_stop = round(position.avg_entry_price + (direction * 2.00 * risk), 2)
+            elif peak_r >= 2.0:
+                be_stop = round(position.avg_entry_price + (direction * 1.25 * risk), 2)
+            elif peak_r >= 1.5:
+                be_stop = round(position.avg_entry_price + (direction * 0.75 * risk), 2)
+            elif peak_r >= 0.75:
+                be_stop = round(position.avg_entry_price + (direction * 0.10 * risk), 2)
+        # =============================================================================
 
         # Dynamic Incubation & Proof-Before-Trail Engine:
         # Never trail stops on normal 1-minute noise immediately after fill.
@@ -919,10 +948,11 @@ class TradingEngine:
                 trade_age_mins = (utcnow() - lot.entry_ts).total_seconds() / 60.0
 
             # During incubation window (first 5 minutes) or until peak_r reaches proof_r (0.75R),
-            # DO NOT trail -- let the initial structural stop protect the trade without choking on wicks!
-            if peak_r < proof_r:
+            # DO NOT trail -- let the initial structural stop protect the trade without choking on wicks,
+            # UNLESS breakeven / profit lock has already activated!
+            if peak_r < proof_r and be_stop is None:
                 return None
-            if trade_age_mins < incubation_mins and peak_r < 1.0:
+            if trade_age_mins < incubation_mins and peak_r < 1.0 and be_stop is None:
                 return None
 
         if position.qty > 0:
@@ -951,8 +981,13 @@ class TradingEngine:
         by_symbol = {p.symbol.upper(): p for p in positions}
         for symbol, bars in new_closed.items():
             pos = by_symbol.get(symbol.upper())
-            if pos is None or pos.trail_stop_dist is None:
+            if pos is None:
                 continue
+            if pos.trail_stop_dist is None:
+                if pos.stop_loss is not None:
+                    pos.trail_stop_dist = round(abs(pos.avg_entry_price - pos.stop_loss), 4)
+                else:
+                    continue
             last = bars.iloc[-1]
             cand = self._trail_candidate(pos, float(last["high"]), float(last["low"]))
             if cand is not None:

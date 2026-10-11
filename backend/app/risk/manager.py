@@ -801,9 +801,32 @@ class RiskManager:
             return RiskDecision(False, "invalid stop geometry")
 
         stop_distance = abs(price - stop_loss)
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Structural Volatility Noise Buffer on Initial Stop-Loss
+        # ORIGINAL INTENT: Used min_distance = max(price * 0.0005, 0.01) which allowed razor-thin
+        # stops (e.g. TMUS $0.81 on $155 = 0.52%, COHR $0.20 on $75 = 0.27%) to be entered.
+        # REASON FOR CHANGE: Micro-stops are instantly harvested within 2-15 minutes of the open
+        # by normal bid-ask spread and 1-minute wick chop, shaking out multi-thousand dollar runners
+        # (COHR +$1,901, TMUS +$1,198, AMD +$930). Cushioning stop distance to min max(0.60 * atr, price * 0.005)
+        # provides structural room for intraday development while risk parity (risk_amount / stop_distance)
+        # automatically sizes shares down to keep dollar risk perfectly capped at $255.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # min_distance = max(price * 0.0005, 0.01)
+        # if stop_distance < min_distance:
+        #     return RiskDecision(False, f"stop too tight ({stop_distance:.4f})")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if atr is not None and atr > 0:
+            min_noise = max(0.60 * atr, price * 0.005, 0.01)
+            if stop_distance < min_noise:
+                stop_distance = min_noise
+                stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
         min_distance = max(price * 0.0005, 0.01)
         if stop_distance < min_distance:
             return RiskDecision(False, f"stop too tight ({stop_distance:.4f})")
+        # =============================================================================
 
         # Stop-width ceiling: a stop farther than k * ATR14 means the setup has
         # no nearby invalidation point -- the position sizes down so far that a
@@ -1153,9 +1176,25 @@ class RiskManager:
         # =============================================================================
 
         # Trailing stop distance: prioritize strategy value, otherwise default to 1.25x ATR when available
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Guaranteed Trailing Stop Distance Fallback
+        # ORIGINAL INTENT: Only assigned effective_trail if signal provided it or ATR was present.
+        # REASON FOR CHANGE: Fall back to stop_distance so every position has a valid trail_stop_dist
+        # and benefits from breakeven and multi-stage profit lock ratchets.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # effective_trail = signal.trail_stop_dist
+        # if effective_trail is None and atr is not None and atr > 0:
+        #     effective_trail = 1.25 * atr
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         effective_trail = signal.trail_stop_dist
         if effective_trail is None and atr is not None and atr > 0:
             effective_trail = 1.25 * atr
+        if effective_trail is None and stop_distance > 0:
+            effective_trail = stop_distance
+        # =============================================================================
 
         order = OrderRequest(
             symbol=symbol,
