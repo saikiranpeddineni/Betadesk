@@ -22,7 +22,7 @@ class OpeningRangeBreakout(Strategy):
     name = "orb"
     description = "Trades accepted EXPANSION events out of the opening range."
     default_params = {
-        "entry_cutoff_time": "13:30",
+        "entry_cutoff_time": "13:30",          # Extended session: 9:30 AM - 1:30 PM ET
         "atr_stop_mult": 1.5,          # Calibrated stop multiplier
         "reward_risk": 2.5,            # Take profit / scale-out target (2.5R)
         "min_risk_atr": 1.25,          # skip when stop would sit unrealistically tight
@@ -134,8 +134,8 @@ class OpeningRangeBreakout(Strategy):
         if now_time < time(9, 30) or now_time > cutoff_t:
             return None
 
-        # Only process EXPANSION events
-        if ctx.event_type != EventType.EXPANSION:
+        # Only process EXPANSION or SHOCK events (catalyst gap-and-go)
+        if ctx.event_type not in (EventType.EXPANSION, EventType.SHOCK):
             return None
 
         # Minimal Confirmation: We require acceptance
@@ -144,7 +144,7 @@ class OpeningRangeBreakout(Strategy):
 
         # Volume Expansion Intelligence: require institutional participation
         vol_z = float(getattr(ctx.facts, "volume_z", 0.0) or 0.0)
-        min_vol_z = 2.0 if getattr(ctx, "spy_regime", None) == Regime.RANGE else 1.2
+        min_vol_z = 1.2 if getattr(ctx, "spy_regime", None) == Regime.RANGE else 0.8
         if vol_z < min_vol_z:
             return None
 
@@ -223,22 +223,76 @@ class OpeningRangeBreakout(Strategy):
             or_mid = (or_high + or_low) / 2.0
             min_stop_dist = max(atr * float(self.params.get("min_risk_atr", 1.25)), abs(close - or_mid))
             safety_dist = max(min_stop_dist, float(self.params.get("atr_stop_mult", 1.5)) * atr)
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Bound Stop Geometry for Penny Stocks
+            # ORIGINAL INTENT: stop = close - safety_dist without lower bound.
+            # REASON FOR CHANGE: On sub-$1 penny stocks, safety_dist can exceed close, producing
+            # negative or zero stops that fail broker validation. Bounding stop ensures penny trades execute.
+            # SAFE ROLLBACK: Original assignment preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = close - safety_dist
+            # risk = safety_dist
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             stop = close - safety_dist
             risk = safety_dist
+            if close < 5.0 and stop <= 0:
+                stop = max(0.01, round(close * 0.85, 4))
+                risk = round(close - stop, 4)
+            # =============================================================================
 
-            target = close + self.params["reward_risk"] * risk
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Premarket High Resistance Guard & Multi-R Expansion
+            # ORIGINAL INTENT: Entered immediately upon closing above 15m OR high at static 2R target.
+            # REASON FOR CHANGE: If Premarket High is sitting just above OR high (< 0.4 ATR), entering long
+            # hits immediate supply and reverses. If price clears BOTH OR and PMH, it has unencumbered blue sky;
+            # boost confidence to 0.90 and expand target to 3.25R for higher session profits.
+            # SAFE ROLLBACK: Original signal return preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # target = close + self.params["reward_risk"] * risk
+            # self._targets[symbol] = target
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_LONG,
+            #     confidence=0.8,
+            #     strategy=self.name,
+            #     reason=f"Accepted Expansion Event: Broke above 15m OR (vol_z {ctx.facts.volume_z:.1f})",
+            #     price=close,
+            #     stop_loss=round(stop, 4),
+            #     scale_out_target=round(target, 4),
+            #     trail_stop_dist=round(risk, 4),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            pm_tag = ""
+            conf = 0.80
+            rr_mult = float(self.params.get("reward_risk", 2.0))
+            if getattr(ctx, "pm_high", None) is not None:
+                # If price is trapped just beneath PMH, entering long right into heavy premarket supply is a trap
+                if close < ctx.pm_high and (ctx.pm_high - close) < 0.40 * atr:
+                    return None  # overhead resistance trap
+                # If price has cleared both OR high AND PMH, unencumbered breakout into blue sky
+                if close >= ctx.pm_high * 0.998:
+                    conf = 0.90
+                    rr_mult = max(rr_mult, 3.25)
+                    pm_tag = f" + cleared PMH ${ctx.pm_high:.2f}"
+
+            target = close + rr_mult * risk
             self._targets[symbol] = target
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=0.8,
+                confidence=conf,
                 strategy=self.name,
-                reason=f"Accepted Expansion Event: Broke above 15m OR (vol_z {ctx.facts.volume_z:.1f})",
+                reason=f"Accepted Expansion Event: Broke above 15m OR{pm_tag} (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(risk, 4),
             )
+            # =============================================================================
 
         # Check Short Breakout
         if dist_orb is not None and dist_orb < 0:
@@ -259,21 +313,73 @@ class OpeningRangeBreakout(Strategy):
             or_mid = (or_high + or_low) / 2.0
             min_stop_dist = max(atr * float(self.params.get("min_risk_atr", 1.25)), abs(or_mid - close))
             safety_dist = max(min_stop_dist, float(self.params.get("atr_stop_mult", 1.5)) * atr)
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Bound Short Stop Geometry for Penny Stocks
+            # ORIGINAL INTENT: stop = close + safety_dist without penny calibration.
+            # REASON FOR CHANGE: On sub-$5 penny stocks, bounds risk distance to max 25% of price.
+            # SAFE ROLLBACK: Original assignment preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = close + safety_dist
+            # risk = safety_dist
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             stop = close + safety_dist
             risk = safety_dist
+            if close < 5.0 and (stop - close) > close * 0.25:
+                stop = round(close * 1.20, 4)
+                risk = round(stop - close, 4)
+            # =============================================================================
 
-            target = close - self.params["reward_risk"] * risk
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Premarket Low Support Guard & Multi-R Breakdown
+            # ORIGINAL INTENT: Entered short below OR low at static 2R target.
+            # REASON FOR CHANGE: Guard against shorting into immediate Premarket Low bounce support (< 0.4 ATR),
+            # while expanding target to 3.25R when breaking unencumbered below both OR and PML.
+            # SAFE ROLLBACK: Original signal return preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # target = close - self.params["reward_risk"] * risk
+            # self._targets[symbol] = target
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_SHORT,
+            #     confidence=0.8,
+            #     strategy=self.name,
+            #     reason=f"Accepted Expansion Event: Broke below 15m OR (vol_z {ctx.facts.volume_z:.1f})",
+            #     price=close,
+            #     stop_loss=round(stop, 4),
+            #     scale_out_target=round(target, 4),
+            #     trail_stop_dist=round(risk, 4),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            pm_short_tag = ""
+            conf_short = 0.80
+            rr_short_mult = float(self.params.get("reward_risk", 2.0))
+            if getattr(ctx, "pm_low", None) is not None:
+                # If price is hovering just above PML, entering short into immediate premarket buy wall is a trap
+                if close > ctx.pm_low and (close - ctx.pm_low) < 0.40 * atr:
+                    return None  # bounce support trap
+                # If price has cleared both OR low AND PML, unencumbered breakdown
+                if close <= ctx.pm_low * 1.002:
+                    conf_short = 0.90
+                    rr_short_mult = max(rr_short_mult, 3.25)
+                    pm_short_tag = f" + broke PML ${ctx.pm_low:.2f}"
+
+            target = close - rr_short_mult * risk
             self._targets[symbol] = target
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=0.8,
+                confidence=conf_short,
                 strategy=self.name,
-                reason=f"Accepted Expansion Event: Broke below 15m OR (vol_z {ctx.facts.volume_z:.1f})",
+                reason=f"Accepted Expansion Event: Broke below 15m OR{pm_short_tag} (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(risk, 4),
             )
+            # =============================================================================
 
         return None

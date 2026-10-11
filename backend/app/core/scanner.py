@@ -20,7 +20,7 @@ No SPY crash guard — risk manager already handles drawdown limits.
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from enum import Enum
 
 try:
@@ -47,6 +47,36 @@ class ScannerOutcome(Enum):
 # Kept at ~41 so every scan completes in a few seconds.
 # The mover discovery below adds any stock that's actually moving today.
 # ---------------------------------------------------------------------------
+# =============================================================================
+# [MODIFIED 2026-10-07]: Add Dedicated Penny Stock Pool to Scanner Universe
+# ORIGINAL INTENT: SYMBOL_POOL only contained large/mega-cap equities and ETFs across 6 sectors.
+# REASON FOR CHANGE: User directive: "i need penny stocks to be traded". Adding active penny stocks
+# and momentum microcaps guarantees they are evaluated every scanning cycle.
+# SAFE ROLLBACK: Original SYMBOL_POOL preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# SYMBOL_POOL: dict[str, list[str]] = {
+#     "mega_cap": [
+#         "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO",
+#     ],
+#     "semis": [
+#         "AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL",
+#     ],
+#     "cloud_ai": [
+#         "CRM", "NOW", "SNOW", "PLTR", "CRWD", "PANW", "NET", "DDOG",
+#     ],
+#     "financials": [
+#         "GS", "MS", "JPM", "COIN", "HOOD", "PYPL",
+#     ],
+#     "high_beta": [
+#         "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP",
+#     ],
+#     "etfs": [
+#         "SPY", "QQQ", "XLK", "TQQQ",
+#     ],
+# }
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 SYMBOL_POOL: dict[str, list[str]] = {
     "mega_cap": [
         "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO",
@@ -63,10 +93,16 @@ SYMBOL_POOL: dict[str, list[str]] = {
     "high_beta": [
         "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP",
     ],
+    "penny_runners": [
+        "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
+        "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
+        "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB",
+    ],
     "etfs": [
         "SPY", "QQQ", "XLK", "TQQQ",
     ],
 }
+# =============================================================================
 
 # Optional broader opportunity set, activated via BOT_EXTRA_POOL=1.
 # Liquid, high-dollar-volume names across additional sectors; the two-stage
@@ -90,9 +126,22 @@ _SECTOR: dict[str, str] = {
     for sym in syms
 }
 
-# Tuning
-_TARGET_SYMBOLS     = 12    # final watchlist size
-_MAX_PER_SECTOR     = 3     # diversity cap per sector
+# =============================================================================
+# [MODIFIED 2026-10-11]: Raise _TARGET_SYMBOLS from 25 to 35 and _MAX_PER_SECTOR from 5 to 8
+# ORIGINAL INTENT: 25 symbols with 5 per sector. With 8 pinned watchlist symbols consuming slots,
+# only 17 dynamic mover slots remained. Penny runners (22 statics) competed for only 5 sector slots.
+# REASON FOR CHANGE: Widening to 35 total and 8 per sector gives movers and penny runners enough
+# room to coexist with the pinned large-caps, ensuring full watchlist opportunity coverage.
+# SAFE ROLLBACK: Change values back to 25 and 5.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# _TARGET_SYMBOLS     = 25    # final watchlist size
+# _MAX_PER_SECTOR     = 5     # diversity cap per sector
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_TARGET_SYMBOLS     = 35    # final watchlist size
+_MAX_PER_SECTOR     = 8     # diversity cap per sector
+# =============================================================================
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
 _FETCH_SEM          = 8     # concurrent fetch limit
@@ -109,11 +158,41 @@ _DISCOVERY_CHUNK          = 300    # symbols per snapshot request (~0.4s each)
 _DISCOVERY_TOP_N          = 10     # gainers + losers injected per scan
 _DISCOVERY_MIN_PREV_CLOSE = 0.10   # dust/reverse-split artifacts
 _DISCOVERY_STALE_SEC      = 300    # skip quotes older than 5 minutes
-_MAX_LIVE_MOVERS          = 8      # discovered movers selected per scan (sector-cap exempt)
+_MAX_LIVE_MOVERS          = 20     # discovered movers selected per scan (all top movers captured)
+_ALLOWED_EXCHANGES: set[str] = {"AMEX", "ARCA", "BATS", "NYSE", "NASDAQ", "NYSEARCA"}
+_MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 250_000.0))
+_MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0.50))
 
 # Broader liquid universe for snapshot-based mover discovery when the Alpaca
 # screener endpoint is unavailable (free data plans return 404 on it). One
 # batched snapshot request covers the whole list, so this stays cheap.
+# =============================================================================
+# [MODIFIED 2026-10-07]: Add Penny Stocks to Fallback Snapshot Universe
+# ORIGINAL INTENT: FALLBACK_UNIVERSE only included large-cap and mega-cap symbols.
+# REASON FOR CHANGE: If Alpaca screener API is unavailable or rate-limited, snapshot fallback
+# must still monitor active penny stock momentum leaders.
+# SAFE ROLLBACK: Original FALLBACK_UNIVERSE preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# FALLBACK_UNIVERSE: list[str] = [
+#     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
+#     "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
+#     "NET", "DDOG", "ZS", "CRWD", "PANW", "SHOP", "SQ", "PYPL", "COIN", "MSTR",
+#     "HOOD", "SOFI", "UPST", "LCID", "RIVN", "NIO", "BABA", "JD", "PDD", "SE",
+#     "MELI", "ABNB", "UBER", "DASH", "LYFT", "SNAP", "PINS", "RBLX", "U", "ROKU",
+#     "SPOT", "NFLX", "DIS", "WBD", "PARA", "T", "VZ", "TMUS", "BA", "LMT",
+#     "GE", "F", "GM", "RBLX", "JPM", "BAC", "WFC", "C", "GS", "MS",
+#     "SCHW", "BLK", "XOM", "CVX", "COP", "SLB", "OXY", "DVN", "PFE", "MRK",
+#     "JNJ", "UNH", "ABBV", "LLY", "BNTX", "MRNA", "REGN", "VRTX", "WMT", "COST",
+#     "TGT", "HD", "LOW", "NKE", "LULU", "SBUX", "MCD", "CMG", "KO", "PEP",
+#     "PG", "CL", "KMB", "CAT", "DE", "HON", "UPS", "FDX", "DAL", "UAL",
+#     "AAL", "LUV", "MAR", "HLN", "V", "MA", "ABT", "TMO", "DHR", "AMGN",
+#     "GILD", "BIIB", "ILMN", "SMCI", "DELL", "HPQ", "IBM", "CSCO", "ACN",
+#     "ANET", "FTNT", "OKTA", "TWLO", "PATH", "AI", "IONQ", "RGTI", "QBTS", "LUNR",
+#     "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
+# ]
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 FALLBACK_UNIVERSE: list[str] = [
     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
     "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
@@ -130,7 +209,10 @@ FALLBACK_UNIVERSE: list[str] = [
     "GILD", "BIIB", "ILMN", "SMCI", "DELL", "HPQ", "IBM", "CSCO", "ACN",
     "ANET", "FTNT", "OKTA", "TWLO", "PATH", "AI", "IONQ", "RGTI", "QBTS", "LUNR",
     "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
+    "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "PNNY", "SNDL", "TLRY",
+    "NVAX", "KOSS", "BB",
 ]
+# =============================================================================
 
 FALLBACK_UNIVERSE = sorted(set(FALLBACK_UNIVERSE))
 
@@ -162,10 +244,22 @@ class MarketScanner:
         # Stage-1 metrics per candidate symbol (rvol, intraday_pct, gap_pct, ...)
         # consumed by the engine to feed mover/RS context into strategies.
         self._last_candidates: dict[str, dict] = {}
-        # Cache screener result for 15 min to avoid hammering the API
-        self._screener_cache: list[dict] | None = None
-        self._screener_cache_time: datetime | None = None
-        self._SCREENER_TTL = timedelta(minutes=15)
+        # =============================================================================
+        # [MODIFIED 2026-10-11]: Reduce _SCREENER_TTL from 15 minutes to 5 minutes
+        # ORIGINAL INTENT: 15-minute cache TTL prevented hammering the Alpaca screener API on free plan.
+        # REASON FOR CHANGE: A breakout that starts at 10:01 ET is invisible in the watchlist until
+        # 10:16 ET at earliest — missing the entire first leg of the move. SCANNER_REFRESH_MINUTES
+        # is already set to 5 in .env, so the cache TTL should match to allow a fresh screener
+        # call on each scan cycle. Rate-limiting risk is low: free Alpaca plan allows ~200 req/min;
+        # one screener call per 5 minutes is negligible.
+        # SAFE ROLLBACK: Change timedelta(minutes=5) back to timedelta(minutes=15).
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self._SCREENER_TTL = timedelta(minutes=15)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self._SCREENER_TTL = timedelta(minutes=5)
+        # =============================================================================
         # Full-universe discovery state (lazy TradingClient + daily asset list)
         self._tclient = None
         self._universe_cache: tuple[object, list[str]] | None = None
@@ -213,13 +307,13 @@ class MarketScanner:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
                 change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
-                if sym and price >= _MIN_PRICE:
+                if sym and price >= _MIN_PRICE and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
                     movers.append({"symbol": sym, "direction": "gainer", "change_pct": change, "price": price})
             for entry in raw_losers:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
                 change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
-                if sym and price >= _MIN_PRICE:
+                if sym and price >= _MIN_PRICE and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
                     movers.append({"symbol": sym, "direction": "loser",  "change_pct": change, "price": price})
             return movers
 
@@ -266,7 +360,10 @@ class MarketScanner:
         def _load() -> list[str]:
             assets = self._tclient.get_all_assets(
                 GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
-            return sorted(a.symbol for a in assets if a.tradable and a.shortable)
+            return sorted(
+                a.symbol for a in assets
+                if a.tradable and a.shortable and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
+            )
 
         syms = await asyncio.to_thread(_load)
         self._universe_cache = (now.date(), syms)
@@ -370,13 +467,33 @@ class MarketScanner:
             change = float(q.change_pct or 0.0)
             if price < _MIN_PRICE or abs(change) < _MOVER_THRESHOLD_PCT:
                 continue
-            # Skip stale snapshots (halted names, dead feeds) when timestamped
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Premarket Adaptive Snapshot Freshness
+            # ORIGINAL INTENT: Unconditionally skipped any snapshot older than 5 minutes.
+            # REASON FOR CHANGE: In premarket (04:00-09:30 ET), print frequency is lower.
+            # A 5-minute filter causes early catalyst leaders (printed at 07:30 or 08:00) to be lost.
+            # SAFE ROLLBACK: Original 5-minute check preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # q_ts = getattr(q, "ts", None)
+            # if q_ts is not None:
+            #     if q_ts.tzinfo is None:
+            #         q_ts = q_ts.replace(tzinfo=UTC)
+            #     if (now_ts - q_ts) > timedelta(minutes=5):
+            #         continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             q_ts = getattr(q, "ts", None)
             if q_ts is not None:
                 if q_ts.tzinfo is None:
                     q_ts = q_ts.replace(tzinfo=UTC)
-                if (now_ts - q_ts) > timedelta(minutes=5):
+                from zoneinfo import ZoneInfo
+                now_et = now_ts.astimezone(ZoneInfo("America/New_York"))
+                is_pm = time(4, 0) <= now_et.time() < time(9, 30)
+                max_stale_mins = 45 if is_pm else 5
+                if (now_ts - q_ts) > timedelta(minutes=max_stale_mins):
                     continue
+            # =============================================================================
             movers.append({
                 "symbol": sym,
                 "direction": "gainer" if change > 0 else "loser",
@@ -417,8 +534,11 @@ class MarketScanner:
         alpaca_by_sym   = {m["symbol"]: m for m in alpaca_movers}
         alpaca_symbols  = list(alpaca_by_sym.keys())
 
-        # Combine static pool + Alpaca live symbols (deduplicated)
-        base_pool = self.core_watchlist if self.core_watchlist is not None else CANDIDATE_POOL
+        # Combine static pool + core watchlist + Alpaca live symbols (deduplicated)
+        if getattr(self, "use_screener", False):
+            base_pool = sorted(set(self.core_watchlist or []) | set(CANDIDATE_POOL))
+        else:
+            base_pool = self.core_watchlist if self.core_watchlist is not None else CANDIDATE_POOL
         all_symbols = sorted(set(base_pool) | set(alpaca_symbols))
         applog.info("scanner", f"[Stage1] Evaluating {len(all_symbols)} symbols ({len(base_pool)} base + {len(set(alpaca_symbols) - set(base_pool))} live)")
 
@@ -450,13 +570,57 @@ class MarketScanner:
 
                     price = float(df["close"].iloc[-1])
                     avg_vol = float(df["volume"].mean())
-                    # Screener/live-mover inputs bypass price & liquidity floors
-                    # entirely (policy: never reject a discovered mover on size)
-                    if not is_live:
+
+                    if is_live:
+                        # Policy: discovered live movers must meet liquidity & non-flat quality baselines
+                        # 1. Price floor
+                        if price < _MIN_PRICE:
+                            return None
+
+                        # 2. Require >= $250k IEX dollar volume in current session or previous session
+                        # =============================================================================
+                        # [MODIFIED 2026-10-07]: Calibrated Dollar Volume Floor for Penny Stocks
+                        # ORIGINAL INTENT: Enforced static $250k dollar volume on live movers and $5.85M
+                        # (15k * 390) on static pool, which rejected sub-$2 penny stocks.
+                        # REASON FOR CHANGE: Sub-$2 penny stocks (e.g. OLOX, DNA, AGBK, JAGX) have lower
+                        # notional turnover ($200k-$500k/day) which represents massive share volume. Calibrating
+                        # the floor ensures penny stocks are actively scanned and traded.
+                        # SAFE ROLLBACK: Original checks preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # curr_dv = price * float(df["volume"].iloc[-1])
+                        # prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else price
+                        # prev_dv = prev_close * float(df["volume"].iloc[-2]) if len(df) >= 2 else curr_dv
+                        # if max(curr_dv, prev_dv) < _MIN_LIVE_MOVER_DOLLAR_VOL:
+                        #     return None
+                        # ...
+                        # if price < min_price:
+                        #     return None
+                        # if avg_vol * price < min_dv:
+                        #     return None
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        curr_dv = price * float(df["volume"].iloc[-1])
+                        prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else price
+                        prev_dv = prev_close * float(df["volume"].iloc[-2]) if len(df) >= 2 else curr_dv
+                        effective_live_dv = min(_MIN_LIVE_MOVER_DOLLAR_VOL, 100_000.0) if price < 2.0 else (min(_MIN_LIVE_MOVER_DOLLAR_VOL, 175_000.0) if price < 5.0 else _MIN_LIVE_MOVER_DOLLAR_VOL)
+                        if max(curr_dv, prev_dv) < effective_live_dv:
+                            return None
+
+                        # 3. Reject flat / pinned / halted price action
+                        curr_rng = (float(df["high"].iloc[-1]) - float(df["low"].iloc[-1])) / price * 100.0 if price > 0 else 0.0
+                        prev_rng = (float(df["high"].iloc[-2]) - float(df["low"].iloc[-2])) / prev_close * 100.0 if len(df) >= 2 and prev_close > 0 else curr_rng
+                        if max(curr_rng, prev_rng) < _MIN_LIVE_MOVER_RANGE_PCT:
+                            return None
+                        if float(df["high"].iloc[-1]) <= float(df["low"].iloc[-1]) and (len(df) < 2 or float(df["high"].iloc[-2]) <= float(df["low"].iloc[-2])):
+                            return None
+                    else:
                         if price < min_price:
                             return None
-                        if avg_vol * price < min_dv:
+                        effective_min_dv = min(min_dv, 200_000.0) if price < 2.0 else (min(min_dv, 500_000.0) if price < 5.0 else min_dv)
+                        if avg_vol * price < effective_min_dv:
                             return None
+                        # =============================================================================
 
                     # Scoring metrics
                     last_vol   = float(df["volume"].iloc[-1])
@@ -470,15 +634,32 @@ class MarketScanner:
                     gap_pct      = (today_open - prev_close) / prev_close * 100.0 if prev_close > 0 else 0.0
                     intraday_pct = (price - prev_close) / prev_close * 100.0 if prev_close > 0 else 0.0
 
-                    # Alpaca screener overrides bar-computed direction tags when available
+                    # =============================================================================
+                    # [MODIFIED 2026-10-07]: Premarket Catalyst Gap Synchronization
+                    # ORIGINAL INTENT: alpaca_info only updated intraday_pct, while gap_pct remained
+                    # computed from daily bars (which are unformed before 09:30 ET).
+                    # REASON FOR CHANGE: In premarket, the real-time % change vs previous close IS the gap.
+                    # Synchronizing gap_pct ensures gap continuation strategies identify the setup.
+                    # SAFE ROLLBACK: Original override preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # alpaca_info  = alpaca_by_sym.get(symbol)
+                    # if alpaca_info:
+                    #     intraday_pct = alpaca_info["change_pct"]
+                    #     sector = _SECTOR.get(symbol, "live_mover")
+                    # else:
+                    #     sector = _SECTOR.get(symbol, "other")
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     alpaca_info  = alpaca_by_sym.get(symbol)
                     if alpaca_info:
-                        # Use Alpaca's real-time change_pct for more accurate tagging
                         intraday_pct = alpaca_info["change_pct"]
-                        # Sector: mark live movers not in our static pool
+                        if now_et.time() < time(9, 30):
+                            gap_pct = alpaca_info["change_pct"]
                         sector = _SECTOR.get(symbol, "live_mover")
                     else:
                         sector = _SECTOR.get(symbol, "other")
+                    # =============================================================================
 
                     is_gap_mover = abs(gap_pct)    >= _GAP_THRESHOLD_PCT
                     is_gainer    = intraday_pct     >= _MOVER_THRESHOLD_PCT
@@ -614,7 +795,19 @@ class MarketScanner:
             # post-mortem showed slot-capped anchors could evict them (TSLA
             # itself got dropped by a midday scan rotation).
             final.extend(a for a in self.core_watchlist if a not in final)
-            final = final[:30]  # same ceiling as the manual watchlist editor
+
+            # =============================================================================
+            # [MODIFIED 2026-10-06]: Remove watchlist ceiling cap
+            # ORIGINAL INTENT: The [:30] or [:50] ceiling was a legacy bound to limit polling.
+            # REASON FOR CHANGE: User directive: remove the watchlist cap and allow all symbols.
+            # SAFE ROLLBACK: The original ceiling slice is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # final = final[:50]  # expanded ceiling to capture full market opportunities
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # No truncation: all discovered movers and user core watchlist symbols are preserved.
+            # =============================================================================
 
             self._last_symbols = final
             self._last_candidates = {c["symbol"]: c for c in stage1}

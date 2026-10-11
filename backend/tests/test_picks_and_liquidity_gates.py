@@ -36,7 +36,8 @@ def _make_bars(n=40, base_px=100.0, volume=10_000.0, atr=1.0, vwap=100.0):
 
 
 def test_live_mover_illiquid_volume_rejected():
-    """Verify that even screener-discovered live movers are rejected if dollar volume is < $20k/min."""
+    """Live movers use a relaxed $5k/min floor: truly dead tape is still rejected,
+    but NVAX-style early movers (~$7.8k/min on 2026-10-05) are no longer blocked."""
     cfg = RiskConfig()
     rm = RiskManager(cfg, MarketClock(always_open=True))
     rm.live_mover_symbols.add("ASST")
@@ -61,16 +62,34 @@ def test_live_mover_illiquid_volume_rejected():
         strategy="rsi2_reversion",
     )
 
-    # 1. Illiquid mover: 500 shares/min * $10 = $5,000/min dollar volume (< $20k floor) -> REJECTED
-    bars_illiquid = _make_bars(n=40, base_px=10.0, volume=500.0)
+    # 1. Illiquid mover: 200 shares/min * $10 = $2,000/min (< $5k mover floor) -> REJECTED
+    bars_illiquid = _make_bars(n=40, base_px=10.0, volume=200.0)
     dec_illiquid = rm.evaluate_entry(sig, ctx, bars_illiquid)
     assert dec_illiquid.approved is False
     assert "illiquid" in dec_illiquid.reason
 
-    # 2. Liquid mover: 3,000 shares/min * $10 = $30,000/min dollar volume (>= $20k floor) -> APPROVED
+    # 2. NVAX-style early mover: 780 shares/min * $10 = $7,800/min (>= $5k mover floor) -> APPROVED
+    bars_early_mover = _make_bars(n=40, base_px=10.0, volume=780.0)
+    assert rm.evaluate_entry(sig, ctx, bars_early_mover).approved is True
+
+    # 3. Liquid mover: 3,000 shares/min * $10 = $30,000/min -> APPROVED
     bars_liquid = _make_bars(n=40, base_px=10.0, volume=3000.0)
     dec_liquid = rm.evaluate_entry(sig, ctx, bars_liquid)
     assert dec_liquid.approved is True
+
+
+def test_non_mover_keeps_standard_liquidity_floor():
+    """Non-movers (no screener tag, quiet volume) still need the full $15k/min floor."""
+    rm = RiskManager(RiskConfig(), MarketClock(always_open=True))
+    ctx = AccountContext(
+        equity=100_000.0, cash=50_000.0, buying_power=100_000.0, positions=[],
+        day_pnl=0.0, session_start_equity=100_000.0, peak_equity=100_000.0, day_trades_today=0,
+    )
+    sig = Signal(symbol="QUIET", action=SignalAction.ENTER_LONG, price=10.00, stop_loss=9.50,
+                 confidence=0.8, strategy="rsi2_reversion")
+    dec = rm.evaluate_entry(sig, ctx, _make_bars(n=40, base_px=10.0, volume=780.0))
+    assert dec.approved is False
+    assert "illiquid" in dec.reason
 
 
 def test_volume_participation_cap():

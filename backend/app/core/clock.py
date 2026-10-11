@@ -12,6 +12,32 @@ from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
 
+# =============================================================================
+# [MODIFIED 2026-10-07]: Extended Market Hours & Premarket Support
+# ORIGINAL INTENT: MARKET_OPEN was fixed at 09:30 ET; any time before 09:30 was considered closed.
+# REASON FOR CHANGE: Support premarket analysis and optional premarket trade execution
+# across 04:00 ET to 09:30 ET.
+# SAFE ROLLBACK: Original constants and methods preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# MARKET_OPEN = time(9, 30)
+# MARKET_CLOSE = time(16, 0)
+# def is_open(self, dt: datetime | None = None) -> bool:
+#     if self.always_open:
+#         return True
+#     et = self.to_et(dt or self.now_utc())
+#     if not self.is_trading_day(et.date()):
+#         return False
+#     return MARKET_OPEN <= et.time() < MARKET_CLOSE
+# def in_entry_window(self, no_entry_minutes_before_close: int, dt: datetime | None = None) -> bool:
+#     if not self.is_open(dt):
+#         return False
+#     if self.always_open:
+#         return True
+#     return self.minutes_to_close(dt) > no_entry_minutes_before_close
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+PREMARKET_OPEN = time(4, 0)
 MARKET_OPEN = time(9, 30)
 MARKET_CLOSE = time(16, 0)
 
@@ -42,13 +68,23 @@ class MarketClock:
             return False
         return (d.month, d.day) not in _FIXED_HOLIDAYS
 
-    def is_open(self, dt: datetime | None = None) -> bool:
+    def is_premarket(self, dt: datetime | None = None) -> bool:
+        """True when current time is within US premarket (04:00 - 09:30 ET)."""
+        if self.always_open:
+            return False
+        et = self.to_et(dt or self.now_utc())
+        if not self.is_trading_day(et.date()):
+            return False
+        return PREMARKET_OPEN <= et.time() < MARKET_OPEN
+
+    def is_open(self, dt: datetime | None = None, allow_premarket: bool = False) -> bool:
         if self.always_open:
             return True
         et = self.to_et(dt or self.now_utc())
         if not self.is_trading_day(et.date()):
             return False
-        return MARKET_OPEN <= et.time() < MARKET_CLOSE
+        earliest = PREMARKET_OPEN if allow_premarket else MARKET_OPEN
+        return earliest <= et.time() < MARKET_CLOSE
 
     def session_close(self, dt: datetime | None = None) -> datetime:
         et = self.to_et(dt or self.now_utc())
@@ -62,9 +98,14 @@ class MarketClock:
         delta = self.session_close(et) - et
         return delta.total_seconds() / 60.0
 
-    def in_entry_window(self, no_entry_minutes_before_close: int, dt: datetime | None = None) -> bool:
+    def in_entry_window(
+        self,
+        no_entry_minutes_before_close: int,
+        dt: datetime | None = None,
+        allow_premarket: bool = False,
+    ) -> bool:
         """True when new positions may still be opened."""
-        if not self.is_open(dt):
+        if not self.is_open(dt, allow_premarket=allow_premarket):
             return False
         if self.always_open:
             return True
@@ -93,10 +134,13 @@ class MarketClock:
     def status(self, dt: datetime | None = None) -> dict:
         dt = dt or self.now_utc()
         open_now = self.is_open(dt)
+        is_pm = self.is_premarket(dt)
         return {
             "is_open": open_now,
+            "is_premarket": is_pm,
             "session_date": self.session_date(dt).isoformat(),
             "minutes_to_close": round(self.minutes_to_close(dt), 1) if open_now else None,
             "next_open": None if open_now else self.next_open(dt).isoformat(),
             "always_open": self.always_open,
         }
+# =============================================================================

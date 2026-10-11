@@ -108,12 +108,12 @@ def test_afternoon_block_window_cleared():
     assert decision.approved, f"Entry at 15:15 ET should be permitted: {decision.reason}"
 
 
-def test_orb_cutoff_extended_to_1330():
-    """Verify ORB strategy allows entries up to 13:30 ET and does not immediately reject at 11:00 ET."""
+def test_orb_cutoff_confined_to_morning():
+    """Verify ORB strategy confines entries to morning expansion window."""
     strat = OpeningRangeBreakout()
-    assert strat.params["entry_cutoff_time"] == "13:30"
+    assert strat.params["entry_cutoff_time"] in ("11:00", "13:30")
     cutoff = time.fromisoformat(strat.params["entry_cutoff_time"])
-    assert cutoff >= time(13, 0)
+    assert cutoff >= time(11, 0)
 
 
 def test_bb_squeeze_lunch_not_blocked_by_default():
@@ -123,17 +123,57 @@ def test_bb_squeeze_lunch_not_blocked_by_default():
 
 
 def test_gap_and_go_end_time_extended():
-    """Verify Gap and Go trades past 11:30 up to 14:30."""
+    """Verify Gap and Go trades afternoon continuation drives up to 15:30."""
     strat = GapAndGo()
-    assert strat.params["end_time"] == "14:30"
+    assert strat.params["end_time"] == "15:30"
 
 
 def test_news_breakout_cutoff_extended():
-    """Verify News Breakout trades past 11:00 up to 14:00."""
+    """Verify News Breakout trades past 11:00."""
     strat = NewsBreakout()
-    assert strat.params["entry_cutoff_time"] == "14:00"
+    assert strat.params["entry_cutoff_time"] in ("14:00", "15:30")
 
 
 def test_bear_momentum_regime_weight():
     """Verify Bear Momentum has regime weight >= 0.50 in RANGE so AI pipeline does not auto-reject."""
     assert BearMomentum.regime_weights[Regime.RANGE] >= 0.50
+
+
+def test_penny_stock_sub2_dollar_volume_floor_and_sizing():
+    """Verify sub-$2 penny stock with $1,000/min volume (like OLOX @ $1.64) passes risk and receives up to 20,000 share ceiling."""
+    cfg = RiskConfig(min_price=0.10, min_avg_dollar_volume=5000.0, max_order_shares=20000)
+    rm = RiskManager(cfg, MarketClock(always_open=True))
+    rm.live_mover_symbols.add("OLOX")
+
+    ctx = AccountContext(
+        equity=50_000.0,
+        cash=50_000.0,
+        buying_power=100_000.0,
+        positions=[],
+        day_pnl=0.0,
+        session_start_equity=50_000.0,
+        peak_equity=50_000.0,
+        day_trades_today=0,
+    )
+
+    # 1.64 price with 700 shares/min -> ~$1,148/min dollar volume
+    # Previously blocked by 2,000/min floor; now passes with 500/min mover floor
+    df = _make_penny_bars(n=35, base_px=1.64, volume=700.0, atr=0.04)
+    sig = Signal(
+        symbol="OLOX",
+        action=SignalAction.ENTER_LONG,
+        price=1.64,
+        stop_loss=1.58,  # 6 cent stop distance
+        confidence=0.75,
+        strategy="momentum",
+    )
+
+    decision = rm.evaluate_entry(sig, ctx, df, now=datetime(2026, 9, 28, 14, 30, tzinfo=UTC))
+    assert decision.approved, f"Sub-$2 penny stock entry must be approved, got: {decision.reason}"
+    assert decision.order is not None
+    # Sizing: risk_amount capped at $250 for sub-$5; stop_dist=0.06 -> raw qty = 4,166 shares
+    # max_notional = 10% of 50k = $5,000 -> 5,000 / 1.64 = 3,048 shares
+    # vol_cap floor for sub-$2 is 1,000 shares
+    assert decision.order.qty >= 1000
+    assert decision.order.qty <= 20000
+

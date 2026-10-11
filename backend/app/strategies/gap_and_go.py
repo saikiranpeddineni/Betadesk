@@ -37,16 +37,35 @@ class GapAndGo(Strategy):
     }
     default_params = {
         "min_gap_pct": 2.0,     # minimum gap percentage to qualify
-        "vol_z_min": 2.0,       # minimum volume Z-score for conviction (standard institutional threshold)
-        "max_ext_vwap_atr": 2.0,  # bidirectional anti-chase: max ATRs from VWAP (prevents chasing exhausted flushes or blowoffs)
-        # Location floor for longs: gap-UP continuation requires proximity to the
-        # session high. A close more than k * ATR below the high means the gap
-        # already failed intraday and the entry is catching the fade, not the
-        # drive (measured root cause of the 2026-08-25 MAIR-style loss).
-        # 0 = off.
-        "max_dist_high_atr": 0.0,
+        "vol_z_min": 1.0,       # minimum volume Z-score for conviction (calibrated for momentum runners)
+        "max_ext_vwap_atr": 4.5,  # bidirectional anti-chase: max ATRs from VWAP (permits dynamic momentum runners)
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Activate session high/low proximity floor to prevent lower-high fade traps
+        # ORIGINAL INTENT: max_dist_high_atr was added on 2026-08-25 after MAIR loss to avoid catching
+        # fades, but was left disabled at 0.0.
+        # REASON FOR CHANGE: On 2026-10-06, COIN (09:54 ET) and SHOP (10:00 ET) took -$280 losses by entering
+        # weak secondary bounces that failed below morning highs into the 10:00 AM reversal window.
+        # Setting max_dist_high_atr = 1.25 enforces that gap continuations must be within 1.25 ATR of
+        # the session extreme, filtering out dead fades while keeping genuine runners.
+        # SAFE ROLLBACK: Original 0.0 setting preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "max_dist_high_atr": 0.0,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "max_dist_high_atr": 1.25,
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket Levels Confirmation
+        # ORIGINAL INTENT: Evaluated gap continuation only off day open and intraday extreme.
+        # REASON FOR CHANGE: Cross-validate against Premarket High (PMH) / Low (PML) to ensure
+        # breakouts have cleared the premarket auction ceiling/floor.
+        # SAFE ROLLBACK: Default True; can be disabled with use_premarket_levels: False.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "use_premarket_levels": True,
+        # =============================================================================
         "start_time": "09:30",  # unrestricted from market open
-        "end_time": "14:30",    # allow morning drive and afternoon continuation drives
+        "end_time": "15:30",    # allow morning drive and afternoon continuation drives
         "reward_risk": 2.5,
         "use_daily_drift_filter": True, # don't short stocks in strong daily uptrends
     }
@@ -154,46 +173,222 @@ class GapAndGo(Strategy):
             if is_gap_up and (close_px - vwap) / atr > max_ext:
                 return None
 
-        # Long location floor: skip gap-UP continuations priced far off the
-        # session high (the drive already died; entry would be catching the fade).
-        max_dist_high = float(p.get("max_dist_high_atr") or 0.0)
-        if max_dist_high > 0 and atr > 0 and is_gap_up:
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Bidirectional location floor for gap continuations
+        # ORIGINAL INTENT: Only filtered gap-UP longs against session high.
+        # REASON FOR CHANGE: Symmetrically prevent shorting gap-down setups that have already
+        # bounced far off the session low, and reject long lower-high traps (COIN, SHOP).
+        # SAFE ROLLBACK: Original long-only check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_dist_high = float(p.get("max_dist_high_atr") or 0.0)
+        # if max_dist_high > 0 and atr > 0 and is_gap_up:
+        #     today_df = df[et_dates == today]
+        #     if len(today_df) >= 5:
+        #         day_high = float(today_df["high"].max())
+        #         if (day_high - close_px) / atr > max_dist_high:
+        #             return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_dist_extreme = float(p.get("max_dist_high_atr") or 0.0)
+        if max_dist_extreme > 0 and atr > 0:
             today_df = df[et_dates == today]
             if len(today_df) >= 5:
-                day_high = float(today_df["high"].max())
-                if (day_high - close_px) / atr > max_dist_high:
-                    return None
+                if is_gap_up:
+                    day_high = float(today_df["high"].max())
+                    if (day_high - close_px) / atr > max_dist_extreme:
+                        return None
+                elif is_gap_down:
+                    day_low = float(today_df["low"].min())
+                    if (close_px - day_low) / atr > max_dist_extreme:
+                        return None
+        # =============================================================================
 
-        # Confidence scales with volume and EMA spread
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket High/Low Continuation Boost
+        # ORIGINAL INTENT: Confidence only evaluated volume Z-score and EMA spread.
+        # REASON FOR CHANGE: Breakouts that simultaneously clear the premarket auction ceiling (PMH)
+        # or floor (PML) have higher institutional follow-through.
+        # SAFE ROLLBACK: Original signal emission preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
+        # confidence = min(0.90, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)))
+        # if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
+        #     stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_LONG,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap up continuation breakout (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+        #         trail_stop_dist=round(close_px - stop, 4),
+        #     )
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Premarket High/Low Continuation Boost & Profit Target Expansion
+        # ORIGINAL INTENT: Confidence only evaluated volume Z-score and EMA spread with static 2.5R target.
+        # REASON FOR CHANGE: (1) Filter out overhead resistance traps where price is within 0.35 ATR of PMH.
+        # (2) For unencumbered breakouts clearing PMH with heavy volume (>= 50k shares), dynamically expand
+        # target to 3.5R or 4.0R so high-velocity runners generate maximum profit.
+        # SAFE ROLLBACK: Original signal emission preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # pm_bonus = 0.0
+        # pm_long_tag = ""
+        # pm_short_tag = ""
+        # if p.get("use_premarket_levels", True):
+        #     if ctx.pm_high is not None and is_gap_up:
+        #         if close_px >= ctx.pm_high * 0.995:
+        #             pm_bonus = 0.05
+        #             pm_long_tag = f" above PMH ${ctx.pm_high:.2f}"
+        #     if ctx.pm_low is not None and is_gap_down:
+        #         if close_px <= ctx.pm_low * 1.005:
+        #             pm_bonus = 0.05
+        #             pm_short_tag = f" below PML ${ctx.pm_low:.2f}"
+        # 
+        # ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
+        # confidence = min(0.95, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)) + pm_bonus)
+        # 
+        # if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
+        #     stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_LONG,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap up continuation breakout{pm_long_tag} (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+        #         trail_stop_dist=round(close_px - stop, 4),
+        #     )
+        # 
+        # if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
+        #     stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_SHORT,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap down continuation breakdown{pm_short_tag} (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
+        #         trail_stop_dist=round(stop - close_px, 4),
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        pm_bonus = 0.0
+        pm_long_tag = ""
+        pm_short_tag = ""
+        effective_rr_long = reward_risk
+        effective_rr_short = reward_risk
+
+        if p.get("use_premarket_levels", True):
+            # Guard against overhead resistance trap into PMH
+            if ctx.pm_high is not None and is_gap_up:
+                if close_px < ctx.pm_high and (ctx.pm_high - close_px) < 0.35 * atr:
+                    return None  # overhead resistance trap right under PMH
+                if close_px >= ctx.pm_high * 0.995:
+                    pm_bonus = 0.05
+                    pm_long_tag = f" above PMH ${ctx.pm_high:.2f}"
+                    # Dynamic Multi-R Expansion for high-volume catalyst runners
+                    if ctx.pm_volume >= 100_000 or getattr(ctx, "mover_rvol", 1.0) >= 3.0:
+                        effective_rr_long = max(effective_rr_long, 4.0)
+                    elif ctx.pm_volume >= 50_000 or getattr(ctx, "mover_rvol", 1.0) >= 2.0:
+                        effective_rr_long = max(effective_rr_long, 3.5)
+                    else:
+                        effective_rr_long = max(effective_rr_long, 3.0)
+
+            # Guard against bounce support trap into PML
+            if ctx.pm_low is not None and is_gap_down:
+                if close_px > ctx.pm_low and (close_px - ctx.pm_low) < 0.35 * atr:
+                    return None  # bounce support trap right above PML
+                if close_px <= ctx.pm_low * 1.005:
+                    pm_bonus = 0.05
+                    pm_short_tag = f" below PML ${ctx.pm_low:.2f}"
+                    if ctx.pm_volume >= 100_000 or getattr(ctx, "mover_rvol", 1.0) >= 3.0:
+                        effective_rr_short = max(effective_rr_short, 4.0)
+                    elif ctx.pm_volume >= 50_000 or getattr(ctx, "mover_rvol", 1.0) >= 2.0:
+                        effective_rr_short = max(effective_rr_short, 3.5)
+                    else:
+                        effective_rr_short = max(effective_rr_short, 3.0)
+
+        # Confidence scales with volume, EMA spread, and premarket auction clearance
         ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
-        confidence = min(0.90, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)))
+        confidence = min(0.95, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)) + pm_bonus)
 
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Bound Stop Geometry for Penny Stocks in GapAndGo
+        # ORIGINAL INTENT: stop computed from EMA20/ATR without lower bound check.
+        # REASON FOR CHANGE: On microcaps, stop can drop <= 0, causing broker rejection.
+        # SAFE ROLLBACK: Original signal emission preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
+        #     stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_LONG,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap up continuation breakout{pm_long_tag} (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px + (close_px - stop) * effective_rr_long, 4),
+        #         trail_stop_dist=round(close_px - stop, 4),
+        #     )
+        # 
+        # if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
+        #     stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_SHORT,
+        #         confidence=round(confidence, 4),
+        #         strategy=self.name,
+        #         reason=f"Gap down continuation breakdown{pm_short_tag} (vol z {vol_z:.1f})",
+        #         price=close_px,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close_px - (stop - close_px) * effective_rr_short, 4),
+        #         trail_stop_dist=round(stop - close_px, 4),
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
             stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+            if close_px < 5.0 and stop <= 0:
+                stop = max(0.01, round(close_px * 0.85, 4))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=round(confidence, 4),
                 strategy=self.name,
-                reason=f"Gap up continuation breakout (vol z {vol_z:.1f})",
+                reason=f"Gap up continuation breakout{pm_long_tag} (vol z {vol_z:.1f})",
                 price=close_px,
                 stop_loss=round(stop, 4),
-                scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+                scale_out_target=round(close_px + (close_px - stop) * effective_rr_long, 4),
                 trail_stop_dist=round(close_px - stop, 4),
             )
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
             stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
+            if close_px < 5.0 and (stop - close_px) > close_px * 0.25:
+                stop = round(close_px * 1.20, 4)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=round(confidence, 4),
                 strategy=self.name,
-                reason=f"Gap down continuation breakdown (vol z {vol_z:.1f})",
+                reason=f"Gap down continuation breakdown{pm_short_tag} (vol z {vol_z:.1f})",
                 price=close_px,
                 stop_loss=round(stop, 4),
-                scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
+                scale_out_target=round(close_px - (stop - close_px) * effective_rr_short, 4),
                 trail_stop_dist=round(stop - close_px, 4),
             )
+        # =============================================================================
 
         return None

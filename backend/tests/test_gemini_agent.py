@@ -345,3 +345,259 @@ async def test_engine_order_attribution_on_gemini_approval(sample_df):
     eng.broker.submit.assert_called_once_with(mock_order)
 
 
+@pytest.mark.asyncio
+async def test_engine_blocks_short_entries_in_long_only_mode(sample_df):
+    """Verifies that TradingEngine blocks short entry signals when allow_short_trades is False."""
+    from types import SimpleNamespace
+    from app.core.domain import utcnow
+    from app.core.engine import TradingEngine
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.mode = "demo"
+    eng._tick_count = 1
+    eng.risk_config = SimpleNamespace(allow_short_trades=False)
+    eng.insights = MagicMock()
+    eng.insights.on_signal = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.publish = MagicMock()
+    eng.clock = MagicMock(session_date=lambda now: "2026-09-30")
+    eng._note_entry_results = MagicMock()
+    eng.broker = MagicMock()
+    eng.broker.submit = AsyncMock(return_value=None)
+
+    short_sig = Signal(symbol="TSLA", action=SignalAction.ENTER_SHORT, confidence=0.85, strategy="momentum", price=250.0)
+    eng.pipeline = MagicMock()
+    eng.pipeline.process = MagicMock(return_value=([short_sig], []))
+
+    await eng._handle_entries("TSLA", [short_sig], sample_df, Regime.TREND_DOWN, utcnow())
+
+    eng.broker.submit.assert_not_called()
+    eng.insights.on_signal.assert_called_once_with(short_sig, gated=True, gate_reason="Short entries disabled (Long-only profitable mode active)")
+
+
+@pytest.mark.asyncio
+async def test_engine_gemini_vetoes_strategy_exit_to_hold_runner(sample_df):
+    """Verifies that TradingEngine._evaluate_symbol holds the runner when Gemini vetoes a strategy exit."""
+    from types import SimpleNamespace
+    from datetime import datetime, timezone, timedelta
+    from app.core.domain import Position, Signal, SignalAction
+    from app.core.engine import TradingEngine
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.mode = "demo"
+    eng._peak_r = {}
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.insights = MagicMock()
+    eng.insights.on_regime_change = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.insights.on_gemini_decision = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.publish = MagicMock()
+    eng._drain_fills = AsyncMock()
+    eng.clock = MagicMock(session_date=lambda dt: "2026-09-30")
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+
+    now = datetime(2026, 9, 30, 14, 0, 0, tzinfo=timezone.utc)
+    entry_ts = now - timedelta(minutes=20)  # Post-incubation
+
+    pos = Position(symbol="SHOP", qty=100, avg_entry_price=100.0, market_price=105.0)
+    eng._current_position = AsyncMock(return_value=pos)
+
+    mock_lot = SimpleNamespace(entry_ts=entry_ts, initial_risk_per_share=2.0, strategy="momentum", qty=100)
+    eng.portfolio = SimpleNamespace(_lots={"SHOP": mock_lot})
+    eng.risk_config = SimpleNamespace(bot_incubation_minutes=15.0)
+
+    # Strategy signals exit
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "momentum"
+    exit_sig = Signal(symbol="SHOP", action=SignalAction.EXIT, confidence=0.8, strategy="momentum", reason="EMA9 crossed below EMA20")
+    mock_strat.on_bar = MagicMock(return_value=exit_sig)
+    eng.strategies = [mock_strat]
+
+    # Gemini Council VETOES the exit (returns should_exit=False, urgency="HOLD")
+    mock_council = MagicMock()
+    mock_council.enabled = True
+    mock_council.evaluate_exit = AsyncMock(
+        return_value=GeminiExitDecision(
+            should_exit=False,
+            urgency="HOLD",
+            confidence=0.88,
+            reason="Bullish trend structure intact above VWAP, vetoing premature indicator cross",
+        )
+    )
+    eng.gemini_council = mock_council
+
+    eng.data = MagicMock()
+    eng.data.frame = MagicMock(return_value=sample_df)
+
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock()
+
+    await eng._evaluate_symbol("SHOP", pos, 100_000.0, now)
+
+    # Gemini vetoed: broker.close_position must NOT be called!
+    eng.broker.close_position.assert_not_called()
+    mock_council.evaluate_exit.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_engine_gemini_confirms_strategy_exit(sample_df):
+    """Verifies that TradingEngine._evaluate_symbol closes the trade when Gemini confirms the exit."""
+    from types import SimpleNamespace
+    from datetime import datetime, timezone, timedelta
+    from app.core.domain import Position, Signal, SignalAction
+    from app.core.engine import TradingEngine
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.mode = "demo"
+    eng._peak_r = {}
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.insights = MagicMock()
+    eng.insights.on_regime_change = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.insights.on_gemini_decision = MagicMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {}))
+    eng.publish = MagicMock()
+    eng._drain_fills = AsyncMock()
+    eng.clock = MagicMock(session_date=lambda dt: "2026-09-30")
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+
+    now = datetime(2026, 9, 30, 14, 0, 0, tzinfo=timezone.utc)
+    entry_ts = now - timedelta(minutes=20)
+
+    pos = Position(symbol="SHOP", qty=100, avg_entry_price=100.0, market_price=98.0)
+    eng._current_position = AsyncMock(return_value=pos)
+
+    mock_lot = SimpleNamespace(entry_ts=entry_ts, initial_risk_per_share=2.0, strategy="momentum", qty=100)
+    eng.portfolio = SimpleNamespace(_lots={"SHOP": mock_lot})
+    eng.risk_config = SimpleNamespace(bot_incubation_minutes=15.0)
+
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "momentum"
+    exit_sig = Signal(symbol="SHOP", action=SignalAction.EXIT, confidence=0.8, strategy="momentum", reason="Institutional breakdown")
+    mock_strat.on_bar = MagicMock(return_value=exit_sig)
+    eng.strategies = [mock_strat]
+
+    # Gemini Council confirms the exit
+    mock_council = MagicMock()
+    mock_council.enabled = True
+    mock_council.evaluate_exit = AsyncMock(
+        return_value=GeminiExitDecision(
+            should_exit=True,
+            urgency="EXIT_CONFIRMED",
+            confidence=0.91,
+            reason="Confirmed exit: heavy breakdown below VWAP on distribution volume",
+        )
+    )
+    eng.gemini_council = mock_council
+
+    eng.data = MagicMock()
+    eng.data.frame = MagicMock(return_value=sample_df)
+
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock()
+
+    await eng._evaluate_symbol("SHOP", pos, 100_000.0, now)
+
+    # Gemini confirmed: broker.close_position MUST be called!
+    eng.broker.close_position.assert_called_once_with("SHOP", reason="Institutional breakdown")
+
+
+@pytest.mark.asyncio
+async def test_exit_prompt_uses_explicit_runner_milestones(sample_df):
+    """The active hybrid branch should expose explicit 3R/5R/8R target choices."""
+    council = GeminiAgentCouncil(api_key="mock_key", enabled=True)
+    prompt = council._build_exit_prompt({
+        "symbol":"TEST","direction":"LONG","qty":100,"entry_price":100.0,
+        "current_price":105.0,"vwap":103.0,"stop_loss":98.0,
+        "dist_to_stop_r":1.5,"holding_vwap":True,"age_minutes":20.0,
+        "current_r":2.5,"peak_r":2.8,"volume_z_score":1.8,"rsi14":66.0,
+        "trend":"STRONG_BULLISH","strategy_reason":"momentum still intact"
+    })
+    assert '"target_r": 3.0 | 5.0 | 8.0 | null' in prompt
+    assert "mechanical peak-R protective ratchets" in prompt
+    assert "separate harvest decision" in prompt
+
+
+@pytest.mark.asyncio
+async def test_harvest_prompt_uses_only_fixed_runner_targets(sample_df):
+    """The harvest decision may only return 3R, 5R, or 8R milestones."""
+    council = GeminiAgentCouncil(api_key="mock_key", enabled=True)
+    prompt = council._build_harvest_prompt({
+        "symbol":"TEST","direction":"LONG","qty":100,"entry_price":100.0,
+        "current_price":110.0,"vwap":108.0,"current_r":5.0,"peak_r":5.4,
+        "current_target_r":5.0,"volume_z_score":1.8,"vwap_dist_atr":1.1,
+        "rsi14":67.0,"trend":"STRONG_BULLISH"
+    })
+    assert '"target_r": 3.0 | 5.0 | 8.0,' in prompt
+    assert "never intermediate 4R or targets beyond 8R" in prompt
+
+def test_gemini_catalyst_opening_window_exemption():
+    """Verify that only Gemini-approved catalysts with LOW trap risk bypass opening blackout."""
+    from datetime import datetime, UTC
+    from app.config import RiskConfig
+    from app.core.clock import MarketClock
+    from app.core.domain import Signal, SignalAction
+    from app.risk.manager import RiskManager
+
+    clock = MarketClock()
+    cfg = RiskConfig(entry_block_windows="09:30-09:45")
+    rm = RiskManager(cfg, clock)
+
+    # 09:35 ET (inside 09:30-09:45 window)
+    now_0935 = datetime(2026, 10, 6, 13, 35, tzinfo=UTC)
+
+    # 1. Generic signal without Gemini catalyst approval -> BLOCKED
+    generic_sig = Signal(
+        symbol="APUS",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.80,
+        strategy="momentum",
+        reason="EMA cross",
+    )
+    d1 = rm.is_entry_permitted(generic_sig, now=now_0935)
+    assert not d1.approved
+    assert "inside blocked entry window" in d1.reason
+
+    # 2. Gemini-approved catalyst with LOW trap risk -> PERMITTED
+    catalyst_sig = Signal(
+        symbol="APUS",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.80,
+        strategy="news_breakout",
+        reason="SHOCK Event: Massive volume rip (z 3.1) + Catalyst Surge",
+        ai_verdict="APPROVED",
+        ai_trap_risk="LOW",
+        ai_confidence=0.85,
+    )
+    d2 = rm.is_entry_permitted(catalyst_sig, now=now_0935)
+    assert d2.approved, f"Expected catalyst to be permitted but got: {d2.reason}"
+
+    # 3. Gemini-approved catalyst with MEDIUM trap risk -> BLOCKED as potential opening trap noise
+    trap_sig = Signal(
+        symbol="TRAP",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.80,
+        strategy="news_breakout",
+        reason="SHOCK Event",
+        ai_verdict="APPROVED",
+        ai_trap_risk="MEDIUM",
+        ai_confidence=0.85,
+    )
+    d3 = rm.is_entry_permitted(trap_sig, now=now_0935)
+    assert not d3.approved
+    assert "inside blocked entry window" in d3.reason
+
+
+

@@ -48,6 +48,8 @@ def _mk_engine(broker: PaperBroker) -> TradingEngine:
     eng._trail_water = {}
     eng._peak_r = {}
     eng._banked_1r = set()
+    eng._bank_target_r = {}
+    eng._last_harvest_eval_r = {}
     eng._exhaustion_harvested = set()
     eng._floor_requested = {}
     eng._last_exits = {}
@@ -350,3 +352,236 @@ def test_peak_state_resets_between_trades(monkeypatch):
         return True
 
     assert asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_engine_incubation_shield_suppresses_premature_exit():
+    """Verify TradingEngine suppresses premature indicator exits during incubation."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.core.engine import TradingEngine
+    from app.core.domain import Signal, SignalAction, Position
+    from types import SimpleNamespace
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.risk_config = SimpleNamespace(bot_incubation_minutes=15.0)
+    eng.data = MagicMock()
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock()
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+    eng.publish = MagicMock()
+    eng.insights = MagicMock()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.clock = MagicMock(session_date=lambda now: "2026-09-30")
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+
+    now = datetime(2026, 9, 30, 14, 0, tzinfo=UTC)
+    opened_at = now - timedelta(minutes=5)  # 5 min old (inside 15m incubation)
+    pos = Position(symbol="RUNNER", qty=10, avg_entry_price=100.0, market_price=99.5, stop_loss=98.0, opened_at=opened_at)
+    eng._current_position = AsyncMock(return_value=pos)
+    eng.portfolio = SimpleNamespace(_lots={"RUNNER": SimpleNamespace(entry_ts=opened_at, strategy="momentum", qty=10)})
+
+    # Mock single strategy returning an premature exit signal
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "momentum"
+    exit_sig = Signal(symbol="RUNNER", action=SignalAction.EXIT, confidence=0.8, strategy="momentum", reason="1-min dip")
+    mock_strat.on_bar = MagicMock(return_value=exit_sig)
+    eng.strategies = [mock_strat]
+
+    # Mock 100 bars DataFrame
+    df = pd.DataFrame({
+        "open": [100.0] * 50,
+        "high": [101.0] * 50,
+        "low": [99.0] * 50,
+        "close": [99.5] * 50,
+        "volume": [1000.0] * 50,
+    }, index=pd.date_range("2026-09-30 13:00", periods=50, freq="1min", tz="UTC"))
+    eng.data.frame = MagicMock(return_value=df)
+
+    await eng._evaluate_symbol("RUNNER", pos, 100_000.0, now)
+
+    # broker.close_position must NOT have been called due to the 15-minute incubation shield!
+    eng.broker.close_position.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gemini_dynamic_profit_harvest_extends_runner():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.ai.gemini_agent import GeminiHarvestDecision
+
+    b = PaperBroker(starting_cash=100_000, fill_market_on="immediate")
+    b.submit = MagicMock(return_value=None)
+    b.resize_protective_orders = MagicMock(return_value=None)
+    eng = _mk_engine(b)
+    eng._bank_target_r = {}
+    eng._last_harvest_eval_r = {}
+
+    pos = Position(symbol="WINNER", qty=10, avg_entry_price=100.0, market_price=101.2, stop_loss=99.0)
+    lot = SimpleNamespace(strategy="momentum", initial_risk_per_share=1.0, entry_ts=NOW)
+    eng.portfolio._lots["WINNER"] = lot
+
+    # Mock Gemini Council returning EXTEND_RUNNER
+    eng.gemini_council = MagicMock()
+    eng.gemini_council.enabled = True
+    eng.gemini_council.evaluate_profit_harvest = AsyncMock(
+        return_value=GeminiHarvestDecision(
+            action="EXTEND_RUNNER",
+            target_r=2.5,
+            confidence=0.92,
+            reason="Massive continuation volume, room to run to +2.5R",
+        )
+    )
+
+    df = pd.DataFrame({
+        "open": [100.0, 101.0],
+        "high": [100.5, 101.5],
+        "low": [99.5, 100.8],
+        "close": [100.2, 101.2],
+        "vol_z": [0.5, 2.5],
+        "vwap": [100.1, 100.4],
+    })
+
+    await eng._protect_open_winners([pos], {"WINNER": df})
+
+    # Assert that Gemini extended target to 2.5R
+    assert eng._bank_target_r["WINNER"] == 2.5
+    # Assert that NO shares were sold (b.submit was NOT called)
+    b.submit.assert_not_called()
+    assert "WINNER" not in eng._banked_1r
+
+
+@pytest.mark.asyncio
+async def test_gemini_dynamic_profit_harvest_banks_50():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.ai.gemini_agent import GeminiHarvestDecision
+
+    b = PaperBroker(starting_cash=100_000, fill_market_on="immediate")
+    b.submit = MagicMock(return_value=None)
+    b.resize_protective_orders = MagicMock(return_value=None)
+    eng = _mk_engine(b)
+    eng._bank_target_r = {}
+    eng._last_harvest_eval_r = {}
+
+    pos = Position(symbol="WINNER", qty=10, avg_entry_price=100.0, market_price=101.2, stop_loss=99.0)
+    lot = SimpleNamespace(strategy="momentum", initial_risk_per_share=1.0, entry_ts=NOW)
+    eng.portfolio._lots["WINNER"] = lot
+
+    # Mock Gemini Council returning BANK_50
+    eng.gemini_council = MagicMock()
+    eng.gemini_council.enabled = True
+    eng.gemini_council.evaluate_profit_harvest = AsyncMock(
+        return_value=GeminiHarvestDecision(
+            action="BANK_50",
+            target_r=2.0,
+            confidence=0.85,
+            reason="Approaching overhead resistance, take 50% profit",
+        )
+    )
+
+    df = pd.DataFrame({
+        "open": [100.0, 101.0],
+        "high": [100.5, 101.5],
+        "low": [99.5, 100.8],
+        "close": [100.2, 101.2],
+        "vol_z": [0.5, 0.2],
+        "vwap": [100.1, 100.4],
+    })
+
+    await eng._protect_open_winners([pos], {"WINNER": df})
+
+    # Assert that 50% was banked
+    assert "WINNER" in eng._banked_1r
+    b.submit.assert_called_once()
+    order_req = b.submit.call_args[0][0]
+    assert order_req.qty == 5.0
+    assert order_req.side == OrderSide.SELL
+
+
+@pytest.mark.asyncio
+async def test_incubation_shield_honors_profit_target_exit():
+    """Verify that when a position is under 15m incubation, profit-target / normalization exits are NOT suppressed."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.core.engine import TradingEngine
+    from app.core.domain import Signal, SignalAction, Position
+    from types import SimpleNamespace
+
+    eng = TradingEngine.__new__(TradingEngine)
+    eng.risk_config = SimpleNamespace(bot_incubation_minutes=15.0)
+    eng.data = MagicMock()
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock()
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+    eng.publish = MagicMock()
+    eng.insights = MagicMock()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.clock = MagicMock(session_date=lambda now: "2026-10-06")
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+    eng._peak_r = {}
+
+    now = datetime(2026, 10, 6, 14, 0, tzinfo=UTC)
+    opened_at = now - timedelta(minutes=6)  # 6 min old (inside 15m incubation)
+    # Position entered at 100 with stop at 98 ($2 risk). Market price is 103 (+1.5R in profit!)
+    pos = Position(symbol="TARGET", qty=10, avg_entry_price=100.0, market_price=103.0, stop_loss=98.0, opened_at=opened_at)
+    eng._current_position = AsyncMock(return_value=pos)
+    eng.portfolio = SimpleNamespace(_lots={"TARGET": SimpleNamespace(entry_ts=opened_at, strategy="rsi2_reversion", qty=10, initial_risk_per_share=2.0)})
+
+    # Mock RSI2 strategy returning an RSI(2) profit normalization exit signal
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "rsi2_reversion"
+    exit_sig = Signal(symbol="TARGET", action=SignalAction.EXIT, confidence=0.9, strategy="rsi2_reversion", reason="RSI(2) profit normalization (RSI2=95.4)", price=103.0)
+    mock_strat.on_bar = MagicMock(return_value=exit_sig)
+    eng.strategies = [mock_strat]
+
+    df = pd.DataFrame({
+        "open": [100.0] * 50,
+        "high": [103.5] * 50,
+        "low": [99.0] * 50,
+        "close": [103.0] * 50,
+        "volume": [1000.0] * 50,
+    }, index=pd.date_range("2026-10-06 13:00", periods=50, freq="1min", tz="UTC"))
+    eng.data.frame = MagicMock(return_value=df)
+
+    await eng._evaluate_symbol("TARGET", pos, 100_000.0, now)
+
+    # close_position MUST be called because this was a profitable target normalization exit!
+    eng.broker.close_position.assert_called_once()
+    assert eng.broker.close_position.call_args[0][0] == "TARGET"
+
+
+@pytest.mark.asyncio
+async def test_early_breakeven_protection_at_point_six_r(monkeypatch):
+    """Verify that when BOT_BE_ARM_R is set to 0.60, a trade reaching +0.65R locks in breakeven."""
+    monkeypatch.setenv("BOT_BE_ARM_R", "0.60")
+
+    b = PaperBroker(starting_cash=10_000, slippage_bps=0, fill_market_on="immediate")
+    eng = _mk_engine(b)
+    t0 = NOW
+    b.update_price("TEST", 100.0, t0)
+
+    entry = await b.submit(OrderRequest(symbol="TEST", side=OrderSide.BUY, qty=10,
+                                        order_type=OrderType.MARKET, stop_loss=98.0, reason="entry"))
+    eng.recent_orders.appendleft(entry)
+    await eng._drain_fills(t0)
+
+    # Bar reaches high of 101.30 (+0.65R on $2 risk)
+    b_65 = _bar(100.2, 101.3, 100.1, 101.2)
+    b.process_bar("TEST", b_65, t0 + timedelta(minutes=1))
+    await eng._protect_open_winners(await b.positions(), {"TEST": pd.DataFrame([b_65])})
+
+    pos = (await b.positions())[0]
+    # At +0.65R with be_arm_r=0.60, stop MUST be ratcheted to breakeven (100.0)
+    assert pos.stop_loss == pytest.approx(100.0)
+

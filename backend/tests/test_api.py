@@ -52,6 +52,29 @@ def test_watchlist_roundtrip(client):
     assert len(client.get("/api/watchlist").json()["symbols"]) == 35
 
 
+def test_watchlist_pin_and_purge(client):
+    # Set starting watchlist with unpinned dynamic symbols
+    client.put("/api/watchlist", json={"symbols": ["UNPIN1", "UNPIN2", "TSLA"]})
+
+    # Pin TSLA
+    r_pin = client.post("/api/watchlist/pin", json={"symbol": "TSLA", "pinned": True})
+    assert r_pin.status_code == 200
+    assert r_pin.json()["pinned"] is True
+    assert "TSLA" in r_pin.json()["pinned_symbols"]
+
+    # Check GET /api/watchlist includes pinned_symbols
+    get_res = client.get("/api/watchlist").json()
+    assert "TSLA" in get_res["pinned_symbols"]
+
+    # Purge unpinned: UNPIN1 and UNPIN2 should be purged, TSLA retained
+    r_purge = client.post("/api/watchlist/purge")
+    assert r_purge.status_code == 200
+    remaining = r_purge.json()["remaining"]
+    assert "TSLA" in remaining
+    assert "UNPIN1" not in remaining
+    assert "UNPIN2" not in remaining
+
+
 def test_bars_endpoint(client):
     r = client.get("/api/bars", params={"symbol": "SPY", "limit": 50})
     assert r.status_code == 200

@@ -34,8 +34,8 @@ class BollingerBandSqueeze(Strategy):
     }
     default_params = {
         "width_percentile_lookback": 100,
-        "width_percentile_threshold": 0.15,
-        "vol_z_min": 1.0,
+        "width_percentile_threshold": 0.35,
+        "vol_z_min": 0.2,
         "atr_stop_mult": 2.0,
         "reward_risk": 2.0,
         "use_trend_filter": True,
@@ -76,7 +76,7 @@ class BollingerBandSqueeze(Strategy):
             elapsed = int((pd.Timestamp(current_ts) - pd.Timestamp(event["ts"])).total_seconds() // 60)
         except Exception:
             return False
-        if 0 < elapsed <= window:
+        if 1 <= elapsed <= window:
             event["emitted"] = True
             return True
         if elapsed > window:
@@ -159,7 +159,7 @@ class BollingerBandSqueeze(Strategy):
             return None
 
         lb = int(p["width_percentile_lookback"])
-        if len(df) < lb + 5:
+        if len(df) < 25:
             return None
 
         prev = df.iloc[-2]

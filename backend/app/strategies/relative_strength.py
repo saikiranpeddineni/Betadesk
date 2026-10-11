@@ -75,29 +75,62 @@ class RelativeStrength(Strategy):
         # participation or during panic regimes almost never caught up.
         if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
             return None
-        if ctx.facts.volume_z < self.params["vol_z_min"]:
+        # Participation requirement: for known top movers (gainers), allow 0.2 vol_z, but maintain 0.5 standard floor for general pool
+        vol_z_min = 0.2 if getattr(ctx, "mover_bias", None) == "gainer" else float(self.params.get("vol_z_min", 0.5))
+        if ctx.facts.volume_z < vol_z_min:
             return None
 
         dist_vwap = ctx.facts.distance_from_vwap_pct
         atr = float(last_row.get("atr14", close_px * 0.015))
 
-        # Local 30-bar high/low for breakout confirmation
-        local_df = df.iloc[-30:-1]
+        # Local 20-bar high/low for breakout confirmation (adaptive slice for newly scanned symbols)
+        lookback = min(len(df) - 1, 20)
+        if lookback < 5:
+            return None
+        local_df = df.iloc[-lookback:-1]
         if local_df.empty:
             return None
 
         local_high = float(local_df["high"].max())
         local_low = float(local_df["low"].min())
 
-        # Long setup: High RS stock breaking local high (above VWAP leader or below VWAP catchup)
-        if ctx.rs_score is not None and ctx.rs_score > 0.8 and close_px > local_high:
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Session high proximity floor & minimum stop noise floor
+        # ORIGINAL INTENT: Required only local 20-bar breakout with risk = 1.5 * atr.
+        # REASON FOR CHANGE: On SOFI (10:02 ET), the strategy bought a secondary 20-bar bounce at 16.07
+        # far below the 16.16 session high with a fragile $0.11 stop, getting clipped by noise.
+        # Enforcing proximity to the session high (within 1.25 ATR) and a minimum risk floor of $0.20
+        # eliminates lower-high traps and noise-level stopouts.
+        # SAFE ROLLBACK: Original code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if ctx.rs_score is not None and ctx.rs_score >= 0.65 and close_px > local_high:
+        #     reason = (
+        #         f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} >= 0.65, breaking local high"
+        #         if dist_vwap >= 0
+        #         else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} >= 0.65, breaking local high below VWAP"
+        #     )
+        #     risk = 1.5 * atr
+        #     target = close_px + risk * self.params["reward_risk"]
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        today_df = df[et_dates == today]
+        day_high = float(today_df["high"].max()) if len(today_df) >= 5 else local_high
+        day_low = float(today_df["low"].min()) if len(today_df) >= 5 else local_low
+
+        # Long setup: High RS stock breaking local high near session high
+        if ctx.rs_score is not None and ctx.rs_score >= 0.65 and close_px > local_high:
+            # Session high proximity floor: reject lower-high bounces for above-VWAP leader breakouts
+            if dist_vwap >= 0 and (day_high - close_px) / atr > 1.25:
+                return None
             reason = (
-                f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} > 0.8, breaking local high"
+                f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} >= 0.65, breaking local high"
                 if dist_vwap >= 0
-                else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} > 0.8, breaking local high below VWAP"
+                else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} >= 0.65, breaking local high below VWAP"
             )
-            risk = 1.5 * atr
+            risk = max(0.20, 1.5 * atr) if close_px < 30.0 else 1.5 * atr
             target = close_px + risk * self.params["reward_risk"]
+        # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -110,15 +143,35 @@ class RelativeStrength(Strategy):
                 trail_stop_dist=round(risk, 4),
             )
 
-        # Short setup: Low RS stock breaking local low (below VWAP leader breakdown or above VWAP failure)
-        if ctx.rs_score is not None and ctx.rs_score < 0.2 and close_px < local_low:
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Session low proximity floor & minimum stop noise floor for shorts
+        # ORIGINAL INTENT: Required only local 20-bar breakdown with risk = 1.5 * atr.
+        # REASON FOR CHANGE: Symmetrically prevent shorting when price has already bounced > 1.25 ATR
+        # off the day's low, and eliminate fragile sub-dollar noise stops on low-priced tickers.
+        # SAFE ROLLBACK: Original code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if ctx.rs_score is not None and ctx.rs_score <= 0.35 and close_px < local_low:
+        #     reason = (
+        #         f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low"
+        #         if dist_vwap <= 0
+        #         else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low above VWAP"
+        #     )
+        #     risk = 1.5 * atr
+        #     target = close_px - risk * self.params["reward_risk"]
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+            # Session low proximity floor: reject higher-low bounces off the bottom for below-VWAP laggards
+            if dist_vwap <= 0 and (close_px - day_low) / atr > 1.25:
+                return None
             reason = (
-                f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low"
+                f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low"
                 if dist_vwap <= 0
-                else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} < 0.2, breaking local low above VWAP"
+                else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low above VWAP"
             )
-            risk = 1.5 * atr
+            risk = max(0.20, 1.5 * atr) if close_px < 30.0 else 1.5 * atr
             target = close_px - risk * self.params["reward_risk"]
+        # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

@@ -73,6 +73,26 @@ class Signal(BaseModel):
     ml_gate_decision: str | None = None
     regime: Regime | None = None
     score: float | None = None
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Enrich Signal with Gemini Size Multiplier
+    # ORIGINAL INTENT: Signal carried ai_verdict, ai_confidence, ai_reason, and ai_trap_risk.
+    # REASON FOR CHANGE: Expose ai_size_multiplier (1.0 for full conviction, 0.5 for de-risked trades)
+    # to RiskManager.evaluate_entry() for dynamic position sizing.
+    # SAFE ROLLBACK: Original attribute list preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ai_verdict: str | None = None
+    # ai_confidence: float | None = None
+    # ai_reason: str | None = None
+    # ai_trap_risk: str | None = None
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    ai_verdict: str | None = None
+    ai_confidence: float | None = None
+    ai_reason: str | None = None
+    ai_trap_risk: str | None = None
+    ai_size_multiplier: float | None = None
+    # =============================================================================
 
 
 class OrderRequest(BaseModel):
@@ -168,6 +188,31 @@ class Position(BaseModel):
 class TradeRecord(BaseModel):
     """A closed round trip."""
 
+    # =============================================================================
+    # [MODIFIED 2026-10-11]: Add initial_risk_per_share and peak_r to TradeRecord
+    # ORIGINAL INTENT: TradeRecord stored r_multiple, pnl, and exit_reason, but lacked
+    # the underlying immutable initial dollar risk per share and maximum favorable peak R.
+    # REASON FOR CHANGE: Forensic database audit proved trades could not verify if exit R
+    # was calculated against original entry stop vs trailed stop. Storing initial_risk_per_share
+    # and peak_r provides immutable auditability for every closed trade.
+    # SAFE ROLLBACK: Original TradeRecord fields preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # id: str = Field(default_factory=new_id)
+    # symbol: str
+    # side: str  # long | short
+    # qty: float
+    # entry_price: float
+    # exit_price: float
+    # entry_at: datetime
+    # exit_at: datetime
+    # pnl: float
+    # pnl_pct: float
+    # r_multiple: float | None = None
+    # strategy: str = "manual"
+    # exit_reason: str = ""
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     id: str = Field(default_factory=new_id)
     symbol: str
     side: str  # long | short
@@ -179,8 +224,11 @@ class TradeRecord(BaseModel):
     pnl: float
     pnl_pct: float
     r_multiple: float | None = None
+    initial_risk_per_share: float | None = None
+    peak_r: float | None = None
     strategy: str = "manual"
     exit_reason: str = ""
+    # =============================================================================
 
 
 class AccountSnapshot(BaseModel):

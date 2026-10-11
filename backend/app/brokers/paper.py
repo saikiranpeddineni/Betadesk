@@ -94,6 +94,38 @@ class PaperBroker(Broker):
     # ---- order lifecycle ----
 
     async def submit(self, req: OrderRequest) -> Order:
+        # =============================================================================
+        # [MODIFIED 2026-10-11]: Detect position-reducing orders and set leg='exit'
+        # ORIGINAL INTENT: Order(...) used the default leg="entry", causing scale-outs and
+        # exit submits to be recorded as entry orders in the database ledger.
+        # REASON FOR CHANGE: Forensic audit of alphadesk(5).db showed 1,075 entry orders and only 2
+        # exit orders because scale-out and closing submits were mislabeled as 'entry'.
+        # SAFE ROLLBACK: Original Order initialization preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # order = Order(
+        #     client_order_id=req.client_order_id,
+        #     symbol=req.symbol.upper(),
+        #     side=req.side,
+        #     qty=float(req.qty),
+        #     order_type=req.order_type,
+        #     limit_price=req.limit_price,
+        #     stop_loss=req.stop_loss,
+        #     take_profit=req.take_profit,
+        #     scale_out_target=req.scale_out_target,
+        #     strategy=req.strategy,
+        #     reason=req.reason,
+        #     status=OrderStatus.SUBMITTED,
+        #     submitted_at=self._now,
+        #     ai_verdict=req.ai_verdict,
+        #     ai_confidence=req.ai_confidence,
+        #     ai_reason=req.ai_reason,
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        pos = self._positions.get(req.symbol.upper())
+        is_reducing = pos is not None and ((pos.qty > 0 and req.side == OrderSide.SELL) or (pos.qty < 0 and req.side == OrderSide.BUY))
+        leg = "exit" if is_reducing else "entry"
         order = Order(
             client_order_id=req.client_order_id,
             symbol=req.symbol.upper(),
@@ -111,7 +143,9 @@ class PaperBroker(Broker):
             ai_verdict=req.ai_verdict,
             ai_confidence=req.ai_confidence,
             ai_reason=req.ai_reason,
+            leg=leg,
         )
+        # =============================================================================
         self._orders[order.id] = order
 
         price = self._last_price.get(order.symbol)

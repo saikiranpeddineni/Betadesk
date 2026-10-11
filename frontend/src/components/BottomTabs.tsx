@@ -102,7 +102,7 @@ function PositionsTable() {
             <td className="muted">{p.strategy}</td>
             <td className="r">
               <button
-                className="btn sm"
+                className="btn xs ghost"
                 onClick={(e) => {
                   e.stopPropagation();
                   api.closePosition(p.symbol).catch((err) =>

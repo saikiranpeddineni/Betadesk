@@ -47,6 +47,22 @@ class StrategyContext:
     # Exit timestamps keyed (strategy, symbol) for time-based re-entry unlocks.
     last_trade_exit_at: dict[tuple[str, str], datetime] = field(default_factory=dict)
 
+    # =============================================================================
+    # [MODIFIED 2026-10-07]: Premarket Auction & Session Intelligence
+    # ORIGINAL INTENT: StrategyContext only had mover_change_pct and intraday indicators.
+    # REASON FOR CHANGE: Expose exact Premarket High (PMH), Premarket Low (PML),
+    # Premarket Volume, and Premarket VWAP to all strategy evaluations.
+    # SAFE ROLLBACK: Additive fields with default None/0.0/False.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    pm_high: float | None = None
+    pm_low: float | None = None
+    pm_volume: float = 0.0
+    pm_vwap: float | None = None
+    is_premarket: bool = False
+    mover_rvol: float = 1.0
+    # =============================================================================
+
     def strategy_traded_today(self, strategy_name: str, symbol: str) -> bool:
         return symbol.upper() in self.trades_today_by_strategy.get(strategy_name, {})
 
@@ -57,7 +73,7 @@ class StrategyContext:
         if pnl is None:
             return False
         import os
-        if os.environ.get("BOT_ADAPTIVE_REENTRY") == "1":
+        if os.environ.get("BOT_ADAPTIVE_REENTRY", "1") == "1":
             return pnl <= 0
         return True
 

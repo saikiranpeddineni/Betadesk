@@ -144,7 +144,19 @@ def test_risk_manager_dynamic_daily_budget_governor(open_clock):
     cfg = RiskConfig(
         max_daily_loss_pct=3.0,
         risk_per_trade_pct=0.75,
-        max_dollar_risk=750.0,
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Ensure max_dollar_risk does not undercut budget governor
+        # ORIGINAL INTENT: max_dollar_risk=750.0 was above $640 budget governor limit.
+        # REASON FOR CHANGE: With 15% slippage buffer, 750*0.85 = $637.5, undercutting $640.
+        # Setting max_dollar_risk=1000.0 preserves $850 buffered risk so $640 governor binds.
+        # SAFE ROLLBACK: Original max_dollar_risk=750.0 preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_dollar_risk=750.0,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_dollar_risk=1000.0,
+        # =============================================================================
     )
     rm = RiskManager(cfg, open_clock)
     
@@ -186,12 +198,30 @@ def test_risk_manager_dynamic_daily_budget_governor(open_clock):
 
 def test_risk_manager_adaptive_ticker_de_risking(open_clock):
     """Verify a ticker with a prior loss today has its risk cut in half and requires VWAP reclamation."""
+    # =============================================================================
+    # [MODIFIED 2026-10-11]: Pass enable_ticker_derisking=True to test de-risking path
+    # ORIGINAL INTENT: Sized subsequent trade to half risk ($500 -> 125 shares).
+    # REASON FOR CHANGE: enable_ticker_derisking defaults to False in production to avoid
+    # crumb churn. Passing True here explicitly tests the de-risking execution path.
+    # SAFE ROLLBACK: Original RiskConfig without enable_ticker_derisking preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # cfg = RiskConfig(
+    #     max_daily_loss_pct=5.0,
+    #     risk_per_trade_pct=1.0,
+    #     max_dollar_risk=1000.0,
+    #     symbol_cooldown_minutes=0,  # disable time cooldown to test de-risking logic
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     cfg = RiskConfig(
         max_daily_loss_pct=5.0,
         risk_per_trade_pct=1.0,
         max_dollar_risk=1000.0,
         symbol_cooldown_minutes=0,  # disable time cooldown to test de-risking logic
+        enable_ticker_derisking=True,
     )
+    # =============================================================================
     rm = RiskManager(cfg, open_clock)
     
     account_ctx = AccountContext(
@@ -354,4 +384,93 @@ async def test_dead_money_invalidation_cut():
     eng.broker.close_position.assert_called_once()
     args, kwargs = eng.broker.close_position.call_args
     assert "Dead-Money Invalidation Cut" in kwargs["reason"]
+
+
+@pytest.mark.asyncio
+async def test_hard_structural_invalidation_ceiling_with_gemini_active():
+    """Verify that a position exceeding the hard max window (35m) without proof_r is cut mechanically even if Gemini votes HOLD."""
+    from unittest.mock import AsyncMock, MagicMock
+    from types import SimpleNamespace
+    from app.core.engine import TradingEngine
+    from app.ai.gemini_agent import GeminiExitDecision
+
+    eng = object.__new__(TradingEngine)
+    eng._peak_r = {"STALE": 0.20}  # Peak was only 0.20R (< 0.5R)
+    now = datetime(2026, 9, 30, 14, 0, tzinfo=UTC)
+    entry_ts = now - timedelta(minutes=36)  # 36 minutes old (> 35m hard ceiling)
+
+    pos = Position(
+        symbol="STALE",
+        qty=100,
+        avg_entry_price=100.0,
+        market_price=100.10,
+        stop_loss=98.0,
+    )
+    lot = SimpleNamespace(
+        initial_risk_per_share=2.0,
+        strategy="orb",
+        entry_ts=entry_ts,
+    )
+    eng.portfolio = SimpleNamespace(_lots={"STALE": lot})
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock(return_value=None)
+    eng._drain_fills = AsyncMock(return_value=None)
+    eng.settings = SimpleNamespace(bot_time_stop_min=30.0, bot_proof_r=0.5)
+
+    # Gemini council is enabled and votes HOLD
+    mock_gemini = MagicMock()
+    mock_gemini.enabled = True
+    mock_gemini.evaluate_exit = AsyncMock(return_value=GeminiExitDecision(
+        should_exit=False,
+        urgency="HOLD",
+        confidence=0.85,
+        reason="Gemini wants to hold indefinitely",
+    ))
+    eng.gemini_council = mock_gemini
+
+    new_closed = {
+        "STALE": pd.DataFrame([{"vwap": 100.0, "close": 100.10}])
+    }
+
+    closed = await eng._apply_time_stops([pos], now, new_closed)
+    assert closed is True
+    eng.broker.close_position.assert_called_once()
+    args, kwargs = eng.broker.close_position.call_args
+    assert "Structural Invalidation Cut" in kwargs["reason"]
+
+
+def test_gap_and_go_rejects_lower_high_fade_trap():
+    """Verify GapAndGo rejects candidates that drop far below the session high (like COIN/SHOP on Oct 6)."""
+    strat = GapAndGo()
+
+    start = datetime(2026, 10, 6, 9, 30, tzinfo=ET)
+    times = [start + timedelta(minutes=i) for i in range(25)]
+
+    # Stock gapped up at 09:30, ran to 191.86 high at bar 5, then collapsed to 189.40.
+    # At bar 24 (09:54 ET), price bounces to 190.64.
+    # High of day = 191.86. Current price = 190.64. Distance = 1.22.
+    # ATR = 0.65. Distance in ATR = 1.88 ATR (> 1.25 max_dist_high_atr floor).
+    highs = [188.8, 189.5, 190.2, 190.6, 191.2, 191.86] + [191.3, 191.3, 190.6, 190.2, 190.8, 191.0, 190.2, 190.3, 190.3, 190.0, 190.1, 190.0, 189.9, 190.1, 190.1, 190.4, 190.7, 190.7, 190.89]
+    closes = [188.6, 189.3, 190.1, 190.5, 190.8, 191.4] + [191.2, 191.0, 189.6, 190.2, 190.8, 190.7, 190.1, 190.2, 190.2, 189.8, 190.1, 189.9, 189.7, 190.0, 190.1, 190.3, 190.7, 190.6, 190.64]
+    opens = [187.9, 188.7, 189.3, 189.9, 190.9, 191.8] + [191.3, 191.3, 190.6, 189.7, 190.3, 190.9, 190.0, 189.9, 190.3, 190.0, 189.9, 190.0, 189.3, 189.6, 190.1, 190.3, 190.6, 190.4, 190.40]
+    lows = [187.9, 188.7, 189.3, 189.3, 190.8, 191.4] + [191.1, 191.0, 189.6, 189.7, 190.3, 190.7, 190.0, 189.9, 190.2, 189.8, 189.7, 189.7, 189.3, 189.6, 190.1, 190.3, 190.6, 190.4, 190.40]
+
+    df_trap = pd.DataFrame({
+        "open": opens,
+        "high": highs,
+        "low": lows,
+        "close": closes,
+        "volume": [1000.0] * 25,
+        "vwap": [190.0] * 25,
+        "atr14": [0.65] * 25,
+        "ema9": [190.3] * 25,
+        "ema20": [190.1] * 25,
+        "vol_z": [2.5] * 25,
+    }, index=times)
+
+    ctx = _make_strategy_ctx(mover_change_pct=5.0)
+    sig = strat.on_bar(ctx, "COIN", df_trap)
+    assert sig is None, "GapAndGo must reject lower-high fade bounce (> 1.25 ATR below session high)"
+
+
 

@@ -79,7 +79,7 @@ def test_multi_tier_peak_r_preservation(monkeypatch):
         assert pos.stop_loss == pytest.approx(104.0), "At +3.0R, stop must lock at least 2.0R ($104)"
 
         # 3. Trade reaches +8.0R (High 116.0, like NBIS):
-        # locked_r = max(8.0 - 1.0, 8.0 * 0.65) = max(7.0, 5.20) = 7.0R
+        # locked_r = max(8.0 - 1.0, 8.0 * 0.85) = max(7.0, 6.80) = 7.0R
         # Floor = 100 + 7.0 * 2 = 114.0
         b80 = _bar(112.0, 116.0, 111.0, 115.0)
         b.process_bar("SYM", b80, t0 + timedelta(minutes=3))
@@ -127,6 +127,93 @@ def test_active_stops_protects_when_broker_lags():
         assert closed is True, "Synthetic stop guard must trigger when active_stop is breached"
         await eng._drain_fills(t0 + timedelta(minutes=1))
         assert len(await b.positions()) == 0, "Position must be flattened by synthetic stop"
+        return True
+
+    assert asyncio.run(run())
+
+
+def test_daily_profit_lock_arms_and_protects_peak_day_pnl():
+    """Verify that daily profit lock arms at +$750 (+2.5R) and halts at 75% floor ($900 on $1,200 peak)."""
+    cfg = RiskConfig(
+        enable_daily_profit_lock=True,
+        daily_profit_lock_arm_pct=0.75,
+        daily_profit_lock_arm_dollars=750.0,
+        daily_profit_lock_giveback_pct=25.0,
+    )
+    risk = RiskManager(cfg, MarketClock(always_open=True))
+
+    ctx = AccountContext(
+        equity=101200.0,
+        cash=101200.0,
+        positions=[],
+        day_pnl=1200.0,  # Peak day pnl = +$1,200
+        session_start_equity=100000.0,
+        peak_equity=101200.0,
+        day_trades_today=3,
+        is_paper=True,
+    )
+
+    # 1. At peak $1,200: Lock arms, no halt yet
+    halt = risk.check_halts(ctx, now=NOW)
+    assert halt is None, "At peak $1,200, system should not halt yet"
+    assert risk._session_peak_pnl == pytest.approx(1200.0)
+
+    # 2. PnL pulls back slightly to $1,050 (above floor of $900)
+    ctx.day_pnl = 1050.0
+    ctx.equity = 101050.0
+    halt = risk.check_halts(ctx, now=NOW + timedelta(minutes=10))
+    assert halt is None, "PnL at $1,050 is above 75% floor ($900), no halt"
+
+    # 3. PnL decays to $900 (Floor reached: 25% giveback of $1,200 peak)
+    ctx.day_pnl = 900.0
+    ctx.equity = 100900.0
+    halt = risk.check_halts(ctx, now=NOW + timedelta(minutes=20))
+    assert halt == "daily", "Profit lock must trip when PnL reaches the 75% floor ($900)"
+    assert risk.daily_halted is True
+    assert "Daily profit locked" in risk.daily_halt_reason
+    assert "Floor: $900.00" in risk.daily_halt_reason
+
+
+def test_all_or_nothing_peak_r_harvest_at_multi_r(monkeypatch):
+    """Verify that All-or-Nothing mode executes 100% position exit at >= 2.0R when harvest is called."""
+    monkeypatch.setenv("BOT_ALL_OR_NOTHING_EXIT", "1")
+
+    async def run():
+        b = PaperBroker(starting_cash=100_000, slippage_bps=0, fill_market_on="immediate")
+        eng = _mk_engine(b)
+        t0 = NOW
+        b.update_price("AMD", 640.0, t0)
+
+        # Buy 34 shares of AMD at $640 with stop at $630 ($10 risk per share)
+        entry = await b.submit(OrderRequest(symbol="AMD", side=OrderSide.BUY, qty=34,
+                                            order_type=OrderType.MARKET, stop_loss=630.0, strategy="momentum", reason="entry"))
+        eng.recent_orders.appendleft(entry)
+        await eng._drain_fills(t0)
+
+        # Price rallies to $665 (+2.5R excursion, $850 peak profit)
+        b25 = _bar(645.0, 665.0, 644.0, 662.0)
+        b.process_bar("AMD", b25, t0 + timedelta(minutes=15))
+
+        # Mock gemini council returning HARVEST_ALL
+        class MockHarvestDec:
+            action = "HARVEST_ALL"
+            reason = "Climax volume exhaustion top"
+            target_r = 2.5
+
+        class MockGeminiCouncil:
+            enabled = True
+            async def evaluate_profit_harvest(self, **kwargs):
+                return MockHarvestDec()
+
+        eng.gemini_council = MockGeminiCouncil()
+
+        # Run protection
+        await eng._protect_open_winners(await b.positions(), {"AMD": pd.DataFrame([b25])})
+        await eng._drain_fills(t0 + timedelta(minutes=15))
+
+        positions = await b.positions()
+        assert len(positions) == 0, "In All-or-Nothing mode, HARVEST_ALL at >= 2.0R must close 100% of position"
+        assert eng.portfolio.realized_pnl > 700.0, "Realized PnL must capture peak gains"
         return True
 
     assert asyncio.run(run())

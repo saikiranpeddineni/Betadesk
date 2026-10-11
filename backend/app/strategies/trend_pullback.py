@@ -32,9 +32,9 @@ class TrendPullback(Strategy):
         Regime.VOLATILE: 0.80,
     }
     default_params = {
-        "min_er20": 0.45,       # Efficiency Ratio -- filter out sideways midday noise
+        "min_er20": 0.25,       # Efficiency Ratio -- allows healthy 1-min trend pullbacks without demanding vertical runaway trends
         "max_vol_z": 1.5,       # allow institutional support volume on the bounce
-        "min_wick_ratio": 0.25, # rejection wick must be >= 25% of candle range
+        "min_wick_ratio": 0.15, # rejection wick must be >= 15% of candle range
         "reward_risk": 2.5,
         "stop_atr_buffer": 0.75, # breathing room below swing low to eliminate 1-min noise shakeouts
     }

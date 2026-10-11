@@ -1,5 +1,7 @@
 """Tests for panic exit fixes, premature profit preservation, and win cooldown."""
 
+import json
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -10,8 +12,9 @@ import pytest
 
 from app.config import RiskConfig
 from app.core.clock import MarketClock
-from app.core.domain import OrderRequest, OrderSide, OrderType, Position, Signal, SignalAction, TradeRecord
+from app.core.domain import Order, OrderRequest, OrderSide, OrderStatus, OrderType, Position, Signal, SignalAction, TradeRecord
 from app.core.engine import TradingEngine
+from app.portfolio.tracker import PortfolioTracker
 from app.risk.manager import AccountContext, RiskDecision, RiskManager
 from app.strategies.base import StrategyContext
 from app.strategies.rsi_reversion import Rsi2Reversion
@@ -189,3 +192,223 @@ async def test_profit_floor_breach_precision():
     )
     await eng._protect_open_winners([pos_below_floor], {})
     eng.broker.close_position.assert_awaited_once_with("SOFI", reason="profit_floor_breached")
+
+
+@pytest.mark.asyncio
+async def test_engine_anti_panic_exit_guard_on_consolidation():
+    """Verify that engine blocks indicator fade panic-exits when trade is in minor consolidation,
+    stop loss is intact, and price holds VWAP support."""
+    eng = object.__new__(TradingEngine)
+    eng.broker = MagicMock()
+    eng.broker.close_position = AsyncMock(return_value=None)
+    eng.broker.positions = AsyncMock(return_value=[])
+    eng.data = MagicMock()
+    eng.risk = MagicMock()
+    eng.pipeline = MagicMock()
+    eng.publish = MagicMock()
+    eng.insights = MagicMock()
+    eng._regimes = {}
+    eng._daily_sma20 = {}
+    eng._mover_meta = {}
+    eng._last_exits = {}
+    eng._session_trade_map = MagicMock(return_value={})
+    eng.clock = MagicMock(session_date=lambda now: "2026-10-06")
+    eng._trail_water = {}
+    eng._scaled_out_symbols = set()
+    eng._peak_r = {}
+    eng.gemini_council = None  # Council offline to test engine deterministic defense
+
+    now = datetime(2026, 10, 6, 15, 20, tzinfo=UTC)
+    # Trade age: 20 mins (past 15m incubation)
+    opened_at = now - timedelta(minutes=20)
+    # Entry at 29.69, stop at 29.39 ($0.30 risk). Market price is 29.54 (-0.50R, in minor pullback)
+    pos = Position(
+        symbol="HIMS",
+        qty=300,
+        avg_entry_price=29.69,
+        market_price=29.54,
+        stop_loss=29.39,
+        opened_at=opened_at,
+    )
+    eng._current_position = AsyncMock(return_value=pos)
+    eng.portfolio = SimpleNamespace(
+        _lots={"HIMS": SimpleNamespace(entry_ts=opened_at, strategy="momentum", qty=300, initial_risk_per_share=0.30)}
+    )
+
+    # Strategy emits an indicator fade exit signal (e.g. EMA9 crossed back below EMA20)
+    mock_strat = MagicMock()
+    mock_strat.enabled = True
+    mock_strat.name = "momentum"
+    fade_sig = Signal(
+        symbol="HIMS",
+        action=SignalAction.EXIT,
+        confidence=0.8,
+        strategy="momentum",
+        reason="EMA9 crossed back below EMA20 -- momentum faded",
+        price=29.54,
+    )
+    mock_strat.on_bar = MagicMock(return_value=fade_sig)
+    eng.strategies = [mock_strat]
+
+    # Bar data: VWAP is 29.50 (price 29.54 is holding VWAP!), ATR is 0.15
+    df = pd.DataFrame(
+        {
+            "open": [29.60] * 50,
+            "high": [29.70] * 50,
+            "low": [29.50] * 50,
+            "close": [29.54] * 50,
+            "vwap": [29.50] * 50,
+            "atr14": [0.15] * 50,
+            "volume": [5000.0] * 50,
+        },
+        index=pd.date_range("2026-10-06 14:00", periods=50, freq="1min", tz="UTC"),
+    )
+    eng.data.frame = MagicMock(return_value=df)
+
+    await eng._evaluate_symbol("HIMS", pos, 100_000.0, now)
+
+    # Engine must SUPPRESS the panic exit because stop is intact and VWAP is holding!
+    eng.broker.close_position.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_restore_state_rebuilds_session_ticker_losses_and_peak_r():
+    """Verify that _restore_state reconstructs _session_ticker_losses, loss streaks,
+    and runner _peak_r across process restarts."""
+    eng = object.__new__(TradingEngine)
+    eng.mode = "paper"
+    eng.clock = MarketClock(always_open=True)
+    eng.db = MagicMock()
+    eng.portfolio = PortfolioTracker()
+    eng.risk = RiskManager(RiskConfig(), eng.clock)
+    eng._session_ticker_losses = {}
+    eng._peak_r = {}
+    eng._active_stops = {}
+    eng.recent_orders = deque()
+
+    today_date = eng.clock.session_date()
+    # Mock database returning a prior losing trade for VST today and NBIS entry order
+    nbis_entry_order = Order(
+        id="order-nbis-entry",
+        symbol="NBIS",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        qty=88,
+        price=245.00,
+        stop_loss=241.40,
+        strategy="orb",
+        status=OrderStatus.FILLED,
+        placed_at=datetime.now(UTC) - timedelta(hours=2),
+    )
+    eng.db.equity_history = MagicMock(return_value=[])
+    eng.db.recent_orders = MagicMock(return_value=[json.loads(nbis_entry_order.model_dump_json())])
+    eng.db.get_last_strategy = MagicMock(return_value="orb")
+
+    loss_trade = TradeRecord(
+        symbol="VST",
+        side="long",
+        qty=136,
+        entry_price=158.73,
+        exit_price=157.67,
+        entry_at=datetime.now(UTC) - timedelta(hours=2),
+        exit_at=datetime.now(UTC) - timedelta(hours=1),
+        pnl=-144.16,
+        pnl_pct=-0.67,
+        r_multiple=-1.0,
+        strategy="orb",
+    )
+    eng.db.recent_trades = MagicMock(return_value=[json.loads(loss_trade.model_dump_json())])
+
+    # Mock open position on NBIS that was entered at 245.00 with stop at 241.40 ($3.60 risk), current px 250.40
+    nbis_pos = Position(
+        symbol="NBIS",
+        qty=88,
+        avg_entry_price=245.00,
+        market_price=250.40,
+        stop_loss=251.54,
+        opened_at=datetime.now(UTC) - timedelta(hours=2),
+        strategy="orb",
+    )
+    eng.broker = MagicMock()
+    eng.broker.positions = AsyncMock(return_value=[nbis_pos])
+
+    # Bar history shows NBIS peaked at 252.20 (+2.0R) earlier
+    bar_df = pd.DataFrame(
+        {
+            "high": [248.0, 252.20, 250.40],
+            "low": [245.0, 247.0, 249.50],
+            "close": [247.5, 251.5, 250.40],
+        },
+        index=[
+            datetime.now(UTC) - timedelta(minutes=90),
+            datetime.now(UTC) - timedelta(minutes=45),
+            datetime.now(UTC) - timedelta(minutes=5),
+        ],
+    )
+    eng.data = MagicMock()
+    eng.data.frame = MagicMock(return_value=bar_df)
+
+    account = SimpleNamespace(equity=100_000.0)
+    await eng._restore_state("paper", account)
+
+    # 1. VST's loss memory must be reconstructed
+    assert "VST" in eng._session_ticker_losses
+    assert eng._session_ticker_losses["VST"]["loss_count"] == 1
+    assert eng._session_ticker_losses["VST"]["total_loss"] == pytest.approx(-144.16)
+    assert eng.risk.symbol_loss_streaks["VST"] == 1
+
+    # 2. NBIS's peak R must be reconstructed from historical high (252.20 -> +2.0R)
+    assert "NBIS" in eng._peak_r
+    expected_peak_r = (252.20 - 245.00) / (245.00 - 241.40)
+    assert eng._peak_r["NBIS"] == pytest.approx(expected_peak_r, rel=1e-2)
+    assert eng._active_stops["NBIS"] == pytest.approx(251.54)
+
+
+@pytest.mark.asyncio
+async def test_alpaca_update_stop_loss_monotonic_ratchet():
+    """Verify that alpaca.update_stop_loss refuses to downgrade an existing active stop order."""
+    from app.brokers.alpaca import AlpacaBroker
+
+    broker = object.__new__(AlpacaBroker)
+    broker._client = MagicMock()
+    broker._meta = {}
+    broker._working_entry_ids = set()
+
+    # Active stop order on Alpaca is currently at 251.54
+    mock_order = SimpleNamespace(id="stop-123", qty=88, side="sell", type="stop", stop_price="251.54")
+    broker._client.get_orders = MagicMock(return_value=[mock_order])
+
+    # Position is long with market price comfortably above both stops
+    pos = SimpleNamespace(qty="88", current_price="253.00")
+    broker._client.get_open_position = MagicMock(return_value=pos)
+
+    # Case A: Attempting to downgrade stop to 250.81 must be REFUSED and return True without calling replace
+    result_lower = await broker.update_stop_loss("NBIS", 250.81)
+    assert result_lower is True
+    broker._client.replace_order_by_id.assert_not_called()
+
+    # Case B: Upgrading stop to 251.80 is accepted and replaces order
+    broker._client.replace_order_by_id.return_value = SimpleNamespace(id="stop-456")
+    result_higher = await broker.update_stop_loss("NBIS", 251.80)
+    assert result_higher is True
+    broker._client.replace_order_by_id.assert_called_once()
+
+
+def test_risk_manager_locks_out_symbol_after_max_daily_losses():
+    """Verify that RiskManager enforces a hard lockout once a symbol reaches symbol_max_daily_losses."""
+    cfg = RiskConfig(symbol_max_daily_losses=2)
+    rm = RiskManager(cfg, MarketClock(always_open=True))
+    rm.symbol_loss_streaks["MU"] = 2
+
+    sig = Signal(symbol="MU", action=SignalAction.ENTER_LONG, price=100.0, stop_loss=98.0, strategy="momentum", confidence=0.8)
+    ctx = AccountContext(
+        equity=100_000.0, cash=50_000.0, buying_power=100_000.0, positions=[],
+        day_pnl=-300.0, session_start_equity=100_000.0, peak_equity=100_000.0, day_trades_today=2
+    )
+    df = pd.DataFrame({"close": [100.0]*10, "volume": [1000.0]*10, "vwap": [99.0]*10})
+
+    dec = rm.evaluate_entry(sig, ctx, df)
+    assert dec.approved is False
+    assert "maximum daily loss limit" in dec.reason
+
+

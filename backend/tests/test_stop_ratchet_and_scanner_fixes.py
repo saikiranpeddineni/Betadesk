@@ -54,6 +54,47 @@ async def test_alpaca_update_stop_loss_market_price_guard():
     assert res_short is False
 
 
+@pytest.mark.asyncio
+async def test_alpaca_update_stop_loss_heals_order_already_replaced():
+    """Ensure update_stop_loss auto-heals when Alpaca returns 42210000 'order already replaced'."""
+    broker = object.__new__(AlpacaBroker)
+    broker._client = MagicMock()
+    broker._own_working_entries = lambda raw: set()
+    broker._meta = {}
+
+    # Short position on HOOD: qty -33, market price 112.00, target stop 113.35 (> market price)
+    short_pos = SimpleNamespace(qty="-33", current_price="112.00")
+    broker._client.get_open_position = MagicMock(return_value=short_pos)
+
+    # Mock an initial open stop order with id "stale-order-1"
+    stale_order = SimpleNamespace(id="stale-order-1", type="stop", side="buy", qty="33", stop_price="114.00")
+
+    # 1st call to get_orders returns stale_order
+    # 2nd call to get_orders (fresh query in Case 3) returns a newly created order already at 113.35
+    replaced_order = SimpleNamespace(id="new-order-2", type="stop", side="buy", qty="33", stop_price="113.35")
+    broker._client.get_orders = MagicMock(side_effect=[[stale_order], [replaced_order]])
+
+    # replace_order_by_id raises the exact Alpaca exception reported by user
+    broker._client.replace_order_by_id = MagicMock(
+        side_effect=Exception('{"code":42210000,"message":"order already replaced"}')
+    )
+
+    res = await broker.update_stop_loss("HOOD", 113.35)
+    assert res is True, "Failed to auto-heal order already replaced"
+
+    # Also test scenario where fresh order query does NOT have 113.35 yet -> cancels & submits clean stop
+    unrelated_order = SimpleNamespace(id="old-bracket-1", type="stop", side="buy", qty="33", stop_price="115.00")
+    broker._client.get_orders = MagicMock(side_effect=[[stale_order], [unrelated_order]])
+    broker._client.cancel_order_by_id = MagicMock()
+    broker._client.submit_order = MagicMock(return_value=SimpleNamespace(id="clean-stop-3"))
+
+    res2 = await broker.update_stop_loss("HOOD", 113.35)
+    assert res2 is True
+    broker._client.cancel_order_by_id.assert_called_with("old-bracket-1")
+    broker._client.submit_order.assert_called_once()
+
+
+
 def test_engine_trail_candidate_market_price_guard():
     """Ensure _trail_candidate never emits stop prices that penetrate the live market."""
     eng = object.__new__(TradingEngine)
@@ -403,6 +444,100 @@ async def test_cross_strategy_ticker_memory_blocks_reentry():
     eng.pipeline.process = MagicMock(return_value=([sig_high_conf], []))
     await eng._handle_entries("MRNA", [sig_high_conf], df_dummy, Regime.TREND_UP, utcnow())
     eng.risk.evaluate_entry.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_scanner_blocks_otc_assets_in_discovery():
+    """Verify _all_tradable_symbols strictly excludes OTC, Crypto, and non-major exchanges."""
+    from app.core.scanner import MarketScanner
+
+    scanner = object.__new__(MarketScanner)
+    scanner._universe_cache = None
+    scanner._tclient = MagicMock()
+
+    class DummyAsset:
+        def __init__(self, symbol, exchange, tradable=True, shortable=True):
+            self.symbol = symbol
+            self.exchange = exchange
+            self.tradable = tradable
+            self.shortable = shortable
+
+    scanner._tclient.get_all_assets.return_value = [
+        DummyAsset("AAPL", "NASDAQ"),
+        DummyAsset("GME", "NYSE"),
+        DummyAsset("SPY", "ARCA"),
+        DummyAsset("BATS_SYM", "BATS"),
+        DummyAsset("OTC_TRASH", "OTC"),
+        DummyAsset("CRYPTO_DOGE", "CRYPTO"),
+        DummyAsset("PINK_SHEET", ""),
+    ]
+
+    symbols = await scanner._all_tradable_symbols()
+    assert "AAPL" in symbols
+    assert "GME" in symbols
+    assert "SPY" in symbols
+    assert "BATS_SYM" in symbols
+    assert "OTC_TRASH" not in symbols
+    assert "CRYPTO_DOGE" not in symbols
+    assert "PINK_SHEET" not in symbols
+
+
+@pytest.mark.asyncio
+async def test_scanner_stage1_filters_illiquid_and_flat_movers():
+    """Verify _stage1 drops discovered live movers that have < $250k dollar vol or flat price action."""
+    from app.core.scanner import MarketScanner
+
+    scanner = object.__new__(MarketScanner)
+    scanner.risk_config = None
+    scanner.core_watchlist = []
+    scanner.use_screener = True
+    scanner.data = MagicMock()
+    scanner._daily_cache = {}
+
+    # 3 discovered live movers:
+    # 1. ILLIQ: 10,000 shares * $5 = $50k volume (< $250k) -> must be rejected
+    # 2. FLAT: 200,000 shares * $5 = $1M volume, but high == low (0% range) -> must be rejected
+    # 3. MOVER: 100,000 shares * $5 = $500k volume, 5% range -> must be accepted
+    scanner._fetch_alpaca_movers = AsyncMock(return_value=[
+        {"symbol": "ILLIQ", "direction": "gainer", "change_pct": 10.0, "price": 5.0},
+        {"symbol": "FLAT", "direction": "gainer", "change_pct": 5.0, "price": 5.0},
+        {"symbol": "MOVER", "direction": "gainer", "change_pct": 12.0, "price": 5.0},
+    ])
+
+    dates = pd.date_range(end=datetime.now(UTC), periods=10, freq="D")
+
+    df_illiq = pd.DataFrame({
+        "open": [5.0] * 10, "high": [5.5] * 10, "low": [4.8] * 10, "close": [5.0] * 10,
+        "volume": [10_000.0] * 10,
+    }, index=dates)
+
+    df_flat = pd.DataFrame({
+        "open": [5.0] * 10, "high": [5.0] * 10, "low": [5.0] * 10, "close": [5.0] * 10,
+        "volume": [200_000.0] * 10,
+    }, index=dates)
+
+    df_mover = pd.DataFrame({
+        "open": [5.0] * 10, "high": [5.5] * 10, "low": [4.9] * 10, "close": [5.2] * 10,
+        "volume": [100_000.0] * 10,
+    }, index=dates)
+
+    async def mock_history(sym, *args, **kwargs):
+        if sym == "ILLIQ":
+            return df_illiq
+        if sym == "FLAT":
+            return df_flat
+        if sym == "MOVER":
+            return df_mover
+        return None
+
+    scanner.data.history = AsyncMock(side_effect=mock_history)
+
+    passed = await scanner._stage1(datetime.now(UTC))
+    passed_symbols = [c["symbol"] for c in passed]
+
+    assert "MOVER" in passed_symbols
+    assert "ILLIQ" not in passed_symbols
+    assert "FLAT" not in passed_symbols
 
 
 

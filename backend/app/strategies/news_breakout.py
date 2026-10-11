@@ -39,9 +39,9 @@ class NewsBreakout(Strategy):
     default_params = {
         "atr_stop_mult": 1.25,      # Calibrated stop (tightened from 2.0 to prevent large drawdowns)
         "reward_risk": 2.0,         # 2.0R profit target
-        "entry_cutoff_time": "14:00",  # Allow morning and afternoon catalyst continuation drives
+        "entry_cutoff_time": "15:30",  # Allow morning and afternoon catalyst continuation drives
         "start_time": "09:45",      # Configurable start time (engine configures 09:30)
-        "max_stretch_atr": 2.0,     # Don't chase shocks already extended from VWAP
+        "max_stretch_atr": 5.5,     # Allow explosive catalyst runners without chasing blowoffs > 5.5 ATR
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -117,8 +117,15 @@ class NewsBreakout(Strategy):
         vol_z = ctx.facts.volume_z
         atr = float(last_row.get("atr14", close_px * 0.01))
 
-        # Only process high-conviction SHOCK events with volume confirmation
-        if ctx.event_type != EventType.SHOCK or vol_z < 2.0:
+        # Only process high-conviction SHOCK or catalyst EXPANSION events with volume confirmation
+        if ctx.event_type not in (EventType.SHOCK, EventType.EXPANSION) or vol_z < 0.8:
+            return None
+
+        # Require an actual catalyst condition (gap or intraday velocity)
+        dist_open = ctx.facts.distance_from_open_pct or 0.0
+        gap_pct = ctx.facts.gap_pct or 0.0
+        has_catalyst = abs(gap_pct) >= 1.0 or abs(dist_open) >= 1.0 or vol_z >= 1.5
+        if not has_catalyst:
             return None
 
         # Shock bars that closed with wick-dominant rejection get faded next --
@@ -126,14 +133,32 @@ class NewsBreakout(Strategy):
         if not ctx.facts.is_accepted:
             return None
 
-        # Chasing an extended move inverts reward:risk; block by ATR-stretch.
+        # =============================================================================
+        # [MODIFIED 2026-10-06]: Extend 10:00 AM Reversal window to 10:15 ET and tighten max stretch
+        # ORIGINAL INTENT: Window was 09:55 to 10:05 with 2.5 ATR stretch.
+        # REASON FOR CHANGE: At 10:07 ET, AVBP shorted on a panic climax bar stretched 3.25 ATR from VWAP,
+        # which reversed immediately into a short squeeze. Expanding window to 10:15 ET and capping stretch
+        # to 2.0 ATR prevents shorting the climax bottom and buying parabolic top wicks.
+        # SAFE ROLLBACK: Original 09:55-10:05 code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # effective_max_stretch = self.params["max_stretch_atr"]
+        # if time(9, 55) <= now_time <= time(10, 5):
+        #     effective_max_stretch = min(2.5, effective_max_stretch)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        effective_max_stretch = self.params["max_stretch_atr"]
+        if time(9, 55) <= now_time <= time(10, 15):
+            effective_max_stretch = min(2.0, effective_max_stretch)
+        # =============================================================================
+
         long_ok, _ = _entry_location_assessment(
             symbol, close_px, vwap, atr, OrderSide.BUY,
-            max_stretch_atr=self.params["max_stretch_atr"],
+            max_stretch_atr=effective_max_stretch,
         )
         short_ok, _ = _entry_location_assessment(
             symbol, close_px, vwap, atr, OrderSide.SELL,
-            max_stretch_atr=self.params["max_stretch_atr"],
+            max_stretch_atr=effective_max_stretch,
         )
 
         rr = self.params.get("reward_risk", 2.0)
@@ -148,55 +173,131 @@ class NewsBreakout(Strategy):
 
         session_high_prev = float(today_df["high"].iloc[:-1].max()) if len(today_df) >= 3 else open_today
         session_low_prev = float(today_df["low"].iloc[:-1].min()) if len(today_df) >= 3 else open_today
+        recent_high_15m = float(today_df["high"].iloc[-15:].max()) if len(today_df) >= 5 else session_high_prev
+        recent_low_15m = float(today_df["low"].iloc[-15:].min()) if len(today_df) >= 5 else session_low_prev
 
-        # 2. Long Setup: Price above VWAP, Gap > 0, holding above open print, green trigger bar closing near highs, breaking session high
+        # 2. Long Setup: Price above VWAP, Gap > 0 or Intraday Surge > 0, holding above open print, green trigger bar closing near highs, breaking session high or 15m high
+        gap_up = gap_pct > 0 or dist_open > 0
+        is_breakout_long = (close_px >= session_high_prev * 0.995) or (close_px >= recent_high_15m * 0.998)
         if (
             close_px > vwap
-            and ctx.facts.gap_pct > 0
+            and gap_up
             and long_ok
             and close_px >= open_today
             and is_green_bar
-            and close_ratio_long >= 0.50
-            and close_px >= session_high_prev * 0.998
+            and close_ratio_long >= 0.45
+            and is_breakout_long
         ):
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Premarket High Resistance Guard & Multi-R Shock Expansion
+            # ORIGINAL INTENT: Entered immediately upon breaking session/15m high with static 2.0R target.
+            # REASON FOR CHANGE: If entry is trapped < 0.35 ATR under PMH, price hits heavy premarket
+            # supply and reverses into stop. If price clears PMH, expand target to 3.25R for higher profit.
+            # SAFE ROLLBACK: Original signal emission preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = close_px - self.params["atr_stop_mult"] * atr
+            # target = close_px + (close_px - stop) * rr
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_LONG,
+            #     confidence=0.85,
+            #     strategy=self.name,
+            #     reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge",
+            #     price=close_px,
+            #     stop_loss=round(stop, 4),
+            #     scale_out_target=round(target, 4),
+            #     trail_stop_dist=round(close_px - stop, 4),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            pm_tag = ""
+            conf_long = 0.85
+            rr_long = rr
+            if getattr(ctx, "pm_high", None) is not None:
+                if close_px < ctx.pm_high and (ctx.pm_high - close_px) < 0.35 * atr:
+                    return None  # overhead resistance trap under PMH
+                if close_px >= ctx.pm_high * 0.998:
+                    conf_long = 0.90
+                    rr_long = max(rr_long, 3.25)
+                    pm_tag = f" + cleared PMH ${ctx.pm_high:.2f}"
+
             stop = close_px - self.params["atr_stop_mult"] * atr
-            target = close_px + (close_px - stop) * rr
+            target = close_px + (close_px - stop) * rr_long
 
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=0.85,
+                confidence=conf_long,
                 strategy=self.name,
-                reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Gap Up",
+                reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge{pm_tag}",
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(close_px - stop, 4),
             )
+            # =============================================================================
 
-        # 3. Short Setup: Price below VWAP, Gap < 0, holding below open print, red trigger bar closing near lows, breaking session low
+        # 3. Short Setup: Price below VWAP, Gap < 0 or Intraday Dump < 0, holding below open print, red trigger bar closing near lows, breaking session low or 15m low
+        gap_down = gap_pct < 0 or dist_open < 0
+        is_breakdown_short = (close_px <= session_low_prev * 1.005) or (close_px <= recent_low_15m * 1.002)
         if (
             close_px < vwap
-            and ctx.facts.gap_pct < 0
+            and gap_down
             and short_ok
             and close_px <= open_today
             and is_red_bar
-            and close_ratio_short >= 0.50
-            and close_px <= session_low_prev * 1.002
+            and close_ratio_short >= 0.45
+            and is_breakdown_short
         ):
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Premarket Low Support Guard & Multi-R Breakdown
+            # ORIGINAL INTENT: Entered short with static 2.0R target.
+            # REASON FOR CHANGE: Reject shorting into premarket buy walls (<0.35 ATR above PML);
+            # expand target to 3.25R when breaking below PML.
+            # SAFE ROLLBACK: Original signal emission preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = close_px + self.params["atr_stop_mult"] * atr
+            # target = close_px - (stop - close_px) * rr
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_SHORT,
+            #     confidence=0.85,
+            #     strategy=self.name,
+            #     reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down",
+            #     price=close_px,
+            #     stop_loss=round(stop, 4),
+            #     scale_out_target=round(target, 4),
+            #     trail_stop_dist=round(stop - close_px, 4),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            pm_short_tag = ""
+            conf_short = 0.85
+            rr_short = rr
+            if getattr(ctx, "pm_low", None) is not None:
+                if close_px > ctx.pm_low and (close_px - ctx.pm_low) < 0.35 * atr:
+                    return None  # bounce support trap above PML
+                if close_px <= ctx.pm_low * 1.002:
+                    conf_short = 0.90
+                    rr_short = max(rr_short, 3.25)
+                    pm_short_tag = f" + broke PML ${ctx.pm_low:.2f}"
+
             stop = close_px + self.params["atr_stop_mult"] * atr
-            target = close_px - (stop - close_px) * rr
+            target = close_px - (stop - close_px) * rr_short
 
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=0.85,
+                confidence=conf_short,
                 strategy=self.name,
-                reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down",
+                reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down{pm_short_tag}",
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(stop - close_px, 4),
             )
+            # =============================================================================
 
         return None

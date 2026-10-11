@@ -39,6 +39,8 @@ export interface RiskConfig {
   ml_confidence_threshold: number;
   enable_ai_agent_gate?: boolean;
   gemini_model?: string;
+  allow_short_trades?: boolean;
+  bot_incubation_minutes?: number;
 }
 
 export interface GeminiStatus {
@@ -65,6 +67,7 @@ export interface Status {
   broker: string | null;
   market: MarketStatus;
   watchlist: string[];
+  pinned_symbols?: string[];
   risk: RiskStatus;
   model: ModelInfo;
   gemini?: GeminiStatus;

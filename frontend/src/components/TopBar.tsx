@@ -93,9 +93,9 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
         <span style={{ fontWeight: 600 }}>
           {status?.gemini?.enabled
             ? status.gemini.has_key
-              ? `Gemini: ${status.gemini.model}`
-              : "Gemini: Local Quant"
-            : "Gemini: Off"}
+              ? `Gemini ${status.gemini.model.replace("gemini-", "").replace("-flash-lite", " Lite").replace("-flash", " Flash")}`
+              : "Gemini Local"
+            : "Gemini Off"}
         </span>
       </span>
 

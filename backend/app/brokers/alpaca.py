@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 
 from app.brokers.base import Broker, Fill
 from app.core.domain import (
@@ -211,6 +211,45 @@ class AlpacaBroker(Broker):
                 f"{req.symbol}: trailing stop dist {req.trail_stop_dist:g} will be ratcheted "
                 f"engine-side via stop replacements",
             )
+        # =============================================================================
+        # [MODIFIED 2026-10-07]: Alpaca Extended-Hours & Premarket Compatibility
+        # ORIGINAL INTENT: Always passed standard DAY orders with BRACKET/OTO order classes.
+        # REASON FOR CHANGE: Alpaca API rejects BRACKET and OTO orders in extended hours (4:00-9:30 ET),
+        # and requires extended_hours=True and LimitOrderRequest.
+        # SAFE ROLLBACK: Original parameter construction preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # kwargs: dict = {
+        #     "symbol": req.symbol.upper(),
+        #     "qty": qty,
+        #     "side": side,
+        #     "time_in_force": TimeInForce.DAY,
+        #     "client_order_id": req.client_order_id,
+        # }
+        # if req.stop_loss is not None or req.take_profit is not None:
+        #     from alpaca.trading.enums import OrderClass
+        #     if req.stop_loss is not None and req.take_profit is not None:
+        #         kwargs["order_class"] = OrderClass.BRACKET
+        #     else:
+        #         kwargs["order_class"] = OrderClass.OTO
+        #     is_subdollar = (req.limit_price is not None and req.limit_price < 1.0) or (req.stop_loss is not None and req.stop_loss < 1.0)
+        #     dec = 4 if is_subdollar else 2
+        #     if req.stop_loss is not None:
+        #         kwargs["stop_loss"] = StopLossRequest(stop_price=round(req.stop_loss, dec))
+        #     if req.take_profit is not None:
+        #         kwargs["take_profit"] = TakeProfitRequest(limit_price=round(req.take_profit, dec))
+        # if req.order_type == OrderType.LIMIT:
+        #     dec = 4 if (req.limit_price is not None and req.limit_price < 1.0) else 2
+        #     request = LimitOrderRequest(limit_price=round(req.limit_price, dec), **kwargs)
+        # else:
+        #     request = MarketOrderRequest(**kwargs)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        from zoneinfo import ZoneInfo
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+        is_extended = (time(4, 0) <= now_et.time() < time(9, 30)) or (time(16, 0) <= now_et.time() < time(20, 0))
+        is_extended_limit = is_extended and req.limit_price is not None
+
         kwargs: dict = {
             "symbol": req.symbol.upper(),
             "qty": qty,
@@ -218,7 +257,10 @@ class AlpacaBroker(Broker):
             "time_in_force": TimeInForce.DAY,
             "client_order_id": req.client_order_id,
         }
-        if req.stop_loss is not None or req.take_profit is not None:
+        if is_extended_limit:
+            kwargs["extended_hours"] = True
+
+        if not is_extended_limit and (req.stop_loss is not None or req.take_profit is not None):
             from alpaca.trading.enums import OrderClass
 
             if req.stop_loss is not None and req.take_profit is not None:
@@ -232,12 +274,20 @@ class AlpacaBroker(Broker):
                 kwargs["stop_loss"] = StopLossRequest(stop_price=round(req.stop_loss, dec))
             if req.take_profit is not None:
                 kwargs["take_profit"] = TakeProfitRequest(limit_price=round(req.take_profit, dec))
+        elif is_extended_limit and req.stop_loss is not None:
+            applog.info(
+                "broker.alpaca",
+                f"{req.symbol}: Extended-hours order (extended_hours=True) -- Alpaca prohibits bracket/OTO in premarket. "
+                f"Stop loss ${req.stop_loss:.2f} is guarded engine-side by synthetic stop monitor.",
+            )
 
-        if req.order_type == OrderType.LIMIT:
-            dec = 4 if (req.limit_price is not None and req.limit_price < 1.0) else 2
-            request = LimitOrderRequest(limit_price=round(req.limit_price, dec), **kwargs)
+        if req.order_type == OrderType.LIMIT or is_extended_limit:
+            lim_px = req.limit_price
+            dec = 4 if (lim_px is not None and lim_px < 1.0) else 2
+            request = LimitOrderRequest(limit_price=round(lim_px, dec), **kwargs)
         else:
             request = MarketOrderRequest(**kwargs)
+        # =============================================================================
 
         effective_stop = req.stop_loss
         try:
@@ -586,29 +636,86 @@ class AlpacaBroker(Broker):
                     )
                     return False
 
-            # Case 1: Existing stop order already at requested price
+            # =============================================================================
+            # [MODIFIED 2026-10-07]: Strict Monotonic Ratchet Guard
+            # ORIGINAL INTENT: Only checked if current_stop == stop_price. Did not prevent lowering
+            # a long stop or raising a short stop if a lower/worse floor was passed by caller.
+            # REASON FOR CHANGE: Forensic audit proved that during process restarts, NBIS's stop on
+            # Alpaca was downgraded from $251.54 to $250.81, surrendering $150 of peak gains.
+            # Stops must ONLY ratchet in the trader's favor (upwards for longs, downwards for shorts).
+            # SAFE ROLLBACK: Original equality check preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # Case 1: Existing stop order already at requested price
+            # for o in stop_orders:
+            #     current_stop = float(o.stop_price) if getattr(o, "stop_price", None) else None
+            #     if current_stop is not None and abs(current_stop - stop_price) < 0.01:
+            #         return True
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Case 1: Existing stop order already at or more favorable than requested price
             for o in stop_orders:
                 current_stop = float(o.stop_price) if getattr(o, "stop_price", None) else None
-                if current_stop is not None and abs(current_stop - stop_price) < 0.01:
-                    return True
+                if current_stop is not None:
+                    if abs(current_stop - stop_price) < 0.01:
+                        return True
+                    # Refuse downgrades: never lower a long stop, never raise a short stop
+                    if is_long and stop_price < current_stop - 0.01:
+                        applog.warning(
+                            "broker.alpaca",
+                            f"{symbol}: Refusing to downgrade stop for long: requested {stop_price:.2f} < existing active {current_stop:.2f}. Retaining higher stop.",
+                        )
+                        return True
+                    elif not is_long and stop_price > current_stop + 0.01:
+                        applog.warning(
+                            "broker.alpaca",
+                            f"{symbol}: Refusing to downgrade stop for short: requested {stop_price:.2f} > existing active {current_stop:.2f}. Retaining lower stop.",
+                        )
+                        return True
+            # =============================================================================
 
             # Case 2: Try replacing existing stop order directly
             needs_bracket_unlock = False
             for o in stop_orders:
                 try:
                     req = ReplaceOrderRequest(stop_price=round(stop_price, 2))
-                    await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
+                    res = await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
+                    if res and hasattr(res, "id"):
+                        self._meta[str(res.id)] = ("alpaca", "stop_loss")
                     return True
                 except Exception as e:  # noqa: BLE001
-                    err_str = str(e).lower()
-                    if "advanced orders" in err_str or "unable to replace" in err_str:
-                        needs_bracket_unlock = True
-                        break  # fall through to clean bracket unlock replacement
-                    applog.warning("broker.alpaca", f"replace_order_by_id for {symbol} failed: {e}")
-                    raise
+                    applog.warning("broker.alpaca", f"replace_order_by_id for {symbol} ({o.id}) failed: {e}")
+                    needs_bracket_unlock = True
+                    break
 
-            # Case 3: Advanced bracket or missing stop -> cancel all protective legs to unlock held shares
+            # Case 3: Advanced bracket, already replaced, or missing stop -> verify or cancel all protective legs to unlock held shares
             if needs_bracket_unlock or not stop_orders:
+                # Re-query open orders: check if a replacement order already landed at target stop_price
+                try:
+                    fresh_raw = await asyncio.to_thread(
+                        self._client.get_orders,
+                        GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()]),
+                    )
+                    fresh_stops = [
+                        fo for fo in fresh_raw
+                        if str(fo.id) not in own_entries and "stop" in _resolve_type(fo.type)
+                    ]
+                    for fo in fresh_stops:
+                        fo_stop = float(fo.stop_price) if getattr(fo, "stop_price", None) else None
+                        if fo_stop is not None and abs(fo_stop - stop_price) < 0.01:
+                            applog.info(
+                                "broker.alpaca",
+                                f"{symbol}: stop order already active at requested price {stop_price:.2f} ({fo.id})",
+                            )
+                            return True
+                    # If not already at stop_price, refresh all_protective to cleanly cancel and replace
+                    all_protective = [
+                        fo for fo in fresh_raw
+                        if str(fo.id) not in own_entries and ("stop" in _resolve_type(fo.type) or "limit" in _resolve_type(fo.type))
+                    ]
+                except Exception:
+                    pass
+
                 for o in all_protective:
                     try:
                         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))

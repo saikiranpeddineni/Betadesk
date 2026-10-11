@@ -23,5 +23,9 @@ You must explicitly refer to this rule **EVERY TIME** you propose or make a code
   3. Why this change will not impact the profitable strategies.
 - This log should be documented in the conversation and/or in the code comments as required.
 
-## 4. Verification
-- Before making any code change, state: "Applying Profitability Preservation Rule:" and briefly explain how the planned change strictly isolates the fix and preserves all profitable code.
+## 4. Verification & Code Preservation
+- Before making any code change, state: "Applying Profitability Preservation Rule and Code Modification Policy:"
+- Strictly adhere to `code_modification_policy.md`:
+  1. Read all previous comments to understand the original intent.
+  2. NEVER delete old code; comment it out in place.
+  3. Clearly annotate the reasons for the new code.
