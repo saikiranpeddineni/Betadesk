@@ -569,29 +569,10 @@ class RiskManager:
                 f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents single/double-digit pnl churn",
             )
 
-        # 10. Take-profit synthesis and direction validation
+        # 10. Gemini owns discretionary profit exits and scale-outs. Strategies
+        # may provide target hints as Gemini telemetry, but never attach an
+        # autonomous take-profit/scale-out/trailing instruction to the broker order.
         side = OrderSide.BUY if signal.action == SignalAction.ENTER_LONG else OrderSide.SELL
-        take_profit = signal.take_profit
-        # When a scale_out_target is set the strategy is using "bank half, trail half":
-        # the partial scale-out IS the intended partial exit, and the runner must have no
-        # hard ceiling.  Skip auto-synthesis so the trailing stop can let it run freely.
-        if take_profit is None and not signal.omit_take_profit and signal.scale_out_target is None:
-            take_profit = (
-                price + 2.0 * stop_distance if side == OrderSide.BUY else price - 2.0 * stop_distance
-            )
-        elif take_profit is not None:
-            # Validate direction
-            if side == OrderSide.BUY and take_profit <= price:
-                return RiskDecision(False, f"long take-profit must be above entry ({take_profit:.4f} <= {price:.4f})")
-            if side == OrderSide.SELL and take_profit >= price:
-                return RiskDecision(False, f"short take-profit must be below entry ({take_profit:.4f} >= {price:.4f})")
-
-        scale_out_target = signal.scale_out_target
-        if scale_out_target is not None:
-            if side == OrderSide.BUY and scale_out_target <= price:
-                return RiskDecision(False, f"long scale-out target must be above entry ({scale_out_target:.4f} <= {price:.4f})")
-            if side == OrderSide.SELL and scale_out_target >= price:
-                return RiskDecision(False, f"short scale-out target must be below entry ({scale_out_target:.4f} >= {price:.4f})")
 
         # 11. Broker stop-price sanity: stop must be strictly positive and on the correct side
         executable_stop = round(stop_loss, 2)
@@ -620,9 +601,9 @@ class RiskManager:
             order_type=order_type,
             limit_price=limit_price,
             stop_loss=executable_stop,
-            take_profit=round(take_profit, 2) if take_profit is not None else None,
-            scale_out_target=round(scale_out_target, 2) if scale_out_target is not None else None,
-            trail_stop_dist=round(effective_trail, 4) if effective_trail is not None else None,
+            take_profit=None,
+            scale_out_target=None,
+            trail_stop_dist=None,
             strategy=signal.strategy,
             reason=signal.reason,
         )
