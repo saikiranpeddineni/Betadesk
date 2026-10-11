@@ -148,10 +148,18 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                 )
 
-            conf = float(result.get("confidence", 0.80))
+            conf = max(0.0, min(1.0, float(result.get("confidence", 0.80))))
             trap = str(result.get("trap_risk", "LOW")).upper().strip()
-            reason = str(result.get("reason", "Institutional setup validated"))
-            mult = float(result.get("recommended_size_multiplier", 1.0 if verdict == "APPROVED" else 0.5 if verdict == "DERISK" else 0.0))
+            if trap not in ("LOW", "MEDIUM", "HIGH"):
+                trap = "MEDIUM"
+            reason = str(result.get("reason", "Gemini decision returned without a reason")).strip()
+            mult = max(0.0, min(1.0, float(result.get("recommended_size_multiplier", 1.0 if verdict == "APPROVED" else 0.5 if verdict == "DERISK" else 0.0))))
+            if verdict == "REJECTED":
+                mult = 0.0
+            elif verdict == "DERISK" and mult <= 0.0:
+                verdict = "REJECTED"
+                reason = f"{reason} (invalid zero-size DERISK response)"
+                mult = 0.0
 
             return GeminiDecision(
                 verdict=verdict,
