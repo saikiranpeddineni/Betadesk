@@ -868,14 +868,24 @@ class TradingEngine:
         entry_ctx = await self._build_entry_ctx()
         loss_info = self._session_ticker_losses.get(symbol.upper())
         prior_loss = abs(loss_info["total_loss"]) if loss_info else 0.0
+        spy_regime = getattr(self, "_regimes", {}).get("SPY")
+        spy_vwap_bias = None
+        if self.data is not None:
+            spy_df = self.data.frame("SPY", "1Min", limit=10)
+            if not spy_df.empty:
+                spy_close = float(spy_df.iloc[-1]["close"])
+                spy_vwap = float(spy_df.iloc[-1].get("vwap", spy_close))
+                if spy_vwap > 0:
+                    spy_vwap_bias = "above" if spy_close >= spy_vwap else "below"
+
         async def _evaluate_candidate(sig: Signal):
             return await gemini_council.evaluate_entry(
                 signal=sig,
                 symbol=symbol,
                 df=df,
                 account_equity=entry_ctx.equity if entry_ctx else 100_000.0,
-                spy_regime=str(getattr(self, "_regimes", {}).get("SPY")) if getattr(self, "_regimes", {}).get("SPY") is not None else None,
-                spy_vwap_bias=None,
+                spy_regime=str(spy_regime) if spy_regime is not None else None,
+                spy_vwap_bias=spy_vwap_bias,
                 prior_ticker_loss=prior_loss,
             )
         results = await asyncio.gather(*[_evaluate_candidate(sig) for sig in all_entries], return_exceptions=True)
