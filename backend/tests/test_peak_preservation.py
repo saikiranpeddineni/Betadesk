@@ -69,31 +69,26 @@ def test_legacy_ratchet_not_used_for_discretionary_profit_management(monkeypatch
         pos = (await b.positions())[0]
         assert pos.stop_loss == pytest.approx(98.0), "Legacy profit helper must not ratchet stop"
 
-        # 2. Trade reaches +3.0R (High 106.0):
-        # locked_r = max(3.0 - 1.0, 3.0 * 0.65) = max(2.0, 1.95) = 2.0R
-        # Floor = 100 + 2.0 * 2 = 104.0
+        # 2. Trade reaches +3.0R (High 106.0): a compatibility helper cannot ratchet the stop.
         b30 = _bar(103.0, 106.0, 102.5, 105.0)
         b.process_bar("SYM", b30, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b30])})
         pos = (await b.positions())[0]
-        assert pos.stop_loss == pytest.approx(104.0), "At +3.0R, stop must lock at least 2.0R ($104)"
+        assert pos.stop_loss == pytest.approx(98.0), "Gemini, not legacy ratchets, owns discretionary stop changes."
 
-        # 3. Trade reaches +8.0R (High 116.0, like NBIS):
-        # locked_r = max(8.0 - 1.0, 8.0 * 0.65) = max(7.0, 5.20) = 7.0R
-        # Floor = 100 + 7.0 * 2 = 114.0
+        # 3. Trade reaches +8.0R (High 116.0): the same legacy helper stays inert.
         b80 = _bar(112.0, 116.0, 111.0, 115.0)
         b.process_bar("SYM", b80, t0 + timedelta(minutes=3))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b80])})
         pos = (await b.positions())[0]
-        assert pos.stop_loss == pytest.approx(114.0), "At +8.0R, stop must lock 7.0R ($114) instead of giving back"
+        assert pos.stop_loss == pytest.approx(98.0), "Legacy helper must not lock profit independently of Gemini."
 
-        # 4. Pullback to 113.5 triggers stop exit at $114
+        # 4. A pullback above the original hard stop keeps the position open.
         pullback = _bar(114.5, 114.8, 113.5, 113.8)
         b.process_bar("SYM", pullback, t0 + timedelta(minutes=4))
         await eng._drain_fills(t0 + timedelta(minutes=4))
         positions = await b.positions()
-        assert len(positions) == 0, "Position must close at locked profit floor"
-        assert eng.portfolio.realized_pnl == pytest.approx(1400.0), "Realized PnL must reflect +7R on 100 shares"
+        assert len(positions) == 1, "Legacy profit ratchet must not close a position; Gemini evaluates discretionary exits."
         return True
 
     assert asyncio.run(run())
