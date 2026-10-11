@@ -1400,6 +1400,10 @@ class TradingEngine:
 
         return closed_any
 
+    async def _apply_time_stops(self, positions: list, now: datetime, new_closed: dict | None = None) -> bool:
+        """Deprecated compatibility hook; the live tick delegates exits to Gemini."""
+        return False
+
     # ------------------------------------------------------------------
     # broadcast payloads
     # ------------------------------------------------------------------
