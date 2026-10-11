@@ -38,9 +38,10 @@ class GeminiDecision:
 @dataclass
 class GeminiExitDecision:
     should_exit: bool
-    urgency: str  # "HOLD" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW"
+    urgency: str  # HOLD | EXTEND_RUNNER | BANK_50 | HARVEST_ALL | SCRATCH_EARLY
     confidence: float
     reason: str
+    target_r: float | None = None
 
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -227,9 +228,15 @@ class GeminiAgentCouncil:
             conf = float(result.get("confidence", 0.8))
             reason = str(result.get("reason", "Position telemetry normal"))
 
-            if urgency not in ("HOLD", "SCRATCH_EARLY", "TAKE_PROFIT_NOW"):
+            if urgency not in ("HOLD", "SCRATCH_EARLY", "TAKE_PROFIT_NOW", "EXTEND_RUNNER", "BANK_50", "HARVEST_ALL"):
                 return GeminiExitDecision(False, "HOLD", 0.0, "Gemini returned invalid exit urgency; holding under protective stop")
-            return GeminiExitDecision(should_exit=should_exit, urgency=urgency, confidence=conf, reason=reason)
+            target_raw = result.get("target_r")
+            target_r = float(target_raw) if target_raw is not None else None
+            if urgency == "EXTEND_RUNNER" and target_r not in (3.0, 5.0, 8.0):
+                return GeminiExitDecision(False, "HOLD", 0.0, "Invalid runner milestone; holding under protective stop")
+            if urgency == "EXTEND_RUNNER":
+                should_exit = False
+            return GeminiExitDecision(should_exit=should_exit, urgency=urgency, confidence=conf, reason=reason, target_r=target_r)
 
         except Exception as exc:  # noqa: BLE001
             applog.warning("gemini_agent", f"{position.symbol}: Gemini exit check failed: {type(exc).__name__}; holding under protective stop")
@@ -351,30 +358,27 @@ Output STRICT JSON only:
 }}"""
 
     def _build_exit_prompt(self, t: dict[str, Any]) -> str:
-        return f"""You are the sole discretionary exit decision-maker for this trading system. The strategy that opened the position is not allowed to close it directly; its signals are context only. You must choose HOLD unless there is a clear, evidence-backed reason to exit or take profit.
-Protect long-running winners: do not panic-exit on ordinary pullbacks, one weak bar, short-term noise, or simply because a trade has not moved yet. Consider current R, peak R, VWAP, volume, and whether the original thesis is genuinely invalidated. For strong runners, prefer HOLD unless momentum/exhaustion evidence justifies banking profit. Never recommend an exit merely to create a small trade.
+        return f"""You are the sole discretionary exit and profit-management decision-maker.
+Preserve valid multi-R runners. Do not exit due to age alone, one weak candle, routine pullbacks, or small unrealized profits. Evaluate thesis integrity, price structure, relative volume, VWAP, momentum, current R and peak R.
 
-Position Data:
-- Symbol: {t['symbol']} | Strategy: {t['strategy']} | Direction: {t['direction']} | Qty: {t['qty']} | Existing runner: {t['is_runner']}
-- Entry Price: ${t['entry_price']} | Current Price: ${t['current_price']} | VWAP: ${t['vwap']}
-- VWAP Distance: {t['vwap_distance_atr']} ATR | RSI14: {t['rsi14']} | RSI2: {t['rsi2']} | EMA Structure: {t['ema_structure']}
-- Trade Age: {t['age_minutes']} minutes
-- Current R: {t['current_r']}R | Peak Favorable Excursion: {t['peak_r']}R
-- Volume Z-Score: {t['volume_z_score']}
+Decisions:
+- HOLD: keep the position and leave its protective stop unchanged.
+- EXTEND_RUNNER: keep the position and select target_r of exactly 3, 5, or 8. This is a software-managed milestone, not a broker take-profit order.
+- BANK_50: realize half only at a defensible profit milestone, normally peak >= +2R; leave the remainder as a runner.
+- HARVEST_ALL: full profit exit only on clear exhaustion or structural deterioration, normally >= +2R.
+- SCRATCH_EARLY: full exit only when multiple independent signals show the original thesis failed. Never use age alone.
+Existing runners should prefer HOLD or EXTEND_RUNNER unless structure deteriorates. Protective stops and daily-loss/drawdown halts cannot be overridden.
 
-Decision Rules:
-- EXIT / SCRATCH_EARLY only when multiple pieces of evidence show the original thesis has failed; do not use age alone.
-- TAKE_PROFIT_NOW authorizes one half-position scale-out; it does not authorize full liquidation. If this position is already a runner (Existing runner: true), prefer HOLD unless the thesis has broken.
-- If peak_r is materially positive and structure remains intact, prefer HOLD and allow the multi-R runner to develop through normal pullbacks.
-- SCRATCH_EARLY authorizes closing the full position only when multiple pieces of evidence show the thesis has failed.
-- A strategy exit request is a proposal, not an order. You have final authority over discretionary position exits.
-- Protective stop-losses, broker execution constraints, daily loss halts, maximum drawdown halts, and end-of-day flattening are independent non-overridable safety mechanisms.
-- If evidence is mixed, missing, or inconclusive, choose HOLD.
+Position: {t['symbol']} | Strategy: {t['strategy']} | Side: {t['direction']} | Qty: {t['qty']} | Runner: {t['is_runner']}
+Entry: ${t['entry_price']} | Current: ${t['current_price']} | VWAP: ${t['vwap']} | VWAP distance: {t['vwap_distance_atr']} ATR
+RSI14: {t['rsi14']} | RSI2: {t['rsi2']} | EMA: {t['ema_structure']} | Volume Z: {t['volume_z_score']}
+Age: {t['age_minutes']} minutes | Current R: {t['current_r']}R | Peak R: {t['peak_r']}R
 
-Output STRICT JSON only:
+Return strict JSON only:
 {{
-  "should_exit": <true or false>,
-  "urgency": "HOLD" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW" (TAKE_PROFIT_NOW means scale out half; SCRATCH_EARLY means close full position),
-  "confidence": <float between 0.0 and 1.0>,
-  "reason": "<1-sentence concise reason>"
+  "should_exit": <true for BANK_50, HARVEST_ALL, SCRATCH_EARLY; false for HOLD and EXTEND_RUNNER>,
+  "urgency": "HOLD" | "EXTEND_RUNNER" | "BANK_50" | "HARVEST_ALL" | "SCRATCH_EARLY",
+  "target_r": 3.0 | 5.0 | 8.0 | null,
+  "confidence": <0.0 to 1.0>,
+  "reason": "<concise evidence-backed reason>"
 }}"""
