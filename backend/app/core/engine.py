@@ -870,8 +870,9 @@ class TradingEngine:
         prior_loss = abs(loss_info["total_loss"]) if loss_info else 0.0
         spy_regime = getattr(self, "_regimes", {}).get("SPY")
         spy_vwap_bias = None
-        if self.data is not None:
-            spy_df = self.data.frame("SPY", "1Min", limit=10)
+        data_manager = getattr(self, "data", None)
+        if data_manager is not None:
+            spy_df = data_manager.frame("SPY", "1Min", limit=10)
             if not spy_df.empty:
                 spy_close = float(spy_df.iloc[-1]["close"])
                 spy_vwap = float(spy_df.iloc[-1].get("vwap", spy_close))
