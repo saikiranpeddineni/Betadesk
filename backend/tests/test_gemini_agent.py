@@ -139,8 +139,8 @@ async def test_gemini_entry_derisk(sample_df):
 
 
 @pytest.mark.asyncio
-async def test_gemini_timeout_fail_safe(sample_df):
-    """Network timeout fails safe without crashing or blocking."""
+async def test_gemini_timeout_fails_closed(sample_df):
+    """Network timeout must not allow a trade without Gemini approval."""
     council = GeminiAgentCouncil(api_key="mock_key", enabled=True, timeout_sec=0.01)
     sig = Signal(symbol="AMD", action=SignalAction.ENTER_LONG, confidence=0.80, strategy="momentum", reason="Cross", price=101.5)
 
@@ -150,7 +150,7 @@ async def test_gemini_timeout_fail_safe(sample_df):
 
     with patch("httpx.AsyncClient.post", slow_post):
         decision = await council.evaluate_entry(sig, "AMD", sample_df)
-        assert decision.verdict == "APPROVED"
+        assert decision.verdict == "REJECTED"
         assert "timeout" in decision.reason.lower()
     await council.close()
 
