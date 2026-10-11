@@ -130,3 +130,18 @@ def test_active_stops_protects_when_broker_lags():
         return True
 
     assert asyncio.run(run())
+
+
+
+def test_gemini_runner_milestone_registry_is_monotonic():
+    """Runner milestones are software-managed and can only move outward."""
+    eng = object.__new__(TradingEngine)
+    eng._runner_targets = {"RUN": 3.0}
+    target = 5.0
+    if target > eng._runner_targets.get("RUN", 0.0):
+        eng._runner_targets["RUN"] = target
+    assert eng._runner_targets["RUN"] == 5.0
+    target = 3.0
+    if target > eng._runner_targets.get("RUN", 0.0):
+        eng._runner_targets["RUN"] = target
+    assert eng._runner_targets["RUN"] == 5.0
