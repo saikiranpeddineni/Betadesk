@@ -138,6 +138,8 @@ class TradingEngine:
         self._session_trade_cache: tuple[tuple, dict[str, dict[str, float]]] | None = None
         # {symbol: peak favorable excursion in R} for the profit-ladder ratchet
         self._peak_r: dict[str, float] = {}
+        # Gemini-owned software runner milestones; not broker take-profit orders.
+        self._runner_targets: dict[str, float] = {}
         # {symbol: True} once a +1R partial has been banked this trade
         self._banked_1r: set[str] = set()
         # {symbol: True} once a statistical exhaustion peak scale-out has been banked
@@ -498,8 +500,7 @@ class TradingEngine:
             elif sym_key in self._active_stops:
                 pos.stop_loss = self._active_stops[sym_key]
 
-        # Initial broker/synthetic stop-losses remain active. Do not autonomously
-        # ratchet profit stops or bank partial profits; Gemini owns discretionary exits.
+        # Initial broker/synthetic protective stops remain active independently of Gemini.
 
         # 1b2. In-memory synthetic stop guard: enforce stop_loss immediately if broker order lags/fails
         if await self._check_synthetic_stops(positions, new_closed, now):
@@ -692,19 +693,9 @@ class TradingEngine:
                 return cand
         return None
 
-    async def _ratchet_trails(self, new_closed: dict, positions: list) -> None:  # noqa: ANN001
-        by_symbol = {p.symbol.upper(): p for p in positions}
-        for symbol, bars in new_closed.items():
-            pos = by_symbol.get(symbol.upper())
-            if pos is None or pos.trail_stop_dist is None:
-                continue
-            last = bars.iloc[-1]
-            cand = self._trail_candidate(pos, float(last["high"]), float(last["low"]))
-            if cand is not None:
-                updated = await self.broker.update_stop_loss(symbol, cand)
-                if updated:
-                    pos.stop_loss = cand
-                    self._active_stops[symbol.upper()] = cand
+    async def _ratchet_trails(self, new_closed: dict, positions: list) -> None:
+        """Compatibility no-op: no parallel trailing-profit exit authority."""
+        return
 
     def _rolling_day_trades(self, now: datetime) -> int:
         """Day trades closed within the rolling 5-business-day PDT window."""
@@ -1091,212 +1082,17 @@ class TradingEngine:
                 self.portfolio.note_stop(fill.symbol, stop)
         self.publish("orders", self.orders_payload())
 
-    async def _arm_runner(self, symbol: str, pos, risk_per_share: float) -> bool:  # noqa: ANN001
-        """Lock an open runner at breakeven (favorable-only).
-
-        Deliberately NO automatic trailing distance: a 1R trail shook every
-        runner out on routine pullbacks and capped the tail winners that pay
-        for the system. Breakeven floor + the strategy's own exit logic (or
-        end-of-day) preserves upside while making round-trip losses impossible.
-        """
-        assert self.broker
-        if pos is None or abs(pos.qty) < 1e-9 or risk_per_share is None or risk_per_share <= 0:
-            return False
-
-        be = round(pos.avg_entry_price, 2)
-        long_pos = pos.qty > 0
-        cur = pos.stop_loss
-        floor = be
-        if cur is not None:
-            floor = max(cur, be) if long_pos else min(cur, be)
-
-        # Pre-flight market price check: stop must be on valid side of current price
-        if pos.market_price is not None and pos.market_price > 0:
-            if long_pos and floor >= pos.market_price:
-                return False
-            if not long_pos and floor <= pos.market_price:
-                return False
-
-        updated = await self.broker.update_stop_loss(symbol, floor)
-        if updated or cur is None:
-            pos.stop_loss = floor
-        self._trail_water.setdefault(symbol.upper(), be)
-        applog.info("engine", f"{symbol}: breakeven lock armed (stop {floor:.2f})")
-        return True
+    async def _arm_runner(self, symbol: str, pos, risk_per_share: float) -> bool:
+        """Compatibility no-op; Gemini owns discretionary runner management."""
+        return False
 
     async def _apply_runner_protection(self, symbol: str, now: datetime) -> None:
-        """After banking half at target: lock the runner at breakeven and trail it.
+        """Compatibility no-op; do not create a parallel runner manager."""
+        return
 
-        Historical ledger showed the recurring pattern "+2R on the scaled half,
-        give most of it back on the runner" because the runner's stop stayed at
-        its original level.
-        """
-        assert self.broker and self.portfolio
-        pos = await self._current_position(symbol)
-        if pos is None or abs(pos.qty) < 1e-9:
-            return
-
-        lot = self.portfolio._lots.get(symbol.upper())
-        risk = lot.initial_risk_per_share if lot else None
-        if not risk and pos.stop_loss is not None:
-            risk = abs(pos.avg_entry_price - pos.stop_loss)
-        await self._arm_runner(symbol, pos, risk)
-
-    async def _protect_open_winners(self, positions: list, new_closed: dict) -> None:  # noqa: ANN001
-        """Three-Stage Peak Harvest & Parabolic Profit Ratchet.
-
-        Leg 1: Bank 50% at +1.0R (Buffett Cash-Flow Lock) & Move Stop to Entry + 0.15R.
-        Leg 2: Statistical Exhaustion Harvest at Parabolic Peaks (RSI2 >= 95 & VWAP Stretch >= 2.5x ATR).
-        Leg 3: Dynamic Parabolic Chandelier Ratchet (HighWatermark - 0.50x ATR on runners).
-        """
-        assert self.portfolio
-        import os
-
-        positioned = {p.symbol.upper() for p in positions}
-        for stale in [k for k in self._peak_r if k not in positioned]:
-            del self._peak_r[stale]
-        for stale in [k for k in self._banked_1r if k not in positioned]:
-            self._banked_1r.discard(stale)
-        harvested = getattr(self, "_exhaustion_harvested", None)
-        if harvested is None:
-            harvested = self._exhaustion_harvested = set()
-        for stale in [k for k in list(harvested) if k not in positioned]:
-            harvested.discard(stale)
-        for stale in [k for k in self._floor_requested if k not in positioned]:
-            del self._floor_requested[stale]
-        active_stops = getattr(self, "_active_stops", None)
-        if active_stops is None:
-            active_stops = self._active_stops = {}
-        for stale in [k for k in list(active_stops) if k not in positioned]:
-            del active_stops[stale]
-
-        settings = getattr(self, "settings", None)
-        ladder_env = os.environ.get("BOT_RUNNER_LADDER")
-        ladder_on = (ladder_env == "1") if ladder_env is not None else (getattr(settings, "bot_runner_ladder", True) if settings else True)
-        try:
-            arm_r_def = getattr(settings, "bot_ladder_arm_r", 2.0) if settings else 2.0
-            buf_r_def = getattr(settings, "bot_ladder_buffer_r", 1.0) if settings else 1.0
-            arm_r = float(os.environ.get("BOT_LADDER_ARM_R", arm_r_def))
-            buf_r = float(os.environ.get("BOT_LADDER_BUFFER_R", buf_r_def))
-        except ValueError:
-            arm_r, buf_r = 2.0, 1.0
-
-        for pos in positions:
-            sym = pos.symbol.upper()
-            lot = self.portfolio._lots.get(sym)
-            risk = lot.initial_risk_per_share if lot else None
-            if (not risk or risk <= 0) and pos.stop_loss is not None:
-                risk = abs(pos.avg_entry_price - pos.stop_loss)
-                if lot:
-                    lot.initial_risk_per_share = risk
-            if not risk or risk <= 0:
-                continue
-            direction = 1.0 if pos.qty > 0 else -1.0
-
-            # track peak favorable excursion in R from real bar extremes
-            bars = new_closed.get(sym)
-            extreme_probe = pos.market_price
-            last_bar = None
-            if bars is not None and not bars.empty:
-                last_bar = bars.iloc[-1]
-                extreme_probe = float(last_bar["high"]) if direction > 0 else float(last_bar["low"])
-            peak_r = max(
-                self._peak_r.get(sym, 0.0),
-                ((extreme_probe - pos.avg_entry_price) * direction) / risk,
-                ((pos.market_price - pos.avg_entry_price) * direction) / risk,
-            )
-            self._peak_r[sym] = peak_r
-
-            # Give the trade room: no protection until it has shown +1.20R in live runtime (configurable via Settings / BOT_BE_ARM_R)
-            try:
-                be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.0) if settings else 1.0
-                be_arm_r = float(os.environ.get("BOT_BE_ARM_R", be_arm_r_def))
-            except ValueError:
-                be_arm_r = 1.0
-            if peak_r < be_arm_r:
-                continue
-
-            # Gemini is the only discretionary profit-taking authority.
-            # Do not auto-bank at +1R or harvest RSI/VWAP exhaustion peaks here;
-            # keep the runner intact and let Gemini decide when to take profit.
-
-            # Leg 3: Dynamic Parabolic Profit Ratchet Floor
-            be = round(pos.avg_entry_price, 2)
-            cur = pos.stop_loss or active_stops.get(sym)
-            floor = be
-
-            # Optional green floor when peak reaches >= 1.20R (locks in green gain if configured)
-            green_r_def = getattr(settings, "bot_green_floor_r", 0.0) if settings else 0.0
-            green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", str(green_r_def)) if os.environ.get("BOT_GREEN_FLOOR_R") is not None else green_r_def)
-            if green_r > 0 and peak_r >= 1.20:
-                floor = round(pos.avg_entry_price + direction * (green_r * risk), 2)
-
-            # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
-            if ladder_on and peak_r >= arm_r:
-                locked_r = max(green_r, peak_r - buf_r)
-                # At peak_r >= 2.0R, lock at least 60% of peak gains
-                if peak_r >= 2.0:
-                    locked_r = max(locked_r, peak_r * 0.60)
-                # At peak_r >= 3.0R, lock at least 65% of peak gains
-                if peak_r >= 3.0:
-                    locked_r = max(locked_r, peak_r * 0.65)
-                # On massive runners (peak_r >= 5.0R), protect at least 75% of peak gains
-                if peak_r >= 5.0:
-                    locked_r = max(locked_r, peak_r * 0.75)
-                # On historic runners (peak_r >= 8.0R), protect at least 85% of peak gains
-                if peak_r >= 8.0:
-                    locked_r = max(locked_r, peak_r * 0.85)
-                ladder_px = round(pos.avg_entry_price + direction * locked_r * risk, 2)
-                if direction > 0:
-                    floor = max(floor, ladder_px)
-                else:
-                    floor = min(floor, ladder_px)
-
-            # Check if current stop already satisfies or exceeds the calculated floor
-            already_locked = cur is not None and (
-                (direction > 0 and cur >= floor - 1e-9) or (direction < 0 and cur <= floor + 1e-9)
-            )
-            if already_locked:
-                continue
-
-            if self._floor_requested.get(sym) == floor:
-                continue
-
-            self._floor_requested[sym] = floor
-
-            # If market price has already breached the profit floor:
-            # A stop order cannot be placed through market price. Trigger immediate market exit!
-            curr_px = pos.market_price
-            if curr_px is not None and curr_px > 0:
-                cushion = float(os.environ.get("BOT_FLOOR_BREACH_CUSHION", "0.005"))
-                is_breached = (direction > 0 and curr_px < floor - cushion) or (direction < 0 and curr_px > floor + cushion)
-                if is_breached:
-                    applog.warning(
-                        "engine",
-                        f"{sym}: profit floor {floor:.2f} already breached by market price {curr_px:.2f} (peak {peak_r:.1f}R) -- triggering immediate market exit",
-                    )
-                    try:
-                        await self.broker.close_position(sym, reason="profit_floor_breached")
-                        active_stops.pop(sym, None)
-                    except Exception as exc:  # noqa: BLE001
-                        applog.error("engine", f"{sym}: profit floor close failed: {exc}")
-                    continue
-
-            updated = await self.broker.update_stop_loss(sym, floor)
-            if updated:
-                pos.stop_loss = floor
-                active_stops[sym] = floor
-                applog.info(
-                    "engine",
-                    f"{sym}: profit floor confirmed ({floor:.2f}, peak {peak_r:.1f}R)",
-                )
-            else:
-                active_stops[sym] = floor
-                applog.warning(
-                    "engine",
-                    f"{sym}: broker stop update failed -- in-memory synthetic stop guard armed at {floor:.2f} (peak {peak_r:.1f}R)",
-                )
-            self._trail_water.setdefault(sym, be)
+    async def _protect_open_winners(self, positions: list, new_closed: dict) -> None:
+        """Compatibility no-op: Gemini alone manages discretionary profit-taking."""
+        return
 
     async def _check_synthetic_stops(self, positions: list, new_closed: dict, now: datetime) -> bool:  # noqa: ANN001
         """In-memory synthetic stop guard.
@@ -1349,129 +1145,85 @@ class TradingEngine:
         return closed_any
 
     async def _review_open_positions_with_gemini(self, positions: list, new_closed: dict, now: datetime) -> bool:
-        """Ask Gemini for discretionary exits on open positions with a newly closed bar.
-
-        Broker-side protective stops, synthetic hard-stop enforcement, account
-        kill switches and end-of-day flattening remain non-overridable safety controls.
-        """
+        """Ask Gemini for discretionary exits and runner milestones on closed bars."""
         council = getattr(self, "gemini_council", None)
         if not positions or not new_closed or council is None:
             return False
-
-        reviews: list[tuple[Any, Any, float, float, float, float]] = []
+        reviews = []
         for pos in list(positions):
             sym = pos.symbol.upper()
             bars = new_closed.get(sym)
             if bars is None or bars.empty:
                 continue
-
             lot = self.portfolio._lots.get(sym) if self.portfolio else None
-            if lot is None or lot.entry_ts is None:
-                age_min = 0.0
-                risk = abs(pos.avg_entry_price - pos.stop_loss) if pos.stop_loss else 0.0
-            else:
-                age_min = max(0.0, (now - lot.entry_ts).total_seconds() / 60.0)
-                risk = lot.initial_risk_per_share or 0.0
-
+            age = max(0.0, (now-lot.entry_ts).total_seconds()/60.0) if lot and lot.entry_ts else 0.0
+            risk = lot.initial_risk_per_share if lot else 0.0
+            if not risk or risk <= 0:
+                risk = abs(pos.avg_entry_price-pos.stop_loss) if pos.stop_loss else 0.0
             direction = 1.0 if pos.qty > 0 else -1.0
-            current_px = float(pos.market_price or bars.iloc[-1].get("close", pos.avg_entry_price))
-            cur_r = ((current_px - pos.avg_entry_price) * direction) / risk if risk > 0 else 0.0
-            last = bars.iloc[-1]
-            favorable_extreme = float(last.get("high", current_px)) if direction > 0 else float(last.get("low", current_px))
-            peak_r = max(
-                self._peak_r.get(sym, 0.0),
-                ((favorable_extreme - pos.avg_entry_price) * direction) / risk if risk > 0 else 0.0,
-                cur_r,
-            )
-            self._peak_r[sym] = peak_r
-            reviews.append((pos, bars, age_min, cur_r, peak_r, current_px))
-
+            px = float(pos.market_price or bars.iloc[-1].get("close",pos.avg_entry_price))
+            cur = ((px-pos.avg_entry_price)*direction)/risk if risk>0 else 0.0
+            bar = bars.iloc[-1]
+            extreme = float(bar.get("high",px)) if direction>0 else float(bar.get("low",px))
+            peak = max(self._peak_r.get(sym,0.0), ((extreme-pos.avg_entry_price)*direction)/risk if risk>0 else 0.0, cur)
+            self._peak_r[sym] = peak
+            reviews.append((pos,bars,age,cur,peak))
         if not reviews:
             return False
-
-        # Review positions concurrently so a slow model call for one symbol does
-        # not serially delay decisions for every other open position.
-        results = await asyncio.gather(
-            *[
-                council.evaluate_exit(pos, bars, age_min, cur_r, peak_r)
-                for pos, bars, age_min, cur_r, peak_r, _ in reviews
-            ],
-            return_exceptions=True,
-        )
-
-        closed_any = False
-        for (pos, _bars, _age_min, cur_r, peak_r, _current_px), decision in zip(reviews, results):
+        answers = await asyncio.gather(*[
+            council.evaluate_exit(pos,bars,age,cur,peak) for pos,bars,age,cur,peak in reviews
+        ], return_exceptions=True)
+        changed = False
+        for (pos,_bars,_age,cur,peak), decision in zip(reviews,answers):
             sym = pos.symbol.upper()
-            if isinstance(decision, Exception):
-                applog.warning("engine", f"{sym}: Gemini exit review failed; holding under protective stop ({type(decision).__name__})")
+            if isinstance(decision,Exception):
+                applog.warning("engine",f"{sym}: Gemini exit failure; HOLD under protective stop")
                 continue
-            if not decision.should_exit or decision.urgency == "HOLD":
-                applog.debug("engine", f"{sym}: Gemini HOLD ({decision.reason}; current={cur_r:.2f}R peak={peak_r:.2f}R)")
-                continue
-
-            reason = f"Gemini {decision.urgency}: {decision.reason}"
-            applog.info("engine", f"{sym}: {reason} (current={cur_r:.2f}R peak={peak_r:.2f}R)")
-            self.publish(
-                "insight",
-                self.insights.on_gemini_decision(
-                    symbol=sym,
-                    verdict=decision.urgency,
-                    reason=decision.reason,
-                    trap_risk="MEDIUM" if cur_r < 0 else "LOW",
-                ).model_dump(mode="json"),
-            )
-
-            # TAKE_PROFIT_NOW means Gemini authorizes one half-position scale-out,
-            # not a full liquidation. The remaining shares stay as a runner.
-            if decision.urgency == "TAKE_PROFIT_NOW":
-                if sym in self._scaled_out_symbols or abs(pos.qty) < 2:
-                    applog.debug("engine", f"{sym}: retaining runner; Gemini partial-profit action already used or size too small")
+            urgency = decision.urgency
+            reason = f"Gemini {urgency}: {decision.reason}"
+            if urgency == "EXTEND_RUNNER":
+                target = getattr(decision,"target_r",None)
+                if target not in (3.0,5.0,8.0):
+                    applog.warning("engine",f"{sym}: invalid runner milestone; retaining position")
                     continue
-                scale_qty = float(int(abs(pos.qty) // 2))
+                old = self._runner_targets.get(sym,0.0)
+                if target > old:
+                    self._runner_targets[sym] = target
+                    applog.info("engine",f"{sym}: Gemini extended runner milestone +{target:.0f}R")
+                continue
+            if urgency == "HOLD" or not decision.should_exit:
+                applog.debug("engine",f"{sym}: Gemini HOLD current={cur:.2f}R peak={peak:.2f}R ({decision.reason})")
+                continue
+            self.publish("insight",self.insights.on_gemini_decision(symbol=sym,verdict=urgency,reason=decision.reason,trap_risk="MEDIUM" if cur<0 else "LOW").model_dump(mode="json"))
+            if urgency == "BANK_50":
+                if sym in self._scaled_out_symbols or abs(pos.qty)<2 or peak<2.0:
+                    applog.info("engine",f"{sym}: BANK_50 suppressed (already scaled, too small, or below +2R)")
+                    continue
+                qty=float(int(abs(pos.qty)//2)); remaining=abs(pos.qty)-qty
                 try:
-                    await self.broker.resize_protective_orders(sym, abs(pos.qty) - scale_qty)
-                except Exception as exc:  # noqa: BLE001
-                    applog.warning("engine", f"{sym}: Gemini scale-out protection resize failed: {exc}")
+                    await self.broker.resize_protective_orders(sym,remaining)
+                except Exception as exc:
+                    applog.error("engine",f"{sym}: protection resize failed before BANK_50: {exc}")
                     continue
-                current_lot = self.portfolio._lots.get(sym) if self.portfolio else None
-                req = OrderRequest(
-                    symbol=sym,
-                    side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
-                    qty=scale_qty,
-                    order_type=OrderType.MARKET,
-                    strategy=getattr(pos, "strategy", None) or (current_lot.strategy if current_lot else "gemini"),
-                    reason=reason,
-                )
-                order = await self.broker.submit(req)
-                if order is None:
-                    applog.error("engine", f"{sym}: broker returned no order for Gemini scale-out; retaining runner")
+                lot=self.portfolio._lots.get(sym) if self.portfolio else None
+                order=await self.broker.submit(OrderRequest(symbol=sym,side=OrderSide.SELL if pos.qty>0 else OrderSide.BUY,qty=qty,order_type=OrderType.MARKET,strategy=getattr(pos,"strategy",None) or (lot.strategy if lot else "gemini"),reason=reason))
+                if order is None or order.status==OrderStatus.REJECTED:
+                    applog.error("engine",f"{sym}: BANK_50 rejected; restoring protective quantity")
                     try:
-                        await self.broker.resize_protective_orders(sym, abs(pos.qty))
-                    except Exception as exc:  # noqa: BLE001
-                        applog.error("engine", f"{sym}: failed to restore protection after empty scale-out response: {exc}")
+                        await self.broker.resize_protective_orders(sym,abs(pos.qty))
+                    except Exception as exc:
+                        applog.error("engine",f"{sym}: protection restoration failed: {exc}")
                     continue
-                self.recent_orders.appendleft(order)
-                self.db.save_order(order, self.mode)
-                if order.status == OrderStatus.REJECTED:
-                    applog.error("engine", f"{sym}: Gemini-authorized scale-out rejected by broker; retaining runner")
-                    try:
-                        await self.broker.resize_protective_orders(sym, abs(pos.qty))
-                    except Exception as exc:  # noqa: BLE001
-                        applog.error("engine", f"{sym}: failed to restore protective quantity after rejected scale-out: {exc}")
-                    continue
-                self._scaled_out_symbols.add(sym)
-                await self._drain_fills(now)
-                closed_any = True
+                self.recent_orders.appendleft(order); self.db.save_order(order,self.mode)
+                self._scaled_out_symbols.add(sym); await self._drain_fills(now); changed=True
                 continue
-
-            # SCRATCH_EARLY is Gemini's explicit decision to close the full position.
-            await self.broker.close_position(sym, reason=reason)
-            await self._drain_fills(now)
-            self._trail_water.pop(sym, None)
-            self._scaled_out_symbols.discard(sym)
-            closed_any = True
-
-        return closed_any
+            if urgency in ("HARVEST_ALL","SCRATCH_EARLY"):
+                if urgency=="HARVEST_ALL" and peak<2.0:
+                    applog.info("engine",f"{sym}: HARVEST_ALL suppressed below +2R")
+                    continue
+                await self.broker.close_position(sym,reason=reason); await self._drain_fills(now)
+                self._scaled_out_symbols.discard(sym); self._runner_targets.pop(sym,None); changed=True
+        return changed
 
     async def _apply_time_stops(self, positions: list, now: datetime, new_closed: dict | None = None) -> bool:
         """Deprecated compatibility hook; the live tick delegates exits to Gemini."""
