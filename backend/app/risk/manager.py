@@ -726,11 +726,29 @@ class RiskManager:
         # if is_mover and price < 2.00:
         #     dvol_floor = min(2_000.0, dvol_floor)
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Calibrate penny stock dollar volume floor for sub-$5 tickers
+        # ORIGINAL INTENT: Dollar volume floor was relaxed only for sub-$2 tickers ($500-$1000/min),
+        # while $2-$5 penny stocks jumped straight to standard $15,000/min, falsely rejecting liquid runners.
+        # REASON FOR CHANGE: Expand penny stock dollar volume thresholds to cover $2-$5 range ($2,500/min
+        # for movers, $5,000/min for non-movers) so low-float penny runners are traded cleanly.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if is_mover and price < 2.00:
+        #     dvol_floor = min(500.0, dvol_floor)
+        # elif price < 2.00:
+        #     dvol_floor = min(1_000.0, dvol_floor)
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if is_mover and price < 2.00:
             dvol_floor = min(500.0, dvol_floor)
         elif price < 2.00:
             dvol_floor = min(1_000.0, dvol_floor)
+        elif is_mover and price < 5.00:
+            dvol_floor = min(2_500.0, dvol_floor)
+        elif price < 5.00:
+            dvol_floor = min(5_000.0, dvol_floor)
         # =============================================================================
         if dvol_floor > 0:
             recent = bars.tail(30)
@@ -959,7 +977,19 @@ class RiskManager:
             med_vol = float(recent_vol.median())
             if med_vol > 0:
                 part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
-                vol_cap = max(1000 if price < 2.0 else 100, int(med_vol * part_pct))
+                # =============================================================================
+                # [MODIFIED 2026-10-12]: Calibrate volume participation cap floor for sub-$5 stocks
+                # ORIGINAL INTENT: vol_cap floor was 1000 shares for sub-$2, but dropped to 100 shares for $2-$5 stocks.
+                # REASON FOR CHANGE: Sizing 100 shares on a $2.50 stock represents only $250 notional and tiny dollar risk,
+                # artificially strangling penny stock trades. Raise floor to 2500 for sub-$2 and 1500 for sub-$5.
+                # SAFE ROLLBACK: The original code is preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # vol_cap = max(1000 if price < 2.0 else 100, int(med_vol * part_pct))
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                vol_cap = max(2500 if price < 2.0 else (1500 if price < 5.0 else 100), int(med_vol * part_pct))
+                # =============================================================================
                 if qty > vol_cap:
                     applog.info(
                         "risk",
@@ -995,13 +1025,32 @@ class RiskManager:
         #         f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents single/double-digit pnl churn",
         #     )
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Tiered Minimum Dollar Risk Floor for Penny Stocks (<$5)
+        # ORIGINAL INTENT: Enforced rigid min_dollar_risk ($150+) across all price ranges.
+        # REASON FOR CHANGE: Tight penny stock stop distances (e.g., $0.05 on a $2.00 stock) with
+        # prudent volume participation caps naturally create $50-$90 dollar risk, causing false
+        # rejections when min_dollar_risk is $150. Sizing penny stocks with a $50 minimum floor permits
+        # high-conviction penny trades while filtering out micro-dollar churn on large caps.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # actual_dollar_risk = round(qty * stop_distance, 2)
+        # min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
+        # if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < min_dollar_risk:
+        #     return RiskDecision(
+        #         False,
+        #         f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${min_dollar_risk:.2f}) -- prevents small-dollar return churn",
+        #     )
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         actual_dollar_risk = round(qty * stop_distance, 2)
         min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
-        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < min_dollar_risk:
+        effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0 else min_dollar_risk
+        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
             return RiskDecision(
                 False,
-                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${min_dollar_risk:.2f}) -- prevents small-dollar return churn",
+                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents small-dollar return churn",
             )
         # =============================================================================
 

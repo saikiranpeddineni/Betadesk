@@ -68,14 +68,37 @@ class VwapReversion(Strategy):
                     strategy=self.name, reason="End of day exit (15:55 ET)", price=close
                 )
 
-            # Bank 50% at VWAP and let the remainder ride as a multi-R runner
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Substantive Reversion Threshold for Scale-Out
+            # ORIGINAL INTENT: Banked 50% at VWAP immediately upon contact, even if gain was only $0.05.
+            # REASON FOR CHANGE: Micro-crumb scale-outs ($3-$15) cut position sizes before price can expand.
+            # Require at least 0.8R or 1.0 ATR expansion before banking half, preserving full position
+            # size for genuine runner acceleration.
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if (symbol, today) not in self._scaled_out:
+            #     if (ctx.position.qty > 0 and close >= vwap) or (ctx.position.qty < 0 and close <= vwap):
+            #         self._scaled_out.add((symbol, today))
+            #         return Signal(
+            #             symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
+            #             strategy=self.name, reason="Reversion achieved (hit VWAP) -- banking 50% profit to let runner ride", price=close
+            #         )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if (symbol, today) not in self._scaled_out:
-                if (ctx.position.qty > 0 and close >= vwap) or (ctx.position.qty < 0 and close <= vwap):
-                    self._scaled_out.add((symbol, today))
-                    return Signal(
-                        symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
-                        strategy=self.name, reason="Reversion achieved (hit VWAP) -- banking 50% profit to let runner ride", price=close
-                    )
+                hit_vwap = (ctx.position.qty > 0 and close >= vwap) or (ctx.position.qty < 0 and close <= vwap)
+                if hit_vwap:
+                    atr = float(last.get("atr14", close * 0.01))
+                    risk = abs(ctx.position.avg_entry_price - ctx.position.stop_loss) if ctx.position.stop_loss else atr
+                    cur_gain = (close - ctx.position.avg_entry_price) if ctx.position.qty > 0 else (ctx.position.avg_entry_price - close)
+                    if cur_gain >= max(0.8 * risk, 1.0 * atr):
+                        self._scaled_out.add((symbol, today))
+                        return Signal(
+                            symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
+                            strategy=self.name, reason="Reversion achieved (hit VWAP) -- banking 50% profit to let runner ride", price=close
+                        )
+            # =============================================================================
 
             return None
 
@@ -126,6 +149,30 @@ class VwapReversion(Strategy):
             risk = close - stop
             if risk <= 0:
                 return None
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Omit Static Broker Take-Profit & Scale-Out Targets for Runners
+            # ORIGINAL INTENT: Set take_profit=vwap and scale_out_target=1.0*risk as broker brackets.
+            # REASON FOR CHANGE: When entries have static take_profit or scale_out_target at the broker,
+            # tiny moves (e.g. 5-30 cents) trigger automatic broker limit fills for micro-dollar crumbs
+            # ($0.32 to $11), completely bypassing runner expansion. Omitting broker take-profit (omit_take_profit=True)
+            # keeps downside 100% protected while letting the engine dynamic trail manage multi-R runners.
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_LONG,
+            #     confidence=confidence,
+            #     strategy=self.name,
+            #     reason=f"Exhaustion Downside Reversal ({dist_vwap:.1f}% below VWAP, wick {lower_wick_ratio:.2f})",
+            #     price=close,
+            #     stop_loss=round(stop, 4),
+            #     take_profit=round(vwap, 4),
+            #     scale_out_target=round(close + 1.0 * risk, 4),
+            #     trail_stop_dist=round(risk, 4),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -134,10 +181,12 @@ class VwapReversion(Strategy):
                 reason=f"Exhaustion Downside Reversal ({dist_vwap:.1f}% below VWAP, wick {lower_wick_ratio:.2f})",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(vwap, 4),
-                scale_out_target=round(close + 1.0 * risk, 4),
+                take_profit=None,
+                scale_out_target=None,
+                omit_take_profit=True,
                 trail_stop_dist=round(risk, 4),
             )
+            # =============================================================================
 
         # Short Entry: Upside displacement + exhaustion wick + red rejection candle + stabilization
         if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.20 and stabilized_short:
@@ -145,6 +194,27 @@ class VwapReversion(Strategy):
             risk = stop - close
             if risk <= 0:
                 return None
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Omit Static Broker Take-Profit & Scale-Out Targets for Short Runners
+            # ORIGINAL INTENT: Set take_profit=vwap and scale_out_target=1.0*risk as broker brackets.
+            # REASON FOR CHANGE: Micro-crumb broker fills prevent runner compounding.
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_SHORT,
+            #     confidence=confidence,
+            #     strategy=self.name,
+            #     reason=f"Exhaustion Upside Reversal ({dist_vwap:.1f}% above VWAP, wick {upper_wick_ratio:.2f})",
+            #     price=close,
+            #     stop_loss=round(stop, 4),
+            #     take_profit=round(vwap, 4),
+            #     scale_out_target=round(close - 1.0 * risk, 4),
+            #     trail_stop_dist=round(risk, 4),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
@@ -153,9 +223,11 @@ class VwapReversion(Strategy):
                 reason=f"Exhaustion Upside Reversal ({dist_vwap:.1f}% above VWAP, wick {upper_wick_ratio:.2f})",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(vwap, 4),
-                scale_out_target=round(close - 1.0 * risk, 4),
+                take_profit=None,
+                scale_out_target=None,
+                omit_take_profit=True,
                 trail_stop_dist=round(risk, 4),
             )
+            # =============================================================================
 
         return None

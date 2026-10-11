@@ -1282,9 +1282,39 @@ class TradingEngine:
             if position is None or abs(position.qty) < 2 or symbol.upper() in self._scaled_out_symbols:
                 continue
 
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Anti-Crumb Floor: Suppress Premature Scale-Outs Below +1.0R
+            # ORIGINAL INTENT: Allowed strategies (e.g., VwapReversion) to scale out 50% immediately upon touching VWAP,
+            # even after only a few cents of profit ($3-$15 gains), cutting runner compounding potential in half.
+            # REASON FOR CHANGE: Enforce that positions must expand to at least +1.0R before banking partial profits.
+            # Holding full position size until at least 1.0R allows winners to compound into multi-R runners (+2R to +8R).
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # settings = getattr(self, "settings", None)
+            # all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
+            # all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else (getattr(settings, "bot_all_or_nothing_exit", False) if settings else False)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            risk = getattr(lot, "initial_risk_per_share", 0.0) if lot else 0.0
+            if not risk and position.stop_loss:
+                risk = abs(position.avg_entry_price - position.stop_loss)
+            if not risk or risk <= 0:
+                risk = abs(position.avg_entry_price * 0.01)
+            dir_mult = 1.0 if position.qty > 0 else -1.0
+            cur_r = ((position.market_price - position.avg_entry_price) * dir_mult) / risk if risk > 0 else 0.0
+            peak_r = max(getattr(self, "_peak_r", {}).get(symbol.upper(), 0.0), cur_r)
+            if peak_r < 1.0:
+                applog.info(
+                    "engine",
+                    f"{symbol}: suppressing premature scale-out ({sig.reason}) at +{peak_r:.2f}R (< 1.0R) -- holding full position for runner expansion",
+                )
+                continue
+
             settings = getattr(self, "settings", None)
             all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
             all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else (getattr(settings, "bot_all_or_nothing_exit", False) if settings else False)
+            # =============================================================================
             if all_or_nothing:
                 # Under Option B, route through Gemini for all-or-nothing exit decision
                 gemini_council = getattr(self, "gemini_council", None)
