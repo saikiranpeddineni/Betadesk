@@ -276,26 +276,9 @@ class RiskManager:
                 )
                 return "daily"
 
-            # High-Watermark Daily Profit Lock (Guarantees banking 75%+ of peak green days)
-            if getattr(self.config, "enable_daily_profit_lock", True):
-                if ctx.day_pnl > self._session_peak_pnl:
-                    self._session_peak_pnl = ctx.day_pnl
+            # Daily profit-taking/lock exits are discretionary. Gemini manages
+            # trade exits; the hard daily-loss and max-drawdown halts above remain.
 
-                arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 2.0)
-                arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-                if self._session_peak_pnl >= arm_dollar:
-                    giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-                    giveback_mult = giveback_pct / 100.0
-                    floor = self._session_peak_pnl * (1.0 - giveback_mult)
-                    if ctx.day_pnl <= floor:
-                        self.daily_halted = True
-                        self.daily_halt_date = self.clock.session_date(now)
-                        applog.warning(
-                            "risk",
-                            f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-                            f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-                        )
-                        return "daily"
         return None
 
     def in_cooldown(self, now: datetime | None = None) -> bool:
