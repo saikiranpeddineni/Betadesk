@@ -514,6 +514,21 @@ async def test_engine_gemini_confirms_strategy_exit(sample_df):
     eng.broker.close_position.assert_called_once_with("SHOP", reason="Institutional breakdown")
 
 
+@pytest.mark.asyncio
+async def test_exit_prompt_uses_explicit_runner_milestones(sample_df):
+    """The active hybrid branch should expose explicit 3R/5R/8R target choices."""
+    council = GeminiAgentCouncil(api_key="mock_key", enabled=True)
+    prompt = council._build_exit_prompt({
+        "symbol":"TEST","direction":"LONG","qty":100,"entry_price":100.0,
+        "current_price":105.0,"vwap":103.0,"stop_loss":98.0,
+        "dist_to_stop_r":1.5,"holding_vwap":True,"age_minutes":20.0,
+        "current_r":2.5,"peak_r":2.8,"volume_z_score":1.8,"rsi14":66.0,
+        "trend":"STRONG_BULLISH","strategy_reason":"momentum still intact"
+    })
+    assert '"target_r": 3.0 | 5.0 | 8.0 | null' in prompt
+    assert "mechanical peak-R protective ratchets" in prompt
+    assert "separate harvest decision" in prompt
+
 def test_gemini_catalyst_opening_window_exemption():
     """Verify that only Gemini-approved catalysts with LOW trap risk bypass opening blackout."""
     from datetime import datetime, UTC
