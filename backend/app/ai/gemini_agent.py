@@ -1073,12 +1073,19 @@ CORE TRADING PHILOSOPHY:
    - Clear parabolic blow-off exhaustion climax at multi-R target (+2.5R+).
    - Dead-money stagnation: Trade has been open past the incubation window with collapsed volume and zero follow-through.
 
+RUNNER TARGET EXPANSION:
+- When a valid runner is progressing and structure remains intact, select EXTEND_RUNNER and choose target_r exactly 3.0, 5.0, or 8.0.
+- These are explicit milestones, not instructions to liquidate at those prices. Use the existing harvest decision flow to evaluate the position when a milestone is reached.
+- Prefer 3R as the first target, 5R when momentum and structure remain strong, and 8R only for exceptional sustained trend/volume. Do not extend solely because price printed one wick.
+- Preserve all existing HARVEST_ALL / BANK_50 / SCRATCH_EARLY / HOLD criteria and mechanical peak-R protective ratchets.
+
 Output STRICT JSON only:
 {{
   "should_exit": <true or false>,
-  "urgency": "HOLD" | "EXIT_CONFIRMED" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW",
+  "urgency": "HOLD" | "EXIT_CONFIRMED" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW" | "EXTEND_RUNNER",
+  "target_r": 3.0 | 5.0 | 8.0 | null,
   "confidence": <float between 0.0 and 1.0>,
-  "reason": "<clear 1-sentence explanation of why to exit or hold>"
+  "reason": "<clear 1-sentence explanation of why to exit, hold, or extend>"
 }}"""
 
     def _extract_harvest_telemetry(
