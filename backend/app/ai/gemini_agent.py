@@ -285,13 +285,23 @@ class GeminiAgentCouncil:
         close = float(last.get("close", pos.market_price))
         vwap = float(last.get("vwap", close))
         vol_z = float(last.get("vol_z", 0.0))
+        atr = float(last.get("atr14", close * 0.01))
+        rsi14 = float(last.get("rsi14", 50.0))
+        rsi2 = float(last.get("rsi2", 50.0))
+        ema9 = float(last.get("ema9", close))
+        ema20 = float(last.get("ema20", close))
         return {
             "symbol": pos.symbol,
+            "strategy": getattr(pos, "strategy", "unknown"),
             "qty": pos.qty,
             "direction": "LONG" if pos.qty > 0 else "SHORT",
             "entry_price": round(pos.avg_entry_price, 4),
             "current_price": round(close, 4),
             "vwap": round(vwap, 4),
+            "vwap_distance_atr": round((close - vwap) / atr, 2) if atr > 0 else 0.0,
+            "rsi14": round(rsi14, 1),
+            "rsi2": round(rsi2, 1),
+            "ema_structure": "BULLISH" if ema9 > ema20 else "BEARISH",
             "age_minutes": round(age_min, 1),
             "current_r": round(cur_r, 2),
             "peak_r": round(peak_r, 2),
@@ -313,13 +323,11 @@ Telemetry Data:
 - Prior Loss on this Symbol Today: ${t['prior_session_ticker_loss']}
 
 Decision Criteria:
-1. TRAP DETECTION:
-   - Parabolic blow-off top: Longs extended > 2.5x ATR above VWAP with extreme RSI (>80) are exhaustion traps -> REJECT.
-   - Low-volume fakeouts: Volume Z-score < 0.0 or fighting SPY broad market downtrend -> REJECT.
-   - Falling knife / Dead-cat bounce: Shorting oversold bottom or buying into crashing market -> REJECT.
-2. CONVICTION & DERISK:
-   - High institutional conviction: Volume surging (Z > 1.5), clean pullback near VWAP (0.2-1.5 ATR), SPY alignment -> APPROVED (multiplier 1.0).
-   - Moderate conviction: Setup is valid but has prior session ticker loss or minor market divergence -> DERISK (multiplier 0.5).
+1. Make the final discretionary entry decision yourself. Strategy signals are candidate ideas, not orders.
+2. Evaluate the candidate in its strategy context using price structure, momentum, relative strength, VWAP, volatility, volume, market regime, stop placement, and realistic reward potential.
+3. Do not treat a single indicator, ordinary low volume, a modest VWAP extension, or a prior ticker loss as an automatic veto. Weigh evidence together; favor valid opportunities when the setup is not clearly broken.
+4. REJECT only when there is a clear, material trap, invalid thesis, or poor risk/reward. APPROVE valid setups; use DERISK for a valid but meaningfully uncertain setup rather than rejecting it by default.
+5. Avoid over-filtering. The objective is more quality opportunities and asymmetric multi-R winners, not maximizing the number of reasons to say no.
 
 Output STRICT JSON only:
 {{
@@ -336,17 +344,18 @@ Output STRICT JSON only:
 Protect long-running winners: do not panic-exit on ordinary pullbacks, one weak bar, short-term noise, or simply because a trade has not moved yet. Consider current R, peak R, VWAP, volume, and whether the original thesis is genuinely invalidated. For strong runners, prefer HOLD unless momentum/exhaustion evidence justifies banking profit. Never recommend an exit merely to create a small trade.
 
 Position Data:
-- Symbol: {t['symbol']} | Direction: {t['direction']}
+- Symbol: {t['symbol']} | Strategy: {t['strategy']} | Direction: {t['direction']} | Qty: {t['qty']}
 - Entry Price: ${t['entry_price']} | Current Price: ${t['current_price']} | VWAP: ${t['vwap']}
+- VWAP Distance: {t['vwap_distance_atr']} ATR | RSI14: {t['rsi14']} | RSI2: {t['rsi2']} | EMA Structure: {t['ema_structure']}
 - Trade Age: {t['age_minutes']} minutes
 - Current R: {t['current_r']}R | Peak Favorable Excursion: {t['peak_r']}R
 - Volume Z-Score: {t['volume_z_score']}
 
 Decision Rules:
 - EXIT / SCRATCH_EARLY only when multiple pieces of evidence show the original thesis has failed; do not use age alone.
-- TAKE_PROFIT_NOW only for clear exhaustion, momentum reversal, or a well-supported profit-taking decision.
-- If peak_r is materially positive and structure remains intact, keep holding to allow a multi-R runner.
-- A strategy exit request is a proposal, not an order. You have final authority over discretionary exit/partial-profit decisions.
+- TAKE_PROFIT_NOW only for compelling exhaustion, reversal, or a well-supported profit-taking decision; do not close merely to manufacture a small trade.
+- If peak_r is materially positive and structure remains intact, prefer HOLD and allow the multi-R runner to develop through normal pullbacks.
+- A strategy exit request is a proposal, not an order. You have final authority over discretionary position exits.
 - Protective stop-losses, broker execution constraints, daily loss halts, maximum drawdown halts, and end-of-day flattening are independent non-overridable safety mechanisms.
 - If evidence is mixed, missing, or inconclusive, choose HOLD.
 
