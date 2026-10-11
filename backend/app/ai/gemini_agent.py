@@ -89,19 +89,19 @@ class GeminiAgentCouncil:
         prior_ticker_loss: float = 0.0,
     ) -> GeminiDecision:
         """Evaluate a candidate entry signal using Gemini AI or deterministic quant reasoning."""
+        # Gemini is the sole discretionary entry authority. Never substitute local
+        # heuristics or silently approve an entry when Gemini is disabled/unavailable.
         if not self.enabled:
             return GeminiDecision(
-                verdict="APPROVED",
-                confidence=0.75,
-                trap_risk="LOW",
-                reason="Gemini council inactive (deterministic local rules active)",
-                recommended_size_multiplier=1.0,
+                verdict="REJECTED", confidence=0.0, trap_risk="HIGH",
+                reason="Gemini primary authority is disabled; entry failed closed",
+                recommended_size_multiplier=0.0,
             )
-
-        # If no Gemini API key configured, use deterministic local quant council directly
         if not self.api_key:
-            return self._deterministic_evaluate_entry(
-                signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+            return GeminiDecision(
+                verdict="REJECTED", confidence=0.0, trap_risk="HIGH",
+                reason="Gemini API key unavailable; entry failed closed",
+                recommended_size_multiplier=0.0,
             )
 
         try:
@@ -124,15 +124,19 @@ class GeminiAgentCouncil:
             resp = await client.post(url, json=payload)
             if resp.status_code != 200:
                 applog.warning("gemini_agent", f"Gemini API returned status {resp.status_code}: {resp.text[:120]}")
-                return self._deterministic_evaluate_entry(
-                    signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+                return GeminiDecision(
+                    verdict="REJECTED", confidence=0.0, trap_risk="HIGH",
+                    reason=f"Gemini API returned HTTP {resp.status_code}; entry failed closed",
+                    recommended_size_multiplier=0.0,
                 )
 
             data = resp.json()
             candidates = data.get("candidates") or []
             if not candidates:
-                return self._deterministic_evaluate_entry(
-                    signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+                return GeminiDecision(
+                    verdict="REJECTED", confidence=0.0, trap_risk="HIGH",
+                    reason="Gemini returned no decision candidate; entry failed closed",
+                    recommended_size_multiplier=0.0,
                 )
 
             raw_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
@@ -140,7 +144,11 @@ class GeminiAgentCouncil:
 
             verdict = str(result.get("verdict", "APPROVED")).upper().strip()
             if verdict not in ("APPROVED", "REJECTED", "DERISK"):
-                verdict = "APPROVED"
+                return GeminiDecision(
+                    verdict="REJECTED", confidence=0.0, trap_risk="HIGH",
+                    reason="Gemini returned an invalid verdict; entry failed closed",
+                    recommended_size_multiplier=0.0,
+                )
 
             conf = float(result.get("confidence", 0.80))
             trap = str(result.get("trap_risk", "LOW")).upper().strip()
@@ -157,13 +165,11 @@ class GeminiAgentCouncil:
             )
 
         except asyncio.TimeoutError:
-            applog.info("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- fail-safe approving")
-            return GeminiDecision("APPROVED", 0.70, "LOW", "Gemini timeout fallback", 1.0)
+            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- entry failed closed")
+            return GeminiDecision("REJECTED", 0.0, "HIGH", "Gemini timeout; entry failed closed", 0.0)
         except Exception as exc:  # noqa: BLE001
-            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation error: {exc} -- running local quant evaluation")
-            return self._deterministic_evaluate_entry(
-                signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
-            )
+            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation error: {exc} -- entry failed closed")
+            return GeminiDecision("REJECTED", 0.0, "HIGH", f"Gemini evaluation error: {type(exc).__name__}; entry failed closed", 0.0)
 
     def _deterministic_evaluate_entry(
         self,
@@ -331,11 +337,12 @@ class GeminiAgentCouncil:
         peak_r: float,
     ) -> GeminiExitDecision:
         """Evaluate whether a stalled or struggling trade should be scratched early."""
+        # Gemini owns discretionary exits too. If it is unavailable, HOLD and
+        # leave the broker-side protective stop / account-level kill switches active.
         if not self.enabled:
-            return GeminiExitDecision(should_exit=False, urgency="HOLD", confidence=0.5, reason="Gemini inactive")
-
+            return GeminiExitDecision(False, "HOLD", 0.0, "Gemini primary authority disabled; no discretionary exit")
         if not self.api_key:
-            return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
+            return GeminiExitDecision(False, "HOLD", 0.0, "Gemini API key unavailable; no discretionary exit")
 
         try:
             telemetry = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r)
@@ -353,10 +360,13 @@ class GeminiAgentCouncil:
             client = await self._get_client()
             resp = await client.post(url, json=payload)
             if resp.status_code != 200:
-                return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
+                return GeminiExitDecision(False, "HOLD", 0.0, f"Gemini API HTTP {resp.status_code}; protective stop remains active")
 
             data = resp.json()
-            raw_text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return GeminiExitDecision(False, "HOLD", 0.0, "Gemini returned no exit decision; protective stop remains active")
+            raw_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
             result = json.loads(raw_text)
 
             should_exit = bool(result.get("should_exit", False))
@@ -364,11 +374,13 @@ class GeminiAgentCouncil:
             conf = float(result.get("confidence", 0.8))
             reason = str(result.get("reason", "Position telemetry normal"))
 
+            if urgency not in ("HOLD", "SCRATCH_EARLY", "TAKE_PROFIT_NOW"):
+                return GeminiExitDecision(False, "HOLD", 0.0, "Gemini returned invalid exit urgency; holding under protective stop")
             return GeminiExitDecision(should_exit=should_exit, urgency=urgency, confidence=conf, reason=reason)
 
         except Exception as exc:  # noqa: BLE001
-            applog.debug("gemini_agent", f"{position.symbol}: Exit check failed: {exc}")
-            return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r)
+            applog.warning("gemini_agent", f"{position.symbol}: Gemini exit check failed: {type(exc).__name__}; holding under protective stop")
+            return GeminiExitDecision(False, "HOLD", 0.0, f"Gemini unavailable ({type(exc).__name__}); protective stop remains active")
 
     def _deterministic_evaluate_exit(
         self,
@@ -511,8 +523,8 @@ Output STRICT JSON only:
 }}"""
 
     def _build_exit_prompt(self, t: dict[str, Any]) -> str:
-        return f"""You are an elite quantitative trade execution specialist managing live open positions.
-Evaluate whether this open trade has broken its momentum thesis and should be scratched early to preserve capital.
+        return f"""You are the sole discretionary exit decision-maker for this trading system. The strategy that opened the position is not allowed to close it directly; its signals are context only. You must choose HOLD unless there is a clear, evidence-backed reason to exit or take profit.
+Protect long-running winners: do not panic-exit on ordinary pullbacks, one weak bar, short-term noise, or simply because a trade has not moved yet. Consider current R, peak R, VWAP, volume, and whether the original thesis is genuinely invalidated. For strong runners, prefer HOLD unless momentum/exhaustion evidence justifies banking profit. Never recommend an exit merely to create a small trade.
 
 Position Data:
 - Symbol: {t['symbol']} | Direction: {t['direction']}
@@ -522,9 +534,12 @@ Position Data:
 - Volume Z-Score: {t['volume_z_score']}
 
 Decision Rules:
-- If a momentum trade has stalled for >= 8 minutes, never reached +0.30R, volume has collapsed, and price is slipping across VWAP:
-  The thesis has failed -> should_exit = true, urgency = "SCRATCH_EARLY".
-- If trade has healthy volume or is expanding toward targets -> should_exit = false, urgency = "HOLD".
+- EXIT / SCRATCH_EARLY only when multiple pieces of evidence show the original thesis has failed; do not use age alone.
+- TAKE_PROFIT_NOW only for clear exhaustion, momentum reversal, or a well-supported profit-taking decision.
+- If peak_r is materially positive and structure remains intact, keep holding to allow a multi-R runner.
+- A strategy exit request is a proposal, not an order. You have final authority over discretionary exit/partial-profit decisions.
+- Protective stop-losses, broker execution constraints, daily loss halts, maximum drawdown halts, and end-of-day flattening are independent non-overridable safety mechanisms.
+- If evidence is mixed, missing, or inconclusive, choose HOLD.
 
 Output STRICT JSON only:
 {{
