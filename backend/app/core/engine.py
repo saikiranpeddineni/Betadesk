@@ -696,7 +696,6 @@ class TradingEngine:
     async def _ratchet_trails(self, new_closed: dict, positions: list) -> None:
         """Compatibility no-op: no parallel trailing-profit exit authority."""
         return
-
     def _rolling_day_trades(self, now: datetime) -> int:
         """Day trades closed within the rolling 5-business-day PDT window."""
         cutoff = now - timedelta(days=7)
@@ -1085,15 +1084,12 @@ class TradingEngine:
     async def _arm_runner(self, symbol: str, pos, risk_per_share: float) -> bool:
         """Compatibility no-op; Gemini owns discretionary runner management."""
         return False
-
     async def _apply_runner_protection(self, symbol: str, now: datetime) -> None:
         """Compatibility no-op; do not create a parallel runner manager."""
         return
-
     async def _protect_open_winners(self, positions: list, new_closed: dict) -> None:
         """Compatibility no-op: Gemini alone manages discretionary profit-taking."""
         return
-
     async def _check_synthetic_stops(self, positions: list, new_closed: dict, now: datetime) -> bool:  # noqa: ANN001
         """In-memory synthetic stop guard.
 
