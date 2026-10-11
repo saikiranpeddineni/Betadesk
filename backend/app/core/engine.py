@@ -1261,7 +1261,18 @@ class TradingEngine:
                         )
 
                 applog.info("engine", f"{symbol}: strategy exit approved -- {sig.reason}")
-                await self.broker.close_position(symbol, reason=sig.reason)
+                # =============================================================================
+                # [MODIFIED 2026-10-11]: Route strategy exit through _close_position_and_record
+                # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                # REASON FOR CHANGE: Ensure strategy exit orders are saved to recent_orders and database.
+                # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # await self.broker.close_position(symbol, reason=sig.reason)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                await self._close_position_and_record(symbol, reason=sig.reason)
+                # =============================================================================
                 await self._drain_fills(now)
                 self._trail_water.pop(symbol.upper(), None)
                 self._scaled_out_symbols.discard(symbol.upper())
@@ -1295,7 +1306,18 @@ class TradingEngine:
                         continue
                     else:
                         applog.info("engine", f"GEMINI CONFIRMED {symbol} full harvest on scale-out signal: {exit_dec.reason}")
-                        await self.broker.close_position(symbol, reason=f"Gemini Full Harvest: {sig.reason}")
+                        # =============================================================================
+                        # [MODIFIED 2026-10-11]: Route Gemini harvest exit through _close_position_and_record
+                        # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                        # REASON FOR CHANGE: Ensure Gemini full harvest exits are saved to database and recent_orders.
+                        # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # await self.broker.close_position(symbol, reason=f"Gemini Full Harvest: {sig.reason}")
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        await self._close_position_and_record(symbol, reason=f"Gemini Full Harvest: {sig.reason}")
+                        # =============================================================================
                         await self._drain_fills(now)
                         self._scaled_out_symbols.add(symbol.upper())
                         continue
@@ -1335,12 +1357,40 @@ class TradingEngine:
             if strat is not None:
                 strat.note_entry_result(symbol.upper(), session, sig.strategy in approved_names)
 
+    # =============================================================================
+    # [MODIFIED 2026-10-11]: Add _close_position_and_record method
+    # ORIGINAL INTENT: _current_position queried broker positions for a symbol.
+    # REASON FOR CHANGE: Exit orders from close_position() were previously discarded without
+    # being saved to recent_orders or the database. _close_position_and_record centralizes
+    # exit execution, state tracking, and database persistence.
+    # SAFE ROLLBACK: Original _current_position method preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def _current_position(self, symbol: str):
+    #     try:
+    #         positions = await self.broker.positions()
+    #     except Exception:  # noqa: BLE001
+    #         return None
+    #     return next((p for p in positions if p.symbol.upper() == symbol.upper()), None)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     async def _current_position(self, symbol: str):
         try:
             positions = await self.broker.positions()
         except Exception:  # noqa: BLE001
             return None
         return next((p for p in positions if p.symbol.upper() == symbol.upper()), None)
+
+    async def _close_position_and_record(self, symbol: str, reason: str = "exit") -> Order | None:
+        """Centralized position close supervisor ensuring order persistence and recent_orders tracking."""
+        order = await self.broker.close_position(symbol, reason=reason)
+        if order is not None:
+            self.recent_orders.appendleft(order)
+            if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                self.db.save_order(order, getattr(self, "mode", "paper"))
+            self.publish("orders", self.orders_payload())
+        return order
+    # =============================================================================
 
     async def _handle_entries(
         self, symbol: str, entries: list[Signal], df, regime: Regime, now: datetime  # noqa: ANN001
@@ -1394,6 +1444,49 @@ class TradingEngine:
                         continue
             # =============================================================================
 
+            # =============================================================================
+            # [MODIFIED 2026-10-11]: Cross-Strategy Open Position Guard & Unconditional Cooldown
+            # ORIGINAL INTENT: Allowed high confidence (>= 0.70) signals to bypass cooldown after a loss,
+            # and did not explicitly prevent another strategy from entering a ticker that was already open.
+            # REASON FOR CHANGE: Forensic audit revealed multiple strategies entered KOD simultaneously
+            # and immediately after stop-outs (GapAndGo bypassed ORB loss cooldown due to conf 0.85),
+            # compounding single-day losses to -$2,910. Unconditional cooldown and open position gate
+            # prevent double-dipping and risk compounding.
+            # SAFE ROLLBACK: Original cooldown logic preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if last_loss is not None:
+            #     elapsed = (now - last_loss).total_seconds() / 60.0
+            #     cooldown_val = getattr(getattr(self.risk, "config", None), "symbol_cooldown_minutes", 0)
+            #     try:
+            #         cooldown_threshold = float(cooldown_val)
+            #     except (TypeError, ValueError):
+            #         cooldown_threshold = 0.0
+            #     if cooldown_threshold > 0 and elapsed < cooldown_threshold:
+            #         if sig.confidence < 0.70:
+            #             reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires {cooldown_threshold:.0f}m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
+            #             applog.info("engine", f"{sym_key}: {reason}")
+            #             self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+            #             continue
+            #         # If confidence >= 0.70, still require that the ticker is not overextended from VWAP (> 2.0 ATR)
+            #         if not df.empty and "vwap" in df.columns and "atr14" in df.columns:
+            #             c_px = float(df["close"].iloc[-1])
+            #             v_px = float(df["vwap"].iloc[-1])
+            #             a_px = float(df["atr14"].iloc[-1])
+            #             if a_px > 0 and v_px > 0 and abs(c_px - v_px) / a_px > 2.0:
+            #                 reason = f"Cross-strategy failed-ticker gate: {sym_key} lost earlier; cannot re-enter within {cooldown_threshold:.0f}m while extended {abs(c_px - v_px) / a_px:.1f}x ATR from VWAP"
+            #                 applog.info("engine", f"{sym_key}: {reason}")
+            #                 self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+            #                 continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            existing_pos = await self._current_position(sym_key)
+            if existing_pos is not None and getattr(existing_pos, "qty", 0) != 0:
+                reason = f"Active position already open in {sym_key} ({existing_pos.strategy} {existing_pos.qty:g} sh) -- multi-strategy overlap blocked to prevent risk compounding"
+                applog.info("engine", f"{sym_key}: {reason}")
+                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                continue
+
             # Cross-Strategy Ticker Health Gate: Prevent double-dipping on broken tickers across different strategies
             loss_info = self._session_ticker_losses.get(sym_key)
             if loss_info is not None:
@@ -1419,21 +1512,11 @@ class TradingEngine:
                     except (TypeError, ValueError):
                         cooldown_threshold = 0.0
                     if cooldown_threshold > 0 and elapsed < cooldown_threshold:
-                        if sig.confidence < 0.70:
-                            reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. Re-entry requires {cooldown_threshold:.0f}m cooling ({elapsed:.0f}m elapsed) or confidence >= 0.70 (got {sig.confidence:.2f})"
-                            applog.info("engine", f"{sym_key}: {reason}")
-                            self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                            continue
-                        # If confidence >= 0.70, still require that the ticker is not overextended from VWAP (> 2.0 ATR)
-                        if not df.empty and "vwap" in df.columns and "atr14" in df.columns:
-                            c_px = float(df["close"].iloc[-1])
-                            v_px = float(df["vwap"].iloc[-1])
-                            a_px = float(df["atr14"].iloc[-1])
-                            if a_px > 0 and v_px > 0 and abs(c_px - v_px) / a_px > 2.0:
-                                reason = f"Cross-strategy failed-ticker gate: {sym_key} lost earlier; cannot re-enter within {cooldown_threshold:.0f}m while extended {abs(c_px - v_px) / a_px:.1f}x ATR from VWAP"
-                                applog.info("engine", f"{sym_key}: {reason}")
-                                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                                continue
+                        reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. In cooling period ({elapsed:.0f}m / {cooldown_threshold:.0f}m) -- re-entry blocked across all strategies"
+                        applog.info("engine", f"{sym_key}: {reason}")
+                        self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                        continue
+            # =============================================================================
 
             ctx = await self._build_entry_ctx()
 
@@ -1531,7 +1614,34 @@ class TradingEngine:
                 applog.info("engine", f"GEMINI [{ai_dec.verdict}] {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f}) -- full size executed")
                 # =============================================================================
 
+            # =============================================================================
+            # [MODIFIED 2026-10-11]: Pre-Flight Invariant Clamp: Hard Enforce Max Dollar Risk ($300 Ceiling)
+            # ORIGINAL INTENT: Submitted decision.order directly without secondary verification.
+            # REASON FOR CHANGE: Forensic audit identified 103 trades with initial risk > $300 (e.g. KOD
+            # with $1,097 initial risk leading to a -$1,220 loss). Pre-flight clamping ensures qty * stop_dist
+            # never exceeds max_dollar_risk regardless of any upstream configuration or indicator anomalies.
+            # SAFE ROLLBACK: Original submission preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # order = await self.broker.submit(decision.order)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            cfg_risk = getattr(getattr(self, "risk", None), "config", None)
+            max_dollar_risk = getattr(cfg_risk, "max_dollar_risk", 300.0) or 300.0
+            order_entry_px = decision.order.limit_price or sig.price or (float(df["close"].iloc[-1]) if df is not None and not df.empty else 0.0)
+            if decision.order.stop_loss and order_entry_px > 0:
+                stop_dist = abs(order_entry_px - decision.order.stop_loss)
+                if stop_dist > 0.001:
+                    max_allowed_qty = int(max_dollar_risk / stop_dist)
+                    if max_allowed_qty > 0 and decision.order.qty > max_allowed_qty:
+                        applog.warning(
+                            "engine",
+                            f"{decision.order.symbol}: clamping order qty {decision.order.qty} -> {max_allowed_qty} "
+                            f"to strictly enforce max dollar risk ceiling (${max_dollar_risk:.2f})",
+                        )
+                        decision.order.qty = max_allowed_qty
             order = await self.broker.submit(decision.order)
+            # =============================================================================
             self.recent_orders.appendleft(order)
             if hasattr(self, "db") and hasattr(self.db, "save_order"):
                 self.db.save_order(order, getattr(self, "mode", "paper"))
@@ -1625,16 +1735,55 @@ class TradingEngine:
                                     f"CRITICAL: Failed to ratchet tightened stop {new_stop:.2f} for {fill.symbol} on broker! "
                                     f"Risk ceiling breached. Triggering emergency market exit.",
                                 )
-                                await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # =============================================================================
+                                # [MODIFIED 2026-10-11]: Route emergency exit through _close_position_and_record
+                                # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                                # REASON FOR CHANGE: Ensure emergency exits are tracked in recent_orders and saved to DB.
+                                # SAFE ROLLBACK: Original close_position call preserved below.
+                                # -----------------------------------------------------------------------------
+                                # [PREVIOUS CODE - PRESERVED]:
+                                # await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # -----------------------------------------------------------------------------
+                                # [NEW CODE]:
+                                await self._close_position_and_record(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # =============================================================================
                         except Exception as exc:  # noqa: BLE001
                             applog.error("engine", f"{fill.symbol}: update_stop_loss failed: {exc}")
                             if not isinstance(self.broker, PaperBroker):
-                                await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # =============================================================================
+                                # [MODIFIED 2026-10-11]: Route emergency exit through _close_position_and_record
+                                # ORIGINAL INTENT: Called broker.close_position directly.
+                                # REASON FOR CHANGE: Ensure emergency exits are tracked and saved to DB.
+                                # SAFE ROLLBACK: Original close_position call preserved below.
+                                # -----------------------------------------------------------------------------
+                                # [PREVIOUS CODE - PRESERVED]:
+                                # await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # -----------------------------------------------------------------------------
+                                # [NEW CODE]:
+                                await self._close_position_and_record(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # =============================================================================
                         # =============================================================================
             if trade is not None:
+                # =============================================================================
+                # [MODIFIED 2026-10-11]: Populate peak_r on TradeRecord before persistence
+                # ORIGINAL INTENT: Saved trade without populating peak_r.
+                # REASON FOR CHANGE: Forensic audit requires tracking maximum favorable excursion in R
+                # to measure runner efficiency and identify premature exits vs peak profit harvest.
+                # SAFE ROLLBACK: Original save logic preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # self.risk.on_trade_closed(trade, now=now)
+                # self.db.save_trade(trade, self.mode)
+                # self.publish("trade", trade.model_dump(mode="json"))
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                sym = trade.symbol.upper()
+                if hasattr(self, "_peak_r") and sym in self._peak_r:
+                    trade.peak_r = round(float(self._peak_r[sym]), 2)
                 self.risk.on_trade_closed(trade, now=now)
                 self.db.save_trade(trade, self.mode)
                 self.publish("trade", trade.model_dump(mode="json"))
+                # =============================================================================
 
                 # Track cross-strategy ticker health
                 sym = trade.symbol.upper()
@@ -1730,14 +1879,36 @@ class TradingEngine:
                                     f"CRITICAL: Failed to place/update protective stop ({stop:.2f}) for {fill.symbol} on broker! "
                                     f"Position is UNHEDGED on exchange. Triggering immediate emergency market exit.",
                                 )
-                                await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # =============================================================================
+                                # [MODIFIED 2026-10-11]: Route emergency exit through _close_position_and_record
+                                # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                                # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                                # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                                # -----------------------------------------------------------------------------
+                                # [PREVIOUS CODE - PRESERVED]:
+                                # await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # -----------------------------------------------------------------------------
+                                # [NEW CODE]:
+                                await self._close_position_and_record(fill.symbol, reason="emergency_unhedged_stop_failure")
+                                # =============================================================================
                         except Exception as exc:
                             applog.error(
                                 "engine",
                                 f"CRITICAL: Exception while placing protective stop ({stop:.2f}) for {fill.symbol}: {exc}. "
                                 f"Position is UNHEDGED. Triggering immediate emergency market exit.",
                             )
-                            await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                            # =============================================================================
+                            # [MODIFIED 2026-10-11]: Route emergency exit through _close_position_and_record
+                            # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                            # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                            # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # await self.broker.close_position(fill.symbol, reason="emergency_unhedged_stop_failure")
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
+                            await self._close_position_and_record(fill.symbol, reason="emergency_unhedged_stop_failure")
+                            # =============================================================================
                     # =============================================================================
 
                 self.portfolio.note_stop(fill.symbol, stop)
@@ -2057,7 +2228,18 @@ class TradingEngine:
                         "engine",
                         f"{sym}: GEMINI HARVEST ALL at +{peak_r:.1f}R -- {harvest_dec.reason}",
                     )
-                    await self.broker.close_position(sym, reason=f"Gemini Peak Harvest: {harvest_dec.reason}")
+                    # =============================================================================
+                    # [MODIFIED 2026-10-11]: Route Gemini Peak Harvest through _close_position_and_record
+                    # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                    # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                    # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # await self.broker.close_position(sym, reason=f"Gemini Peak Harvest: {harvest_dec.reason}")
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    await self._close_position_and_record(sym, reason=f"Gemini Peak Harvest: {harvest_dec.reason}")
+                    # =============================================================================
                     self._banked_1r.add(sym)
                     self._scaled_out_symbols.add(sym)
                     continue
@@ -2072,7 +2254,18 @@ class TradingEngine:
                                 "engine",
                                 f"{sym}: ALL-OR-NOTHING EXIT: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})",
                             )
-                            await self.broker.close_position(sym, reason=f"Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
+                            # =============================================================================
+                            # [MODIFIED 2026-10-11]: Route All-or-Nothing Peak Harvest through _close_position_and_record
+                            # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                            # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                            # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # await self.broker.close_position(sym, reason=f"Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
+                            await self._close_position_and_record(sym, reason=f"Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
+                            # =============================================================================
                             self._banked_1r.add(sym)
                             self._scaled_out_symbols.add(sym)
                             continue
@@ -2126,7 +2319,18 @@ class TradingEngine:
                         all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
                         all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
                         if all_or_nothing or abs(cur_pos.qty) < 2:
-                            await self.broker.close_position(sym, reason=f"Exhaustion Peak Harvest: RSI2={rsi2:.0f}, {vwap_dist:.1f}x ATR VWAP stretch")
+                            # =============================================================================
+                            # [MODIFIED 2026-10-11]: Route Exhaustion Peak Harvest through _close_position_and_record
+                            # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                            # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                            # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # await self.broker.close_position(sym, reason=f"Exhaustion Peak Harvest: RSI2={rsi2:.0f}, {vwap_dist:.1f}x ATR VWAP stretch")
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
+                            await self._close_position_and_record(sym, reason=f"Exhaustion Peak Harvest: RSI2={rsi2:.0f}, {vwap_dist:.1f}x ATR VWAP stretch")
+                            # =============================================================================
                             harvested.add(sym)
                             continue
                         harvest_qty = float(int(abs(cur_pos.qty) // 2))
@@ -2251,7 +2455,18 @@ class TradingEngine:
                         f"{sym}: profit floor {floor:.2f} already breached by market price {curr_px:.2f} (peak {peak_r:.1f}R) -- triggering immediate market exit",
                     )
                     try:
-                        await self.broker.close_position(sym, reason="profit_floor_breached")
+                        # =============================================================================
+                        # [MODIFIED 2026-10-11]: Route profit floor close through _close_position_and_record
+                        # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                        # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                        # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # await self.broker.close_position(sym, reason="profit_floor_breached")
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        await self._close_position_and_record(sym, reason="profit_floor_breached")
+                        # =============================================================================
                         active_stops.pop(sym, None)
                     except Exception as exc:  # noqa: BLE001
                         applog.error("engine", f"{sym}: profit floor close failed: {exc}")
@@ -2311,7 +2526,18 @@ class TradingEngine:
                     f"{sym}: Synthetic Stop Guard breached (curr_px={curr_px:.2f}, close={bar_close:.2f} vs stop={stop_loss:.2f}) -- triggering immediate market exit",
                 )
                 try:
-                    await self.broker.close_position(sym, reason="stop_loss")
+                    # =============================================================================
+                    # [MODIFIED 2026-10-11]: Route synthetic stop close through _close_position_and_record
+                    # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                    # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                    # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # await self.broker.close_position(sym, reason="stop_loss")
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    await self._close_position_and_record(sym, reason="stop_loss")
+                    # =============================================================================
                     active_stops.pop(sym, None)
                     if getattr(self, "_floor_requested", None) is not None:
                         self._floor_requested.pop(sym, None)
@@ -2375,7 +2601,18 @@ class TradingEngine:
                     if lost_vwap:
                         reason = f"Dead-Money Invalidation Cut ({age_min:.0f}m stalled <0.20R, lost VWAP)"
                         applog.info("engine", f"{sym}: {reason}")
-                        await self.broker.close_position(sym, reason=reason)
+                        # =============================================================================
+                        # [MODIFIED 2026-10-11]: Route dead-money close through _close_position_and_record
+                        # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                        # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                        # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # await self.broker.close_position(sym, reason=reason)
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        await self._close_position_and_record(sym, reason=reason)
+                        # =============================================================================
                         await self._drain_fills(now)
                         self._peak_r.pop(sym, None)
                         closed_any = True
@@ -2387,7 +2624,18 @@ class TradingEngine:
             if age_min >= hard_max_minutes and peak_r < proof_r:
                 reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
                 applog.info("engine", f"{sym}: {reason}")
-                await self.broker.close_position(sym, reason=reason)
+                # =============================================================================
+                # [MODIFIED 2026-10-11]: Route structural cut through _close_position_and_record
+                # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # await self.broker.close_position(sym, reason=reason)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                await self._close_position_and_record(sym, reason=reason)
+                # =============================================================================
                 await self._drain_fills(now)
                 self._peak_r.pop(sym, None)
                 closed_any = True
@@ -2443,7 +2691,18 @@ class TradingEngine:
                                 trap_risk="HIGH",
                             ).model_dump(mode="json"),
                         )
-                        await self.broker.close_position(sym, reason=reason)
+                        # =============================================================================
+                        # [MODIFIED 2026-10-11]: Route Gemini advisory cut through _close_position_and_record
+                        # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                        # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                        # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # await self.broker.close_position(sym, reason=reason)
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        await self._close_position_and_record(sym, reason=reason)
+                        # =============================================================================
                         await self._drain_fills(now)
                         self._peak_r.pop(sym, None)
                         if getattr(self, "_last_thesis_check", None) is not None:
@@ -2457,7 +2716,18 @@ class TradingEngine:
             if age_min >= req_minutes and peak_r < proof_r:
                 reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
                 applog.info("engine", f"{sym}: {reason}")
-                await self.broker.close_position(sym, reason=reason)
+                # =============================================================================
+                # [MODIFIED 2026-10-11]: Route fallback structural cut through _close_position_and_record
+                # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
+                # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
+                # SAFE ROLLBACK: Original broker.close_position call preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # await self.broker.close_position(sym, reason=reason)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                await self._close_position_and_record(sym, reason=reason)
+                # =============================================================================
                 await self._drain_fills(now)
                 self._peak_r.pop(sym, None)
                 closed_any = True

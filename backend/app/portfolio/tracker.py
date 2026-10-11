@@ -117,6 +117,30 @@ class PortfolioTracker:
         if lot.initial_risk_per_share:
             r_multiple = round(pnl / (lot.initial_risk_per_share * closed_qty), 2)
 
+        # =============================================================================
+        # [MODIFIED 2026-10-11]: Populate initial_risk_per_share in TradeRecord
+        # ORIGINAL INTENT: TradeRecord was created without initial_risk_per_share.
+        # REASON FOR CHANGE: Persist immutable initial risk per share so historical trades
+        # accurately reflect intended risk for post-trade analysis.
+        # SAFE ROLLBACK: Original TradeRecord creation preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # trade = TradeRecord(
+        #     symbol=symbol,
+        #     side="long" if direction > 0 else "short",
+        #     qty=closed_qty,
+        #     entry_price=round(lot.avg_price, 4),
+        #     exit_price=round(fill.price, 4),
+        #     entry_at=lot.entry_ts,
+        #     exit_at=fill.ts,
+        #     pnl=round(pnl, 2),
+        #     pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0,
+        #     r_multiple=r_multiple,
+        #     strategy=lot.strategy,
+        #     exit_reason=fill.reason or "exit",
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         trade = TradeRecord(
             symbol=symbol,
             side="long" if direction > 0 else "short",
@@ -128,9 +152,11 @@ class PortfolioTracker:
             pnl=round(pnl, 2),
             pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0,
             r_multiple=r_multiple,
+            initial_risk_per_share=round(lot.initial_risk_per_share, 4) if lot.initial_risk_per_share else None,
             strategy=lot.strategy,
             exit_reason=fill.reason or "exit",
         )
+        # =============================================================================
 
         # Consolidate rapid broker partial fills (e.g. 104 sh + 109 sh within 5s at same exit px)
         if (
@@ -148,8 +174,22 @@ class PortfolioTracker:
             prev.qty = tot_qty
             prev.pnl = tot_pnl
             prev.pnl_pct = round(tot_pnl / tot_basis * 100.0, 3) if tot_basis else 0.0
+            # =============================================================================
+            # [MODIFIED 2026-10-11]: Preserve initial_risk_per_share on consolidated trade
+            # ORIGINAL INTENT: Consolidated rapid partial fills updated r_multiple but left
+            # initial_risk_per_share unset on the consolidated trade record.
+            # REASON FOR CHANGE: Ensure consolidated trades preserve initial_risk_per_share.
+            # SAFE ROLLBACK: Original r_multiple calculation preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if lot.initial_risk_per_share:
+            #     prev.r_multiple = round(tot_pnl / (lot.initial_risk_per_share * tot_qty), 2)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if lot.initial_risk_per_share:
                 prev.r_multiple = round(tot_pnl / (lot.initial_risk_per_share * tot_qty), 2)
+                prev.initial_risk_per_share = round(lot.initial_risk_per_share, 4)
+            # =============================================================================
             prev.exit_at = trade.exit_at
             trade = prev
         else:
