@@ -271,8 +271,8 @@ async def test_missing_key_fails_closed_for_parabolic_candidate(sample_df):
 
 
 @pytest.mark.asyncio
-async def test_deterministic_quant_exit_on_stalled_lost_vwap(sample_df):
-    """Council must advise early scratch when stalled trade lost VWAP on dying volume."""
+async def test_missing_key_holds_position_for_gemini_exit(sample_df):
+    """When Gemini is unavailable, local heuristics must not issue discretionary exits."""
     council = GeminiAgentCouncil(api_key="", enabled=True)
     stalled_df = sample_df.copy()
     stalled_df["close"] = 99.8  # Lost VWAP (100.5)
@@ -281,9 +281,9 @@ async def test_deterministic_quant_exit_on_stalled_lost_vwap(sample_df):
     pos = Position(symbol="XYZ", qty=100, avg_entry_price=100.2, market_price=99.8, stop_loss=98.0)
     exit_dec = await council.evaluate_exit(pos, stalled_df, age_minutes=12.0, cur_r=-0.15, peak_r=0.08)
 
-    assert exit_dec.should_exit is True
-    assert exit_dec.urgency == "SCRATCH_EARLY"
-    assert "stalled" in exit_dec.reason.lower()
+    assert exit_dec.should_exit is False
+    assert exit_dec.urgency == "HOLD"
+    assert "api key unavailable" in exit_dec.reason.lower()
 
 
 @pytest.mark.asyncio
