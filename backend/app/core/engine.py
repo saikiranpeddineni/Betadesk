@@ -1422,12 +1422,13 @@ class TradingEngine:
                 except Exception as exc:  # noqa: BLE001
                     applog.warning("engine", f"{sym}: Gemini scale-out protection resize failed: {exc}")
                     continue
+                current_lot = self.portfolio._lots.get(sym) if self.portfolio else None
                 req = OrderRequest(
                     symbol=sym,
                     side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
                     qty=scale_qty,
                     order_type=OrderType.MARKET,
-                    strategy=getattr(pos, "strategy", None) or (lot.strategy if lot else "gemini"),
+                    strategy=getattr(pos, "strategy", None) or (current_lot.strategy if current_lot else "gemini"),
                     reason=reason,
                 )
                 order = await self.broker.submit(req)
