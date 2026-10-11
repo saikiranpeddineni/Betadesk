@@ -315,7 +315,7 @@ def test_gap_and_go_respects_macro_spy_downtrend():
 
 
 @pytest.mark.asyncio
-async def test_dead_money_invalidation_cut():
+async def test_fixed_time_exit_is_delegated_to_gemini():
     """Verify that stalled breakout trades (>10m, <0.25R, lost VWAP) trigger dead-money liquidation."""
     from unittest.mock import AsyncMock, MagicMock
     from types import SimpleNamespace
