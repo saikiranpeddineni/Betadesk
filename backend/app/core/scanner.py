@@ -319,6 +319,24 @@ class MarketScanner:
 
         try:
             movers = await asyncio.to_thread(_call_screener)
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Continuous Full-Universe Discovery Integration (Audit Finding P1)
+            # ORIGINAL INTENT: Discovery was only invoked in the screener exception path.
+            # REASON FOR CHANGE: Forensic audit finding P1 showed that normal screener responses never
+            # checked the broader universe for unlisted momentum movers. When BOT_FULL_DISCOVERY=1,
+            # continuously merge discovered full-universe movers with screener results.
+            # SAFE ROLLBACK: Remove the continuous discovery merge block below.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if _os.environ.get("BOT_FULL_DISCOVERY") == "1":
+                discovered = await self._full_discovery_movers()
+                if discovered:
+                    existing_syms = {m["symbol"] for m in movers}
+                    for dm in discovered:
+                        if dm["symbol"] not in existing_syms:
+                            movers.append(dm)
+                            existing_syms.add(dm["symbol"])
+            # =============================================================================
             gainers = [m for m in movers if m["direction"] == "gainer"]
             losers  = [m for m in movers if m["direction"] == "loser"]
             applog.info(
@@ -342,7 +360,7 @@ class MarketScanner:
             return []
 
     async def _all_tradable_symbols(self) -> list[str]:
-        """Every active, tradable, shortable US equity symbol (cached per day)."""
+        """Every active, tradable US equity symbol (cached per day)."""
         now = datetime.now(UTC)
         if self._universe_cache is not None and self._universe_cache[0] == now.date():
             return self._universe_cache[1]
@@ -357,17 +375,36 @@ class MarketScanner:
                 return []
             self._tclient = TradingClient(s.alpaca_api_key, s.alpaca_api_secret, paper=True)
 
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Include Long-Only Tradable Assets in Discovery (Audit Finding P1)
+        # ORIGINAL INTENT: Required a.shortable, which excluded non-shortable penny stock runners.
+        # REASON FOR CHANGE: Forensic audit finding P1 identified that requiring shortability
+        # excluded high-momentum long setups. Requiring only tradable + active US equities
+        # unlocks the entire universe for long momentum and ORB setups.
+        # SAFE ROLLBACK: Original shortability constraint preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # def _load() -> list[str]:
+        #     assets = self._tclient.get_all_assets(
+        #         GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
+        #     return sorted(
+        #         a.symbol for a in assets
+        #         if a.tradable and a.shortable and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         def _load() -> list[str]:
             assets = self._tclient.get_all_assets(
                 GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
             return sorted(
                 a.symbol for a in assets
-                if a.tradable and a.shortable and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
+                if a.tradable and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
             )
+        # =============================================================================
 
         syms = await asyncio.to_thread(_load)
         self._universe_cache = (now.date(), syms)
-        applog.info("scanner", f"[Discovery] universe refreshed: {len(syms)} tradable+shortable symbols")
+        applog.info("scanner", f"[Discovery] universe refreshed: {len(syms)} tradable symbols (long and short eligible)")
         return syms
 
     async def _full_discovery_movers(self) -> list[dict]:

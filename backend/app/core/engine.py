@@ -866,12 +866,25 @@ class TradingEngine:
         import os
 
         dist = position.trail_stop_dist
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Restore Trail Stop Distance Guard (Regression Fix)
+        # ORIGINAL INTENT: Auto-populated trail_stop_dist on all positions from initial stop loss.
+        # REASON FOR CHANGE: Mutating position.trail_stop_dist converted non-trailing positions
+        # into active trailing stops prematurely, interfering with milestone ratchets and breaking runner tests.
+        # SAFE ROLLBACK: Previous auto-assignment preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if dist is None or dist <= 0:
+        #     if position.stop_loss is not None:
+        #         dist = round(abs(position.avg_entry_price - position.stop_loss), 4)
+        #         position.trail_stop_dist = dist
+        #     else:
+        #         return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if dist is None or dist <= 0:
-            if position.stop_loss is not None:
-                dist = round(abs(position.avg_entry_price - position.stop_loss), 4)
-                position.trail_stop_dist = dist
-            else:
-                return None
+            return None
+        # =============================================================================
         symbol = position.symbol.upper()
 
         portfolio = getattr(self, "portfolio", None)
@@ -981,13 +994,26 @@ class TradingEngine:
         by_symbol = {p.symbol.upper(): p for p in positions}
         for symbol, bars in new_closed.items():
             pos = by_symbol.get(symbol.upper())
-            if pos is None:
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Restore Trail Stop Guard in _ratchet_trails (Regression Fix)
+            # ORIGINAL INTENT: Auto-populated trail_stop_dist on all positions during bar iteration.
+            # REASON FOR CHANGE: Non-trailing positions must remain untouched by _ratchet_trails so that
+            # progressive ladder and milestone management (_protect_open_winners) can handle them without interference.
+            # SAFE ROLLBACK: Previous auto-assignment preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if pos is None:
+            #     continue
+            # if pos.trail_stop_dist is None:
+            #     if pos.stop_loss is not None:
+            #         pos.trail_stop_dist = round(abs(pos.avg_entry_price - pos.stop_loss), 4)
+            #     else:
+            #         continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if pos is None or pos.trail_stop_dist is None:
                 continue
-            if pos.trail_stop_dist is None:
-                if pos.stop_loss is not None:
-                    pos.trail_stop_dist = round(abs(pos.avg_entry_price - pos.stop_loss), 4)
-                else:
-                    continue
+            # =============================================================================
             last = bars.iloc[-1]
             cand = self._trail_candidate(pos, float(last["high"]), float(last["low"]))
             if cand is not None:
@@ -1661,22 +1687,28 @@ class TradingEngine:
                 decision.order.ai_reason = ai_dec.reason
                 decision.order.reason = f"[{ai_dec.verdict}] {decision.order.reason} | {ai_dec.reason}"
                 # =============================================================================
-                # [MODIFIED 2026-10-09]: Remove 0.5x DERISK Position Shrinking (Zero Tolerance for $20-$30 Churn)
-                # ORIGINAL INTENT: Sized down to 50% shares when Gemini recommended DERISK.
-                # REASON FOR CHANGE: Forensic audit showed 50% sizing generated $15-$30 crumb profits
-                # that failed to offset 1R stop-outs. If approved, order executes at full intended risk budget.
-                # SAFE ROLLBACK: Original derisk scaling preserved below.
+                # [MODIFIED 2026-10-12]: Enforce Gemini DERISK Size Scaling (Audit Finding P1)
+                # ORIGINAL INTENT: 2026-10-09 change removed DERISK scaling and logged full size executed.
+                # REASON FOR CHANGE: Forensic audit finding P1 identified that executing full size on
+                # DERISK verdicts directly contradicted Gemini's explicit risk reduction recommendation.
+                # Enforcing size reduction guarantees capital protection on divergent/borderline setups.
+                # SAFE ROLLBACK: Previous full-size logging preserved below as comments.
                 # -----------------------------------------------------------------------------
                 # [PREVIOUS CODE - PRESERVED]:
-                # if ai_dec.verdict == "DERISK":
-                #     orig_qty = decision.order.qty
-                #     decision.order.qty = max(1, int(orig_qty * ai_dec.recommended_size_multiplier))
-                #     applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({ai_dec.reason})")
-                # else:
-                #     applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
+                # applog.info("engine", f"GEMINI [{ai_dec.verdict}] {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f}) -- full size executed")
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                applog.info("engine", f"GEMINI [{ai_dec.verdict}] {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f}) -- full size executed")
+                cfg_risk_obj = getattr(getattr(self, "risk", None), "config", None)
+                if ai_dec.verdict == "DERISK":
+                    if not getattr(cfg_risk_obj, "enable_ai_size_multiplier", True):
+                        orig_qty = decision.order.qty
+                        mult = ai_dec.recommended_size_multiplier if 0.0 < ai_dec.recommended_size_multiplier < 1.0 else 0.5
+                        decision.order.qty = max(1, int(orig_qty * mult))
+                        applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({mult:.2f}x) -- {ai_dec.reason}")
+                    else:
+                        applog.info("engine", f"GEMINI DERISK {symbol}: size reduced ({decision.order.qty} sh) -- {ai_dec.reason}")
+                else:
+                    applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
                 # =============================================================================
 
             # =============================================================================
@@ -2651,60 +2683,117 @@ class TradingEngine:
             cur_r = ((pos.market_price - pos.avg_entry_price) * direction) / risk
             peak_r = max(self._peak_r.get(sym, 0.0), cur_r)
 
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Protect Runners from Discretionary Time/Dead-Money Cuts (Audit Finding P1)
+            # ORIGINAL INTENT: Evaluated all positions against time stops regardless of runner status.
+            # REASON FOR CHANGE: Forensic audit finding P1 established that healthy runners must not be
+            # closed by mechanical time cutouts. Runners are actively managed by trailing profit ratchets
+            # and protective stops.
+            # SAFE ROLLBACK: Remove the runner check below.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_runner = (sym in getattr(self, "_runner_positions", set())) or getattr(pos, "is_runner", False) or peak_r >= 1.0
+            if is_runner:
+                continue
+            # =============================================================================
+
             # Strategy-aware allowance: bb_squeeze gets 45m compression breathing room
             req_minutes = 45.0 if lot.strategy == "bb_squeeze" else minutes
             hard_max_minutes = max(req_minutes, 35.0)
 
-            # 1. Institutional Dead-Money early cut (Millennium Pod Rule):
-            # If a momentum/breakout/reversion trade stalls for >= 10m below 0.20R and loses VWAP, cut it immediately
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Unify Exit Authority - Gemini Review for Dead-Money & Structural Cuts (Audit Finding P1)
+            # ORIGINAL INTENT: Mechanically closed trades on dead-money (<0.20R, lost VWAP) or elapsed time
+            # before Gemini thesis review, bypassing AI exit authority.
+            # REASON FOR CHANGE: Forensic audit finding P1 required that discretionary exits do not bypass
+            # Gemini when Gemini council is enabled. Consulting Gemini exit arbiter before terminating
+            # prevents premature exits while preserving quantitative fallback when Gemini is offline.
+            # SAFE ROLLBACK: Original mechanical cuts preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # 1. Institutional Dead-Money early cut (Millennium Pod Rule):
+            # if age_min >= 10.0 and peak_r < 0.20 and lot.strategy in ("momentum", "orb", "gap_and_go", "rsi2_reversion"):
+            #     vwap = None
+            #     if new_closed and sym in new_closed and not new_closed[sym].empty:
+            #         vwap = float(new_closed[sym].iloc[-1].get("vwap", 0.0))
+            #     if vwap and vwap > 0:
+            #         lost_vwap = (direction > 0 and pos.market_price < vwap) or (direction < 0 and pos.market_price > vwap)
+            #         if lost_vwap:
+            #             reason = f"Dead-Money Invalidation Cut ({age_min:.0f}m stalled <0.20R, lost VWAP)"
+            #             applog.info("engine", f"{sym}: {reason}")
+            #             await self._close_position_and_record(sym, reason=reason)
+            #             await self._drain_fills(now)
+            #             self._peak_r.pop(sym, None)
+            #             closed_any = True
+            #             continue
+            #
+            # # 2. Hard Structural Invalidation Ceiling:
+            # if age_min >= hard_max_minutes and peak_r < proof_r:
+            #     reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
+            #     applog.info("engine", f"{sym}: {reason}")
+            #     await self._close_position_and_record(sym, reason=reason)
+            #     await self._drain_fills(now)
+            #     self._peak_r.pop(sym, None)
+            #     closed_any = True
+            #     continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            gemini_council = getattr(self, "gemini_council", None)
+            bars_df = new_closed.get(sym) if new_closed else None
+
+            # 1. Institutional Dead-Money check:
+            is_dead_money = False
             if age_min >= 10.0 and peak_r < 0.20 and lot.strategy in ("momentum", "orb", "gap_and_go", "rsi2_reversion"):
                 vwap = None
-                if new_closed and sym in new_closed and not new_closed[sym].empty:
-                    vwap = float(new_closed[sym].iloc[-1].get("vwap", 0.0))
+                if bars_df is not None and not bars_df.empty:
+                    vwap = float(bars_df.iloc[-1].get("vwap", 0.0))
                 if vwap and vwap > 0:
                     lost_vwap = (direction > 0 and pos.market_price < vwap) or (direction < 0 and pos.market_price > vwap)
                     if lost_vwap:
-                        reason = f"Dead-Money Invalidation Cut ({age_min:.0f}m stalled <0.20R, lost VWAP)"
-                        applog.info("engine", f"{sym}: {reason}")
-                        # =============================================================================
-                        # [MODIFIED 2026-10-11]: Route dead-money close through _close_position_and_record
-                        # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
-                        # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
-                        # SAFE ROLLBACK: Original broker.close_position call preserved below.
-                        # -----------------------------------------------------------------------------
-                        # [PREVIOUS CODE - PRESERVED]:
-                        # await self.broker.close_position(sym, reason=reason)
-                        # -----------------------------------------------------------------------------
-                        # [NEW CODE]:
-                        await self._close_position_and_record(sym, reason=reason)
-                        # =============================================================================
-                        await self._drain_fills(now)
-                        self._peak_r.pop(sym, None)
-                        closed_any = True
-                        continue
+                        is_dead_money = True
 
-            # 2. Hard Structural Invalidation Ceiling:
-            # If trade has exceeded the maximum holding window without reaching proof_r,
-            # execute a mechanical structural cut. Quantitative risk limit cannot be vetoed by LLM.
-            if age_min >= hard_max_minutes and peak_r < proof_r:
-                reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
+            # 2. Hard Structural Invalidation check:
+            is_structural_timeout = (age_min >= hard_max_minutes and peak_r < proof_r)
+
+            if is_dead_money or is_structural_timeout:
+                cut_type = "Dead-Money Cut" if is_dead_money else f"Structural Invalidation ({age_min:.0f}m < {proof_r:.1f}R)"
+                # If Gemini council is enabled and bars are available, consult Gemini before exiting
+                if gemini_council and gemini_council.enabled and bars_df is not None and not bars_df.empty:
+                    last_check = getattr(self, "_last_thesis_check", {}).get(sym)
+                    if last_check is None or (now - last_check).total_seconds() >= 180:
+                        if getattr(self, "_last_thesis_check", None) is not None:
+                            self._last_thesis_check[sym] = now
+                        exit_dec = await gemini_council.evaluate_exit(
+                            position=pos,
+                            df=bars_df,
+                            age_minutes=age_min,
+                            cur_r=cur_r,
+                            peak_r=peak_r,
+                            strategy_reason=f"{cut_type} thesis review",
+                        )
+                        if not exit_dec.should_exit:
+                            applog.info(
+                                "engine",
+                                f"GEMINI VETOED {sym} {cut_type}: {exit_dec.reason} (conf: {exit_dec.confidence:.2f}) -- holding position",
+                            )
+                            continue
+                        else:
+                            reason = f"Gemini-Confirmed {cut_type}: {exit_dec.reason}"
+                    else:
+                        # Debounce active: hold until next evaluation cycle
+                        continue
+                else:
+                    reason = f"Mechanical {cut_type}"
+
                 applog.info("engine", f"{sym}: {reason}")
-                # =============================================================================
-                # [MODIFIED 2026-10-11]: Route structural cut through _close_position_and_record
-                # ORIGINAL INTENT: Called broker.close_position directly, leaving exit orders untracked.
-                # REASON FOR CHANGE: Ensure exit orders are tracked in recent_orders and saved to DB.
-                # SAFE ROLLBACK: Original broker.close_position call preserved below.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # await self.broker.close_position(sym, reason=reason)
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
                 await self._close_position_and_record(sym, reason=reason)
-                # =============================================================================
                 await self._drain_fills(now)
                 self._peak_r.pop(sym, None)
+                if getattr(self, "_last_thesis_check", None) is not None:
+                    self._last_thesis_check.pop(sym, None)
                 closed_any = True
                 continue
+            # =============================================================================
 
             # 3. Gemini AI Position Thesis Arbiter (Advisory evaluation during incubation/stalled window):
             gemini_council = getattr(self, "gemini_council", None)

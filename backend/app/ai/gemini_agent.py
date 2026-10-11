@@ -279,9 +279,28 @@ class GeminiAgentCouncil:
                 key_observation=str(result.get("key_observation", "")),
             )
 
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Eliminate Blind Approval on Gemini Timeout (Audit Finding P0)
+        # ORIGINAL INTENT: Bypassed checks and returned APPROVED on network timeout to avoid blocking orders.
+        # REASON FOR CHANGE: Forensic audit finding P0 showed that timeout approval bypasses discretionary
+        # authority during AI outages, allowing catastrophic traps and revenge trades to execute unchecked.
+        # Falling back to _deterministic_evaluate_entry enforces institutional quantitative trap gates.
+        # SAFE ROLLBACK: Original unconditional approval preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # except asyncio.TimeoutError:
+        #     applog.info("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- fail-safe approving")
+        #     return GeminiDecision("APPROVED", 0.70, "LOW", "Gemini timeout fallback", 1.0)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         except asyncio.TimeoutError:
-            applog.info("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- fail-safe approving")
-            return GeminiDecision("APPROVED", 0.70, "LOW", "Gemini timeout fallback", 1.0)
+            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- running local quantitative evaluation fallback")
+            timeout_dec = self._deterministic_evaluate_entry(
+                signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+            )
+            timeout_dec.reason = f"[Timeout Fallback] {timeout_dec.reason}"
+            return timeout_dec
+        # =============================================================================
         except Exception as exc:  # noqa: BLE001
             applog.warning("gemini_agent", f"{symbol}: Gemini evaluation error ({type(exc).__name__}): {exc} -- running local quant evaluation")
             return self._deterministic_evaluate_entry(

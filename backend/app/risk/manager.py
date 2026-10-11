@@ -1001,17 +1001,20 @@ class RiskManager:
             if med_vol > 0:
                 part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
                 # =============================================================================
-                # [MODIFIED 2026-10-12]: Calibrate volume participation cap floor for sub-$5 stocks
-                # ORIGINAL INTENT: vol_cap floor was 1000 shares for sub-$2, but dropped to 100 shares for $2-$5 stocks.
-                # REASON FOR CHANGE: Sizing 100 shares on a $2.50 stock represents only $250 notional and tiny dollar risk,
-                # artificially strangling penny stock trades. Raise floor to 2500 for sub-$2 and 1500 for sub-$5.
-                # SAFE ROLLBACK: The original code is preserved below as comments.
+                # [MODIFIED 2026-10-12]: Strict Volume Participation Ceiling (Audit Finding P1)
+                # ORIGINAL INTENT: 2026-10-12 change added 2500/1500 floor to vol_cap for sub-$5 stocks.
+                # REASON FOR CHANGE: Forensic audit finding P1 identified that an artificial floor in vol_cap
+                # overrides the volume participation limit on low-volume stocks, allowing orders to exceed
+                # 100%-500% of median 1-min volume. Strictly bounding by int(med_vol * part_pct) ensures
+                # that volume participation safety is never violated. High-volume runners scale freely,
+                # while illiquid traps are safely constrained.
+                # SAFE ROLLBACK: Previous code preserved below as comments.
                 # -----------------------------------------------------------------------------
                 # [PREVIOUS CODE - PRESERVED]:
-                # vol_cap = max(1000 if price < 2.0 else 100, int(med_vol * part_pct))
+                # vol_cap = max(2500 if price < 2.0 else (1500 if price < 5.0 else 100), int(med_vol * part_pct))
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                vol_cap = max(2500 if price < 2.0 else (1500 if price < 5.0 else 100), int(med_vol * part_pct))
+                vol_cap = max(1, int(med_vol * part_pct))
                 # =============================================================================
                 if qty > vol_cap:
                     applog.info(

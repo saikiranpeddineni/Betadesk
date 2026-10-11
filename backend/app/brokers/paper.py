@@ -261,6 +261,31 @@ class PaperBroker(Broker):
             # )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Fix PaperBroker Trail Stop Initialization (Regression Fix)
+            # ORIGINAL INTENT: Fallback to init_risk caused all positions to become trailing stops.
+            # REASON FOR CHANGE: Orders without explicit trail_stop_dist are fixed-stop positions.
+            # Auto-populating trail_stop_dist caused PaperBroker to trail stops before engine ratchets arm.
+            # SAFE ROLLBACK: Previous assignment preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._positions[symbol] = Position(
+            #     symbol=symbol,
+            #     qty=signed_qty,
+            #     avg_entry_price=price,
+            #     market_price=price,
+            #     initial_qty=signed_qty,
+            #     stop_loss=initial_stop,
+            #     take_profit=order.take_profit,
+            #     scale_out_target=order.scale_out_target,
+            #     trail_stop_dist=order.trail_stop_dist or init_risk,
+            #     trail_high=price,
+            #     initial_risk=init_risk,
+            #     strategy=order.strategy,
+            #     opened_at=self._now,
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             init_risk = round(abs(price - initial_stop), 4) if initial_stop is not None else order.trail_stop_dist
             self._positions[symbol] = Position(
                 symbol=symbol,
@@ -271,12 +296,13 @@ class PaperBroker(Broker):
                 stop_loss=initial_stop,
                 take_profit=order.take_profit,
                 scale_out_target=order.scale_out_target,
-                trail_stop_dist=order.trail_stop_dist or init_risk,
+                trail_stop_dist=order.trail_stop_dist,
                 trail_high=price,  # initialise watermark at entry price
                 initial_risk=init_risk,
                 strategy=order.strategy,
                 opened_at=self._now,
             )
+            # =============================================================================
             # =============================================================================
             return
 
@@ -418,11 +444,24 @@ class PaperBroker(Broker):
         pos = self._positions.get(symbol)
         if pos is None:
             return
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Strict Trail Stop Guard in PaperBroker._advance_trail (Regression Fix)
+        # ORIGINAL INTENT: Auto-populated trail_stop_dist from stop_loss distance.
+        # REASON FOR CHANGE: Positions without trail_stop_dist are fixed-stop positions managed
+        # by engine ratchets. Returning early prevents PaperBroker from advancing stops without engine orders.
+        # SAFE ROLLBACK: Previous auto-assignment preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if pos.trail_stop_dist is None:
+        #     if pos.stop_loss is not None:
+        #         pos.trail_stop_dist = round(abs(pos.avg_entry_price - pos.stop_loss), 2)
+        #     else:
+        #         return
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if pos.trail_stop_dist is None:
-            if pos.stop_loss is not None:
-                pos.trail_stop_dist = round(abs(pos.avg_entry_price - pos.stop_loss), 2)
-            else:
-                return
+            return
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-12]: Multi-Stage Breakeven & Dynamic Profit-Lock Ratchet
