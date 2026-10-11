@@ -529,6 +529,20 @@ async def test_exit_prompt_uses_explicit_runner_milestones(sample_df):
     assert "mechanical peak-R protective ratchets" in prompt
     assert "separate harvest decision" in prompt
 
+
+@pytest.mark.asyncio
+async def test_harvest_prompt_uses_only_fixed_runner_targets(sample_df):
+    """The harvest decision may only return 3R, 5R, or 8R milestones."""
+    council = GeminiAgentCouncil(api_key="mock_key", enabled=True)
+    prompt = council._build_harvest_prompt({
+        "symbol":"TEST","direction":"LONG","qty":100,"entry_price":100.0,
+        "current_price":110.0,"vwap":108.0,"current_r":5.0,"peak_r":5.4,
+        "current_target_r":5.0,"volume_z_score":1.8,"vwap_dist_atr":1.1,
+        "rsi14":67.0,"trend":"STRONG_BULLISH"
+    })
+    assert '"target_r": 3.0 | 5.0 | 8.0,' in prompt
+    assert "never intermediate 4R or targets beyond 8R" in prompt
+
 def test_gemini_catalyst_opening_window_exemption():
     """Verify that only Gemini-approved catalysts with LOW trap risk bypass opening blackout."""
     from datetime import datetime, UTC
