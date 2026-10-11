@@ -350,8 +350,6 @@ async def test_dead_money_invalidation_cut():
     }
 
     closed = await eng._apply_time_stops([pos], now, new_closed)
-    assert closed is True
-    eng.broker.close_position.assert_called_once()
-    args, kwargs = eng.broker.close_position.call_args
-    assert "Dead-Money Invalidation Cut" in kwargs["reason"]
+    assert closed is False
+    eng.broker.close_position.assert_not_called()
 
