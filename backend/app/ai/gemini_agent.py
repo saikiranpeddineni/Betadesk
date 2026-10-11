@@ -140,7 +140,7 @@ class GeminiAgentCouncil:
             raw_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
             result = json.loads(raw_text)
 
-            verdict = str(result.get("verdict", "APPROVED")).upper().strip()
+            verdict = str(result.get("verdict", "REJECTED")).upper().strip()
             if verdict not in ("APPROVED", "REJECTED", "DERISK"):
                 return GeminiDecision(
                     verdict="REJECTED", confidence=0.0, trap_risk="HIGH",
@@ -268,7 +268,7 @@ class GeminiAgentCouncil:
             "side": "LONG" if signal.action == SignalAction.ENTER_LONG else "SHORT",
             "proposed_price": round(close, 4),
             "stop_loss": round(signal.stop_loss, 4) if signal.stop_loss else None,
-            "target": round(signal.scale_out_target, 4) if signal.scale_out_target else None,
+            "target": round(signal.scale_out_target or signal.take_profit, 4) if (signal.scale_out_target or signal.take_profit) else None,
             "vwap": round(vwap, 4),
             "vwap_distance_in_atr": round(vwap_dist_atr, 2),
             "volume_z_score": round(vol_z, 2),
