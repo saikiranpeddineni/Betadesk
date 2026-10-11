@@ -589,11 +589,6 @@ class RiskManager:
             order_type = OrderType.MARKET
             limit_price = None
 
-        # Trailing stop distance: prioritize strategy value, otherwise default to 1.25x ATR when available
-        effective_trail = signal.trail_stop_dist
-        if effective_trail is None and atr is not None and atr > 0:
-            effective_trail = 1.25 * atr
-
         order = OrderRequest(
             symbol=symbol,
             side=side,
