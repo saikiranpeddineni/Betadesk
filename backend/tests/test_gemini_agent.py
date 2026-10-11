@@ -48,9 +48,9 @@ async def test_gemini_inactive_fallback(sample_df):
     sig = Signal(symbol="AAPL", action=SignalAction.ENTER_LONG, confidence=0.8, strategy="momentum", reason="Breakout", price=101.5)
 
     decision = await council.evaluate_entry(sig, "AAPL", sample_df)
-    assert decision.verdict == "APPROVED"
-    assert decision.recommended_size_multiplier == 1.0
-    assert "deterministic" in decision.reason.lower() or "inactive" in decision.reason.lower()
+    assert decision.verdict == "REJECTED"
+    assert decision.recommended_size_multiplier == 0.0
+    assert "disabled" in decision.reason.lower()
 
 
 @pytest.mark.asyncio
