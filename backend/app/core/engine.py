@@ -1431,6 +1431,13 @@ class TradingEngine:
                     reason=reason,
                 )
                 order = await self.broker.submit(req)
+                if order is None:
+                    applog.error("engine", f"{sym}: broker returned no order for Gemini scale-out; retaining runner")
+                    try:
+                        await self.broker.resize_protective_orders(sym, abs(pos.qty))
+                    except Exception as exc:  # noqa: BLE001
+                        applog.error("engine", f"{sym}: failed to restore protection after empty scale-out response: {exc}")
+                    continue
                 self.recent_orders.appendleft(order)
                 self.db.save_order(order, self.mode)
                 if order.status == OrderStatus.REJECTED:
