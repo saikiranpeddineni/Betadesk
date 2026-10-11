@@ -44,8 +44,8 @@ def _mk_engine(broker: PaperBroker) -> TradingEngine:
     return eng
 
 
-def test_multi_tier_peak_r_preservation(monkeypatch):
-    """Verify that multi-tier ratchet preserves profits as peak R expands."""
+def test_legacy_ratchet_not_used_for_discretionary_profit_management(monkeypatch):
+    """Legacy helper is inert; Gemini exclusively manages discretionary profit-taking."""
     monkeypatch.setenv("BOT_RUNNER_LADDER", "1")
     monkeypatch.setenv("BOT_LADDER_ARM_R", "1.5")
     monkeypatch.setenv("BOT_LADDER_BUFFER_R", "1.0")
@@ -67,7 +67,7 @@ def test_multi_tier_peak_r_preservation(monkeypatch):
         b.process_bar("SYM", b10, t0 + timedelta(minutes=1))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b10])})
         pos = (await b.positions())[0]
-        assert pos.stop_loss == pytest.approx(100.0), "At +1.0R, stop must be at breakeven"
+        assert pos.stop_loss == pytest.approx(98.0), "Legacy profit helper must not ratchet stop"
 
         # 2. Trade reaches +3.0R (High 106.0):
         # locked_r = max(3.0 - 1.0, 3.0 * 0.65) = max(2.0, 1.95) = 2.0R
