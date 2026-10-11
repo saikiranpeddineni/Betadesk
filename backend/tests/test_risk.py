@@ -120,7 +120,8 @@ def test_max_drawdown_kill_switch(rm: RiskManager, bars):
     assert not rm.hard_halted
 
 
-def test_consecutive_loss_cooldown(rm: RiskManager, bars):
+def test_consecutive_loss_cooldown_is_not_a_gemini_entry_veto(rm: RiskManager, bars):
+    """Loss streaks remain tracked, but soft cooldowns do not override Gemini."""
     now = MID_SESSION
     losing = TradeRecord(
         symbol="AAPL", side="long", qty=10, entry_price=100, exit_price=99,
@@ -131,7 +132,7 @@ def test_consecutive_loss_cooldown(rm: RiskManager, bars):
     rm.on_trade_closed(losing, now=now)  # limit = 2
     assert rm.in_cooldown(now)
     decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=now)
-    assert not decision.approved and "cooldown" in decision.reason
+    assert decision.approved, decision.reason
     assert not rm.in_cooldown(now + timedelta(minutes=31))
     winner = losing.model_copy(update={"pnl": 50.0})
     rm.cooldown_until = None
