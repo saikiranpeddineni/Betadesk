@@ -744,9 +744,12 @@ class GeminiAgentCouncil:
             if action == "HARVEST_ALL" and peak_r < 3.0:
                 action = "BANK_50"
 
-            target_r = float(result.get("target_r", current_target_r + 1.0))
+            target_r = float(result.get("target_r", 3.0 if current_target_r < 3.0 else 5.0 if current_target_r < 5.0 else 8.0))
+            valid_targets = (3.0, 5.0, 8.0)
+            if target_r not in valid_targets or target_r <= current_target_r:
+                target_r = 3.0 if current_target_r < 3.0 else 5.0 if current_target_r < 5.0 else 8.0
             if target_r <= current_target_r:
-                target_r = current_target_r + 1.0
+                target_r = 8.0
 
             conf = float(result.get("confidence", 0.8))
             reason = str(result.get("reason", "Profit harvesting telemetry processed"))
