@@ -56,7 +56,9 @@ def test_position_sizing_from_stop_distance(rm: RiskManager, bars):
     notional_cap = int(100_000 * rm.config.max_position_pct / 100.0 / price)
     assert decision.order.qty == min(500, notional_cap)
     assert decision.order.stop_loss == pytest.approx(stop, abs=0.01)
-    assert decision.order.take_profit > price
+    assert decision.order.take_profit is None
+    assert decision.order.scale_out_target is None
+    assert decision.order.trail_stop_dist is None
 
 
 def test_size_capped_by_max_position_pct(rm: RiskManager, bars):
