@@ -1125,12 +1125,12 @@ Output STRICT JSON only:
     def _build_harvest_prompt(self, t: dict[str, Any]) -> str:
         return f"""You are the Chief Quantitative Portfolio Manager and Head of Trade Execution at a premier hedge fund.
 A profitable open trade has crossed an R-multiple milestone (+{t['peak_r']}R).
-Your mandate is to CAPTURE MASSIVE MULTI-R LONG RUNNERS (+3.0R to +10.0R+) and strictly avoid cutting winners prematurely.
+Your mandate is to preserve healthy runners toward the explicit +3R, +5R and +8R milestones while avoiding premature exits.
 
 Decide whether to:
-1. "EXTEND_RUNNER": DEFAULT CHOICE FOR HEALTHY RUNNERS! If trend structure is intact (price holding above VWAP) and volume is supportive, DO NOT exit. Extend the target milestone higher (e.g. 3.0, 4.0, 5.0, 8.0, 10.0) so 100% of the position rides to compound massive asymmetrical gains.
-2. "BANK_50": Bank half profit at early milestones (+1.0R to +2.5R) if momentum pauses, while keeping remaining 50% running with a breakeven stop to capture multi-R expansion.
-3. "HARVEST_ALL": STRICT RULE: FORBIDDEN when peak_r < 3.0R! Full 100% liquidation is ONLY permitted at true parabolic blow-off climaxes (>3.0x ATR stretch from VWAP, RSI > 85 with rejection wick) at +3.0R+ milestones. Never dump 100% of a trade below +3.0R.
+1. "EXTEND_RUNNER": Default for healthy runner structure and supportive volume. Choose the next milestone from 3.0R, 5.0R, or 8.0R only; never intermediate 4R or beyond 8R. Below 3R, choose 3R. At/after 3R, choose 5R if structure and volume remain strong. At/after 5R, choose 8R only for exceptional sustained trend conditions. A target is not an automatic exit price.
+2. "BANK_50": Bank half at an evidence-supported profit milestone when momentum pauses or exhaustion risk rises, preserving the remaining shares as a runner under the existing protective stop policy.
+3. "HARVEST_ALL": Full profit exit only at a confirmed parabolic climax or structural breakdown with multiple supporting signals. Do not use merely because a numeric target was touched.
 
 Position & Momentum Telemetry:
 - Symbol: {t['symbol']} | Direction: {t['direction']} | Shares: {t['qty']}
@@ -1142,14 +1142,14 @@ Position & Momentum Telemetry:
 - RSI14: {t['rsi14']} | Trend EMA Alignment: {t['trend']}
 
 GUIDELINES:
-- STRICT INSTRUCTION: If peak_r < 3.0R, you MUST NOT return "HARVEST_ALL". Choose "EXTEND_RUNNER" or "BANK_50".
-- When a runner has clean momentum and price is holding VWAP, ALWAYS choose "EXTEND_RUNNER" with higher target_r (3.0, 4.0, 5.0, 8.0, 10.0) so we never decapitate a multi-hour trend runner.
+- Do not return "HARVEST_ALL" below +3R unless multiple signals establish a genuine original-thesis failure; prefer "EXTEND_RUNNER" or "BANK_50" for a healthy runner.
+- Valid target_r values are exactly 3.0, 5.0, and 8.0. Never return 4.0, 10.0, or any other target. Extend only when the thesis and volume/structure still support continuation.
 - Never exit a winning position for trivial gains (+0.5R to +1.0R) when the underlying trend is intact.
 
 Output STRICT JSON only:
 {{
   "action": "EXTEND_RUNNER" | "HARVEST_ALL" | "BANK_50",
-  "target_r": <float for next milestone target, e.g. 3.0, 4.0, 5.0, 8.0, 10.0>,
+  "target_r": 3.0 | 5.0 | 8.0,
   "confidence": <float between 0.0 and 1.0>,
   "reason": "<concise 1-sentence analytical justification>"
 }}"""
