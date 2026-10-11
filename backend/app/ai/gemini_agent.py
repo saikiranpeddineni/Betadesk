@@ -298,10 +298,13 @@ class GeminiAgentCouncil:
         rsi2 = float(last.get("rsi2", 50.0))
         ema9 = float(last.get("ema9", close))
         ema20 = float(last.get("ema20", close))
+        initial_qty = abs(float(getattr(pos, "initial_qty", pos.qty) or pos.qty))
+        is_runner = abs(float(pos.qty)) < initial_qty
         return {
             "symbol": pos.symbol,
             "strategy": getattr(pos, "strategy", "unknown"),
             "qty": pos.qty,
+            "is_runner": is_runner,
             "direction": "LONG" if pos.qty > 0 else "SHORT",
             "entry_price": round(pos.avg_entry_price, 4),
             "current_price": round(close, 4),
@@ -352,7 +355,7 @@ Output STRICT JSON only:
 Protect long-running winners: do not panic-exit on ordinary pullbacks, one weak bar, short-term noise, or simply because a trade has not moved yet. Consider current R, peak R, VWAP, volume, and whether the original thesis is genuinely invalidated. For strong runners, prefer HOLD unless momentum/exhaustion evidence justifies banking profit. Never recommend an exit merely to create a small trade.
 
 Position Data:
-- Symbol: {t['symbol']} | Strategy: {t['strategy']} | Direction: {t['direction']} | Qty: {t['qty']}
+- Symbol: {t['symbol']} | Strategy: {t['strategy']} | Direction: {t['direction']} | Qty: {t['qty']} | Existing runner: {t['is_runner']}
 - Entry Price: ${t['entry_price']} | Current Price: ${t['current_price']} | VWAP: ${t['vwap']}
 - VWAP Distance: {t['vwap_distance_atr']} ATR | RSI14: {t['rsi14']} | RSI2: {t['rsi2']} | EMA Structure: {t['ema_structure']}
 - Trade Age: {t['age_minutes']} minutes
@@ -361,8 +364,9 @@ Position Data:
 
 Decision Rules:
 - EXIT / SCRATCH_EARLY only when multiple pieces of evidence show the original thesis has failed; do not use age alone.
-- TAKE_PROFIT_NOW only for compelling exhaustion, reversal, or a well-supported profit-taking decision; do not close merely to manufacture a small trade.
+- TAKE_PROFIT_NOW authorizes one half-position scale-out; it does not authorize full liquidation. If this position is already a runner (Existing runner: true), prefer HOLD unless the thesis has broken.
 - If peak_r is materially positive and structure remains intact, prefer HOLD and allow the multi-R runner to develop through normal pullbacks.
+- SCRATCH_EARLY authorizes closing the full position only when multiple pieces of evidence show the thesis has failed.
 - A strategy exit request is a proposal, not an order. You have final authority over discretionary position exits.
 - Protective stop-losses, broker execution constraints, daily loss halts, maximum drawdown halts, and end-of-day flattening are independent non-overridable safety mechanisms.
 - If evidence is mixed, missing, or inconclusive, choose HOLD.
@@ -370,7 +374,7 @@ Decision Rules:
 Output STRICT JSON only:
 {{
   "should_exit": <true or false>,
-  "urgency": "HOLD" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW",
+  "urgency": "HOLD" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW" (TAKE_PROFIT_NOW means scale out half; SCRATCH_EARLY means close full position),
   "confidence": <float between 0.0 and 1.0>,
   "reason": "<1-sentence concise reason>"
 }}"""
