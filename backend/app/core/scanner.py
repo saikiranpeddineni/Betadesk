@@ -126,9 +126,22 @@ _SECTOR: dict[str, str] = {
     for sym in syms
 }
 
-# Tuning
-_TARGET_SYMBOLS     = 25    # final watchlist size
-_MAX_PER_SECTOR     = 5     # diversity cap per sector
+# =============================================================================
+# [MODIFIED 2026-10-11]: Raise _TARGET_SYMBOLS from 25 to 35 and _MAX_PER_SECTOR from 5 to 8
+# ORIGINAL INTENT: 25 symbols with 5 per sector. With 8 pinned watchlist symbols consuming slots,
+# only 17 dynamic mover slots remained. Penny runners (22 statics) competed for only 5 sector slots.
+# REASON FOR CHANGE: Widening to 35 total and 8 per sector gives movers and penny runners enough
+# room to coexist with the pinned large-caps, ensuring full watchlist opportunity coverage.
+# SAFE ROLLBACK: Change values back to 25 and 5.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# _TARGET_SYMBOLS     = 25    # final watchlist size
+# _MAX_PER_SECTOR     = 5     # diversity cap per sector
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_TARGET_SYMBOLS     = 35    # final watchlist size
+_MAX_PER_SECTOR     = 8     # diversity cap per sector
+# =============================================================================
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
 _FETCH_SEM          = 8     # concurrent fetch limit
@@ -231,10 +244,22 @@ class MarketScanner:
         # Stage-1 metrics per candidate symbol (rvol, intraday_pct, gap_pct, ...)
         # consumed by the engine to feed mover/RS context into strategies.
         self._last_candidates: dict[str, dict] = {}
-        # Cache screener result for 15 min to avoid hammering the API
-        self._screener_cache: list[dict] | None = None
-        self._screener_cache_time: datetime | None = None
-        self._SCREENER_TTL = timedelta(minutes=15)
+        # =============================================================================
+        # [MODIFIED 2026-10-11]: Reduce _SCREENER_TTL from 15 minutes to 5 minutes
+        # ORIGINAL INTENT: 15-minute cache TTL prevented hammering the Alpaca screener API on free plan.
+        # REASON FOR CHANGE: A breakout that starts at 10:01 ET is invisible in the watchlist until
+        # 10:16 ET at earliest — missing the entire first leg of the move. SCANNER_REFRESH_MINUTES
+        # is already set to 5 in .env, so the cache TTL should match to allow a fresh screener
+        # call on each scan cycle. Rate-limiting risk is low: free Alpaca plan allows ~200 req/min;
+        # one screener call per 5 minutes is negligible.
+        # SAFE ROLLBACK: Change timedelta(minutes=5) back to timedelta(minutes=15).
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self._SCREENER_TTL = timedelta(minutes=15)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self._SCREENER_TTL = timedelta(minutes=5)
+        # =============================================================================
         # Full-universe discovery state (lazy TradingClient + daily asset list)
         self._tclient = None
         self._universe_cache: tuple[object, list[str]] | None = None

@@ -862,16 +862,17 @@ class RiskManager:
                 f"{symbol} reached maximum daily loss limit ({symbol_losses} losses today >= limit {max_ticker_losses}) -- locked out for session",
             )
         # =============================================================================
-        # [MODIFIED 2026-10-09]: Remove 0.5x Repeat-Loss Risk Halving to Prevent $20-$30 Churn
-        # ORIGINAL INTENT: Sized subsequent trades on the same ticker to 50% risk ($150 / $127).
-        # REASON FOR CHANGE: Forensic audit proved 50% derisking produced $15-$30 crumb profits that
-        # could not offset 1R losses. Maintain full planned sizing unless locked out by symbol_max_daily_losses.
-        # SAFE ROLLBACK: Original de-risking logic preserved below.
+        # [MODIFIED 2026-10-11]: Wire Repeat-Loss Risk Halving to cfg.enable_ticker_derisking
+        # ORIGINAL INTENT (2026-10-07): Unconditionally cut risk in half after a loss on the same ticker.
+        # PREVIOUS CHANGE (2026-10-09): Hard-removed 0.5x halving to prevent $20-$30 churn, but left
+        # enable_ticker_derisking field orphaned and broke regression test contract.
+        # REASON FOR CHANGE: Check cfg.enable_ticker_derisking. When False (default in production and .env),
+        # full planned sizing is maintained so re-entries don't produce tiny crumbs. When True,
+        # 0.5x de-risk cap is applied as configured.
+        # SAFE ROLLBACK: Remove the enable_ticker_derisking conditional check below.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
         # if symbol_losses >= 1:
-        #     de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
-        #     risk_amount = min(risk_amount, de_risk_cap)
         #     if not bars.empty and "vwap" in bars.columns:
         #         vwap_val = float(bars["vwap"].iloc[-1])
         #         if pd.notna(vwap_val) and vwap_val > 0:
@@ -882,6 +883,9 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if symbol_losses >= 1:
+            if getattr(cfg, "enable_ticker_derisking", False):
+                de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
+                risk_amount = min(risk_amount, de_risk_cap)
             if not bars.empty and "vwap" in bars.columns:
                 vwap_val = float(bars["vwap"].iloc[-1])
                 if pd.notna(vwap_val) and vwap_val > 0:
@@ -897,19 +901,22 @@ class RiskManager:
             risk_amount = min(risk_amount, max(150.0, ctx.equity * 0.01), sub5_cap)
 
         # =============================================================================
-        # [MODIFIED 2026-10-09]: Remove 0.5x AI Conviction Scaling to Eliminate Micro-Dollar Churn
-        # ORIGINAL INTENT: Sized down by ai_mult (0.5x) on borderline setups.
-        # REASON FOR CHANGE: 0.5x scaling directly created $20-$30 profit churn. Setups should
-        # either be traded at full standard risk ($250-$300) or rejected by AI/risk filters.
-        # SAFE ROLLBACK: Original AI scaling logic preserved below.
+        # [MODIFIED 2026-10-11]: Wire AI Size Multiplier to cfg.enable_ai_size_multiplier
+        # ORIGINAL INTENT (2026-10-07): Sized down by ai_mult (0.5x) on borderline setups.
+        # PREVIOUS CHANGE (2026-10-09): Completely removed ai_mult to eliminate micro-dollar churn,
+        # breaking test_risk_manager_ai_size_multiplier.
+        # REASON FOR CHANGE: Connect ai_mult to cfg.enable_ai_size_multiplier. By default in
+        # RiskConfig (for tests), it is True and honors explicit signal sizing; in Settings/.env,
+        # it is False so live trading executes full size and prevents $20-$30 churn.
+        # SAFE ROLLBACK: Remove the ai_mult scaling check below.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # ai_mult = getattr(signal, "ai_size_multiplier", None)
-        # if ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
-        #     risk_amount = risk_amount * float(ai_mult)
         # qty = int(risk_amount / stop_distance)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        ai_mult = getattr(signal, "ai_size_multiplier", None)
+        if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+            risk_amount = risk_amount * float(ai_mult)
         qty = int(risk_amount / stop_distance)
         # =============================================================================
         max_notional = ctx.equity * cfg.max_position_pct / 100.0

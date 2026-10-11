@@ -198,12 +198,30 @@ def test_risk_manager_dynamic_daily_budget_governor(open_clock):
 
 def test_risk_manager_adaptive_ticker_de_risking(open_clock):
     """Verify a ticker with a prior loss today has its risk cut in half and requires VWAP reclamation."""
+    # =============================================================================
+    # [MODIFIED 2026-10-11]: Pass enable_ticker_derisking=True to test de-risking path
+    # ORIGINAL INTENT: Sized subsequent trade to half risk ($500 -> 125 shares).
+    # REASON FOR CHANGE: enable_ticker_derisking defaults to False in production to avoid
+    # crumb churn. Passing True here explicitly tests the de-risking execution path.
+    # SAFE ROLLBACK: Original RiskConfig without enable_ticker_derisking preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # cfg = RiskConfig(
+    #     max_daily_loss_pct=5.0,
+    #     risk_per_trade_pct=1.0,
+    #     max_dollar_risk=1000.0,
+    #     symbol_cooldown_minutes=0,  # disable time cooldown to test de-risking logic
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     cfg = RiskConfig(
         max_daily_loss_pct=5.0,
         risk_per_trade_pct=1.0,
         max_dollar_risk=1000.0,
         symbol_cooldown_minutes=0,  # disable time cooldown to test de-risking logic
+        enable_ticker_derisking=True,
     )
+    # =============================================================================
     rm = RiskManager(cfg, open_clock)
     
     account_ctx = AccountContext(

@@ -362,7 +362,21 @@ class Settings(BaseSettings):
     risk_ceiling_per_trade_pct: float = Field(1.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
     risk_ceiling_max_position_pct: float = Field(25.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
     risk_ceiling_max_open_positions: int = Field(4, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
-    risk_ceiling_max_daily_loss_pct: float = Field(1.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    # =============================================================================
+    # [MODIFIED 2026-10-11]: Raise risk_ceiling_max_daily_loss_pct default from 1.0 to 3.0
+    # ORIGINAL INTENT: Ceiling was 1.0 — this silently clamped any UI attempt to raise max_daily_loss_pct
+    # above 1.0%, meaning the SESSION_HANDOFF "fixed" bug (RISK_CEILING=3.0) was only in .env, not code.
+    # REASON FOR CHANGE: With MAX_DAILY_LOSS_PCT=2.0 in .env, the ceiling must be >= 2.0 or it silently
+    # clamps back to 1.0% and starves the dynamic budget governor. Hard-coding 3.0 as the code default
+    # matches the SESSION_HANDOFF fix and the .env RISK_CEILING_MAX_DAILY_LOSS_PCT=1.5 override.
+    # SAFE ROLLBACK: Original 1.0 default preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # risk_ceiling_max_daily_loss_pct: float = Field(1.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    risk_ceiling_max_daily_loss_pct: float = Field(3.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    # =============================================================================
     risk_ceiling_max_drawdown_pct: float = Field(20.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
 
 
@@ -453,6 +467,21 @@ class Settings(BaseSettings):
             enable_ticker_derisking=self.enable_ticker_derisking,
             enable_daily_profit_lock=self.enable_daily_profit_lock,
             daily_profit_lock_arm_pct=self.daily_profit_lock_arm_pct,
+            # =============================================================================
+            # [MODIFIED 2026-10-11]: Pass daily_profit_lock_arm_dollars through risk_config() factory
+            # ORIGINAL INTENT: daily_profit_lock_arm_dollars was defined in both RiskConfig (L155) and
+            # Settings (L312) but was NEVER passed through this factory method, meaning the runtime
+            # arm_dollar_cap always used RiskConfig's hard-coded default ($750.0) regardless of .env.
+            # REASON FOR CHANGE: Bug fix — the profit lock was ignoring DAILY_PROFIT_LOCK_ARM_DOLLARS
+            # from .env entirely. Now the factory correctly seeds RiskConfig from Settings.
+            # SAFE ROLLBACK: Simply remove the daily_profit_lock_arm_dollars= line below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # (daily_profit_lock_arm_dollars was simply missing — omission, not intentional)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            daily_profit_lock_arm_dollars=self.daily_profit_lock_arm_dollars,
+            # =============================================================================
             daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
             ml_confidence_threshold=self.ml_confidence_threshold,
             enable_ai_agent_gate=self.enable_ai_agent_gate,
