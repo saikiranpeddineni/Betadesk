@@ -336,42 +336,22 @@ class RiskManager:
         return self._blocked_windows
 
     def is_entry_permitted(self, signal: Signal, now: datetime | None = None) -> RiskDecision:
-        """Lightweight gate for halts, cooldowns, and time windows.
+        """Enforce operational safety prerequisites, not discretionary trade selection.
 
-        Run before fetching market data so expensive data calls are skipped
-        when the entry is already blocked.
+        Gemini owns the entry decision. This pre-check retains only hard account
+        halts and market-session availability; soft cooldowns, strategy cooldowns,
+        ticker quarantine, fixed intraday block windows, and confidence-based
+        midday filters must not independently veto Gemini-approved setups.
         """
         cfg = self.config
-        symbol = signal.symbol.upper()
-        strategy = signal.strategy or "manual"
 
         if self.hard_halted:
             return RiskDecision(False, f"hard halt active: {self.hard_halt_reason}")
         if self.daily_halted:
             return RiskDecision(False, "daily loss halt active")
-        if self.config.cooldown_minutes > 0 and self.in_cooldown(now):
-            return RiskDecision(False, "loss-streak cooldown active")
-        if self.config.strategy_cooldown_minutes > 0 and self.is_strategy_in_cooldown(strategy, now):
-            return RiskDecision(False, f"strategy '{strategy}' cooldown active")
-        if self.config.symbol_cooldown_minutes > 0 and self.is_symbol_in_cooldown(symbol, now):
-            return RiskDecision(False, f"ticker-specific cooldown active for {symbol}")
-        if now is not None or not getattr(self.clock, "always_open", False):
-            now_dt = now or datetime.now(UTC)
-            local_t = now_dt.astimezone(ET).time()
-            for start_t, end_t in self._blocked_entry_windows():
-                if start_t <= local_t <= end_t:
-                    return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
 
-            # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
-            if getattr(cfg, "midday_liquidity_gate", False):
-                if time(11, 30) <= local_t <= time(13, 0):
-                    min_conf = getattr(cfg, "midday_min_confidence", 0.50)
-                    if signal.confidence < min_conf:
-                        return RiskDecision(
-                            False,
-                            f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
-                        )
-
+        # Respect actual market availability and the configured pre-close cutoff.
+        # This is an execution/session constraint, not a setup-quality decision.
         if cfg.no_entry_minutes_before_close > 0 and not self.clock.in_entry_window(cfg.no_entry_minutes_before_close, now):
             return RiskDecision(False, "outside entry window (market closed or too near close)")
         return RiskDecision(True, "permitted")
