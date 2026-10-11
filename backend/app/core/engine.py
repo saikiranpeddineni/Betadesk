@@ -1409,6 +1409,43 @@ class TradingEngine:
                     trap_risk="MEDIUM" if cur_r < 0 else "LOW",
                 ).model_dump(mode="json"),
             )
+
+            # TAKE_PROFIT_NOW means Gemini authorizes one half-position scale-out,
+            # not a full liquidation. The remaining shares stay as a runner.
+            if decision.urgency == "TAKE_PROFIT_NOW":
+                if sym in self._scaled_out_symbols or abs(pos.qty) < 2:
+                    applog.debug("engine", f"{sym}: retaining runner; Gemini partial-profit action already used or size too small")
+                    continue
+                scale_qty = float(int(abs(pos.qty) // 2))
+                try:
+                    await self.broker.resize_protective_orders(sym, abs(pos.qty) - scale_qty)
+                except Exception as exc:  # noqa: BLE001
+                    applog.warning("engine", f"{sym}: Gemini scale-out protection resize failed: {exc}")
+                    continue
+                req = OrderRequest(
+                    symbol=sym,
+                    side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
+                    qty=scale_qty,
+                    order_type=OrderType.MARKET,
+                    strategy=getattr(pos, "strategy", None) or (lot.strategy if lot else "gemini"),
+                    reason=reason,
+                )
+                order = await self.broker.submit(req)
+                self.recent_orders.appendleft(order)
+                self.db.save_order(order, self.mode)
+                if order.status == OrderStatus.REJECTED:
+                    applog.error("engine", f"{sym}: Gemini-authorized scale-out rejected by broker; retaining runner")
+                    try:
+                        await self.broker.resize_protective_orders(sym, abs(pos.qty))
+                    except Exception as exc:  # noqa: BLE001
+                        applog.error("engine", f"{sym}: failed to restore protective quantity after rejected scale-out: {exc}")
+                    continue
+                self._scaled_out_symbols.add(sym)
+                await self._drain_fills(now)
+                closed_any = True
+                continue
+
+            # SCRATCH_EARLY is Gemini's explicit decision to close the full position.
             await self.broker.close_position(sym, reason=reason)
             await self._drain_fills(now)
             self._trail_water.pop(sym, None)
