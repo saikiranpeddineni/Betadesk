@@ -42,8 +42,8 @@ def sample_df():
 
 
 @pytest.mark.asyncio
-async def test_gemini_inactive_fallback(sample_df):
-    """When disabled or missing key, immediately approves with deterministic fallback."""
+async def test_gemini_inactive_fails_closed(sample_df):
+    """When disabled, Gemini cannot be replaced by a deterministic approval."""
     council = GeminiAgentCouncil(api_key="", enabled=False)
     sig = Signal(symbol="AAPL", action=SignalAction.ENTER_LONG, confidence=0.8, strategy="momentum", reason="Breakout", price=101.5)
 
