@@ -498,9 +498,8 @@ class TradingEngine:
             elif sym_key in self._active_stops:
                 pos.stop_loss = self._active_stops[sym_key]
 
-        # 1b. Arm breakeven/trailing on any winner that has banked >= +1R,
-        # regardless of strategy -- unrealized profit must never fully revert.
-        await self._protect_open_winners(positions, new_closed)
+        # Initial broker/synthetic stop-losses remain active. Do not autonomously
+        # ratchet profit stops or bank partial profits; Gemini owns discretionary exits.
 
         # 1b2. In-memory synthetic stop guard: enforce stop_loss immediately if broker order lags/fails
         if await self._check_synthetic_stops(positions, new_closed, now):
@@ -520,10 +519,6 @@ class TradingEngine:
             self._session_ticker_losses.clear()
             self.insights.on_performance(self.portfolio.stats(), 0.0)
             self._flattened_sessions.clear()
-
-        # 2b. Protective stop maintenance. These stops are execution/risk safeguards,
-        # not discretionary take-profit decisions.
-        await self._ratchet_trails(new_closed, positions)
 
         # 2c. Gemini is the sole discretionary exit decision-maker, reviewed on
         # every newly closed bar for each open position (not only after a time stop).
