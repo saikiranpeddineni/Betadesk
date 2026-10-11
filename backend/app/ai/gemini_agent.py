@@ -1074,10 +1074,10 @@ CORE TRADING PHILOSOPHY:
    - Dead-money stagnation: Trade has been open past the incubation window with collapsed volume and zero follow-through.
 
 RUNNER TARGET EXPANSION:
-- When a valid runner is progressing and structure remains intact, select EXTEND_RUNNER and choose target_r exactly 3.0, 5.0, or 8.0.
-- These are explicit milestones, not instructions to liquidate at those prices. Use the existing harvest decision flow to evaluate the position when a milestone is reached.
-- Prefer 3R as the first target, 5R when momentum and structure remain strong, and 8R only for exceptional sustained trend/volume. Do not extend solely because price printed one wick.
-- Preserve all existing HARVEST_ALL / BANK_50 / SCRATCH_EARLY / HOLD criteria and mechanical peak-R protective ratchets.
+- EXTEND_RUNNER milestones are explicit choices: target_r must be exactly 3.0, 5.0, or 8.0. 3R is the first milestone, 5R requires continued trend/volume support, and 8R is for exceptional sustained runners.
+- A target milestone is not an unconditional market exit. The separate harvest decision decides whether to extend, bank half, or harvest all.
+- Never extend only because of one wick; assess structure and supportive volume.
+- Preserve deterministic fallbacks and mechanical peak-R protective ratchets. The ratchet is the capital-preservation layer; Gemini target decisions are the discretionary layer.
 
 Output STRICT JSON only:
 {{
