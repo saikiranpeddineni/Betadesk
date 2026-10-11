@@ -345,3 +345,37 @@ async def test_engine_order_attribution_on_gemini_approval(sample_df):
     eng.broker.submit.assert_called_once_with(mock_order)
 
 
+
+
+@pytest.mark.asyncio
+async def test_gemini_runner_extension_milestones(sample_df):
+    """Gemini can extend a runner only to supported +3R/+5R/+8R milestones."""
+    council = GeminiAgentCouncil(api_key="mock_key", enabled=True)
+    pos = Position(symbol="RUN", qty=100, avg_entry_price=100.0, market_price=105.0, stop_loss=98.0)
+    response = {"candidates": [{"content": {"parts": [{"text": '{"should_exit": false, "urgency": "EXTEND_RUNNER", "target_r": 5.0, "confidence": 0.91, "reason": "Strong structure and accelerating relative volume."}'}]}}]}
+    mock_post = AsyncMock()
+    mock_post.return_value.status_code = 200
+    mock_post.return_value.json = MagicMock(return_value=response)
+    with patch("httpx.AsyncClient.post", mock_post):
+        decision = await council.evaluate_exit(pos, sample_df, age_minutes=12.0, cur_r=2.5, peak_r=2.8)
+    assert decision.urgency == "EXTEND_RUNNER"
+    assert decision.should_exit is False
+    assert decision.target_r == 5.0
+    await council.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_runner_milestone_fails_to_hold(sample_df):
+    """An unrecognized Gemini target must not change or close the position."""
+    council = GeminiAgentCouncil(api_key="mock_key", enabled=True)
+    pos = Position(symbol="RUN", qty=100, avg_entry_price=100.0, market_price=105.0, stop_loss=98.0)
+    response = {"candidates": [{"content": {"parts": [{"text": '{"should_exit": false, "urgency": "EXTEND_RUNNER", "target_r": 4.0, "confidence": 0.91, "reason": "test"}'}]}}]}
+    mock_post = AsyncMock()
+    mock_post.return_value.status_code = 200
+    mock_post.return_value.json = MagicMock(return_value=response)
+    with patch("httpx.AsyncClient.post", mock_post):
+        decision = await council.evaluate_exit(pos, sample_df, age_minutes=12.0, cur_r=2.5, peak_r=2.8)
+    assert decision.urgency == "HOLD"
+    assert decision.should_exit is False
+    assert decision.target_r is None
+    await council.close()
