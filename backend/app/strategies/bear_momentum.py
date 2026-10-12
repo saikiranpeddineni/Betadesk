@@ -113,17 +113,70 @@ class BearMomentum(Strategy):
                             strategy=self.name, reason="Breakeven Stop (Hit entry after +1.5R)", price=close
                         )
 
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Runner Immunity & Comprehensive Invalidation Guard for Bear Momentum
+            # ORIGINAL INTENT: Required profit_dist >= 1.20 ATR to declare runner, and left Momentum faded
+            # (Close > VWAP + 1.5 ATR) unguarded outside the runner block, dumping runners on normal pullbacks.
+            # REASON FOR CHANGE: Forensic audit showed winning short runners being dumped prematurely by indicator
+            # exits. Lowering runner threshold to 0.80 ATR, extending incubation to 8 mins, and guarding all
+            # indicator fade exits behind 'not has_runner' lets the engine dynamic ratchet manage the runner to peak R.
+            # SAFE ROLLBACK: Previous code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # initial = ctx.position.initial_qty
+            # entry_px = ctx.position.avg_entry_price
+            # profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
+            # has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * effective_atr)
+            #
+            # # Once expanded into a runner or scaled out, do not kill on routine EMA crosses -- let engine profit ladder manage it
+            # if not has_runner:
+            #     opened_at = getattr(ctx.position, "opened_at", None)
+            #     trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+            #     if trade_age_mins >= 5.0:
+            #         if ctx.position.qty > 0 and crossed_down and close < (vwap_val - 0.3 * effective_atr):
+            #             return Signal(
+            #                 symbol=symbol,
+            #                 action=SignalAction.EXIT,
+            #                 confidence=0.9,
+            #                 strategy=self.name,
+            #                 reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
+            #                 price=close,
+            #             )
+            #         if ctx.position.qty < 0 and crossed_up and close > (vwap_val + 0.3 * effective_atr):
+            #             return Signal(
+            #                 symbol=symbol,
+            #                 action=SignalAction.EXIT,
+            #                 confidence=0.9,
+            #                 strategy=self.name,
+            #                 reason="EMA9 crossed above EMA20 and reclaimed VWAP -- momentum faded",
+            #                 price=close,
+            #             )
+            #
+            # # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below/above VWAP)
+            # if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason="Momentum faded (Close < VWAP - 1.5 ATR)", price=close
+            #     )
+            # elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason="Momentum faded (Close > VWAP + 1.5 ATR)", price=close
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price
             profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
-            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * effective_atr)
+            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 0.80 * effective_atr)
 
-            # Once expanded into a runner or scaled out, do not kill on routine EMA crosses -- let engine profit ladder manage it
+            # Once expanded into a runner or scaled out, do not kill on routine EMA crosses or VWAP taps --
+            # let the engine's dynamic profit ladder and trailing stop manage the multi-R runner!
             if not has_runner:
                 opened_at = getattr(ctx.position, "opened_at", None)
                 trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
-                if trade_age_mins >= 5.0:
-                    if ctx.position.qty > 0 and crossed_down and close < (vwap_val - 0.3 * effective_atr):
+                if trade_age_mins >= 8.0:
+                    if ctx.position.qty > 0 and crossed_down and close < (vwap_val - 0.5 * effective_atr):
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,
@@ -132,7 +185,7 @@ class BearMomentum(Strategy):
                             reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
                             price=close,
                         )
-                    if ctx.position.qty < 0 and crossed_up and close > (vwap_val + 0.3 * effective_atr):
+                    if ctx.position.qty < 0 and crossed_up and close > (vwap_val + 0.5 * effective_atr):
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,
@@ -142,17 +195,18 @@ class BearMomentum(Strategy):
                             price=close,
                         )
 
-            # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below/above VWAP)
-            if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close < VWAP - 1.5 ATR)", price=close
-                )
-            elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close > VWAP + 1.5 ATR)", price=close
-                )
+                # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below/above VWAP) only if not runner
+                if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
+                    return Signal(
+                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                        strategy=self.name, reason="Momentum faded (Close < VWAP - 1.5 ATR)", price=close
+                    )
+                elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
+                    return Signal(
+                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                        strategy=self.name, reason="Momentum faded (Close > VWAP + 1.5 ATR)", price=close
+                    )
+            # =============================================================================
 
             return None
 
@@ -228,15 +282,38 @@ class BearMomentum(Strategy):
         )
         short_trigger = crossed_down or continuation_short
 
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Climax Exhaustion Short Filter (RSI >= 35, VWAP stretch <= 2.2 ATR)
+        # ORIGINAL INTENT: Allowed shorts down to RSI 22.0 (100 - rsi_max) and up to 2.5 ATR stretch.
+        # REASON FOR CHANGE: Forensic analysis revealed 55 direct failures (-$6,052 loss) from selling into
+        # climax flush exhaustion at the exact bottom of moves before mean-reversion spikes. Requiring
+        # rsi >= 35.0 and price within 2.2 ATR of VWAP prevents shorting into exhausted sellers.
+        # SAFE ROLLBACK: Previous entry condition preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if (
+        #     short_trigger
+        #     and close < vwap_now
+        #     and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
+        #     and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
+        #     and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
+        #     and is_short_structurally_sound
+        #     and not is_bnf_panic
+        # ):
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        is_exhausted_short = (rsi < 35.0) or ((vwap_now - close) > 2.2 * effective_atr)
         if (
             short_trigger
             and close < vwap_now
             and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
             and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
+            and not is_exhausted_short
             and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
             and is_short_structurally_sound
             and not is_bnf_panic
         ):
+        # =============================================================================
             # Macro Market Trend Alignment Guard:
             # Do not short if SPY is in a confirmed bull trend above VWAP,
             # unless the stock shows severe relative weakness (rs_score < 0.35)

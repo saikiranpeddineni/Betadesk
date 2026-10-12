@@ -145,7 +145,20 @@ class VwapReversion(Strategy):
 
         # Long Entry: Downside displacement + exhaustion wick + green rejection candle + stabilization
         if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.20 and stabilized_long:
-            stop = low_px - 0.25 * atr
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Widen Reversal Stop Buffer to 0.45 ATR (Anti-Sweep Buffer)
+            # ORIGINAL INTENT: Placed stop at low_px - 0.25 * atr.
+            # REASON FOR CHANGE: Forensic audit revealed reversals were frequently tagged by opening
+            # microstructure wicks (0.25 ATR) before reversing +2R to +4R towards VWAP. Widening to 0.45 ATR
+            # protects against liquidity sweeps while keeping downside risk tightly capped.
+            # SAFE ROLLBACK: Previous stop calculation preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = low_px - 0.25 * atr
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            stop = low_px - 0.45 * atr
+            # =============================================================================
             risk = close - stop
             if risk <= 0:
                 return None
@@ -190,7 +203,18 @@ class VwapReversion(Strategy):
 
         # Short Entry: Upside displacement + exhaustion wick + red rejection candle + stabilization
         if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.20 and stabilized_short:
-            stop = high_px + 0.25 * atr
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Widen Reversal Short Stop Buffer to 0.45 ATR
+            # ORIGINAL INTENT: Placed stop at high_px + 0.25 * atr.
+            # REASON FOR CHANGE: Prevent false liquidity sweeps on exhaustion short setups.
+            # SAFE ROLLBACK: Previous stop calculation preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop = high_px + 0.25 * atr
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            stop = high_px + 0.45 * atr
+            # =============================================================================
             risk = stop - close
             if risk <= 0:
                 return None

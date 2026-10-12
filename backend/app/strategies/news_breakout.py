@@ -77,29 +77,66 @@ class NewsBreakout(Strategy):
             entry_px = ctx.position.avg_entry_price
             atr_val = float(last_row.get("atr14", close_px * 0.01))
             profit_dist = (close_px - entry_px) if ctx.position.qty > 0 else (entry_px - close_px)
-            is_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * atr_val)
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Anti-Whipsaw Runner Protection & 3-Bar VWAP Confirmation
+            # ORIGINAL INTENT: Treated position as runner only if scaled out or profit_dist >= 1.20 ATR.
+            # Otherwise, 2 bars crossing VWAP by 0.5 ATR triggered an immediate exit.
+            # REASON FOR CHANGE: Forensic audit revealed breakouts regularly experience 1-2 bar pullbacks
+            # to VWAP before explosive continuation (e.g. PRME, AMD). Lowering runner recognition to
+            # 0.80 ATR, widening buffer to 0.85 ATR, and requiring 3 consecutive closed bars eliminates
+            # whipsaw shakeouts before multi-R runner expansion.
+            # SAFE ROLLBACK: Previous code preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * atr_val)
+            #
+            # # Once expanded into a runner or scaled out, do not kill on VWAP fade -- let engine profit ladder manage it
+            # if not is_runner:
+            #     opened_at = getattr(ctx.position, "opened_at", None)
+            #     trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+            #
+            #     # 5-minute incubation period before checking VWAP fade + 2-bar confirmation
+            #     if trade_age_mins >= 5.0:
+            #         if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
+            #             self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            #         elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
+            #             self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            #         else:
+            #             self._vwap_fade_count[symbol] = 0
+            #
+            #         if self._vwap_fade_count.get(symbol, 0) >= 2:
+            #             return Signal(
+            #                 symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #                 strategy=self.name, reason="Momentum faded (Close < VWAP - 0.5 ATR)", price=close_px
+            #             )
+            #     else:
+            #         self._vwap_fade_count[symbol] = 0
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 0.80 * atr_val)
 
             # Once expanded into a runner or scaled out, do not kill on VWAP fade -- let engine profit ladder manage it
             if not is_runner:
                 opened_at = getattr(ctx.position, "opened_at", None)
                 trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
 
-                # 5-minute incubation period before checking VWAP fade + 2-bar confirmation
-                if trade_age_mins >= 5.0:
-                    if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
+                # 8-minute incubation period before checking VWAP fade + 3-bar confirmation with 0.85 ATR room
+                if trade_age_mins >= 8.0:
+                    if ctx.position.qty > 0 and close_px < (vwap - 0.85 * atr_val):
                         self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
-                    elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
+                    elif ctx.position.qty < 0 and close_px > (vwap + 0.85 * atr_val):
                         self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
                     else:
                         self._vwap_fade_count[symbol] = 0
 
-                    if self._vwap_fade_count.get(symbol, 0) >= 2:
+                    if self._vwap_fade_count.get(symbol, 0) >= 3:
                         return Signal(
                             symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                            strategy=self.name, reason="Momentum faded (Close < VWAP - 0.5 ATR)", price=close_px
+                            strategy=self.name, reason="Momentum faded (Confirmed breakdown beyond VWAP - 0.85 ATR)", price=close_px
                         )
                 else:
                     self._vwap_fade_count[symbol] = 0
+            # =============================================================================
             return None
 
         # --- New Entry Logic ---

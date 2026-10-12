@@ -245,19 +245,20 @@ class MarketScanner:
         # consumed by the engine to feed mover/RS context into strategies.
         self._last_candidates: dict[str, dict] = {}
         # =============================================================================
-        # [MODIFIED 2026-10-11]: Reduce _SCREENER_TTL from 15 minutes to 5 minutes
-        # ORIGINAL INTENT: 15-minute cache TTL prevented hammering the Alpaca screener API on free plan.
-        # REASON FOR CHANGE: A breakout that starts at 10:01 ET is invisible in the watchlist until
-        # 10:16 ET at earliest — missing the entire first leg of the move. SCANNER_REFRESH_MINUTES
-        # is already set to 5 in .env, so the cache TTL should match to allow a fresh screener
-        # call on each scan cycle. Rate-limiting risk is low: free Alpaca plan allows ~200 req/min;
-        # one screener call per 5 minutes is negligible.
-        # SAFE ROLLBACK: Change timedelta(minutes=5) back to timedelta(minutes=15).
+        # [MODIFIED 2026-10-12]: Restore _screener_cache and _screener_cache_time initialization
+        # ORIGINAL INTENT: Commit 578f338d modified _SCREENER_TTL but inadvertently dropped
+        # the initialization of self._screener_cache and self._screener_cache_time, causing
+        # AttributeError: 'MarketScanner' object has no attribute '_screener_cache' in _fetch_alpaca_movers.
+        # REASON FOR CHANGE: Fix AttributeError during scanner execution so Alpaca screener and
+        # discovery movers can run properly.
+        # SAFE ROLLBACK: The previous initialization block is preserved below as comments.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # self._SCREENER_TTL = timedelta(minutes=15)
+        # self._SCREENER_TTL = timedelta(minutes=5)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        self._screener_cache: list[dict] | None = None
+        self._screener_cache_time: datetime | None = None
         self._SCREENER_TTL = timedelta(minutes=5)
         # =============================================================================
         # Full-universe discovery state (lazy TradingClient + daily asset list)

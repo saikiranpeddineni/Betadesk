@@ -540,4 +540,31 @@ async def test_scanner_stage1_filters_illiquid_and_flat_movers():
     assert "FLAT" not in passed_symbols
 
 
+# =============================================================================
+# [ADDED 2026-10-12]: Regression test for MarketScanner screener cache initialization
+# ORIGINAL INTENT: Guard against missing _screener_cache / _screener_cache_time attributes.
+# REASON FOR CHANGE: Ensure MarketScanner.__init__ always initializes cache fields and
+# _fetch_alpaca_movers doesn't raise AttributeError on uninitialized or fresh state.
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_market_scanner_initializes_cache_attributes():
+    from app.core.scanner import MarketScanner
+
+    mock_data = MagicMock()
+    mock_data.provider = MagicMock()
+    mock_data.provider._client = None
+
+    scanner = MarketScanner(data_manager=mock_data, core_watchlist=["AAPL", "TSLA"])
+
+    assert hasattr(scanner, "_screener_cache"), "MarketScanner missing _screener_cache attribute"
+    assert hasattr(scanner, "_screener_cache_time"), "MarketScanner missing _screener_cache_time attribute"
+    assert scanner._screener_cache is None
+    assert scanner._screener_cache_time is None
+
+    # Calling _fetch_alpaca_movers must not raise AttributeError
+    res = await scanner._fetch_alpaca_movers(datetime.now(UTC))
+    assert res == []
+# =============================================================================
+
+
 
