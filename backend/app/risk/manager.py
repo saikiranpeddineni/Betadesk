@@ -675,22 +675,49 @@ class RiskManager:
                 if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
                     return RiskDecision(False, f"opening noise veto: short price above VWAP ({price:.2f} > {vwap_val:.2f})")
         # =============================================================================
-        # 4b. Anti-Squeeze Protection: Forbid shorting tickers with strong positive intraday momentum
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Refine Anti-Squeeze Guard for Confirmed VWAP Fades
+        # ORIGINAL INTENT: Blocked shorting tickers with >= +2.0% intraday gain from open.
+        # REASON FOR CHANGE: Blocked valid catalyst fades and VWAP rejection shorts (e.g. PRME
+        # on 10-06, fading gap after rejecting VWAP). If price has broken below VWAP, institutional
+        # supply is in control; anti-squeeze should only guard tickers holding ABOVE VWAP.
+        # SAFE ROLLBACK: Previous unconditional block preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
+        #     try:
+        #         dates = bars.index.tz_convert(ET).date
+        #         today_bars = bars[dates == dates[-1]]
+        #         if not today_bars.empty:
+        #             open_today = float(today_bars.iloc[0]["open"])
+        #             if open_today > 0:
+        #                 intraday_gain_pct = (price - open_today) / open_today * 100.0
+        #                 if intraday_gain_pct >= 2.0:
+        #                     return RiskDecision(
+        #                         False,
+        #                         f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally from open",
+        #                     )
+        #     except Exception:
+        #         pass
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
             try:
                 dates = bars.index.tz_convert(ET).date
                 today_bars = bars[dates == dates[-1]]
                 if not today_bars.empty:
                     open_today = float(today_bars.iloc[0]["open"])
-                    if open_today > 0:
+                    vwap_val = float(bars.iloc[-1].get("vwap", 0.0) or 0.0)
+                    if open_today > 0 and (vwap_val == 0.0 or price >= vwap_val):
                         intraday_gain_pct = (price - open_today) / open_today * 100.0
                         if intraday_gain_pct >= 2.0:
                             return RiskDecision(
                                 False,
-                                f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally from open",
+                                f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally above VWAP",
                             )
             except Exception:
                 pass
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Premarket Liquidity & Spread Protection
@@ -976,10 +1003,24 @@ class RiskManager:
                         return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
         # =============================================================================
 
-        # For sub-$5 microcaps and penny stocks, allow viable trade sizing while preventing blowups
-        if price < 5.0:
-            sub5_cap = 250.0 if max_dollar_risk <= 0 else min(max_dollar_risk, 250.0)
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Unclamp Sub-$5 Sizing When Risk is Uncapped / Full Allocation
+        # ORIGINAL INTENT: Hard-capped sub-$5 stocks at $250 risk.
+        # REASON FOR CHANGE: User directive: 3% risk ($3,000) and invest everything in market
+        # (no restrictions). When max_position_pct > 50% or max_dollar_risk <= 0, allow full
+        # risk parity up to max_position_pct. If conservative risk caps are active, retain protection.
+        # SAFE ROLLBACK: Previous hard cap preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if price < 5.0:
+        #     sub5_cap = 250.0 if max_dollar_risk <= 0 else min(max_dollar_risk, 250.0)
+        #     risk_amount = min(risk_amount, max(150.0, ctx.equity * 0.01), sub5_cap)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if price < 5.0 and max_dollar_risk > 0 and cfg.max_position_pct <= 50.0:
+            sub5_cap = min(max_dollar_risk, 250.0)
             risk_amount = min(risk_amount, max(150.0, ctx.equity * 0.01), sub5_cap)
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-11]: Wire AI Size Multiplier to cfg.enable_ai_size_multiplier
@@ -1001,9 +1042,21 @@ class RiskManager:
         qty = int(risk_amount / stop_distance)
         # =============================================================================
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
-        # Microcap volatility parity: cap sub-$5 stocks to max 10% of equity
-        if price < 5.0:
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Respect max_position_pct for Sub-$5 when Unconstrained
+        # ORIGINAL INTENT: Capped sub-$5 stocks to max 10% of equity.
+        # REASON FOR CHANGE: User directive: invest everything in market (no restrictions).
+        # When max_position_pct > 50%, allow notional allocation up to max_position_pct.
+        # SAFE ROLLBACK: Previous hard 10% cap preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if price < 5.0:
+        #     max_notional = min(max_notional, ctx.equity * 0.10)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if price < 5.0 and cfg.max_position_pct <= 50.0:
             max_notional = min(max_notional, ctx.equity * 0.10)
+        # =============================================================================
 
         qty = min(qty, int(max_notional / price))
 

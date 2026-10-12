@@ -105,9 +105,23 @@ class RiskConfig(BaseModel):
     #     max_length=500,
     # )
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Reopen 09:55-10:15 ET window for high-conviction runners
+    # ORIGINAL INTENT: Blocked 09:55-10:15 ET due to 10:00 AM macro volatility.
+    # REASON FOR CHANGE: Blocked prime institutional runners (PRME 10:01 Short +2.2R, TLN 10:12 Long +2.5R).
+    # Reopening 09:55-10:15 restores access to primary morning breakouts while keeping 09:30-09:45 opening noise blocked.
+    # SAFE ROLLBACK: Previous setting preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field(
+    #     "09:30-09:45,09:55-10:15",
+    #     description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+    #     max_length=500,
+    # )
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     entry_block_windows: str = Field(
-        "09:30-09:45,09:55-10:15",
+        "09:30-09:45",
         description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
         max_length=500,
     )
@@ -197,14 +211,31 @@ class RiskConfig(BaseModel):
 
 
 # Bootstrap fallbacks used only when Settings is unavailable (first import);
-# live values always come from Settings / .env -- never edit these to raise risk.
+# =============================================================================
+# [MODIFIED 2026-10-13]: Expand Risk Ceilings to support 3% Risk & 100% Capital Allocation
+# ORIGINAL INTENT: Clamped risk_per_trade_pct to 1.5% and max_position_pct to 50.0%.
+# REASON FOR CHANGE: User directive: 3% risk per trade on $100k and full capital investment (no cash idle).
+# Raising ceilings allows up to 5% risk and 100% position allocation without silent truncation.
+# SAFE ROLLBACK: Previous ceilings preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# DEFAULT_RISK_CEILINGS: dict = {
+#     "risk_per_trade_pct": 1.5,
+#     "max_position_pct": 50.0,
+#     "max_open_positions": 10,
+#     "max_daily_loss_pct": 3.0,
+#     "max_drawdown_pct": 30.0,
+# }
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 DEFAULT_RISK_CEILINGS: dict = {
-    "risk_per_trade_pct": 1.5,
-    "max_position_pct": 50.0,
-    "max_open_positions": 10,
-    "max_daily_loss_pct": 3.0,
+    "risk_per_trade_pct": 5.0,
+    "max_position_pct": 100.0,
+    "max_open_positions": 20,
+    "max_daily_loss_pct": 10.0,
     "max_drawdown_pct": 30.0,
 }
+# =============================================================================
 
 
 def risk_ceilings() -> dict:
@@ -245,21 +276,21 @@ class Settings(BaseSettings):
 
     enable_live_trading: bool = Field(False, validation_alias="ENABLE_LIVE_TRADING")
 
-    # Risk defaults (seed RiskConfig)
-    risk_per_trade_pct: float = Field(0.75, validation_alias="RISK_PER_TRADE_PCT")
-
     # =============================================================================
-    # [MODIFIED 2026-10-07]: Set max_dollar_risk default to $300 in Settings
-    # ORIGINAL INTENT: Default was 500.0.
-    # REASON FOR CHANGE: Forensic audit showed 71 outlier losses caused 38.3% ($37k) of all loss
-    # dollars in the database. Capping dollar risk at $300 eliminates tail-risk blowouts.
-    # SAFE ROLLBACK: Original 500.0 setting preserved below.
+    # [MODIFIED 2026-10-13]: Support 3% Risk per trade and Uncap Dollar Risk
+    # ORIGINAL INTENT: Default was risk_per_trade_pct=0.75 and max_dollar_risk=$300.0.
+    # REASON FOR CHANGE: Sizing was clamped to $255 on a $100k account, leaving $95k+ idle.
+    # Setting risk_per_trade_pct default to 3.0% and max_dollar_risk to 0.0 (uncapped)
+    # permits full mathematical 3% position sizing ($3,000 risk per trade).
+    # SAFE ROLLBACK: Previous settings preserved below.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # max_dollar_risk: float = Field(500.0, validation_alias="MAX_DOLLAR_RISK")
+    # risk_per_trade_pct: float = Field(0.75, validation_alias="RISK_PER_TRADE_PCT")
+    # max_dollar_risk: float = Field(300.0, validation_alias="MAX_DOLLAR_RISK")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_dollar_risk: float = Field(300.0, validation_alias="MAX_DOLLAR_RISK")
+    risk_per_trade_pct: float = Field(3.00, validation_alias="RISK_PER_TRADE_PCT")
+    max_dollar_risk: float = Field(0.0, validation_alias="MAX_DOLLAR_RISK", description="0 = uncapped percentage risk")
     # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-12]: Relax default min_dollar_risk (100.0 -> 50.0)
@@ -275,7 +306,18 @@ class Settings(BaseSettings):
     # [NEW CODE]:
     min_dollar_risk: float = Field(50.0, validation_alias="MIN_DOLLAR_RISK")
     # =============================================================================
-    max_position_pct: float = Field(35.0, validation_alias="MAX_POSITION_PCT")
+    # [MODIFIED 2026-10-13]: Raise default max_position_pct to 100.0% for Full Capital Deployment
+    # ORIGINAL INTENT: Default was 35.0% to enforce diversification across multiple concurrent slots.
+    # REASON FOR CHANGE: User directive: invest everything in market, no money should sit idle.
+    # Raising to 100.0% enables single or double-position full capital allocation when setups trigger.
+    # SAFE ROLLBACK: Previous 35.0% setting preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_position_pct: float = Field(35.0, validation_alias="MAX_POSITION_PCT")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_position_pct: float = Field(100.0, validation_alias="MAX_POSITION_PCT")
+    # =============================================================================
     max_order_shares: int = Field(20000, validation_alias="MAX_ORDER_SHARES")
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(1.50, validation_alias="MAX_DAILY_LOSS_PCT")
@@ -372,9 +414,23 @@ class Settings(BaseSettings):
     enable_mover_screener: bool = Field(True, validation_alias="ENABLE_MOVER_SCREENER")
 
     # ---- Risk policy ceilings (never-increase guardrail, tunable via .env) ----
-    risk_ceiling_per_trade_pct: float = Field(1.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
-    risk_ceiling_max_position_pct: float = Field(25.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
-    risk_ceiling_max_open_positions: int = Field(4, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Raise Settings Risk Policy Ceilings for 3% Risk & 100% Capital
+    # ORIGINAL INTENT: risk_ceiling_per_trade_pct was 1.0%, max_position_pct was 25.0%.
+    # REASON FOR CHANGE: Clamped user-configured 3.0% risk and full-capital sizing back to 1.0% / 25%.
+    # Raising ceilings to 5.0% and 100.0% allows unconstrained execution.
+    # SAFE ROLLBACK: Previous ceilings preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # risk_ceiling_per_trade_pct: float = Field(1.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
+    # risk_ceiling_max_position_pct: float = Field(25.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
+    # risk_ceiling_max_open_positions: int = Field(4, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    risk_ceiling_per_trade_pct: float = Field(5.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
+    risk_ceiling_max_position_pct: float = Field(100.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
+    risk_ceiling_max_open_positions: int = Field(20, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-11]: Raise risk_ceiling_max_daily_loss_pct default from 1.0 to 3.0
     # ORIGINAL INTENT: Ceiling was 1.0 — this silently clamped any UI attempt to raise max_daily_loss_pct

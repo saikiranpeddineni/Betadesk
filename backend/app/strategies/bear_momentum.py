@@ -301,13 +301,36 @@ class BearMomentum(Strategy):
         #     and not is_bnf_panic
         # ):
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Permit High-Volume Capitulation Breakdowns in BearMomentum
+        # ORIGINAL INTENT: Required rsi >= 35.0 unconditionally to prevent selling exhausted bottoms.
+        # REASON FOR CHANGE: Blocked textbook institutional capitulation flushes (BB 10-07 at RSI 23
+        # with 3.4x vol; MSFT 10-08 at RSI 20 with 4.1x vol). When vol_z >= 2.5, heavy volume confirms
+        # distribution continuation rather than retail bounce exhaustion.
+        # SAFE ROLLBACK: Previous unconditional rsi < 35 check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # is_exhausted_short = (rsi < 35.0) or ((vwap_now - close) > 2.2 * effective_atr)
+        # if (
+        #     short_trigger
+        #     and close < vwap_now
+        #     and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
+        #     and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
+        #     and not is_exhausted_short
+        #     and not structural_uptrend
+        #     and is_short_structurally_sound
+        #     and not is_bnf_panic
+        # ):
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        is_exhausted_short = (rsi < 35.0) or ((vwap_now - close) > 2.2 * effective_atr)
+        # Low-volume oversold is exhausted; high-volume surge (vol_z >= 2.5) is institutional cascade
+        is_exhausted_short = (rsi < 35.0 and vol_z < 2.5) or ((vwap_now - close) > 3.0 * effective_atr)
+        rsi_floor = 15.0 if vol_z >= 2.5 else (100.0 - p["rsi_max"])
         if (
             short_trigger
             and close < vwap_now
             and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
-            and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
+            and rsi_floor <= rsi <= (100.0 - p["rsi_min"])
             and not is_exhausted_short
             and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
             and is_short_structurally_sound
