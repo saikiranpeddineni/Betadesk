@@ -93,11 +93,27 @@ SYMBOL_POOL: dict[str, list[str]] = {
     "high_beta": [
         "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP",
     ],
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Add XRTX to penny_runners Pool
+    # ORIGINAL INTENT: Curated list of active penny runners for snapshot scanner polling.
+    # REASON FOR CHANGE: User request to trade XRTX (+25.5% gap at $1.77). Adding to
+    # penny_runners ensures the snapshot scanner polls XRTX every 5 minutes.
+    # SAFE ROLLBACK: Previous list preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # "penny_runners": [
+    #     "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
+    #     "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
+    #     "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB",
+    # ],
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     "penny_runners": [
         "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
         "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
-        "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB",
+        "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB", "XRTX",
     ],
+    # =============================================================================
     "etfs": [
         "SPY", "QQQ", "XLK", "TQQQ",
     ],
