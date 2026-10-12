@@ -761,14 +761,34 @@ class RiskManager:
         #     dvol_floor = min(1_000.0, dvol_floor)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Calibrate Sub-$5 Dollar Volume Floor (2,500 -> 1,000/min)
+        # ORIGINAL INTENT: is_mover and price < 5.00 had dvol_floor = 2500.0/min.
+        # REASON FOR CHANGE: Forensic audit revealed that top explosive penny runners (YMAT +99% at $1,492/min,
+        # MNDR +411% at $1,305/min) were rejected by the $2,500/min floor. Calibrating to $1,000/min ($60k/hr)
+        # permits genuine low-float runners while filtering out zero-bid illiquid traps.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if is_mover and price < 2.00:
+        #     dvol_floor = min(500.0, dvol_floor)
+        # elif price < 2.00:
+        #     dvol_floor = min(1_000.0, dvol_floor)
+        # elif is_mover and price < 5.00:
+        #     dvol_floor = min(2_500.0, dvol_floor)
+        # elif price < 5.00:
+        #     dvol_floor = min(5_000.0, dvol_floor)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if is_mover and price < 2.00:
             dvol_floor = min(500.0, dvol_floor)
         elif price < 2.00:
             dvol_floor = min(1_000.0, dvol_floor)
         elif is_mover and price < 5.00:
-            dvol_floor = min(2_500.0, dvol_floor)
+            dvol_floor = min(1_000.0, dvol_floor)
         elif price < 5.00:
-            dvol_floor = min(5_000.0, dvol_floor)
+            dvol_floor = min(2_500.0, dvol_floor)
+        # =============================================================================
         # =============================================================================
         if dvol_floor > 0:
             recent = bars.tail(30)
@@ -1090,14 +1110,35 @@ class RiskManager:
         #     )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Calibrate Sub-$5 Minimum Dollar Risk Floor (50.0 -> 15.0)
+        # ORIGINAL INTENT: effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0
+        # REASON FOR CHANGE: When volume participation caps share size (e.g. 150-250 shares)
+        # on tight penny stock stops (5c-10c), actual dollar risk lands between $15 and $25.
+        # A rigid $50 floor created a catch-22, rejecting volume-capped trades (SKYA $20.08, YMAT $17.94).
+        # Lowering effective sub-$5 floor to $15.00 allows these explosive asymmetric runners.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # actual_dollar_risk = round(qty * stop_distance, 2)
+        # min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
+        # effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0 else min_dollar_risk
+        # if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
+        #     return RiskDecision(
+        #         False,
+        #         f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents small-dollar return churn",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         actual_dollar_risk = round(qty * stop_distance, 2)
         min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
-        effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0 else min_dollar_risk
+        effective_min_risk = min(min_dollar_risk, 15.0) if price < 5.0 else min_dollar_risk
         if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
             return RiskDecision(
                 False,
                 f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents small-dollar return churn",
             )
+        # =============================================================================
         # =============================================================================
 
         # 10. Take-profit synthesis and direction validation
