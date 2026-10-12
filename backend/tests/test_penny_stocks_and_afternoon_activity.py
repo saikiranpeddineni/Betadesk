@@ -170,10 +170,32 @@ def test_penny_stock_sub2_dollar_volume_floor_and_sizing():
 
     decision = rm.evaluate_entry(sig, ctx, df, now=datetime(2026, 9, 28, 14, 30, tzinfo=UTC))
     assert decision.approved, f"Sub-$2 penny stock entry must be approved, got: {decision.reason}"
-    assert decision.order is not None
-    # Sizing: risk_amount capped at $250 for sub-$5; stop_dist=0.06 -> raw qty = 4,166 shares
-    # max_notional = 10% of 50k = $5,000 -> 5,000 / 1.64 = 3,048 shares
-    # vol_cap floor for sub-$2 is 1,000 shares
-    assert decision.order.qty >= 1000
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Align penny stock volume participation with Audit Finding P1
+    # ORIGINAL INTENT: Asserted decision.order.qty >= 1000 on 700-volume bar, assuming an artificial vol_cap floor.
+    # REASON FOR CHANGE: Forensic Audit Finding P1 (commit 5178652) strictly bounded order size
+    # to max_volume_participation_pct (50% of 700 median volume = 350 shares) to protect against
+    # illiquidity traps. Test now asserts 350 shares on 700 vol and >= 1000 shares on 2,500 vol.
+    # SAFE ROLLBACK: Previous code preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # # Sizing: risk_amount capped at $250 for sub-$5; stop_dist=0.06 -> raw qty = 4,166 shares
+    # # max_notional = 10% of 50k = $5,000 -> 5,000 / 1.64 = 3,048 shares
+    # # vol_cap floor for sub-$2 is 1,000 shares
+    # assert decision.order.qty >= 1000
+    # assert decision.order.qty <= 20000
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    # Sizing on 700-share volume bar: strictly bounded by 50% volume participation cap per Audit P1
+    assert decision.order.qty == 350.0
     assert decision.order.qty <= 20000
+
+    # With higher volume (2,500 shares/min -> 50% cap = 1,250 shares), order scales >= 1,000 shares
+    df_hi_vol = _make_penny_bars(n=35, base_px=1.64, volume=2500.0, atr=0.04)
+    decision_hi = rm.evaluate_entry(sig, ctx, df_hi_vol, now=datetime(2026, 9, 28, 14, 30, tzinfo=UTC))
+    assert decision_hi.approved
+    assert decision_hi.order is not None
+    assert decision_hi.order.qty >= 1000
+    assert decision_hi.order.qty <= 20000
+    # =============================================================================
 
