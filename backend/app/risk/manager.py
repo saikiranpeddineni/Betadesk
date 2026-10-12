@@ -556,13 +556,33 @@ class RiskManager:
                 price - 1.5 * atr if signal.action == SignalAction.ENTER_LONG else price + 1.5 * atr
             )
 
-        # Minimum stop distance enforcement (min_stop_pct)
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Tiered Minimum Stop Cushion Aligned with Gemini AI Council
+        # ORIGINAL INTENT: Applied flat cfg.min_stop_pct without tiering. When set to 0.30%,
+        # large caps had 0.30% stops, triggering Gemini to reject TSLA, AAPL, SMCI for
+        # "micro-stop fragility trap (<0.45%)".
+        # REASON FOR CHANGE: Enforce tiered minimum stop cushion: max(cfg.min_stop_pct, 0.50%)
+        # for mid/large caps and max(cfg.min_stop_pct, 0.80%) for penny/small caps (<$5).
+        # This harmonizes RiskManager stop geometry with Gemini AI Council's mandatory safety floors.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if cfg.min_stop_pct > 0:
+        #     min_dist = price * (cfg.min_stop_pct / 100.0)
+        #     if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
+        #         stop_loss = round(price - min_dist, 4)
+        #     elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
+        #         stop_loss = round(price + min_dist, 4)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if cfg.min_stop_pct > 0:
-            min_dist = price * (cfg.min_stop_pct / 100.0)
+            eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.50)
+            min_dist = price * (eff_min_pct / 100.0)
             if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
                 stop_loss = round(price - min_dist, 4)
             elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
                 stop_loss = round(price + min_dist, 4)
+        # =============================================================================
 
         # Session-range stop floor: prevents stops tighter than ordinary daily chop
         if getattr(cfg, "min_stop_range_pct", 0.0) > 0 and not bars.empty:

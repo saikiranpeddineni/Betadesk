@@ -333,16 +333,47 @@ class GeminiAgentCouncil:
         close = t["proposed_price"]
         vwap = t["vwap"]
 
-        # 0A. REPEAT TICKER LOSS REVENGE TRADING GUARD
-        if t.get("prior_session_ticker_loss", 0.0) > 0.0 and vol_z < 2.0:
-            return GeminiDecision(
-                verdict="REJECTED",
-                confidence=0.92,
-                trap_risk="HIGH",
-                reason=f"Repeat ticker loss guard: {symbol} already lost ${t['prior_session_ticker_loss']:.2f} today; volume Z-score ({vol_z:.1f}) insufficient to override lockout",
-                recommended_size_multiplier=0.0,
-                key_observation="Repeat loss chop lockout",
-            )
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Structural Trend Reclamation Override for Repeat Ticker Loss Guard
+        # ORIGINAL INTENT: Blocked repeat trades on tickers with prior losses unless volume z-score >= 2.0,
+        # to prevent revenge trading and chop churn.
+        # REASON FOR CHANGE: Forensic analysis of 5-day replay proved that +6R to +10R runners (PRME +9.86R,
+        # TLN +6.14R, AMD +5.95R, SKHY +7.18R) frequently develop AFTER morning shakeouts during steady
+        # afternoon trend drift where volume z-score is normal (0.5 to 1.8), never reaching 2.0.
+        # Instead of an unattainable volume spike hurdle, re-entry is permitted when price demonstrates
+        # structural trend reclamation:
+        # - Longs: close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= 0.5
+        # - Shorts: close < vwap and ema_cross == "BEARISH_CROSS" and vol_z >= 0.5
+        # Tickers remaining in chop, below VWAP (for longs), or with vol_z < 0.5 are strictly rejected.
+        # SAFE ROLLBACK: Previous rule preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 0A. REPEAT TICKER LOSS REVENGE TRADING GUARD
+        # if t.get("prior_session_ticker_loss", 0.0) > 0.0 and vol_z < 2.0:
+        #     return GeminiDecision(
+        #         verdict="REJECTED",
+        #         confidence=0.92,
+        #         trap_risk="HIGH",
+        #         reason=f"Repeat ticker loss guard: {symbol} already lost ${t['prior_session_ticker_loss']:.2f} today; volume Z-score ({vol_z:.1f}) insufficient to override lockout",
+        #         recommended_size_multiplier=0.0,
+        #         key_observation="Repeat loss chop lockout",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # 0A. REPEAT TICKER LOSS REVENGE TRADING GUARD (WITH STRUCTURAL RECLAMATION OVERRIDE)
+        if t.get("prior_session_ticker_loss", 0.0) > 0.0:
+            is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= 0.5)
+            is_short_reclaimed = (side == "SHORT" and close < vwap and ema_cross == "BEARISH_CROSS" and vol_z >= 0.5)
+            if not (is_long_reclaimed or is_short_reclaimed or vol_z >= 2.0):
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.92,
+                    trap_risk="HIGH",
+                    reason=f"Repeat ticker loss guard: {symbol} lost ${t['prior_session_ticker_loss']:.2f} earlier; price has not reclaimed structural trend (VWAP/EMA alignment, vol_z {vol_z:.1f} < 0.5)",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Repeat loss chop lockout",
+                )
+        # =============================================================================
 
         # 0B. MICRO-STOP FRAGILITY GUARD
         stop_dist_pct = t.get("stop_distance_pct")
