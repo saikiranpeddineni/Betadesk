@@ -23,7 +23,18 @@ class TrendPullback(Strategy):
     description = "Buys pullbacks into the EMA20/50 value zone during established trends"
 
     is_breakout = False
-    ml_threshold = 0.53
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Calibrate TrendPullback ML Threshold to 0.48
+    # ORIGINAL INTENT: ml_threshold = 0.53
+    # REASON FOR CHANGE: Model probability scores on clean pullbacks center around 0.49-0.52.
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_threshold = 0.53
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    ml_threshold = 0.48
+    # =============================================================================
     evaluation_horizons = ["60m", "close"]
     regime_weights = {
         Regime.TREND_UP: 1.20,

@@ -33,7 +33,18 @@ def _regime_weights() -> dict[str, dict[Regime, float]]:
 
 
 class SignalPipeline:
-    def __init__(self, model: SignalModel, ml_threshold: float = 0.55) -> None:
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Calibrate Pipeline Default ML Threshold to 0.48
+    # ORIGINAL INTENT: ml_threshold: float = 0.55
+    # REASON FOR CHANGE: Align with calibrated 0.48 strategy threshold.
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def __init__(self, model: SignalModel, ml_threshold: float = 0.55) -> None:
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def __init__(self, model: SignalModel, ml_threshold: float = 0.48) -> None:
+    # =============================================================================
         self.model = model
         self.ml_threshold = ml_threshold
 

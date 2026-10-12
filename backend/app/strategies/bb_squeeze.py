@@ -24,7 +24,18 @@ class BollingerBandSqueeze(Strategy):
     enabled_by_default = True
 
     is_breakout = True
-    ml_threshold = 0.53
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Calibrate BollingerBandSqueeze ML Threshold to 0.48
+    # ORIGINAL INTENT: ml_threshold = 0.53
+    # REASON FOR CHANGE: Align with calibrated 0.48 system threshold.
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_threshold = 0.53
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    ml_threshold = 0.48
+    # =============================================================================
     evaluation_horizons = ["60m", "close"]
     regime_weights = {
         Regime.TREND_UP: 1.20,

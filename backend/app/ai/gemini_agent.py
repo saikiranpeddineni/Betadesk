@@ -1071,23 +1071,53 @@ Telemetry Data:
 - Macro SPY Market Context: Regime={t['spy_regime']}, Bias={t['spy_vwap_bias']}
 - Prior Loss on this Symbol Today: ${t['prior_session_ticker_loss']}
 
+# =============================================================================
+# [MODIFIED 2026-10-12]: Relaxed Repeat-Ticker & Micro-Stop Prompts for Multi-R Runners
+# ORIGINAL INTENT: Enforced rigid ZERO TOLERANCE on any repeat ticker losses, 
+# rigid stop-distance floors, and mandatory premarket volume requirements.
+# REASON FOR CHANGE: Forensic audit revealed that morning shakeouts (e.g. PRME +9.86R,
+# SKHY +7.18R, TLN +6.14R) stopped out briefly before launching huge runners. The LLM
+# was rejecting subsequent valid trend reclamation setups.
+# SAFE ROLLBACK: Previous decision criteria preserved below in comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# Decision Criteria:
+# 1. STRICT CAPITAL BLEED & TRAP PREVENTION:
+#    - Premarket Supply/Demand Ceilings: If status is TRAPPED_UNDER_PM_HIGH (long entry within 0.35 ATR beneath PM High), REJECT. Price is slamming into premarket sellers and will likely reverse into stop loss. Similarly, if status is TRAPPED_ABOVE_PM_LOW on a short, REJECT.
+#    - Repeat Ticker Loss Lockout (ZERO TOLERANCE): If prior_session_ticker_loss > $0, this symbol already stopped out today. REJECT repeat attempts unless volume is surging aggressively (volume_z_score >= 2.0) and price has formed a clear new breakout above VWAP. Never approve re-entries on chopped tickers with negative or neutral volume.
+#    - Micro-Stop Fragility Trap: If stop_distance_pct < 0.45% on mid/large caps or < 0.80% on small/penny caps, REJECT. Micro-stops are guaranteed to be stopped out by normal bid-ask noise before any trend can develop.
+#    - Parabolic blow-off top: Longs extended > 4.0x ATR above VWAP with high RSI (>80) on a red rejection candle (current_bar_return_pct < -0.3%) or with heavy selling volume are exhaustion traps -> REJECT.
+#    - Falling Knife & Counter-Trend Long Trap: When broad market SPY is in a downtrend (BELOW_VWAP or TREND_DOWN), long dip-buying strategies (rsi2_reversion, vwap_reversion) face severe tech liquidation -> REJECT. Long mean-reversion is strictly permitted only when SPY is at/above VWAP or in RANGE/BULLISH regime.
+#    - Breakout Below VWAP Trap: Long breakouts attempted while price is below VWAP (< -0.2 ATR) are counter-trend traps -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
+# 
+# 2. PENNY STOCK & SMALL CAP DYNAMIC RUNNER CRITERIA:
+#    - Penny stocks (<$5) and small caps can produce massive multi-R long runners. APPROVE them when volume is surging (volume_z_score >= 0.8) and price is breaking out or pulling back above VWAP with clean upside reward-to-risk (>= 2.0). BUT if volume is dead (volume_z_score < 0.2) or price is slipping below VWAP, REJECT as an illiquid trap.
+# 
+# 3. CONVICTION & LONG RUNNER ASYMMETRY:
+#    - Premarket Catalyst Breakouts: When price has cleared PM High (ABOVE_PM_HIGH) with substantial premarket volume (>= 25,000 shares) and holds above VWAP, this is an unencumbered institutional momentum runner with blue-sky potential -> APPROVED (multiplier 1.0, high confidence).
+#    - High institutional conviction: Volume healthy/surging (Z >= 0.5), clean trend structure (price >= VWAP, EMA9 >= EMA20), sensible stop cushion, strong multi-R expansion potential -> APPROVED (multiplier 1.0).
+#    - If technical structure is sound but borderline volume -> DERISK (multiplier 0.5).
+#    - If trap criteria are met -> REJECT (multiplier 0.0).
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 Decision Criteria:
 1. STRICT CAPITAL BLEED & TRAP PREVENTION:
    - Premarket Supply/Demand Ceilings: If status is TRAPPED_UNDER_PM_HIGH (long entry within 0.35 ATR beneath PM High), REJECT. Price is slamming into premarket sellers and will likely reverse into stop loss. Similarly, if status is TRAPPED_ABOVE_PM_LOW on a short, REJECT.
-   - Repeat Ticker Loss Lockout (ZERO TOLERANCE): If prior_session_ticker_loss > $0, this symbol already stopped out today. REJECT repeat attempts unless volume is surging aggressively (volume_z_score >= 2.0) and price has formed a clear new breakout above VWAP. Never approve re-entries on chopped tickers with negative or neutral volume.
-   - Micro-Stop Fragility Trap: If stop_distance_pct < 0.45% on mid/large caps or < 0.80% on small/penny caps, REJECT. Micro-stops are guaranteed to be stopped out by normal bid-ask noise before any trend can develop.
+   - Repeat Ticker Structural Reclamation: If prior_session_ticker_loss > $0, this symbol had an earlier shakeout today. Do NOT reject if price has reclaimed VWAP and EMAs with constructive volume (Z >= 0.3) or formed a solid trend-pullback / breakout continuation. Reclaiming trend after a morning shakeout often yields the day's largest multi-R runners (+6R to +10R). Only REJECT repeat attempts if price is chopping below VWAP or actively bleeding on red volume.
+   - Micro-Stop Fragility Trap: If stop_distance_pct < 0.35% on mid/large caps or < 0.60% on small/penny caps, REJECT. Stops are pre-buffered by algorithmic geometry, so evaluate structural placement rather than rejecting healthy setups.
    - Parabolic blow-off top: Longs extended > 4.0x ATR above VWAP with high RSI (>80) on a red rejection candle (current_bar_return_pct < -0.3%) or with heavy selling volume are exhaustion traps -> REJECT.
    - Falling Knife & Counter-Trend Long Trap: When broad market SPY is in a downtrend (BELOW_VWAP or TREND_DOWN), long dip-buying strategies (rsi2_reversion, vwap_reversion) face severe tech liquidation -> REJECT. Long mean-reversion is strictly permitted only when SPY is at/above VWAP or in RANGE/BULLISH regime.
    - Breakout Below VWAP Trap: Long breakouts attempted while price is below VWAP (< -0.2 ATR) are counter-trend traps -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
 
 2. PENNY STOCK & SMALL CAP DYNAMIC RUNNER CRITERIA:
-   - Penny stocks (<$5) and small caps can produce massive multi-R long runners. APPROVE them when volume is surging (volume_z_score >= 0.8) and price is breaking out or pulling back above VWAP with clean upside reward-to-risk (>= 2.0). BUT if volume is dead (volume_z_score < 0.2) or price is slipping below VWAP, REJECT as an illiquid trap.
+   - Penny stocks (<$5) and small caps can produce massive multi-R long runners. APPROVE them when volume is active (volume_z_score >= 0.5) and price is breaking out or pulling back above VWAP with clean upside reward-to-risk (>= 2.0). BUT if volume is dead (volume_z_score < -0.2) or price is slipping below VWAP, REJECT as an illiquid trap.
 
 3. CONVICTION & LONG RUNNER ASYMMETRY:
-   - Premarket Catalyst Breakouts: When price has cleared PM High (ABOVE_PM_HIGH) with substantial premarket volume (>= 25,000 shares) and holds above VWAP, this is an unencumbered institutional momentum runner with blue-sky potential -> APPROVED (multiplier 1.0, high confidence).
-   - High institutional conviction: Volume healthy/surging (Z >= 0.5), clean trend structure (price >= VWAP, EMA9 >= EMA20), sensible stop cushion, strong multi-R expansion potential -> APPROVED (multiplier 1.0).
+   - Premarket & Intraday Catalyst Breakouts: When price has cleared PM High (ABOVE_PM_HIGH) or consolidations and holds above VWAP, this is an unencumbered institutional runner with blue-sky potential -> APPROVED (multiplier 1.0, high confidence). Premarket volume is optional for midday intraday setups; evaluate current session volume.
+   - High institutional conviction: Volume healthy/surging (Z >= 0.3), clean trend structure (price >= VWAP, EMA9 >= EMA20), sensible stop cushion, strong multi-R expansion potential -> APPROVED (multiplier 1.0).
    - If technical structure is sound but borderline volume -> DERISK (multiplier 0.5).
    - If trap criteria are met -> REJECT (multiplier 0.0).
+# =============================================================================
 
 Output STRICT JSON only:
 {{

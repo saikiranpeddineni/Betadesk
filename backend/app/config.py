@@ -261,7 +261,20 @@ class Settings(BaseSettings):
     # [NEW CODE]:
     max_dollar_risk: float = Field(300.0, validation_alias="MAX_DOLLAR_RISK")
     # =============================================================================
-    min_dollar_risk: float = Field(100.0, validation_alias="MIN_DOLLAR_RISK")
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Relax default min_dollar_risk (100.0 -> 50.0)
+    # ORIGINAL INTENT: min_dollar_risk = Field(100.0) prevented low-dollar churn.
+    # REASON FOR CHANGE: Penny stocks and volume-capped runners with 1R risk budgets
+    # between $50 and $99 were being rejected by RiskManager. Lowering to $50.0 captures
+    # these high-asymmetric runners while still blocking micro-noise (<$50).
+    # SAFE ROLLBACK: Previous code preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # min_dollar_risk: float = Field(100.0, validation_alias="MIN_DOLLAR_RISK")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    min_dollar_risk: float = Field(50.0, validation_alias="MIN_DOLLAR_RISK")
+    # =============================================================================
     max_position_pct: float = Field(35.0, validation_alias="MAX_POSITION_PCT")
     max_order_shares: int = Field(20000, validation_alias="MAX_ORDER_SHARES")
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")

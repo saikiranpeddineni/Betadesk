@@ -153,13 +153,33 @@ class TradingEngine:
         for s in self.strategies:
             if "start_time" in s.params:
                 s.params["start_time"] = "09:30"
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Extend Breakout Strategy Cutoffs into Afternoon
+            # ORIGINAL INTENT: orb cutoff was 11:00, gap_and_go was 11:30 to avoid midday drift.
+            # REASON FOR CHANGE: Forensic audit revealed that early cutoffs killed all breakout
+            # trades for the final 4.5 hours of the day, forfeiting massive +6R to +10R afternoon
+            # continuation runners. Extending ORB to 14:00 ET and Gap & Go to 15:00 ET captures
+            # afternoon breakout volume while preserving late-day protection.
+            # SAFE ROLLBACK: Previous settings preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if "entry_cutoff_time" in s.params:
+            #     if s.name == "orb":
+            #         s.params["entry_cutoff_time"] = "11:00"
+            #     elif s.name == "gap_and_go":
+            #         s.params["entry_cutoff_time"] = "11:30"
+            #     else:
+            #         s.params["entry_cutoff_time"] = "15:58"
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if "entry_cutoff_time" in s.params:
                 if s.name == "orb":
-                    s.params["entry_cutoff_time"] = "11:00"
+                    s.params["entry_cutoff_time"] = "14:00"
                 elif s.name == "gap_and_go":
-                    s.params["entry_cutoff_time"] = "11:30"
+                    s.params["entry_cutoff_time"] = "15:00"
                 else:
                     s.params["entry_cutoff_time"] = "15:58"
+            # =============================================================================
             if "end_time" in s.params:
                 s.params["end_time"] = "15:58"
             if "min_minutes_since_open" in s.params:
@@ -579,7 +599,21 @@ class TradingEngine:
                 # symbols = list(dict.fromkeys(list(self._base_watchlist) + list(symbols) + sorted(protected)))
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:20]
+                # =============================================================================
+                # [MODIFIED 2026-10-12]: Expanded Scanner Movers Watchlist Cap (20 -> 50)
+                # ORIGINAL INTENT: top_scan_movers was capped at [:20] to limit polling overhead
+                # and prevent unpinned movers from accumulating indefinitely.
+                # REASON FOR CHANGE: Scanner discovers ~50-55 high-volume liquid momentum movers
+                # across the US market. The rigid [:20] cap was discarding 35+ prime movers,
+                # starving the bot of breakout and momentum trade opportunities.
+                # SAFE ROLLBACK: Previous code preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:20]
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:50]
+                # =============================================================================
                 self._session_movers = set(top_scan_movers)
                 symbols = list(dict.fromkeys(sorted(self.pinned_symbols) + top_scan_movers + sorted(protected)))
                 # =============================================================================

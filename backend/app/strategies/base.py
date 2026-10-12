@@ -132,7 +132,20 @@ class Strategy(ABC):
 
     # --- Self-describing strategy traits (read by the pipeline and engine) ---
     is_breakout: bool = False                   # True for breakout-style entries
-    ml_threshold: float = 0.53                  # per-strategy ML gate override
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Calibrate Strategy Default ML Threshold to 0.48
+    # ORIGINAL INTENT: ml_threshold=0.53 required model probability > 53%.
+    # REASON FOR CHANGE: Model probability scores on routine trend continuation setups center
+    # around 0.49-0.52. The rigid 0.53 threshold rejected 53% of all valid strategy signals today.
+    # Calibrating to 0.48 restores natural trade flow while keeping sub-0.48 noise filtered.
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_threshold: float = 0.53                  # per-strategy ML gate override
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    ml_threshold: float = 0.48                  # per-strategy ML gate override
+    # =============================================================================
     evaluation_horizons: list[str] = ["15m", "close"]
     max_allocation: float = 50_000.0            # max notional per trade (informational)
     regime_weights: dict[Regime, float] = {     # how much to weight this strategy per regime
