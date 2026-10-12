@@ -1806,20 +1806,47 @@ class TradingEngine:
             # order = await self.broker.submit(decision.order)
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Respect Uncapped max_dollar_risk=0.0 for Large Account Compounding
+            # ORIGINAL INTENT: Hard enforced a $300 ceiling with `or 300.0`.
+            # REASON FOR CHANGE: When max_dollar_risk is configured to 0.0 (uncapped) for a $100k account
+            # risking 3% ($3,000+ per trade), `0.0 or 300.0` evaluated to 300.0, severely under-sizing
+            # trades to 0.3% risk instead of 3.0%. Now only clamps if max_dollar_risk > 0.0.
+            # SAFE ROLLBACK: Original code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # cfg_risk = getattr(getattr(self, "risk", None), "config", None)
+            # max_dollar_risk = getattr(cfg_risk, "max_dollar_risk", 300.0) or 300.0
+            # order_entry_px = decision.order.limit_price or sig.price or (float(df["close"].iloc[-1]) if df is not None and not df.empty else 0.0)
+            # if decision.order.stop_loss and order_entry_px > 0:
+            #     stop_dist = abs(order_entry_px - decision.order.stop_loss)
+            #     if stop_dist > 0.001:
+            #         max_allowed_qty = int(max_dollar_risk / stop_dist)
+            #         if max_allowed_qty > 0 and decision.order.qty > max_allowed_qty:
+            #             applog.warning(
+            #                 "engine",
+            #                 f"{decision.order.symbol}: clamping order qty {decision.order.qty} -> {max_allowed_qty} "
+            #                 f"to strictly enforce max dollar risk ceiling (${max_dollar_risk:.2f})",
+            #             )
+            #             decision.order.qty = max_allowed_qty
+            # order = await self.broker.submit(decision.order)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             cfg_risk = getattr(getattr(self, "risk", None), "config", None)
-            max_dollar_risk = getattr(cfg_risk, "max_dollar_risk", 300.0) or 300.0
-            order_entry_px = decision.order.limit_price or sig.price or (float(df["close"].iloc[-1]) if df is not None and not df.empty else 0.0)
-            if decision.order.stop_loss and order_entry_px > 0:
-                stop_dist = abs(order_entry_px - decision.order.stop_loss)
-                if stop_dist > 0.001:
-                    max_allowed_qty = int(max_dollar_risk / stop_dist)
-                    if max_allowed_qty > 0 and decision.order.qty > max_allowed_qty:
-                        applog.warning(
-                            "engine",
-                            f"{decision.order.symbol}: clamping order qty {decision.order.qty} -> {max_allowed_qty} "
-                            f"to strictly enforce max dollar risk ceiling (${max_dollar_risk:.2f})",
-                        )
-                        decision.order.qty = max_allowed_qty
+            max_dollar_risk = getattr(cfg_risk, "max_dollar_risk", 0.0)
+            if max_dollar_risk is not None and max_dollar_risk > 0.0:
+                order_entry_px = decision.order.limit_price or sig.price or (float(df["close"].iloc[-1]) if df is not None and not df.empty else 0.0)
+                if decision.order.stop_loss and order_entry_px > 0:
+                    stop_dist = abs(order_entry_px - decision.order.stop_loss)
+                    if stop_dist > 0.001:
+                        max_allowed_qty = int(max_dollar_risk / stop_dist)
+                        if max_allowed_qty > 0 and decision.order.qty > max_allowed_qty:
+                            applog.warning(
+                                "engine",
+                                f"{decision.order.symbol}: clamping order qty {decision.order.qty} -> {max_allowed_qty} "
+                                f"to strictly enforce max dollar risk ceiling (${max_dollar_risk:.2f})",
+                            )
+                            decision.order.qty = max_allowed_qty
             order = await self.broker.submit(decision.order)
             # =============================================================================
             self.recent_orders.appendleft(order)
@@ -1867,8 +1894,22 @@ class TradingEngine:
                 self.db.save_order(order, self.mode)
             trade = self.portfolio.on_fill(fill)
             if trade is None and order is not None and order.stop_loss is not None and fill.qty > 0:
-                cfg_max_risk = getattr(self.risk.config, "max_dollar_risk", 750.0) or 750.0
-                if cfg_max_risk > 0:
+                # =============================================================================
+                # [MODIFIED 2026-10-13]: Respect Uncapped max_dollar_risk=0.0 in Fill Slippage Stop Tightening
+                # ORIGINAL INTENT: Fallback `or 750.0` clamped risk ceiling to $750.
+                # REASON FOR CHANGE: When max_dollar_risk is 0.0 (uncapped for large equity like $100k
+                # risking 3% = $3,000), defaulting to $750 violently tightened the stop loss into normal
+                # noise, guaranteeing premature stop outs. Only tighten if cfg_max_risk > 0.0.
+                # SAFE ROLLBACK: Previous code preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # cfg_max_risk = getattr(self.risk.config, "max_dollar_risk", 750.0) or 750.0
+                # if cfg_max_risk > 0:
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                cfg_max_risk = getattr(self.risk.config, "max_dollar_risk", 0.0)
+                if cfg_max_risk is not None and cfg_max_risk > 0.0:
+                # =============================================================================
                     # =============================================================================
                     # [MODIFIED 2026-10-07]: 15% Exit Slippage Buffer on Stop-Tightening
                     # ORIGINAL INTENT: max_allowed_dist = cfg_max_risk / fill.qty tightened stop to 100%

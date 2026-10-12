@@ -180,18 +180,61 @@ class PaperBroker(Broker):
                 self._resting.append(order.id)
         return order
 
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Support Standard 4x Day Trading Buying Power (DTBP) for >=$25k Accounts
+    # ORIGINAL INTENT: Required `notional <= self.cash` for all buys, treating every account as cash-only.
+    # REASON FOR CHANGE: On a $100,000 day-trading account, full capital deployment (100% position size)
+    # temporarily reduces raw cash to zero, falsely rejecting subsequent trades as "insufficient buying power".
+    # Under FINRA Rule 4210, accounts >= $25,000 have 4x Intraday Day Trading Buying Power (DTBP = 4 * Equity).
+    # SAFE ROLLBACK: Original code preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def _check_buying_power(self, order: Order, price: float) -> bool:
+    #     notional = order.qty * price
+    #     pos = self._positions.get(order.symbol)
+    #     pos_qty = pos.qty if pos else 0.0
+    #     if order.side == OrderSide.BUY:
+    #         closing = pos_qty < 0  # covering a short frees cash
+    #         return closing or notional <= self.cash + 1e-6
+    #     # sell: reducing a long is always allowed; opening/adding short is margin-checked
+    #     opening_short_qty = max(0.0, order.qty - max(pos_qty, 0.0))
+    #     if opening_short_qty <= 0:
+    #         return True
+    #     return self._short_notional() + opening_short_qty * price <= self.equity() + 1e-6
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def _check_buying_power(self, order: Order, price: float) -> bool:
         notional = order.qty * price
         pos = self._positions.get(order.symbol)
         pos_qty = pos.qty if pos else 0.0
+        current_eq = self.equity()
         if order.side == OrderSide.BUY:
             closing = pos_qty < 0  # covering a short frees cash
-            return closing or notional <= self.cash + 1e-6
+            if closing:
+                return True
+            # For PDT accounts (equity >= $25k), standard 4x intraday buying power applies
+            max_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else max(self.cash, 0.0)
+            total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
+            return (total_long_notional + notional) <= (max_bp + 1e-6)
+
         # sell: reducing a long is always allowed; opening/adding short is margin-checked
         opening_short_qty = max(0.0, order.qty - max(pos_qty, 0.0))
-        if opening_short_qty <= 0:
-            return True
-        return self._short_notional() + opening_short_qty * price <= self.equity() + 1e-6
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Standard 4x Day Trading Buying Power for Intraday Shorts
+        # ORIGINAL INTENT: max_short_bp was capped at 2.0 * current_eq.
+        # REASON FOR CHANGE: Under FINRA Rule 4210, day trading accounts (equity >= $25k) have 4x DTBP
+        # for intraday positions regardless of side. Capping shorts to 2x falsely rejected high-conviction
+        # short setups when other positions were open.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_short_bp = (2.0 * current_eq) if current_eq >= 25_000.0 else current_eq
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_short_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else current_eq
+        # =============================================================================
+        return (self._short_notional() + opening_short_qty * price) <= (max_short_bp + 1e-6)
+    # =============================================================================
 
     def _fill(self, order: Order, price: float) -> None:
         commission = self.commission_per_share * order.qty

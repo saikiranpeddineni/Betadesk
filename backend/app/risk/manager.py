@@ -1087,35 +1087,46 @@ class RiskManager:
             qty = min(qty, max_shares)
         # =============================================================================
 
-        # Volume participation cap: order size should not exceed max_volume_participation_pct of median 1-min volume
-        recent_vol = bars["volume"].tail(15)
-        if not recent_vol.empty:
-            med_vol = float(recent_vol.median())
-            if med_vol > 0:
-                part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
-                # =============================================================================
-                # [MODIFIED 2026-10-12]: Strict Volume Participation Ceiling (Audit Finding P1)
-                # ORIGINAL INTENT: 2026-10-12 change added 2500/1500 floor to vol_cap for sub-$5 stocks.
-                # REASON FOR CHANGE: Forensic audit finding P1 identified that an artificial floor in vol_cap
-                # overrides the volume participation limit on low-volume stocks, allowing orders to exceed
-                # 100%-500% of median 1-min volume. Strictly bounding by int(med_vol * part_pct) ensures
-                # that volume participation safety is never violated. High-volume runners scale freely,
-                # while illiquid traps are safely constrained.
-                # SAFE ROLLBACK: Previous code preserved below as comments.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # vol_cap = max(2500 if price < 2.0 else (1500 if price < 5.0 else 100), int(med_vol * part_pct))
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
-                vol_cap = max(1, int(med_vol * part_pct))
-                # =============================================================================
-                if qty > vol_cap:
-                    applog.info(
-                        "risk",
-                        f"{symbol}: order qty {qty} capped to {vol_cap} by volume participation "
-                        f"({part_pct*100:.0f}% of {med_vol:.0f} median 1m vol)",
-                    )
-                    qty = float(vol_cap)
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Support Bypassing Volume Participation Cap when Set to 0.0
+        # ORIGINAL INTENT: Unconditionally clamped qty to vol_cap based on part_pct (even if 0).
+        # REASON FOR CHANGE: User directive: "risk per trade 3% and invest everything in market, no need of restrictions".
+        # When max_volume_participation_pct is set to 0.0, volume participation capping is bypassed
+        # to allow full risk parity sizing (e.g. PRME sized to full $3,000 risk instead of 0.13%).
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # recent_vol = bars["volume"].tail(15)
+        # if not recent_vol.empty:
+        #     med_vol = float(recent_vol.median())
+        #     if med_vol > 0:
+        #         part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
+        #         vol_cap = max(1, int(med_vol * part_pct))
+        #         if qty > vol_cap:
+        #             applog.info(
+        #                 "risk",
+        #                 f"{symbol}: order qty {qty} capped to {vol_cap} by volume participation "
+        #                 f"({part_pct*100:.0f}% of {med_vol:.0f} median 1m vol)",
+        #             )
+        #             qty = float(vol_cap)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        part_pct_raw = getattr(cfg, "max_volume_participation_pct", 50.0)
+        if part_pct_raw > 0.0:
+            part_pct = part_pct_raw / 100.0
+            recent_vol = bars["volume"].tail(15)
+            if not recent_vol.empty:
+                med_vol = float(recent_vol.median())
+                if med_vol > 0:
+                    vol_cap = max(1, int(med_vol * part_pct))
+                    if qty > vol_cap:
+                        applog.info(
+                            "risk",
+                            f"{symbol}: order qty {qty} capped to {vol_cap} by volume participation "
+                            f"({part_pct*100:.0f}% of {med_vol:.0f} median 1m vol)",
+                        )
+                        qty = float(vol_cap)
+        # =============================================================================
 
         # Enforce available buying power / cash limit
         avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)

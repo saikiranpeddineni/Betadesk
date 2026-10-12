@@ -150,8 +150,22 @@ async def run_backtest(
     from app.core.scanner import CANDIDATE_POOL
     frames: dict[str, pd.DataFrame] = {}
 
-    # We load data for the requested symbols AND all scanner candidates
-    all_symbols = set([s.upper() for s in params.symbols] + CANDIDATE_POOL)
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Respect disable_scanner in Backtest Symbol Loading
+    # ORIGINAL INTENT: Unconditionally loaded all CANDIDATE_POOL symbols.
+    # REASON FOR CHANGE: When disable_scanner is True, user has specified an exact symbol list.
+    # Forcing all 68 CANDIDATE_POOL symbols slowed backtests by 10x and triggered unwanted ticks.
+    # SAFE ROLLBACK: Previous code preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # all_symbols = set([s.upper() for s in params.symbols] + CANDIDATE_POOL)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    if params.disable_scanner:
+        all_symbols = set([s.upper() for s in params.symbols])
+    else:
+        all_symbols = set([s.upper() for s in params.symbols] + CANDIDATE_POOL)
+    # =============================================================================
 
     # Fetch with a multi-day buffer so that at exactly params.start we already
     # have history. Must survive weekends (a Monday start minus 2 days lands on

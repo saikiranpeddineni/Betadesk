@@ -141,7 +141,20 @@ class RiskConfig(BaseModel):
     min_stop_range_pct: float = Field(0.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
     max_order_shares: int = Field(20000, ge=1, le=100000)
-    max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0)
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Support Disabling Volume Participation Cap (0.0 = Disabled)
+    # ORIGINAL INTENT: Field(50.0, ge=1.0, le=100.0) enforced mandatory 1%-100% volume participation capping.
+    # REASON FOR CHANGE: User directive: "invest everything in market, no need of restrictions".
+    # Mandatory participation capping truncated penny stock position sizing by 90% (PRME capped to 1,188 sh
+    # = 0.13% risk instead of 3.0% risk parity). Setting 0.0 allows unconstrained risk parity.
+    # SAFE ROLLBACK: Original code preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_volume_participation_pct: float = Field(50.0, ge=0.0, le=1000.0, description="0 = disabled (unconstrained risk parity)")
+    # =============================================================================
     min_atr_pct: float = Field(0.0, ge=0.0, description="0 = disabled (allows normal large-cap and mid-cap stocks to trade)")
 
     # --- Macro & Adaptive Ticker Gates ---
@@ -443,10 +456,22 @@ class Settings(BaseSettings):
     # [PREVIOUS CODE - PRESERVED]:
     # risk_ceiling_max_daily_loss_pct: float = Field(1.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
     # -----------------------------------------------------------------------------
-    # [NEW CODE]:
-    risk_ceiling_max_daily_loss_pct: float = Field(3.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
     # =============================================================================
-    risk_ceiling_max_drawdown_pct: float = Field(20.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
+    # [MODIFIED 2026-10-13]: Expand Risk Ceiling Max Daily Loss (3.0 -> 15.0) & Drawdown (20.0 -> 30.0)
+    # ORIGINAL INTENT: Field(3.0) clamped max_daily_loss_pct to 3.0%.
+    # REASON FOR CHANGE: When risking 3.0% per trade on a $100k compounding account, a 3.0% daily ceiling
+    # starves the dynamic budget governor (remaining_budget * 0.80 = $2,400 max, decaying on any loss).
+    # Expanding ceiling to 15.0% allows true 3.0% ($3,000+) compounding per trade without artificial choking.
+    # SAFE ROLLBACK: Previous settings preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # risk_ceiling_max_daily_loss_pct: float = Field(3.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    # risk_ceiling_max_drawdown_pct: float = Field(20.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    risk_ceiling_max_daily_loss_pct: float = Field(15.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    risk_ceiling_max_drawdown_pct: float = Field(30.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
+    # =============================================================================
 
 
     # AI

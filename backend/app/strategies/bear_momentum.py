@@ -244,12 +244,28 @@ class BearMomentum(Strategy):
         else:
             # In the first 30 min, EMA20 vs session-VWAP is unreliable (VWAP resets at open).
             # Use gap direction â€” today's open vs yesterday's EMA20 â€” as structural bias.
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Use 09:30 Regular Market Open for Opening Gap Trend Bias
+            # ORIGINAL INTENT: df[...].iloc[0]["open"] fetched the 04:00 AM premarket open.
+            # REASON FOR CHANGE: When premarket bars are present, 04:00 AM price distorts regular market
+            # opening drive gap direction. Use the 09:30 AM regular market opening bar.
+            # SAFE ROLLBACK: Original code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # session_open = float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
+            # structural_uptrend = session_open > ema20_now
+            # structural_downtrend = session_open < ema20_now
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            from datetime import time as _time
             from zoneinfo import ZoneInfo as _ZI
             _ET = _ZI("America/New_York")
             et_date = df.index[-1].tz_convert(_ET).date()
-            session_open = float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
+            rth_bars = df[(df.index.tz_convert(_ET).date == et_date) & (df.index.tz_convert(_ET).time >= _time(9, 30))]
+            session_open = float(rth_bars.iloc[0]["open"]) if not rth_bars.empty else float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
             structural_uptrend = session_open > ema20_now
             structural_downtrend = session_open < ema20_now
+            # =============================================================================
 
         is_long_structurally_sound, long_block_reason = _entry_location_assessment(
             symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=2.5

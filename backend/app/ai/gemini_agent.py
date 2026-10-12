@@ -419,12 +419,47 @@ class GeminiAgentCouncil:
             )
         # =============================================================================
 
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Differentiate High-Volume Momentum Runners from Parabolic Blow-Off Tops
+        # ORIGINAL INTENT: Rejected all longs if vwap_dist > 3.0 and rsi14 > 75 or rsi14 > 82.
+        # REASON FOR CHANGE: Explosive gap-and-go and momentum runners (e.g. TLN, AMD, NBIS) push
+        # 1-minute RSI above 82 on high volume (vol_z >= 1.5) during their initial impulsive surge.
+        # Blanket rejection killed institutional breakout winners before the move unfolded.
+        # Now allows momentum runners with vol_z >= 1.5 and rsi14 <= 95 while guarding low-volume chop.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
+        # if side == "LONG":
+        #     is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
+        #
+        #     # Exhaustion rejection: Extended > 3.0 ATR with overbought RSI (>75) OR extreme extension > 15 ATR
+        #     if vwap_dist > 15.0 or (vwap_dist > 3.0 and rsi14 > 75.0) or (vwap_dist > 3.5 and not is_momentum_runner):
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.92,
+        #             trap_risk="HIGH",
+        #             reason=f"Parabolic exhaustion: price {vwap_dist:.1f} ATR above VWAP (RSI14={rsi14:.0f})",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Blow-off top trap risk",
+        #         )
+        #     if rsi14 > 82.0:
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.88,
+        #             trap_risk="HIGH",
+        #             reason=f"Extreme RSI14 overbought ({rsi14:.1f}) - elevated mean-reversion risk",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Severe RSI exhaustion",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
         if side == "LONG":
             is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
 
-            # Exhaustion rejection: Extended > 3.0 ATR with overbought RSI (>75) OR extreme extension > 15 ATR
-            if vwap_dist > 15.0 or (vwap_dist > 3.0 and rsi14 > 75.0) or (vwap_dist > 3.5 and not is_momentum_runner):
+            # Exhaustion rejection: Extended > 15 ATR OR non-momentum runner extended > 3.5 ATR OR extended without high volume
+            if vwap_dist > 15.0 or (vwap_dist > 3.5 and not is_momentum_runner) or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
@@ -433,7 +468,9 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Blow-off top trap risk",
                 )
-            if rsi14 > 82.0:
+            # For momentum runners with volume (vol_z >= 1.5), allow RSI up to 95. For others, cap at 82.
+            rsi_cap = 95.0 if (is_momentum_runner and vol_z >= 1.5) else 82.0
+            if rsi14 > rsi_cap:
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.88,
@@ -442,6 +479,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Severe RSI exhaustion",
                 )
+        # =============================================================================
 
         # 1B. COUNTER-TREND FALLING KNIFE (Mean Reversion into Market Downtrend)
         if side == "LONG" and strategy in ("rsi2_reversion", "vwap_reversion"):
@@ -466,11 +504,56 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Severe counter-trend short trap",
                 )
-            # Forensic refinement (2026-10-05): High-volume penny stock liquidation cascades (e.g. NAUT, ALEC)
-            # often dump an extra 5-10% without bouncing (+11.1R on NAUT, +6.3R on ALEC).
-            # Exempt penny stocks with surging volume (vol_z >= 1.5) from the oversold exhaustion guard.
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Calibrate Short Oversold Exhaustion for Momentum Breakdowns
+            # ORIGINAL INTENT: Unconditionally rejected any short where vwap_dist < -3.0 ATR as oversold exhaustion,
+            # even when RSI14 was 40-50 in a healthy directional breakdown.
+            # REASON FOR CHANGE: Forensic audit revealed that early morning institutional breakdowns
+            # (PRME at -3.1 ATR, RSI 40; BB at -3.2 ATR, RSI 38; MSFT at -3.4 ATR, RSI 41) were falsely
+            # blocked as oversold exhaustion, forfeiting massive +2.2R to +3.5R short runners.
+            # Genuine momentum shorts (bear_momentum, momentum) should only be blocked if RSI is genuinely
+            # oversold (RSI14 < 28 and vwap_dist < -3.5) or at extreme structural stretch (< -8.0 ATR).
+            # SAFE ROLLBACK: Previous code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
+            # if not is_penny_liquidation and (vwap_dist < -3.0 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+            #     return GeminiDecision(
+            #         verdict="REJECTED",
+            #         confidence=0.90,
+            #         trap_risk="HIGH",
+            #         reason=f"Oversold exhaustion: price {vwap_dist:.1f} ATR below VWAP (RSI14={rsi14:.0f})",
+            #         recommended_size_multiplier=0.0,
+            #         key_observation="Oversold climax bottom trap",
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_bear_runner = strategy in ("bear_momentum", "momentum")
             is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
-            if not is_penny_liquidation and (vwap_dist < -3.0 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+            is_exhausted = False
+            if is_bear_runner:
+                # =============================================================================
+                # [MODIFIED 2026-10-13]: Calibrate Momentum Runner Short RSI Floor (28.0 -> 20.0)
+                # ORIGINAL INTENT: Required rsi14 >= 28.0 to avoid climax selling bottoms.
+                # REASON FOR CHANGE: Forensic audit revealed that institutional cascades (BB on 10-07 at
+                # RSI 27, MSFT on 10-08 at RSI 21-24) maintain heavy distribution below VWAP and expand
+                # into multi-R winners (+2.36R on MSFT, +4.14R on BB). Calibrating floor to 20.0
+                # permits institutional breakdowns while maintaining protection against sub-20 bounce spikes.
+                # SAFE ROLLBACK: Previous condition preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if vwap_dist < -8.0 or (vwap_dist < -3.5 and rsi14 < 28.0 and not is_penny_liquidation):
+                #     is_exhausted = True
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if vwap_dist < -8.0 or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+                    is_exhausted = True
+                # =============================================================================
+            else:
+                if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+                    is_exhausted = True
+
+            if is_exhausted:
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.90,
@@ -479,6 +562,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Oversold climax bottom trap",
                 )
+            # =============================================================================
             if rsi14 < 18.0:
                 return GeminiDecision(
                     verdict="REJECTED",
