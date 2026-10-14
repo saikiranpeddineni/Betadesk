@@ -144,19 +144,19 @@ def test_runner_survives_pullback_and_keeps_upside(monkeypatch):
         await eng._drain_fills(t0 + timedelta(minutes=1))
         assert (await b.positions())[0].stop_loss == pytest.approx(100.0)
 
-        # Spike to +4.5R: ladder must ratchet the floor to peak - buffer (109 - 2).
+        # Spike to +4.5R: ladder must ratchet the floor to max(peak - buffer, 80% of peak).
         big = _bar(108, 109, 107, 108)
         b.process_bar("T", big, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([big])})
         pos = (await b.positions())[0]
-        assert pos.stop_loss == pytest.approx(107.0), "floor = entry + (4.5R - 1R) * risk"
+        assert pos.stop_loss == pytest.approx(107.2), "floor = entry + max(4.5R - 1R, 4.5R * 0.80) * risk"
 
         # Routine pullback to the locked floor banks profit instead of giving back.
         b.process_bar("T", _bar(107.5, 107.6, 106.8, 106.9), t0 + timedelta(minutes=3))
         await eng._drain_fills(t0 + timedelta(minutes=3))
         assert not (await b.positions())
-        # scale-out +6 (2 @ +3), runner +14 (2 @ entry100 -> ladder exit 107)
-        assert eng.portfolio.realized_pnl == pytest.approx(20.0, abs=0.01)
+        # scale-out +6 (2 @ +3), runner +14.4 (2 @ entry100 -> ladder exit 107.2)
+        assert eng.portfolio.realized_pnl == pytest.approx(20.4, abs=0.01)
         return True
 
     assert asyncio.run(run())
@@ -183,16 +183,17 @@ def test_ladder_never_arms_below_2r_and_never_loosens(monkeypatch):
         pos = (await b.positions())[0]
         assert pos.stop_loss == pytest.approx(100.0)
 
-        # +3R peak -> floor at +2R; then a weaker high must NOT lower it.
+        # +3R peak -> floor at max(3R - 1R buffer, 3R * 0.80) = +2.4R; then a weaker
+        # high must NOT lower it.
         bar30 = _bar(105, 106, 104, 105)
         b.process_bar("T", bar30, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([bar30])})
-        assert pos.stop_loss == pytest.approx(104.0)
+        assert pos.stop_loss == pytest.approx(104.8)
 
         weak = _bar(104.5, 104.8, 104.2, 104.5)
         b.process_bar("T", weak, t0 + timedelta(minutes=3))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([weak])})
-        assert pos.stop_loss == pytest.approx(104.0), "floor must never loosen"
+        assert pos.stop_loss == pytest.approx(104.8), "floor must never loosen"
         return True
 
     assert asyncio.run(run())
@@ -328,10 +329,10 @@ def test_peak_state_resets_between_trades(monkeypatch):
                                          stop_loss=98, reason="entry"))
         eng.recent_orders.appendleft(e1)
         await eng._drain_fills(t0)
-        big = _bar(105, 106, 104, 105)                    # +3R peak -> ladder locks 104
+        big = _bar(105, 106, 104, 105)                    # +3R peak -> ladder locks 104.8
         b.process_bar("T", big, t0 + timedelta(minutes=1))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([big])})
-        assert (await b.positions())[0].stop_loss == pytest.approx(104.0)
+        assert (await b.positions())[0].stop_loss == pytest.approx(104.8)
 
         await b.close_position("T", reason="manual")
         await eng._drain_fills(t0 + timedelta(minutes=2))

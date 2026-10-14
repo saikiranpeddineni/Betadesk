@@ -70,13 +70,13 @@ def test_multi_tier_peak_r_preservation(monkeypatch):
         assert pos.stop_loss == pytest.approx(100.0), "At +1.0R, stop must be at breakeven"
 
         # 2. Trade reaches +3.0R (High 106.0):
-        # locked_r = max(3.0 - 1.0, 3.0 * 0.65) = max(2.0, 1.95) = 2.0R
-        # Floor = 100 + 2.0 * 2 = 104.0
+        # locked_r = max(3.0 - 1.0, 3.0 * 0.80) = max(2.0, 2.4) = 2.4R
+        # Floor = 100 + 2.4 * 2 = 104.8
         b30 = _bar(103.0, 106.0, 102.5, 105.0)
         b.process_bar("SYM", b30, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b30])})
         pos = (await b.positions())[0]
-        assert pos.stop_loss == pytest.approx(104.0), "At +3.0R, stop must lock at least 2.0R ($104)"
+        assert pos.stop_loss == pytest.approx(104.8), "At +3.0R, stop must lock at least 2.4R ($104.8)"
 
         # 3. Trade reaches +8.0R (High 116.0, like NBIS):
         # locked_r = max(8.0 - 1.0, 8.0 * 0.85) = max(7.0, 6.80) = 7.0R
@@ -172,6 +172,61 @@ def test_daily_profit_lock_arms_and_protects_peak_day_pnl():
     assert risk.daily_halted is True
     assert "Daily profit locked" in risk.daily_halt_reason
     assert "Floor: $900.00" in risk.daily_halt_reason
+
+
+def test_two_step_ladder_bank_1r_then_full_harvest_at_5r(monkeypatch):
+    """Two-ticket ladder: 50% bank at 1R, NO 2R/3R sales, 100% close at 5R.
+
+    The ratchet floor + trail is the 2R/3R harvest (keeps 50% size riding);
+    scheduled mid-rungs must not sell a single share.
+    """
+    monkeypatch.delenv("BOT_ALL_OR_NOTHING_EXIT", raising=False)
+    monkeypatch.delenv("BOT_BANK_1R", raising=False)
+
+    async def run():
+        b = PaperBroker(starting_cash=100_000, slippage_bps=0, fill_market_on="immediate")
+        eng = _mk_engine(b)
+        t0 = NOW
+        b.update_price("SYM", 100.0, t0)
+
+        # Buy 10 shares at $100 with stop at $98 ($2 risk/share, 1R = $2)
+        entry = await b.submit(OrderRequest(symbol="SYM", side=OrderSide.BUY, qty=10,
+                                            order_type=OrderType.MARKET, stop_loss=98.0,
+                                            strategy="momentum", reason="entry"))
+        eng.recent_orders.appendleft(entry)
+        await eng._drain_fills(t0)
+
+        # +1.2R: 1R rung banks exactly 50% (5 sh)
+        b12 = _bar(101.5, 102.4, 101.0, 102.4)
+        b.process_bar("SYM", b12, t0 + timedelta(minutes=1))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b12])})
+        await eng._drain_fills(t0 + timedelta(minutes=1))
+        assert (await b.positions())[0].qty == pytest.approx(5.0)
+
+        # +2.5R: no 2R sale — runner keeps all 5 sh
+        b25 = _bar(104.0, 105.0, 103.5, 105.0)
+        b.process_bar("SYM", b25, t0 + timedelta(minutes=2))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b25])})
+        await eng._drain_fills(t0 + timedelta(minutes=2))
+        assert (await b.positions())[0].qty == pytest.approx(5.0), "2R must not sell (ratchet floor is the harvest)"
+
+        # +3.5R: no 3R sale either
+        b35 = _bar(106.0, 107.0, 105.5, 107.0)
+        b.process_bar("SYM", b35, t0 + timedelta(minutes=3))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b35])})
+        await eng._drain_fills(t0 + timedelta(minutes=3))
+        assert (await b.positions())[0].qty == pytest.approx(5.0), "3R must not sell (ratchet floor is the harvest)"
+
+        # +5R: full 100% harvest of the remainder (bank 5@$102.4 + runner 5@$110 = +$62)
+        b50 = _bar(109.0, 110.0, 108.5, 110.0)
+        b.process_bar("SYM", b50, t0 + timedelta(minutes=4))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b50])})
+        await eng._drain_fills(t0 + timedelta(minutes=4))
+        assert len(await b.positions()) == 0, "5R rung must close 100% of the remainder"
+        assert eng.portfolio.realized_pnl > 50.0, "must capture bank + full runner into the peak"
+        return True
+
+    assert asyncio.run(run())
 
 
 def test_all_or_nothing_peak_r_harvest_at_multi_r(monkeypatch):

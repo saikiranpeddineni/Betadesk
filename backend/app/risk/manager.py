@@ -1461,7 +1461,10 @@ class RiskManager:
         # while upside remains completely uncapped so positions can compound into +3R, +5R, and +10R runners.
         side = OrderSide.BUY if signal.action == SignalAction.ENTER_LONG else OrderSide.SELL
         take_profit = signal.take_profit
-        if take_profit is None and not signal.omit_take_profit and signal.scale_out_target is None:
+        if take_profit is None and signal.scale_out_target is None:
+            # (2026-10-15: removed redundant `not signal.omit_take_profit` clause — no
+            # producer in backend/app ever sets it True, and the runner tuple below is
+            # the operative gate. Zero behavior change; field retained for wire compat.)
             runner_strategies = ("momentum", "news_breakout", "orb", "gap_and_go", "trend_pullback", "relative_strength", "bb_squeeze")
             if signal.strategy not in runner_strategies:
                 take_profit = (

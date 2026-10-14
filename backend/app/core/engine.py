@@ -573,6 +573,23 @@ class TradingEngine:
                 self._trail_water[sym.upper()] = float(tw)
             for sym, pr in saved_harvest.get("peak_r", {}).items():
                 self._peak_r[sym.upper()] = max(self._peak_r.get(sym.upper(), 0.0), float(pr))
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Restore hit ladder rungs (two-ticket ladder persistence)
+            # ORIGINAL INTENT: _harvest_rungs_hit lived only in memory, so a restart re-fired
+            # already-banked rungs (double 1R bank). Now restored alongside banked_1r.
+            # SAFE ROLLBACK: Delete this block; rungs re-arm after restart (legacy behavior).
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            rungs_hit_restore = getattr(self, "_harvest_rungs_hit", None)
+            if rungs_hit_restore is None:
+                rungs_hit_restore = {}
+                self._harvest_rungs_hit = rungs_hit_restore
+            for sym, hit in (saved_harvest.get("rungs_hit", {}) or {}).items():
+                try:
+                    rungs_hit_restore[sym.upper()] = {float(r) for r in hit}
+                except Exception:  # noqa: BLE001
+                    continue
+            # =============================================================================
 
         if getattr(self, "risk", None) is not None:
             saved_risk_state = self.db.get_setting("risk_state", mode=self.mode)
@@ -596,6 +613,8 @@ class TradingEngine:
                     "last_harvest_eval_r": dict(self._last_harvest_eval_r),
                     "trail_water": dict(self._trail_water),
                     "peak_r": dict(self._peak_r),
+                    # [MODIFIED 2026-10-15]: persist hit ladder rungs (see restore above)
+                    "rungs_hit": {sym: sorted(hit) for sym, hit in getattr(self, "_harvest_rungs_hit", {}).items()},
                 }
                 self.db.set_setting("harvest_state", harvest_payload, mode=self.mode)
                 if getattr(self, "risk", None) is not None and hasattr(self.risk, "get_risk_state"):
@@ -672,6 +691,23 @@ class TradingEngine:
             self._last_session_date = today_str
             if purged:
                 applog.info("engine", f"[Watchlist] Next-day automatic purge removed {len(purged)} stale tickers: {purged}")
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Daily DB retention purge (P2-24 wiring)
+            # ORIGINAL INTENT: purge_old_data() existed with zero callers; orders/equity grew
+            # unbounded. Retention (default 30d) keeps every window _restore_state reads
+            # (last 200 orders / 500 trades / 1000 equity rows), so restore is unaffected.
+            # Runs at most once per session rollover; failures only log.
+            # SAFE ROLLBACK: Delete this block; DB grows unbounded (legacy behavior).
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            try:
+                if hasattr(self, "db") and self.db is not None and hasattr(self.db, "purge_old_data"):
+                    # Blocking SQLite + VACUUM: offload so the 5s tick never stalls.
+                    purged_db = await asyncio.to_thread(self.db.purge_old_data)
+                    applog.info("engine", f"[DB] Daily retention purge: {purged_db}")
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("engine", f"[DB] Daily retention purge failed: {exc}")
+            # =============================================================================
             self.publish("status", self.status())
 
     async def _refresh_watchlist(self, now: datetime) -> None:
@@ -1162,8 +1198,10 @@ class TradingEngine:
         peak_r = self._peak_r.get(symbol, cur_r)
 
         # Dynamic Parabolic Compression Ratchet:
-        # On strong parabolic expansion (> 3.0R), compress trailing distance to 0.75x to bank 80-85% of peak gains
-        effective_dist = dist * 0.75 if peak_r >= 3.0 else dist
+        # On strong parabolic expansion (> 2.0R), compress trailing distance to 0.75x to bank 80-85% of peak gains
+        # [MODIFIED 2026-10-15]: compress from 2.0R (was 3.0R) — the 2–3R fade is the most
+        # common giveback zone (forensic: +1.0–1.1R banks round-tripping). One-line change.
+        effective_dist = dist * 0.75 if peak_r >= 2.0 else dist
 
         # =============================================================================
         # [MODIFIED 2026-10-12]: Multi-Stage Profit Lock & Breakeven Ratchet
@@ -2813,10 +2851,13 @@ class TradingEngine:
             #     continue
             # -----------------------------------------------------------------------------
             # =============================================================================
+            # =============================================================================
             # [MODIFIED 2026-10-12]: Configurable Breakeven Arm with Test-Friendly Fallback
             # ORIGINAL INTENT: Fallback was 1.0R / 1.20R.
             # REASON FOR CHANGE: Allow runtime environment override (BOT_BE_ARM_R=0.80) to protect
             # runners at 0.80R while falling back to 1.0R when settings is None for unit test parity.
+            # (2026-10-15 note: default 0.80 was tried and reverted — the +0.95R test pins the
+            # 1.0R fallback contract; live runs 0.80R via .env and is unaffected.)
             # SAFE ROLLBACK: Previous code preserved below as comments.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
@@ -2876,7 +2917,23 @@ class TradingEngine:
             if rungs_hit_eval is None:
                 rungs_hit_eval = {}
                 self._harvest_rungs_hit = rungs_hit_eval
-            has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 2.0, 3.0, 5.0))
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Two-Ticket Peak-R Ladder (1R bank + 5R take-profit-all)
+            # ORIGINAL INTENT: Sale rungs at 1R (50%), 2R (33%), 3R (33%), 5R (50%-of-remainder).
+            # REASON FOR CHANGE: The 2R/3R 33% sales shrank the runner 50% -> 33.5% -> 22.4%
+            # before the 5R expansion, forfeiting peak capture (4-rung locks ~1.72R + 11% runner
+            # on a 5R run vs ~2.0R+ with 50% riding). Scheduled mid-rungs sell small size at
+            # middling prices while taxing tickets; the ratchet floor + 0.75x trail below is the
+            # 2R/3R harvest (executes at the top, keeps 50% size). 5R takes profit ALL (not
+            # 50%-of-remainder) so the runner never dribbles into an 11% decoration stub.
+            # Tickets per trade: entry + 1R bank + final exit (vs 6 with the 4-rung ladder).
+            # SAFE ROLLBACK: Restore (1.0, 2.0, 3.0, 5.0) below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 2.0, 3.0, 5.0))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 5.0))
             if (is_new_milestone or has_unhit_rung) and lot.strategy and lot.strategy != "manual":
             # =============================================================================
             # =============================================================================
@@ -3058,8 +3115,26 @@ class TradingEngine:
                         self._harvest_rungs_hit = rungs_hit
                     sym_rungs = rungs_hit.setdefault(sym, set())
 
+                    # =============================================================================
+                    # [MODIFIED 2026-10-15]: Two-Ticket Peak-R Ladder (1R bank + 5R take-profit-all)
+                    # ORIGINAL INTENT: Sale rungs at 1R (50%), 2R (33% of remainder),
+                    # 3R (33% of remainder), 5R (50% of remainder).
+                    # REASON FOR CHANGE: Mid-ladder sales compound against the runner (50% ->
+                    # 33.5% -> 22.4%) while adding tickets; the ratchet floor + 0.75x trail is
+                    # the 2R/3R harvest. 5R closes 100% of the remainder via the tracked close
+                    # supervisor so no 11% stub survives and the exit is recorded in
+                    # recent_orders/DB like every other full exit.
+                    # SAFE ROLLBACK: Previous 4-rung loop preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # for r_val in (1.0, 2.0, 3.0, 5.0):
+                    #     if peak_r >= r_val and r_val not in sym_rungs:
+                    #         target_rung = r_val
+                    #         break
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     target_rung = None
-                    for r_val in (1.0, 2.0, 3.0, 5.0):
+                    for r_val in (1.0, 5.0):
                         if peak_r >= r_val and r_val not in sym_rungs:
                             target_rung = r_val
                             break
@@ -3068,14 +3143,18 @@ class TradingEngine:
                         if target_rung == 1.0:
                             bank_qty = float(int(pos_qty // 2))
                             rung_desc = "1R Bank (50%)"
-                        elif target_rung in (2.0, 3.0):
-                            bank_qty = max(1.0, float(int(pos_qty * 0.33)))
-                            bank_qty = min(bank_qty, pos_qty - 1.0)
-                            rung_desc = f"{target_rung:.0f}R Ladder Scale (33%)"
-                        else:  # 5.0R
-                            bank_qty = max(1.0, float(int(pos_qty // 2)))
-                            bank_qty = min(bank_qty, pos_qty - 1.0)
-                            rung_desc = "5R Major Expansion Harvest"
+                        else:  # 5.0R: take profit ALL — peak harvest, no decoration stub
+                            applog.info(
+                                "engine",
+                                f"{sym}: 5R PEAK HARVEST: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})",
+                            )
+                            await self._close_position_and_record(sym, reason=f"5R Peak Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})")
+                            sym_rungs.add(target_rung)
+                            self._banked_1r.add(sym)
+                            self._scaled_out_symbols.add(sym)
+                            self._persist_runtime_state()
+                            continue
+                        # -----------------------------------------------------------------------------
 
                         if bank_qty >= 1:
                             self._scaled_out_symbols.add(sym)
@@ -3296,10 +3375,12 @@ class TradingEngine:
             if be_cushion_r > 0:
                 floor = round(pos.avg_entry_price + direction * (be_cushion_r * risk), 2)
 
-            # Optional green floor when peak reaches >= 1.20R (locks in green gain if configured)
+            # Optional green floor when peak reaches >= 1.0R (locks in green gain if configured)
+            # [MODIFIED 2026-10-15]: arm at 1.0R (was 1.20R) so the 1R bank sticks — a trade
+            # that banks 50% at +1R must never round-trip the runner to scratch.
             green_r_def = getattr(settings, "bot_green_floor_r", 0.0) if settings else 0.0
             green_r = float(os.environ.get("BOT_GREEN_FLOOR_R", str(green_r_def)) if os.environ.get("BOT_GREEN_FLOOR_R") is not None else green_r_def)
-            if green_r > 0 and peak_r >= 1.20:
+            if green_r > 0 and peak_r >= 1.0:
                 floor = round(pos.avg_entry_price + direction * (green_r * risk), 2)
 
             # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
@@ -3322,17 +3403,39 @@ class TradingEngine:
                     elif peak_r >= 1.20:
                         locked_r = max(locked_r, 0.50)
                 else:
-                    # Standard progressive ratchet tiers
+                    # =============================================================================
+                    # [MODIFIED 2026-10-15]: Tightened Standard Ratchet Tiers (peak-R capture)
+                    # ORIGINAL INTENT: Standard tiers locked 50%@1.5R / 60%@2R / 65%@3R / 75%@5R,
+                    # surrendering 50%/40%/35%/25% of peak on every fade (forensic round-trips:
+                    # DELL 3.69R, META 2.4R exited far below peak).
+                    # REASON FOR CHANGE: Adopt the proven tight-ladder percentages as the
+                    # standard so the floor — not a scheduled sale — is the 2R/3R harvest.
+                    # 8R tier unchanged (peak-buffer dominates there).
+                    # SAFE ROLLBACK: Restore 0.60 / 0.65 / 0.75 below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if peak_r >= 8.0:
+                    #     locked_r = max(locked_r, peak_r * 0.85)
+                    # elif peak_r >= 5.0:
+                    #     locked_r = max(locked_r, peak_r * 0.75)
+                    # elif peak_r >= 3.0:
+                    #     locked_r = max(locked_r, peak_r * 0.65)
+                    # elif peak_r >= 2.0:
+                    #     locked_r = max(locked_r, peak_r * 0.60)
+                    # elif peak_r >= 1.5:
+                    #     locked_r = max(locked_r, peak_r * 0.50)
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]: Standard progressive ratchet tiers
                     if peak_r >= 8.0:
                         locked_r = max(locked_r, peak_r * 0.85)
                     elif peak_r >= 5.0:
-                        locked_r = max(locked_r, peak_r * 0.75)
+                        locked_r = max(locked_r, peak_r * 0.85)
                     elif peak_r >= 3.0:
-                        locked_r = max(locked_r, peak_r * 0.65)
+                        locked_r = max(locked_r, peak_r * 0.80)
                     elif peak_r >= 2.0:
-                        locked_r = max(locked_r, peak_r * 0.60)
+                        locked_r = max(locked_r, peak_r * 0.70)
                     elif peak_r >= 1.5:
-                        locked_r = max(locked_r, peak_r * 0.50)
+                        locked_r = max(locked_r, peak_r * 0.60)
 
                 ladder_px = round(pos.avg_entry_price + direction * locked_r * risk, 2)
                 if direction > 0:

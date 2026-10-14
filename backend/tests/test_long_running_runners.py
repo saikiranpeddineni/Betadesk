@@ -2,7 +2,6 @@
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pandas as pd
@@ -224,41 +223,62 @@ def test_rsi_reversion_runner_immunity_and_blowoff_exhaustion():
 
 
 @pytest.mark.asyncio
-async def test_progressive_ladder_locks_75pct_on_massive_runners():
-    """Verify that peak_r >= 5.0R locks at least 75% of peak gains on massive multi-R runners."""
+async def test_progressive_ladder_locks_peak_ratchet_floors():
+    """End-to-end two-step ladder on a real fill simulator.
+
+    10 sh @100 stop 98 (risk 2/sh): +2.5R peak banks 50% at 1R and locks the
+    tightened floor max(2.5-1.0, 2.5*0.70)=1.75R ($101.75); no 2R/3R sale may
+    fire; +5R peak harvests 100% of the remainder.
+    """
+    from collections import deque
+
+    from app.brokers.paper import PaperBroker
+    from app.config import RiskConfig
+    from app.core.clock import MarketClock
+    from app.core.domain import OrderRequest, OrderSide, OrderType
+    from app.portfolio.tracker import PortfolioTracker
+    from app.risk.manager import RiskManager
+
+    b = PaperBroker(starting_cash=100_000, slippage_bps=0, fill_market_on="immediate")
     eng = object.__new__(TradingEngine)
+    eng.broker = b
+    eng.portfolio = PortfolioTracker()
+    eng.risk = RiskManager(RiskConfig(), MarketClock(always_open=True))
+    eng.publish = lambda *_a, **_k: None
+    eng.db = SimpleNamespace(save_order=lambda *a, **k: None, save_trade=lambda *a, **k: None)
+    eng.mode = "paper"
+    eng.recent_orders = deque()
+    eng._trail_water = {}
+    eng._peak_r = {}
     eng._banked_1r = set()
     eng._exhaustion_harvested = set()
     eng._floor_requested = {}
     eng._active_stops = {}
-    eng._trail_water = {}
+    eng._last_exits = {}
+    eng._trades_since_insight = 0
+    t0 = NOW
+    b.update_price("MSTR", 100.0, t0)
 
-    lot = SimpleNamespace(initial_risk_per_share=1.0, strategy="trend_pullback")
-    eng.portfolio = SimpleNamespace(_lots={"MSTR": lot})
-    eng.broker = MagicMock()
-    eng.broker.close_position = AsyncMock(return_value=None)
-    eng.broker.update_stop_loss = AsyncMock(return_value=True)
+    entry = await b.submit(OrderRequest(symbol="MSTR", side=OrderSide.BUY, qty=10,
+                                        order_type=OrderType.MARKET, stop_loss=98.0,
+                                        strategy="trend_pullback", reason="entry"))
+    eng.recent_orders.appendleft(entry)
+    await eng._drain_fills(t0)
 
-    # Case 1: Moderate runner at peak_r = 2.5R -> Floor is 1.5R (101.50)
-    eng._peak_r = {"MSTR": 2.5}
-    pos_25r = Position(symbol="MSTR", qty=10, avg_entry_price=100.0, market_price=102.5, stop_loss=100.0)
-    await eng._protect_open_winners([pos_25r], {})
-    assert pos_25r.stop_loss == pytest.approx(101.5)
+    def _bar(o, h, lo, c):
+        return pd.Series({"open": o, "high": h, "low": lo, "close": c, "volume": 1000.0})
 
-    # Case 2: Massive runner at peak_r = 5.0R -> Floor is max(4.0, 5.0 - 1.0, 5.0 * 0.75) = 4.0R (104.0)
-    eng._peak_r = {"MSTR": 5.0}
-    pos_50r = Position(symbol="MSTR", qty=10, avg_entry_price=100.0, market_price=105.0, stop_loss=101.5)
-    await eng._protect_open_winners([pos_50r], {})
-    assert pos_50r.stop_loss == pytest.approx(104.0), "5.0R runner must lock at least 4.0R (80%)"
+    # +2.5R peak: 1R rung banks 5 sh, floor locks 1.75R ($103.50), runner keeps 5 sh
+    b.process_bar("MSTR", _bar(103.0, 105.0, 102.5, 105.0), t0 + timedelta(minutes=1))
+    await eng._protect_open_winners(await b.positions(), {"MSTR": pd.DataFrame([_bar(103.0, 105.0, 102.5, 105.0)])})
+    await eng._drain_fills(t0 + timedelta(minutes=1))
+    pos = (await b.positions())[0]
+    assert pos.qty == pytest.approx(5.0), "only the 1R 50% bank may sell below 5R"
+    assert pos.stop_loss == pytest.approx(103.50), "2.5R runner must lock 1.75R (70%)"
 
-    # Case 3: Massive runner at peak_r = 6.0R -> Floor is max(4.0, 6.0 - 1.0, 6.0 * 0.75) = 5.0R (105.0)
-    eng._peak_r = {"MSTR": 6.0}
-    pos_60r = Position(symbol="MSTR", qty=10, avg_entry_price=100.0, market_price=106.0, stop_loss=104.0)
-    await eng._protect_open_winners([pos_60r], {})
-    assert pos_60r.stop_loss == pytest.approx(105.0), "6.0R runner locks 5.0R"
-
-    # Case 4: Super runner at peak_r = 8.0R -> Floor is max(6.0, 8.0 - 1.0, 8.0 * 0.75) = 7.0R (107.0)
-    eng._peak_r = {"MSTR": 8.0}
-    pos_80r = Position(symbol="MSTR", qty=10, avg_entry_price=100.0, market_price=108.0, stop_loss=104.5)
-    await eng._protect_open_winners([pos_80r], {})
-    assert pos_80r.stop_loss == pytest.approx(107.0), "8.0R runner locks 7.0R"
+    # +5R peak: full 100% harvest of the remainder (5@$105 bank + 5@$110 runner = +$75)
+    b.process_bar("MSTR", _bar(108.0, 110.0, 107.5, 110.0), t0 + timedelta(minutes=2))
+    await eng._protect_open_winners(await b.positions(), {"MSTR": pd.DataFrame([_bar(108.0, 110.0, 107.5, 110.0)])})
+    await eng._drain_fills(t0 + timedelta(minutes=2))
+    assert len(await b.positions()) == 0, "5R rung must close 100% of the remainder"
+    assert eng.portfolio.realized_pnl == pytest.approx(75.0), "must capture bank + full runner into the peak"

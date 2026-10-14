@@ -169,25 +169,25 @@ async def test_profit_floor_breach_precision():
     eng.broker.close_position = AsyncMock(return_value=None)
     eng.broker.update_stop_loss = AsyncMock(return_value=True)
 
-    # Floor will calculate at 17.46 (17.40 entry + 1.5R * 0.04 risk)
-    # Case A: Market price is exactly 17.46 (at the floor). Must NOT trigger market close!
+    # Floor calculates at 17.47 (17.40 entry + max(2.5-1.0, 2.5*0.70) = 1.75R * 0.04 risk)
+    # Case A: Market price is exactly 17.47 (at the floor). Must NOT trigger market close!
     pos_at_floor = Position(
         symbol="SOFI",
         qty=1000,
         avg_entry_price=17.40,
-        market_price=17.46,
+        market_price=17.47,
         stop_loss=17.40,
     )
     await eng._protect_open_winners([pos_at_floor], {})
     eng.broker.close_position.assert_not_called()
 
-    # Case B: Market price slips strictly below floor (17.44 < 17.46 - 0.005). Must trigger market close!
+    # Case B: Market price slips strictly below floor (17.45 < 17.47 - 0.005). Must trigger market close!
     eng._floor_requested.clear()
     pos_below_floor = Position(
         symbol="SOFI",
         qty=1000,
         avg_entry_price=17.40,
-        market_price=17.44,
+        market_price=17.45,
         stop_loss=17.40,
     )
     await eng._protect_open_winners([pos_below_floor], {})

@@ -499,6 +499,17 @@ class Settings(BaseSettings):
     bot_trail_after_proof: bool = Field(True, validation_alias="BOT_TRAIL_AFTER_PROOF")
     bot_incubation_minutes: float = Field(15.0, validation_alias="BOT_INCUBATION_MINUTES")
     bot_adaptive_reentry: bool = Field(True, validation_alias="BOT_ADAPTIVE_REENTRY")
+    # =============================================================================
+    # [MODIFIED 2026-10-15]: Settings producers for env-only runner keys (plumbing)
+    # ORIGINAL INTENT: BOT_BE_CUSHION_R / BOT_TIGHT_LADDER were read from os.environ only
+    # (engine.py), with getattr(settings, ..., default) fallbacks that never resolved.
+    # REASON FOR CHANGE: Give both keys validated Settings producers with behavior-neutral
+    # defaults (0.0 / False) so settings, validation, and .env stay in one contract.
+    # SAFE ROLLBACK: Delete the two lines; engine falls back to the same defaults.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    bot_be_cushion_r: float = Field(0.0, validation_alias="BOT_BE_CUSHION_R")
+    bot_tight_ladder: bool = Field(False, validation_alias="BOT_TIGHT_LADDER")
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")
