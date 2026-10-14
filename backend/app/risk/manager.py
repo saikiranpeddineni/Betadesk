@@ -332,15 +332,37 @@ class RiskManager:
 
     def check_halts(self, ctx: AccountContext, now: datetime | None = None) -> str | None:
         """Returns 'daily' or 'hard' when a halt newly trips this tick."""
-        if not self.hard_halted and ctx.peak_equity > 0:
-            dd_pct = (ctx.peak_equity - ctx.equity) / ctx.peak_equity * 100.0
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Evaluate Drawdown Halt against Session Peak Equity (P0-7 / Finding 5.1)
+        # ORIGINAL INTENT: Evaluated max_drawdown_pct strictly against all-time ctx.peak_equity.
+        # REASON FOR CHANGE: Stale all-time peaks from weeks/months prior caused normal intraday
+        # market action to trigger false hard halts on engine startup. Evaluating against
+        # session_peak_equity isolates intraday pullbacks while falling back to peak_equity.
+        # SAFE ROLLBACK: Original code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self.hard_halted and ctx.peak_equity > 0:
+        #     dd_pct = (ctx.peak_equity - ctx.equity) / ctx.peak_equity * 100.0
+        #     if dd_pct >= self.config.max_drawdown_pct:
+        #         self.hard_halted = True
+        #         self.hard_halt_reason = (
+        #             f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}%"
+        #         )
+        #         applog.error("risk", f"KILL SWITCH: {self.hard_halt_reason}")
+        #         return "hard"
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        ref_peak = getattr(ctx, "session_peak_equity", 0.0) or ctx.peak_equity
+        if not self.hard_halted and ref_peak > 0:
+            dd_pct = (ref_peak - ctx.equity) / ref_peak * 100.0
             if dd_pct >= self.config.max_drawdown_pct:
                 self.hard_halted = True
                 self.hard_halt_reason = (
-                    f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}%"
+                    f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}% (session peak: ${ref_peak:,.2f})"
                 )
                 applog.error("risk", f"KILL SWITCH: {self.hard_halt_reason}")
                 return "hard"
+        # =============================================================================
         if not self.daily_halted and ctx.session_start_equity > 0:
             loss_pct = -ctx.day_pnl / ctx.session_start_equity * 100.0
             if loss_pct >= self.config.max_daily_loss_pct:

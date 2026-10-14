@@ -358,8 +358,26 @@ class PaperBroker(Broker):
             pos.qty = total
             if pos.initial_qty is None:
                 pos.initial_qty = total
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Favorable-Only Stop Loss on Position Adds (P1-13)
+            # ORIGINAL INTENT: pos.stop_loss = order.stop_loss unconditionally overwrote existing stops.
+            # REASON FOR CHANGE: If a runner has already ratcheted to breakeven or green, adding to the
+            # position must never widen or loosen the stop back down.
+            # SAFE ROLLBACK: Original assignment preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if order.stop_loss is not None:
+            #     pos.stop_loss = order.stop_loss
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if order.stop_loss is not None:
-                pos.stop_loss = order.stop_loss
+                if pos.stop_loss is None:
+                    pos.stop_loss = order.stop_loss
+                elif total > 0:
+                    pos.stop_loss = max(pos.stop_loss, order.stop_loss)
+                else:
+                    pos.stop_loss = min(pos.stop_loss, order.stop_loss)
+            # =============================================================================
             if order.take_profit is not None:
                 pos.take_profit = order.take_profit
             if order.scale_out_target is not None:

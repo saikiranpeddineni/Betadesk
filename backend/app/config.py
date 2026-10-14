@@ -696,3 +696,9 @@ def get_settings() -> Settings:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     return Settings()
+
+
+def reload_settings() -> Settings:
+    """Clear lru_cache and return fresh Settings instance (P1-11)."""
+    get_settings.cache_clear()
+    return get_settings()

@@ -292,5 +292,23 @@ REQUIRED_ENRICHED_COLUMNS = (
 )
 
 
+# =============================================================================
+# [MODIFIED 2026-10-14]: Recompute Indicators on New Bars (P1-15)
+# ORIGINAL INTENT: is_enriched only verified column existence. Appending a new bar
+# with NaN indicator values caused is_enriched to return True, leaving the latest bar un-enriched.
+# REASON FOR CHANGE: If the latest bar has NaN for core indicators (e.g. ema9), is_enriched returns
+# False so enrich() recalculates indicators for the newest tick/bar.
+# SAFE ROLLBACK: Original implementation preserved below as comment.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def is_enriched(df: pd.DataFrame) -> bool:
+#     return all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS)
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 def is_enriched(df: pd.DataFrame) -> bool:
-    return all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS)
+    if not all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS):
+        return False
+    if not df.empty and pd.isna(df["ema9"].iloc[-1]):
+        return False
+    return True
+# =============================================================================

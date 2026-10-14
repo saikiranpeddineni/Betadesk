@@ -530,14 +530,45 @@ class TradingEngine:
         # and restores full risk quarantine / mover state across process restarts.
         # SAFE ROLLBACK: Additive restore; removing this block restores previous behavior.
         # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # saved_harvest = self.db.get_setting("harvest_state", mode=self.mode) or {}
+        # if isinstance(saved_harvest, dict):
+        #     for sym in saved_harvest.get("banked_1r", []):
+        #         self._banked_1r.add(sym.upper())
+        #     for sym in saved_harvest.get("scaled_out_symbols", []):
+        #         self._scaled_out_symbols.add(sym.upper())
+        #     for sym in saved_harvest.get("floor_requested", []):
+        #         self._floor_requested.add(sym.upper())
+        #     for sym, tw in saved_harvest.get("trail_water", {}).items():
+        #         self._trail_water[sym.upper()] = float(tw)
+        #     for sym, pr in saved_harvest.get("peak_r", {}).items():
+        #         self._peak_r[sym.upper()] = max(self._peak_r.get(sym.upper(), 0.0), float(pr))
+        #
+        # if getattr(self, "risk", None) is not None:
+        #     saved_risk_state = self.db.get_setting("risk_state", mode=self.mode)
+        #     if saved_risk_state and isinstance(saved_risk_state, dict):
+        #         self.risk.restore_risk_state(saved_risk_state)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         saved_harvest = self.db.get_setting("harvest_state", mode=self.mode) or {}
         if isinstance(saved_harvest, dict):
             for sym in saved_harvest.get("banked_1r", []):
                 self._banked_1r.add(sym.upper())
             for sym in saved_harvest.get("scaled_out_symbols", []):
                 self._scaled_out_symbols.add(sym.upper())
-            for sym in saved_harvest.get("floor_requested", []):
-                self._floor_requested.add(sym.upper())
+            floor_req = saved_harvest.get("floor_requested", {})
+            if isinstance(floor_req, dict):
+                for sym, fl in floor_req.items():
+                    self._floor_requested[sym.upper()] = float(fl)
+            elif isinstance(floor_req, list):
+                for sym in floor_req:
+                    self._floor_requested[sym.upper()] = 0.0
+            for sym in saved_harvest.get("exhaustion_harvested", []):
+                self._exhaustion_harvested.add(sym.upper())
+            for sym, tr in saved_harvest.get("bank_target_r", {}).items():
+                self._bank_target_r[sym.upper()] = float(tr)
+            for sym, lr in saved_harvest.get("last_harvest_eval_r", {}).items():
+                self._last_harvest_eval_r[sym.upper()] = float(lr)
             for sym, tw in saved_harvest.get("trail_water", {}).items():
                 self._trail_water[sym.upper()] = float(tw)
             for sym, pr in saved_harvest.get("peak_r", {}).items():
@@ -551,6 +582,26 @@ class TradingEngine:
 
         self.portfolio.peak_equity = max(self.portfolio.peak_equity, account.equity)
         self.portfolio.mark_equity(account.equity, utcnow())
+
+    def _persist_runtime_state(self) -> None:
+        """Persist safety-critical runtime harvest and risk state to database (P0-10)."""
+        try:
+            if hasattr(self, "db") and self.db is not None:
+                harvest_payload = {
+                    "banked_1r": list(self._banked_1r),
+                    "scaled_out_symbols": list(self._scaled_out_symbols),
+                    "floor_requested": dict(self._floor_requested),
+                    "exhaustion_harvested": list(self._exhaustion_harvested),
+                    "bank_target_r": dict(self._bank_target_r),
+                    "last_harvest_eval_r": dict(self._last_harvest_eval_r),
+                    "trail_water": dict(self._trail_water),
+                    "peak_r": dict(self._peak_r),
+                }
+                self.db.set_setting("harvest_state", harvest_payload, mode=self.mode)
+                if getattr(self, "risk", None) is not None and hasattr(self.risk, "get_risk_state"):
+                    self.db.set_setting("risk_state", self.risk.get_risk_state(), mode=self.mode)
+        except Exception as exc:  # noqa: BLE001
+            applog.debug("engine", f"Failed to persist runtime state: {exc}")
 
     async def _refresh_daily_sma20(self, now: datetime) -> None:
         """Refresh the multi-day SMA20 context used by momentum-style strategies."""
@@ -592,6 +643,7 @@ class TradingEngine:
                 applog.debug("engine", f"gemini_council close error: {exc}")
         if self.state != EngineState.HALTED:
             self.state = EngineState.STOPPED
+        self._persist_runtime_state()
         applog.info("engine", "Engine stopped")
         self.publish("status", self.status())
 
@@ -2449,6 +2501,8 @@ class TradingEngine:
                     # =============================================================================
 
                 self.portfolio.note_stop(fill.symbol, stop)
+        if fills:
+            self._persist_runtime_state()
         self.publish("orders", self.orders_payload())
 
     async def _arm_runner(self, symbol: str, pos, risk_per_share: float) -> bool:  # noqa: ANN001
@@ -2677,6 +2731,8 @@ class TradingEngine:
                 cur_r,
             )
             self._peak_r[sym] = peak_r
+            if hasattr(self.portfolio, "update_peak_r"):
+                self.portfolio.update_peak_r(sym, peak_r)
 
             # =============================================================================
             # [MODIFIED 2026-10-06]: Dynamic breakeven arm threshold
@@ -3232,6 +3288,8 @@ class TradingEngine:
                     f"{sym}: broker stop update failed -- in-memory synthetic stop guard armed at {floor:.2f} (peak {peak_r:.1f}R)",
                 )
             self._trail_water.setdefault(sym, be)
+        if positions:
+            self._persist_runtime_state()
 
     async def _check_synthetic_stops(self, positions: list, new_closed: dict, now: datetime) -> bool:  # noqa: ANN001
         """In-memory synthetic stop guard.

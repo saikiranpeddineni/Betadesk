@@ -24,6 +24,7 @@ class _OpenLot:
     strategy: str
     stop_loss: float | None = None
     initial_risk_per_share: float | None = None
+    peak_r: float = 0.0
 
 
 @dataclass
@@ -119,6 +120,12 @@ class PortfolioTracker:
             lot.stop_loss = stop_loss
             lot.initial_risk_per_share = max(1e-4, abs(lot.avg_price - stop_loss))
 
+    def update_peak_r(self, symbol: str, peak_r: float) -> None:
+        """Update intra-trade peak R-multiple on active open lot (P1-14)."""
+        lot = self._lots.get(symbol.upper())
+        if lot is not None and peak_r > getattr(lot, "peak_r", 0.0):
+            lot.peak_r = peak_r
+
     # ---- fills ----
 
     def has_lot(self, symbol: str) -> bool:
@@ -189,6 +196,7 @@ class PortfolioTracker:
             pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0,
             r_multiple=r_multiple,
             initial_risk_per_share=round(lot.initial_risk_per_share, 4) if lot.initial_risk_per_share else None,
+            peak_r=round(lot.peak_r, 2) if getattr(lot, "peak_r", 0.0) else None,
             strategy=lot.strategy,
             exit_reason=fill.reason or "exit",
         )
@@ -225,6 +233,7 @@ class PortfolioTracker:
             if lot.initial_risk_per_share:
                 prev.r_multiple = round(tot_pnl / (lot.initial_risk_per_share * tot_qty), 2)
                 prev.initial_risk_per_share = round(lot.initial_risk_per_share, 4)
+            prev.peak_r = max(prev.peak_r or 0.0, trade.peak_r or 0.0) if (prev.peak_r or trade.peak_r) else None
             # =============================================================================
             prev.exit_at = trade.exit_at
             trade = prev
