@@ -34,7 +34,40 @@ class PortfolioTracker:
     day_realized_pnl: float = 0.0
     session_date: date | None = None
     session_start_equity: float | None = None
+# =============================================================================
+# [MODIFIED 2026-10-14]: Track session_peak_equity and reset at roll_session (P0-7 / Finding 5.1)
+# ORIGINAL INTENT: Only tracked all-time peak_equity which never reset per session,
+# causing normal pullbacks after multi-day green runs to trip max_drawdown_pct and lock the bot.
+# REASON FOR CHANGE: Tracking session_peak_equity isolates intraday drawdown from multi-day
+# historical highs, preventing false hard-halts while preserving all-time peak for reporting.
+# SAFE ROLLBACK: Original definitions preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+#     peak_equity: float = 0.0
+#     day_trades_today: int = 0
+#
+#     trades: list[TradeRecord] = field(default_factory=list)
+#     equity_curve: list[tuple[datetime, float]] = field(default_factory=list)
+#     _lots: dict[str, _OpenLot] = field(default_factory=dict)
+#
+#     # ---- session lifecycle ----
+#
+#     def roll_session(self, session: date, equity: float) -> bool:
+#         """Start a new trading session; returns True when the date changed."""
+#         if self.session_date == session:
+#             return False
+#         self.session_date = session
+#         self.session_start_equity = equity
+#         self.day_realized_pnl = 0.0
+#         self.day_trades_today = 0
+#         return True
+#
+#     def mark_equity(self, equity: float, ts: datetime) -> None:
+#         self.peak_equity = max(self.peak_equity, equity)
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
     peak_equity: float = 0.0
+    session_peak_equity: float = 0.0
     day_trades_today: int = 0
 
     trades: list[TradeRecord] = field(default_factory=list)
@@ -49,12 +82,15 @@ class PortfolioTracker:
             return False
         self.session_date = session
         self.session_start_equity = equity
+        self.session_peak_equity = equity
         self.day_realized_pnl = 0.0
         self.day_trades_today = 0
         return True
 
     def mark_equity(self, equity: float, ts: datetime) -> None:
         self.peak_equity = max(self.peak_equity, equity)
+        self.session_peak_equity = max(self.session_peak_equity, equity)
+# =============================================================================
         curve = self.equity_curve
         if curve and curve[-1][0] == ts:
             curve[-1] = (ts, equity)

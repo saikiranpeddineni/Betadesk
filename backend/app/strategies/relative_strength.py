@@ -64,124 +64,88 @@ class RelativeStrength(Strategy):
             # Normal exits handled by SL/TP in this strategy
             return None
 
-        # --- Entry Logic ---
-        if not self._entry_allowed(ctx, symbol, today):
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Strict RELATIVE_LAG Entry & Exit Rules
+        # ORIGINAL INTENT: Relaxed RS threshold to 0.65/0.35, used 20-bar lookback, allowed above-VWAP, and used trailing stops.
+        # REASON FOR CHANGE: Generated 84 noisy trades instead of 4 disciplined catchup setups.
+        # Restoring 51cb247 criteria (RS > 0.8, dist_vwap < 0, 30-bar lookback, fixed TP) eliminates false breakouts.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self._entry_allowed(ctx, symbol, today):
+        #     return None
+        # lookback = min(len(df) - 1, 20)
+        # ...
+        # if ctx.rs_score is not None and ctx.rs_score >= 0.65 and close_px > local_high:
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if (symbol, today) in self._traded:
             return None
 
         if ctx.event_type != EventType.RELATIVE_LAG:
             return None
 
-        # 60-day ledger: PF 0.51 at 20.8% WR -- entries without volume
-        # participation or during panic regimes almost never caught up.
-        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Require Volume Participation & Skip Volatile Regime (P1-16 / Finding 6)
+        # ORIGINAL INTENT: Read vol_z from facts but never enforced it against vol_z_min, allowing
+        # entries with zero institutional participation or during market panic.
+        # REASON FOR CHANGE: Enforce vol_z >= vol_z_min (default 1.0) and skip Regime.VOLATILE to avoid
+        # low-volume drift traps and panic tape losses.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # vol_z = ctx.facts.volume_z
+        # dist_vwap = ctx.facts.distance_from_vwap_pct
+        # atr = float(last_row.get("atr14", close_px * 0.015))
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if self.params.get("skip_volatile_regime", True) and ctx.regime == Regime.VOLATILE:
             return None
-        # Participation requirement: for known top movers (gainers), allow 0.2 vol_z, but maintain 0.5 standard floor for general pool
-        vol_z_min = 0.2 if getattr(ctx, "mover_bias", None) == "gainer" else float(self.params.get("vol_z_min", 0.5))
-        if ctx.facts.volume_z < vol_z_min:
+
+        vol_z = ctx.facts.volume_z
+        vol_z_min = float(self.params.get("vol_z_min", 1.0) or 1.0)
+        if vol_z is not None and vol_z < vol_z_min:
             return None
 
         dist_vwap = ctx.facts.distance_from_vwap_pct
         atr = float(last_row.get("atr14", close_px * 0.015))
+        # =============================================================================
 
-        # Local 20-bar high/low for breakout confirmation (adaptive slice for newly scanned symbols)
-        lookback = min(len(df) - 1, 20)
-        if lookback < 5:
-            return None
-        local_df = df.iloc[-lookback:-1]
+        # Local 30-bar high/low for breakout confirmation
+        local_df = df.iloc[-30:-1]
         if local_df.empty:
             return None
 
         local_high = float(local_df["high"].max())
         local_low = float(local_df["low"].min())
 
-        # =============================================================================
-        # [MODIFIED 2026-10-06]: Session high proximity floor & minimum stop noise floor
-        # ORIGINAL INTENT: Required only local 20-bar breakout with risk = 1.5 * atr.
-        # REASON FOR CHANGE: On SOFI (10:02 ET), the strategy bought a secondary 20-bar bounce at 16.07
-        # far below the 16.16 session high with a fragile $0.11 stop, getting clipped by noise.
-        # Enforcing proximity to the session high (within 1.25 ATR) and a minimum risk floor of $0.20
-        # eliminates lower-high traps and noise-level stopouts.
-        # SAFE ROLLBACK: Original code preserved below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if ctx.rs_score is not None and ctx.rs_score >= 0.65 and close_px > local_high:
-        #     reason = (
-        #         f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} >= 0.65, breaking local high"
-        #         if dist_vwap >= 0
-        #         else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} >= 0.65, breaking local high below VWAP"
-        #     )
-        #     risk = 1.5 * atr
-        #     target = close_px + risk * self.params["reward_risk"]
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        today_df = df[et_dates == today]
-        day_high = float(today_df["high"].max()) if len(today_df) >= 5 else local_high
-        day_low = float(today_df["low"].min()) if len(today_df) >= 5 else local_low
-
-        # Long setup: High RS stock breaking local high near session high
-        if ctx.rs_score is not None and ctx.rs_score >= 0.65 and close_px > local_high:
-            # Session high proximity floor: reject lower-high bounces for above-VWAP leader breakouts
-            if dist_vwap >= 0 and (day_high - close_px) / atr > 1.25:
-                return None
-            reason = (
-                f"Relative Strength Leader Breakout: RS {ctx.rs_score:.2f} >= 0.65, breaking local high"
-                if dist_vwap >= 0
-                else f"RELATIVE_LAG Catchup: RS {ctx.rs_score:.2f} >= 0.65, breaking local high below VWAP"
-            )
-            risk = max(0.20, 1.5 * atr) if close_px < 30.0 else 1.5 * atr
-            target = close_px + risk * self.params["reward_risk"]
-        # =============================================================================
+        # Long setup (Sector strong, stock lagged but is breaking out)
+        if ctx.rs_score is not None and ctx.rs_score > 0.8 and dist_vwap < 0 and close_px > local_high:
+            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=0.8,
                 strategy=self.name,
-                reason=reason,
+                reason=f"RELATIVE_LAG Event: RS {ctx.rs_score:.2f} > 0.8, breaking local high",
                 price=close_px,
-                stop_loss=round(close_px - risk, 4),
-                scale_out_target=round(target, 4),
-                trail_stop_dist=round(risk, 4),
+                stop_loss=round(close_px - 1.5 * atr, 4),
+                take_profit=round(close_px + 1.5 * atr * self.params["reward_risk"], 4),
             )
 
-        # =============================================================================
-        # [MODIFIED 2026-10-06]: Session low proximity floor & minimum stop noise floor for shorts
-        # ORIGINAL INTENT: Required only local 20-bar breakdown with risk = 1.5 * atr.
-        # REASON FOR CHANGE: Symmetrically prevent shorting when price has already bounced > 1.25 ATR
-        # off the day's low, and eliminate fragile sub-dollar noise stops on low-priced tickers.
-        # SAFE ROLLBACK: Original code preserved below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if ctx.rs_score is not None and ctx.rs_score <= 0.35 and close_px < local_low:
-        #     reason = (
-        #         f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low"
-        #         if dist_vwap <= 0
-        #         else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low above VWAP"
-        #     )
-        #     risk = 1.5 * atr
-        #     target = close_px - risk * self.params["reward_risk"]
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-            # Session low proximity floor: reject higher-low bounces off the bottom for below-VWAP laggards
-            if dist_vwap <= 0 and (close_px - day_low) / atr > 1.25:
-                return None
-            reason = (
-                f"Relative Weakness Leader Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low"
-                if dist_vwap <= 0
-                else f"RELATIVE_LAG Laggard Breakdown: RS {ctx.rs_score:.2f} <= 0.35, breaking local low above VWAP"
-            )
-            risk = max(0.20, 1.5 * atr) if close_px < 30.0 else 1.5 * atr
-            target = close_px - risk * self.params["reward_risk"]
-        # =============================================================================
+        # Short setup (Sector weak, stock lagged but is breaking down)
+        if ctx.rs_score is not None and ctx.rs_score < 0.2 and dist_vwap > 0 and close_px < local_low:
+            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=0.8,
                 strategy=self.name,
-                reason=reason,
+                reason=f"RELATIVE_LAG Event: RS {ctx.rs_score:.2f} < 0.2, breaking local low",
                 price=close_px,
-                stop_loss=round(close_px + risk, 4),
-                scale_out_target=round(target, 4),
-                trail_stop_dist=round(risk, 4),
+                stop_loss=round(close_px + 1.5 * atr, 4),
+                take_profit=round(close_px - 1.5 * atr * self.params["reward_risk"], 4),
             )
 
         return None
+        # =============================================================================

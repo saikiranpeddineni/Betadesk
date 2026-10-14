@@ -214,9 +214,27 @@ async def run_backtest(
         db.set_setting("risk_config", params.risk.model_dump())
 
     engine = TradingEngine(settings, db)
-    # Ensure backtest runs deterministic local quant council offline without live REST calls
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Respect enable_ai_agent_gate and Scanner Volume Filters
+    # ORIGINAL INTENT: Left gemini_council enabled offline with empty API key, and marked all
+    # params.symbols as live movers unconditionally bypassing liquidity floors.
+    # REASON FOR CHANGE: Empty API key left quant council active, which rejected prime setups
+    # with artificial heuristics and triggered premature profit harvesting. Unconditional live mover
+    # exemption forced illiquid tickers (AAOI, NBIS) through when scanner was supposed to filter them.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # if getattr(engine, "gemini_council", None):
+    #     engine.gemini_council.api_key = ""
+    # ...
+    # # User-selected symbols in backtest are explicitly requested: exempt from static min_price/volume filters
+    # engine.risk.live_mover_symbols = set([s.upper() for s in params.symbols])
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    risk_cfg = params.risk or RiskConfig()
     if getattr(engine, "gemini_council", None):
         engine.gemini_council.api_key = ""
+        engine.gemini_council.enabled = bool(getattr(risk_cfg, "enable_ai_agent_gate", False))
 
     # 3. Inject our Mocks
     engine.mode = "paper"
@@ -236,10 +254,27 @@ async def run_backtest(
     from app.risk.manager import RiskManager
     from app.strategies import SignalPipeline, create_strategies
 
-    risk_cfg = params.risk or RiskConfig()
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Sync engine.risk_config with active backtest risk_cfg
+    # ORIGINAL INTENT: engine.risk_config was left as the dummy initialized instance.
+    # REASON FOR CHANGE: TradingEngine refers to self.risk_config for allow_short_trades and
+    # risk parameter checks; keeping it in sync ensures 100% parameter parity.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # engine.risk = RiskManager(risk_cfg, engine.clock)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     engine.risk = RiskManager(risk_cfg, engine.clock)
-    # User-selected symbols in backtest are explicitly requested: exempt from static min_price/volume filters
-    engine.risk.live_mover_symbols = set([s.upper() for s in params.symbols])
+    engine.risk_config = risk_cfg
+    # =============================================================================
+    # Only exempt requested symbols from volume filters if scanner is disabled (static backtest).
+    # When scanner is active, allow the scanner's $1M/min liquidity filter to select liquid leaders.
+    if params.disable_scanner:
+        engine.risk.live_mover_symbols = set([s.upper() for s in params.symbols])
+    else:
+        engine.risk.live_mover_symbols = set()
+    # =============================================================================
     engine.pipeline = SignalPipeline(model, risk_cfg.ml_confidence_threshold if params.use_ml_gate else 0.0)
     engine.strategies = create_strategies(params.strategies)
 

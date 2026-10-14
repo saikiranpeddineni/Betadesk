@@ -68,8 +68,22 @@ class AccountContext:
     positions: list[Position]
     day_pnl: float
     session_start_equity: float
+# =============================================================================
+# [MODIFIED 2026-10-14]: Add session_peak_equity to AccountContext (P0-7 / Finding 5.1)
+# ORIGINAL INTENT: AccountContext only passed all-time peak_equity.
+# REASON FOR CHANGE: Needed to evaluate intraday drawdown relative to session peak rather
+# than all-time high water mark to avoid locking the bot on normal intraday pullbacks.
+# SAFE ROLLBACK: Original AccountContext field list preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+#     peak_equity: float
+#     day_trades_today: int
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
     peak_equity: float
     day_trades_today: int
+    session_peak_equity: float = 0.0
+# =============================================================================
     rolling_day_trades: int = 0          # rolling 5-day PDT window count
     is_paper: bool = False
     pending_entry_symbols: list[str] = field(default_factory=list)  # in-flight order symbols
@@ -85,7 +99,20 @@ class RiskDecision:
 
 class RiskManager:
     def __init__(self, config: RiskConfig, clock: MarketClock) -> None:
-        self.config = config
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Dynamic Config Setter & Cached Window Invalidation (Audit Finding 2.2)
+        # ORIGINAL INTENT: self.config = config directly stored the config object.
+        # REASON FOR CHANGE: When runtime settings or entry_block_windows update, self._blocked_windows
+        # remained cached indefinitely, requiring a full engine restart. Using a property setter
+        # automatically clears the cache on every config update.
+        # SAFE ROLLBACK: Original assignment preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.config = config
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self._config = config
+        # =============================================================================
         self.clock = clock
         self.hard_halted: bool = False
         self.hard_halt_reason: str = ""
@@ -107,10 +134,41 @@ class RiskManager:
         self._pdt_warned = False
         self._blocked_windows: list[tuple[time, time]] | None = None
 
+    @property
+    def config(self) -> RiskConfig:
+        return self._config
+
+    @config.setter
+    def config(self, val: RiskConfig) -> None:
+        self._config = val
+        self._blocked_windows = None
+
     # ---- risk state persistence (survives restarts) ----
 
     def get_risk_state(self) -> dict:
         """Return serializable snapshot of safety-critical risk state."""
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Full Risk State Snapshot Preservation (Audit Findings 2.3, 5.8)
+        # ORIGINAL INTENT: Only preserved halts, consecutive losses, and cooldown timestamps.
+        # REASON FOR CHANGE: Omission of symbol_loss_streaks, live_mover_symbols, and pdt_warned
+        # caused process restarts to wipe active symbol quarantines and mover exemptions.
+        # SAFE ROLLBACK: Original dictionary preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return {
+        #     "consecutive_losses": self.consecutive_losses,
+        #     "strategy_consecutive_losses": dict(self.strategy_consecutive_losses),
+        #     "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
+        #     "symbol_cooldowns": {sym: ts.isoformat() for sym, ts in self.symbol_cooldowns.items()},
+        #     "strategy_cooldowns": {s: ts.isoformat() for s, ts in self.strategy_cooldowns.items()},
+        #     "hard_halted": self.hard_halted,
+        #     "hard_halt_reason": self.hard_halt_reason,
+        #     "daily_halted": self.daily_halted,
+        #     "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
+        #     "session_peak_pnl": self._session_peak_pnl,
+        # }
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         return {
             "consecutive_losses": self.consecutive_losses,
             "strategy_consecutive_losses": dict(self.strategy_consecutive_losses),
@@ -122,7 +180,11 @@ class RiskManager:
             "daily_halted": self.daily_halted,
             "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
             "session_peak_pnl": self._session_peak_pnl,
+            "symbol_loss_streaks": dict(self.symbol_loss_streaks),
+            "live_mover_symbols": list(self.live_mover_symbols),
+            "pdt_warned": self._pdt_warned,
         }
+        # =============================================================================
 
     def restore_risk_state(self, data: dict) -> None:
         """Restore safety-critical risk state from a durable checkpoint."""
@@ -156,6 +218,19 @@ class RiskManager:
             except Exception:  # noqa: BLE001
                 pass
         self._session_peak_pnl = float(data.get("session_peak_pnl", 0.0))
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Restore Extended Risk State (Audit Findings 2.3, 5.8)
+        # ORIGINAL INTENT: Did not restore symbol loss streaks, live movers, or PDT warnings.
+        # REASON FOR CHANGE: Restore quarantined tickers and session memory across restarts.
+        # SAFE ROLLBACK: Additive restore; removing lines restores previous behavior.
+        # -----------------------------------------------------------------------------
+        if data.get("symbol_loss_streaks"):
+            self.symbol_loss_streaks.update(data["symbol_loss_streaks"])
+        if data.get("live_mover_symbols"):
+            self.live_mover_symbols.update(data["live_mover_symbols"])
+        if "pdt_warned" in data:
+            self._pdt_warned = bool(data["pdt_warned"])
+        # =============================================================================
 
     # ---- lifecycle hooks ----
 
@@ -308,8 +383,18 @@ class RiskManager:
             #             )
             #             return "daily"
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Default enable_daily_profit_lock to False per 51cb247
+            # ORIGINAL INTENT: Defaulted to True, shutting down trading midday after reaching $750 peak.
+            # REASON FOR CHANGE: In 51cb247 baseline, trading ran across all sessions without artificial profit ceilings.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if getattr(self.config, "enable_daily_profit_lock", True):
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if getattr(self.config, "enable_daily_profit_lock", True):
+            if getattr(self.config, "enable_daily_profit_lock", False):
+            # =============================================================================
                 if ctx.day_pnl > self._session_peak_pnl:
                     self._session_peak_pnl = ctx.day_pnl
 
@@ -457,20 +542,44 @@ class RiskManager:
                         )
                     )
                     # =============================================================================
-                    # [MODIFIED 2026-10-07]: Opening Auction Uncrossing Blackout (09:30 - 09:35 ET)
-                    # ORIGINAL INTENT: Allowed Gemini catalysts to be exempted throughout 09:30-09:45.
-                    # REASON FOR CHANGE: Forensic audit proved the first 5 minutes (09:30-09:35 ET)
-                    # suffer from exchange opening cross volume dumps that fool AI into approving
-                    # false 'shock' breakdowns at the dead low (MU -$177, KARD -$264).
-                    # Strictly prohibit ALL entries during 09:30-09:35 ET with ZERO exemptions.
-                    # SAFE ROLLBACK: Original exemption check preserved below.
+                    # [MODIFIED 2026-10-13]: Replace Hardcoded 09:30-09:35 Auction Blackout with Premarket Analysis
+                    # ORIGINAL INTENT: Hardcoded 09:30-09:35 ET uncrossing blackout was added to prevent opening-bell
+                    # whips before premarket analysis was integrated into StrategyContext and GeminiCouncil.
+                    # REASON FOR CHANGE: With premarket analysis active (PMH, PML, PM VWAP, and PM volume),
+                    # opening auction setups are dynamically evaluated against true support/resistance rather than
+                    # blanket time gates. Rigid clock blocks killed premier ORB breakouts (e.g. MU +$1,510, MSFT +$150).
+                    # SAFE ROLLBACK: Previous uncrossing blackout logic is preserved below.
                     # -----------------------------------------------------------------------------
                     # [PREVIOUS CODE - PRESERVED]:
+                    # if time(9, 30) <= local_t < time(9, 35):
+                    #     return RiskDecision(
+                    #         False,
+                    #         f"inside opening auction uncrossing blackout (09:30-09:35 ET): no entries permitted during opening bell whip",
+                    #     )
                     # if is_gemini_catalyst:
                     #     applog.info(
                     #         "risk",
                     #         f"EXEMPTING {symbol} from opening blackout window {start_t}-{end_t} ET: "
                     #         f"Gemini verified catalyst ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
+                    #         f"conf={signal.ai_confidence:.2f})"
+                    #     )
+                    # else:
+                    #     return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+                    # -----------------------------------------------------------------------------
+                    # =============================================================================
+                    # [MODIFIED 2026-10-14]: Re-instate Strict Opening Auction Blackout (Audit Finding 3.1 & P0-1)
+                    # ORIGINAL INTENT: Allowed Gemini catalysts to enter even between 09:30-09:35 ET.
+                    # REASON FOR CHANGE: Opening 5 minutes (09:30-09:35 ET) are the uncrossing auction whip window.
+                    # No setup has edge during uncrossing; 09:30-09:35 must be strictly blacked out with zero exemptions.
+                    # From 09:35 onwards, verified Gemini catalysts are permitted to enter during the block window.
+                    # SAFE ROLLBACK: Previous lines preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if is_gemini_catalyst:
+                    #     applog.info(
+                    #         "risk",
+                    #         f"EXEMPTING {symbol} from opening window {start_t}-{end_t} ET: "
+                    #         f"premarket analysis verified setup ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
                     #         f"conf={signal.ai_confidence:.2f})"
                     #     )
                     # else:
@@ -485,8 +594,8 @@ class RiskManager:
                     if is_gemini_catalyst:
                         applog.info(
                             "risk",
-                            f"EXEMPTING {symbol} from opening blackout window {start_t}-{end_t} ET: "
-                            f"Gemini verified catalyst ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
+                            f"EXEMPTING {symbol} from opening window {start_t}-{end_t} ET: "
+                            f"premarket analysis verified setup ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
                             f"conf={signal.ai_confidence:.2f})"
                         )
                     else:
@@ -557,27 +666,43 @@ class RiskManager:
             )
 
         # =============================================================================
-        # [MODIFIED 2026-10-12]: Tiered Minimum Stop Cushion Aligned with Gemini AI Council
-        # ORIGINAL INTENT: Applied flat cfg.min_stop_pct without tiering. When set to 0.30%,
-        # large caps had 0.30% stops, triggering Gemini to reject TSLA, AAPL, SMCI for
-        # "micro-stop fragility trap (<0.45%)".
-        # REASON FOR CHANGE: Enforce tiered minimum stop cushion: max(cfg.min_stop_pct, 0.50%)
-        # for mid/large caps and max(cfg.min_stop_pct, 0.80%) for penny/small caps (<$5).
-        # This harmonizes RiskManager stop geometry with Gemini AI Council's mandatory safety floors.
+        # [MODIFIED 2026-10-14]: Enforce Daily-Range ATR Stop Cushion (Audit Finding P0-1)
+        # ORIGINAL INTENT: Applied tiered min_stop_pct (0.50% large caps, 0.80% penny stocks).
+        # REASON FOR CHANGE: Forensic post-mortem (2026-08-24) identified 0.35%-0.9% 1-min ATR stops
+        # as primary failure point against 3%-5% daily ranges. Anchoring minimum stop to at least
+        # 20% of average daily range and reinstating 0.60% minimum floor prevents noise stop-outs.
         # SAFE ROLLBACK: Previous code preserved below as comments.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
         # if cfg.min_stop_pct > 0:
-        #     min_dist = price * (cfg.min_stop_pct / 100.0)
+        #     eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.50)
+        #     min_dist = price * (eff_min_pct / 100.0)
         #     if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
         #         stop_loss = round(price - min_dist, 4)
         #     elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
         #         stop_loss = round(price + min_dist, 4)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if cfg.min_stop_pct > 0:
-            eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.50)
-            min_dist = price * (eff_min_pct / 100.0)
+        daily_floor_dist = 0.0
+        if not bars.empty:
+            try:
+                dates = bars.index.tz_convert(ET).date
+                unique_dates = list(dict.fromkeys(dates))
+                daily_ranges = []
+                for d in unique_dates[-5:]:
+                    day_b = bars[dates == d]
+                    if len(day_b) >= 10:
+                        daily_ranges.append(float(day_b["high"].max()) - float(day_b["low"].min()))
+                if daily_ranges:
+                    avg_daily_range = sum(daily_ranges) / len(daily_ranges)
+                    daily_floor_dist = avg_daily_range * 0.20
+            except Exception:
+                pass
+
+        if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
+            eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.60)
+            min_pct_dist = price * (eff_min_pct / 100.0)
+            min_dist = max(min_pct_dist, daily_floor_dist)
             if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
                 stop_loss = round(price - min_dist, 4)
             elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
@@ -700,8 +825,31 @@ class RiskManager:
         #     except Exception:
         #         pass
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Exempt Mean-Reversion (vwap_reversion) from Intraday Rally Short Ceiling
+        # ORIGINAL INTENT: Blocked shorts if price was >= 2.0% above open and above VWAP.
+        # REASON FOR CHANGE: vwap_reversion specifically shorts when a strong runner overextends (+10-15%)
+        # above VWAP to capture the sharp counter-trend pullback back to VWAP (e.g. MU +$405, SKHY +$358 on July 30).
+        # Blocking vwap_reversion here prevented all July 30 mean-reversion short trades.
+        # SAFE ROLLBACK: Previous check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
+        #     try:
+        #         dates = bars.index.tz_convert(ET).date
+        #         today_bars = bars[dates == dates[-1]]
+        #         if not today_bars.empty:
+        #             open_today = float(today_bars.iloc[0]["open"])
+        #             vwap_val = float(bars.iloc[-1].get("vwap", 0.0) or 0.0)
+        #             if open_today > 0 and (vwap_val == 0.0 or price >= vwap_val):
+        #                 intraday_gain_pct = (price - open_today) / open_today * 100.0
+        #                 if intraday_gain_pct >= 2.0:
+        #                     return RiskDecision(False, f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally above VWAP")
+        #     except Exception:
+        #         pass
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
+        if signal.action == SignalAction.ENTER_SHORT and getattr(signal, "strategy", "") != "vwap_reversion" and not bars.empty:
             try:
                 dates = bars.index.tz_convert(ET).date
                 today_bars = bars[dates == dates[-1]]
@@ -717,6 +865,7 @@ class RiskManager:
                             )
             except Exception:
                 pass
+        # =============================================================================
         # =============================================================================
 
         # =============================================================================

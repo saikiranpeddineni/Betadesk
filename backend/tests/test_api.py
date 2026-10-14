@@ -17,6 +17,7 @@ def client(tmp_path):
         ALPHADESK_DB_PATH=str(tmp_path / "test.db"),
         DEFAULT_WATCHLIST="SPY,QQQ",
         DEMO_BAR_SECONDS=3600,  # engine loop effectively idle during tests
+        ENABLE_AI_AGENT_GATE=True,
     )
     app = create_app(settings)
     with TestClient(app) as c:

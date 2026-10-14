@@ -360,10 +360,20 @@ class GeminiAgentCouncil:
         #     )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        # 0A. REPEAT TICKER LOSS REVENGE TRADING GUARD (WITH STRUCTURAL RECLAMATION OVERRIDE)
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Support Mean-Reversion (vwap_reversion) in Short Reclamation Check
+        # ORIGINAL INTENT: Required close < vwap for short reclamation after an earlier ticker loss.
+        # REASON FOR CHANGE: vwap_reversion shorts when price is above VWAP (mean-reversion). Requiring
+        # close < vwap permanently deadlocked all secondary mean-reversion fades on the ticker.
+        # SAFE ROLLBACK: Previous line preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # is_short_reclaimed = (side == "SHORT" and close < vwap and ema_cross == "BEARISH_CROSS" and vol_z >= 0.5)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if t.get("prior_session_ticker_loss", 0.0) > 0.0:
             is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= 0.5)
-            is_short_reclaimed = (side == "SHORT" and close < vwap and ema_cross == "BEARISH_CROSS" and vol_z >= 0.5)
+            is_short_reclaimed = (side == "SHORT" and ((strategy == "vwap_reversion" and close > vwap) or (close < vwap and ema_cross == "BEARISH_CROSS")) and vol_z >= 0.5)
             if not (is_long_reclaimed or is_short_reclaimed or vol_z >= 2.0):
                 return GeminiDecision(
                     verdict="REJECTED",
@@ -373,6 +383,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Repeat loss chop lockout",
                 )
+        # =============================================================================
         # =============================================================================
 
         # 0B. MICRO-STOP FRAGILITY GUARD
@@ -458,8 +469,13 @@ class GeminiAgentCouncil:
         if side == "LONG":
             is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
 
-            # Exhaustion rejection: Extended > 15 ATR OR non-momentum runner extended > 3.5 ATR OR extended without high volume
-            if vwap_dist > 15.0 or (vwap_dist > 3.5 and not is_momentum_runner) or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5):
+            # Exhaustion rejection: Extended > 15 ATR OR non-momentum runner extended > 3.5 ATR OR extended without high volume OR extreme blow-off > 4.0 ATR with RSI > 80
+            if (
+                vwap_dist > 15.0
+                or (vwap_dist > 3.5 and not is_momentum_runner)
+                or (vwap_dist > 4.0 and rsi14 > 80.0)
+                or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5)
+            ):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
@@ -493,8 +509,30 @@ class GeminiAgentCouncil:
                     key_observation="Macro downtrend liquidation risk",
                 )
 
-        # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap)
-        if side == "SHORT":
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Exempt Mean-Reversion (vwap_reversion) from Trend Bear Trap Rejection
+        # ORIGINAL INTENT: Blocked all shorts where close > vwap and ema_cross == "BULLISH_CROSS".
+        # REASON FOR CHANGE: vwap_reversion specifically identifies extreme extensions above VWAP to fade back down.
+        # Blanket rejection killed all high-win-rate July 30 mean-reversion short trades (MU +$405, NBIS +$358, MSFT +$104).
+        # Exempting vwap_reversion restores fade capability while guarding trend-following shorts.
+        # SAFE ROLLBACK: Previous blanket check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap)
+        # if side == "SHORT":
+        #     if close > vwap and ema_cross == "BULLISH_CROSS":
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.92,
+        #             trap_risk="HIGH",
+        #             reason="Bear trap: shorting above VWAP into bullish EMA structure (EMA9 > EMA20)",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Severe counter-trend short trap",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap for Trend-Following Strategies)
+        if side == "SHORT" and strategy != "vwap_reversion":
             if close > vwap and ema_cross == "BULLISH_CROSS":
                 return GeminiDecision(
                     verdict="REJECTED",
@@ -504,6 +542,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Severe counter-trend short trap",
                 )
+        # =============================================================================
             # =============================================================================
             # [MODIFIED 2026-10-13]: Calibrate Short Oversold Exhaustion for Momentum Breakdowns
             # ORIGINAL INTENT: Unconditionally rejected any short where vwap_dist < -3.0 ATR as oversold exhaustion,

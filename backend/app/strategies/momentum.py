@@ -292,24 +292,38 @@ class MomentumCross(Strategy):
         ema9_val = float(last["ema9"])
         ema20_val = float(last["ema20"])
 
-        # Trend continuation: in an intact trend, price tests EMA9 and confirms support
-        continuation_long = (
-            ema9_val > ema20_val
-            and low_px <= ema9_val * 1.002
-            and close > open_px
-            and close >= ema9_val
-            and float(last["macd_hist"]) > 0
-        )
-        continuation_short = (
-            ema9_val < ema20_val
-            and high_px >= ema9_val * 0.998
-            and close < open_px
-            and close <= ema9_val
-            and float(last["macd_hist"]) < 0
-        )
-
-        long_trigger = (crossed_up or continuation_long) and (close >= open_px)
-        short_trigger = (crossed_down or continuation_short) and (close <= open_px)
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore High-Conviction Clean EMA9/EMA20 Crosses
+        # ORIGINAL INTENT: Added continuation_long/short to enter whenever price touched EMA9
+        # in an intact trend to capture intraday continuation moves.
+        # REASON FOR CHANGE: Continuation logic triggered 721 chop entries (-$1,406 PnL),
+        # whereas the proven 51cb247 baseline uses pure, decisive EMA crosses (38 trades, +$680 PnL).
+        # SAFE ROLLBACK: The continuation code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Trend continuation: in an intact trend, price tests EMA9 and confirms support
+        # continuation_long = (
+        #     ema9_val > ema20_val
+        #     and low_px <= ema9_val * 1.002
+        #     and close > open_px
+        #     and close >= ema9_val
+        #     and float(last["macd_hist"]) > 0
+        # )
+        # continuation_short = (
+        #     ema9_val < ema20_val
+        #     and high_px >= ema9_val * 0.998
+        #     and close < open_px
+        #     and close <= ema9_val
+        #     and float(last["macd_hist"]) < 0
+        # )
+        #
+        # long_trigger = (crossed_up or continuation_long) and (close >= open_px)
+        # short_trigger = (crossed_down or continuation_short) and (close <= open_px)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        long_trigger = crossed_up and (close >= open_px)
+        short_trigger = crossed_down and (close <= open_px)
+        # =============================================================================
 
         # Institutional Macro Alignment: Never buy long momentum when SPY is in confirmed downtrend below VWAP
         if getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
@@ -319,21 +333,31 @@ class MomentumCross(Strategy):
             short_trigger = False
 
         eff_rsi_max = 88.0 if ctx.mover_bias == "gainer" else p["rsi_max"]
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Require Decisive Rising/Falling MACD Histogram
+        # ORIGINAL INTENT: (float(last["macd_hist"]) > float(prev["macd_hist"]) or continuation_long)
+        # allowed continuation trades to bypass rising MACD requirement.
+        # REASON FOR CHANGE: With continuation entries deprecated, require confirmed rising MACD
+        # for longs and confirmed falling MACD for shorts (51cb247 logic).
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # and (float(last["macd_hist"]) > float(prev["macd_hist"]) or continuation_long)
+        # ...
+        # and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if (
             long_trigger
             and close > vwap_now
-            and (float(last["macd_hist"]) > float(prev["macd_hist"]) or continuation_long)
+            and float(last["macd_hist"]) > float(prev["macd_hist"])
             and p["rsi_min"] <= rsi <= eff_rsi_max
             and not structural_downtrend  # Don't buy if EMA20 is still below VWAP (bearish regime)
             and is_long_structurally_sound
         ):
             stop = close - p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
-            reason = (
-                f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}"
-                if crossed_up
-                else f"EMA9 trend continuation pullback above VWAP, RSI {rsi:.0f}"
-            )
+            reason = f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}"
 
             target_px = round(close + p["reward_risk"] * normal_risk, 4)
             self._targets[symbol] = target_px
@@ -351,12 +375,13 @@ class MomentumCross(Strategy):
         if (
             short_trigger
             and close < vwap_now
-            and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
+            and float(last["macd_hist"]) < float(prev["macd_hist"])
             and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
             and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
             and is_short_structurally_sound
             and not is_bnf_panic
         ):
+        # =============================================================================
             stop = close + p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
             reason = (

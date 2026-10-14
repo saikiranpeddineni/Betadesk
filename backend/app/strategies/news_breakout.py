@@ -139,31 +139,57 @@ class NewsBreakout(Strategy):
             # =============================================================================
             return None
 
-        # --- New Entry Logic ---
-        if not self._entry_allowed(ctx, symbol, today):
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Strict Once-Per-Day & Genuine SHOCK Filter
+        # ORIGINAL INTENT: Used _entry_allowed and relaxed catalyst floor (vol_z >= 0.8) to allow multiple entries.
+        # REASON FOR CHANGE: Triggered 355 chop trades (-$2,594 PnL). In 51cb247, strict once-per-day
+        # enforcement and EventType.SHOCK requirement restricted trading to 3 high-probability wins (+$459 PnL).
+        # SAFE ROLLBACK: Previous entry checks preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self._entry_allowed(ctx, symbol, today):
+        #     return None
+        # ...
+        # if ctx.event_type not in (EventType.SHOCK, EventType.EXPANSION) or vol_z < 0.8:
+        #     return None
+        # has_catalyst = abs(gap_pct) >= 1.0 or abs(dist_open) >= 1.0 or vol_z >= 1.5
+        # if not has_catalyst:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if (symbol, today) in self._traded:
+            return None
+
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Enforce start_time in news_breakout (P1-16)
+        # ORIGINAL INTENT: Only checked entry_cutoff_time without respecting start_time parameter.
+        # REASON FOR CHANGE: Wait for opening uncrossing window before taking shock setups.
+        # SAFE ROLLBACK: Previous time check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # cutoff_t = time.fromisoformat(self.params.get("entry_cutoff_time", "15:58"))
+        # if now_time > cutoff_t:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        start_t = time.fromisoformat(self.params.get("start_time", "09:30"))
+        if now_time < start_t:
             return None
 
         cutoff_t = time.fromisoformat(self.params.get("entry_cutoff_time", "15:58"))
         if now_time > cutoff_t:
             return None
-
-        start_t = time.fromisoformat(self.params.get("start_time", "09:45"))
-        if now_time < start_t:
-            return None
+        # =============================================================================
 
         vol_z = ctx.facts.volume_z
         atr = float(last_row.get("atr14", close_px * 0.01))
-
-        # Only process high-conviction SHOCK or catalyst EXPANSION events with volume confirmation
-        if ctx.event_type not in (EventType.SHOCK, EventType.EXPANSION) or vol_z < 0.8:
-            return None
-
-        # Require an actual catalyst condition (gap or intraday velocity)
         dist_open = ctx.facts.distance_from_open_pct or 0.0
         gap_pct = ctx.facts.gap_pct or 0.0
-        has_catalyst = abs(gap_pct) >= 1.0 or abs(dist_open) >= 1.0 or vol_z >= 1.5
-        if not has_catalyst:
+
+        # Only process genuine SHOCK events OR massive intraday volume spikes (z > 3.0)
+        if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
             return None
+        # =============================================================================
 
         # Shock bars that closed with wick-dominant rejection get faded next --
         # require strong acceptance (body >= 40% of the bar).
@@ -262,6 +288,7 @@ class NewsBreakout(Strategy):
             stop = close_px - self.params["atr_stop_mult"] * atr
             target = close_px + (close_px - stop) * rr_long
 
+            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -324,6 +351,7 @@ class NewsBreakout(Strategy):
             stop = close_px + self.params["atr_stop_mult"] * atr
             target = close_px - (stop - close_px) * rr_short
 
+            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

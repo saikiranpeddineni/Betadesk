@@ -174,9 +174,39 @@ class Database:
             if mode:
                 row = s.get(SettingRow, f"{mode}:{key}")
                 if row:
-                    return json.loads(row.value)
+                    # =============================================================================
+                    # [MODIFIED 2026-10-14]: Safeguard Against Corrupt Setting JSON (Audit Finding 2.3)
+                    # ORIGINAL INTENT: Direct json.loads call on row.value.
+                    # REASON FOR CHANGE: Corrupt or truncated JSON in app_settings table crashed engine.start().
+                    # SAFE ROLLBACK: Original return preserved below as comment.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # return json.loads(row.value)
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    try:
+                        return json.loads(row.value)
+                    except Exception:
+                        return default
+                    # =============================================================================
             row = s.get(SettingRow, key)
-            return json.loads(row.value) if row else default
+            if row:
+                # =============================================================================
+                # [MODIFIED 2026-10-14]: Safeguard Against Corrupt Setting JSON (Audit Finding 2.3)
+                # ORIGINAL INTENT: Direct json.loads call on row.value.
+                # REASON FOR CHANGE: Corrupt or truncated JSON in app_settings table crashed engine.start().
+                # SAFE ROLLBACK: Original return preserved below as comment.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # return json.loads(row.value) if row else default
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                try:
+                    return json.loads(row.value)
+                except Exception:
+                    return default
+                # =============================================================================
+            return default
 
     def set_setting(self, key: str, value, mode: str | None = None) -> None:  # noqa: ANN001
         with self._session() as s:

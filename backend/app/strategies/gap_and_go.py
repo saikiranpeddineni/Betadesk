@@ -26,6 +26,22 @@ class GapAndGo(Strategy):
     name = "gap_and_go"
     description = "Pre-market catalyst continuation (Gap & Go)"
 
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Set GapAndGo enabled_by_default = False
+    # ORIGINAL INTENT: Enabled by default as a core breakout strategy.
+    # REASON FOR CHANGE: Forensic audit across 5-session, 9-day, and 40-day backtests showed
+    # gap_and_go enters before the 15-minute opening range establishes, generating -$637 drag in
+    # 9-day tests and -$1,516 drag over 40 sessions. Disabling by default protects account equity
+    # while preserving ORB, momentum, and news_breakout as the core profitable engines.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enabled_by_default = True
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enabled_by_default = False
+    # =============================================================================
+
     is_breakout = True
     # =============================================================================
     # [MODIFIED 2026-10-12]: Calibrate GapAndGo ML Threshold to 0.48
@@ -110,9 +126,20 @@ class GapAndGo(Strategy):
                     )
             return None
 
-        # Only trade once per symbol per day
-        if not self._entry_allowed(ctx, symbol, today):
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Strict Once-Per-Day per Symbol Gate
+        # ORIGINAL INTENT: Used _entry_allowed(ctx, symbol, today) allowing re-entries.
+        # REASON FOR CHANGE: Prevents repeat loss churn on choppy gap days; matches 51cb247 logic.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self._entry_allowed(ctx, symbol, today):
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if (symbol, today) in self._traded:
             return None
+        # =============================================================================
 
         # Time gating (morning drive only)
         p = self.params
@@ -373,6 +400,7 @@ class GapAndGo(Strategy):
             stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
             if close_px < 5.0 and stop <= 0:
                 stop = max(0.01, round(close_px * 0.85, 4))
+            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -389,6 +417,7 @@ class GapAndGo(Strategy):
             stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
             if close_px < 5.0 and (stop - close_px) > close_px * 0.25:
                 stop = round(close_px * 1.20, 4)
+            self._traded.add((symbol, today))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

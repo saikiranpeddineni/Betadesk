@@ -199,3 +199,40 @@ def test_penny_stock_sub2_dollar_volume_floor_and_sizing():
     assert decision_hi.order.qty <= 20000
     # =============================================================================
 
+
+def test_bear_momentum_spy_macro_alignment_guard():
+    """Regression test for Audit Finding P0-6: ensure BearMomentum SPY guard uses Regime enum without crashing."""
+    strat = BearMomentum()
+    n = 35
+    idx = pd.date_range(start="2026-09-28 14:00", periods=n, freq="1min", tz="UTC")
+    df = pd.DataFrame(
+        {
+            "open": [10.0] * n,
+            "high": [10.1] * n,
+            "low": [9.8] * n,
+            "close": [9.9] * n,
+            "volume": [10000.0] * n,
+            "vwap": [10.5] * n,
+            "ema9": [9.85] * n,
+            "ema20": [10.0] * n,
+            "macd_hist": [-0.05] * (n - 1) + [-0.08],
+            "rsi14": [40.0] * n,
+            "atr14": [0.20] * n,
+        },
+        index=idx,
+    )
+    # Context where SPY is above VWAP and in confirmed TREND_UP regime
+    ctx = StrategyContext(
+        position=None,
+        equity=100_000.0,
+        regime=Regime.TREND_UP,
+        now=datetime(2026, 9, 28, 14, 30, tzinfo=UTC),
+        spy_vwap_bias="above",
+        spy_regime=Regime.TREND_UP,
+        rs_score=0.50,  # Not severely weak (> 0.35) -> should be filtered
+    )
+    sig = strat.on_bar(ctx, "BEAR_TEST", df)
+    # Must NOT raise AttributeError and must block short due to SPY bull trend alignment
+    assert sig is None
+
+

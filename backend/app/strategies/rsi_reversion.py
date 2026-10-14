@@ -36,7 +36,7 @@ class Rsi2Reversion(Strategy):
         "min_stop_pct": 0.006,    # 0.60% minimum stop cushion
         "reward_risk": 2.0,       # Target 2.0R for positive asymmetry
         "skip_volatile_regime": True,
-        "require_stabilization": True,
+        "require_stabilization": True, # Enforce stabilization: reject lower-low knives
         "enable_short": False,  # Long-only by default (canonical Connors RSI2) to avoid fighting upward equity drift
     }
 
@@ -88,64 +88,142 @@ class Rsi2Reversion(Strategy):
             else:
                 risk_unit = max(entry_px * p.get("min_stop_pct", 0.006), p.get("atr_stop_mult", 1.5) * atr)
 
-            # Active runners: Let them run with the progressive profit ladder!
-            # Only exit runner if extreme exhaustion spike (RSI >= 95 or <= 5) or EOD (15:55 ET)
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Restore 51cb247 Clean RSI(2) Normalization Exit
+            # ORIGINAL INTENT: Required min_dist profit hurdles before exiting on RSI2 normalization.
+            # REASON FOR CHANGE: Trapped positions in decaying trades, forcing 118 trades and -$920 PnL
+            # across the backtest. Restoring native RSI2 exit cleans up losing positions instantly at normalization.
+            # SAFE ROLLBACK: Previous runner and profit gate code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if is_runner:
+            #     ...
+            # if ctx.position.qty > 0:
+            #     profit_dist = close - entry_px
+            #     min_dist = max(min_profit_r * atr, entry_px * 0.0075)
+            #     if rsi2 >= p["rsi2_exit"] and profit_dist >= min_dist:
+            #         ...
+            # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Restore RSI(2) Profit Normalization Gate & Runner Protection (P1-16 / Finding 5.2)
+            # ORIGINAL INTENT: Unconditionally exited on rsi2 >= 80 regardless of profit distance or runner status.
+            # REASON FOR CHANGE: Exited winners at +0.5-1.0R on early 1-minute noise. Preserving positions until
+            # at least 1.75R (or min_dist) lets runners develop and prevents panic exits. Supports scale_out_half.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"]:
+            #     return Signal(
+            #         symbol=symbol,
+            #         action=SignalAction.EXIT,
+            #         confidence=0.9,
+            #         strategy=self.name,
+            #         reason=f"RSI(2) normalized to {rsi2:.0f}",
+            #         price=close,
+            #     )
+            # elif ctx.position.qty < 0 and rsi2 <= 100 - p["rsi2_exit"]:
+            #     return Signal(
+            #         symbol=symbol,
+            #         action=SignalAction.EXIT,
+            #         confidence=0.9,
+            #         strategy=self.name,
+            #         reason=f"RSI(2) normalized to {rsi2:.0f}",
+            #         price=close,
+            #     )
+            # return None
+            # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Runner Parabolic Climax & Multi-Share Scale-Out
+            # ORIGINAL INTENT: is_runner blocked all exits unconditionally; scale-out required qty >= 20.
+            # REASON FOR CHANGE: Allow runners to harvest profit on true parabolic blow-offs (RSI2 >= 95, gain >= 2.5 ATR)
+            # while ignoring routine overbought oscillations, and permit scale_out_half on any lot with qty >= 2.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if is_runner:
+            #     return None
+            # min_dist = max(min_profit_r * atr, entry_px * 0.0075)
+            # ...
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
             if is_runner:
-                if (ctx.position.qty > 0 and rsi2 >= 95.0 and (close - entry_px) >= 2.5 * atr) or \
-                   (ctx.position.qty < 0 and rsi2 <= 5.0 and (entry_px - close) >= 2.5 * atr):
-                    profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
-                    r_mult = profit_dist / risk_unit
+                is_climax = (ctx.position.qty > 0 and rsi2 >= 95.0 and profit_dist >= 2.5 * atr) or (
+                    ctx.position.qty < 0 and rsi2 <= 5.0 and profit_dist >= 2.5 * atr
+                )
+                if is_climax:
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.EXIT,
-                        confidence=1.0,
+                        confidence=0.9,
                         strategy=self.name,
-                        reason=f"Exhaustion peak harvest on runner (RSI2 {rsi2:.0f}, +{r_mult:.1f}R)",
+                        reason=f"Exhaustion peak harvest on runner: RSI(2) parabolic climax ({rsi2:.0f})",
                         price=close,
                     )
                 return None
 
-            if ctx.position.qty > 0:
-                profit_dist = close - entry_px
-                min_dist = max(min_profit_r * atr, entry_px * 0.0075)
-                if rsi2 >= p["rsi2_exit"] and profit_dist >= min_dist:
-                    can_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2 and symbol not in self._scaled_out
-                    action = SignalAction.SCALE_OUT_HALF if can_scale else SignalAction.EXIT
-                    if action == SignalAction.SCALE_OUT_HALF:
-                        self._scaled_out.add(symbol)
-                    norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
-                    r_mult = profit_dist / risk_unit
+            min_dist = max(min_profit_r * atr, entry_px * 0.0075)
+
+            if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"]:
+                if profit_dist < min_dist:
+                    return None
+                if p.get("scale_out_half", False) and symbol not in self._scaled_out and abs(ctx.position.qty) >= 2:
+                    self._scaled_out.add(symbol)
                     return Signal(
                         symbol=symbol,
-                        action=action,
-                        confidence=0.9,
+                        action=SignalAction.SCALE_OUT_HALF,
+                        confidence=0.85,
                         strategy=self.name,
-                        reason=f"RSI(2) profit normalization ({norm_label}, {rsi2:.0f}, +{r_mult:.1f}R)",
+                        reason=f"RSI(2) profit normalization to {rsi2:.0f} (scale out half / bank 50%)",
                         price=close,
                     )
-            elif ctx.position.qty < 0:
-                profit_dist = entry_px - close
-                min_dist = max(min_profit_r * atr, entry_px * 0.0075)
-                if rsi2 <= (100 - p["rsi2_exit"]) and profit_dist >= min_dist:
-                    can_scale = p.get("scale_out_half", False) and abs(ctx.position.qty) >= 2 and symbol not in self._scaled_out
-                    action = SignalAction.SCALE_OUT_HALF if can_scale else SignalAction.EXIT
-                    if action == SignalAction.SCALE_OUT_HALF:
-                        self._scaled_out.add(symbol)
-                    norm_label = "bank 50%" if action == SignalAction.SCALE_OUT_HALF else "full exit"
-                    r_mult = profit_dist / risk_unit
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=0.9,
+                    strategy=self.name,
+                    reason=f"RSI(2) profit normalization to {rsi2:.0f}",
+                    price=close,
+                )
+            elif ctx.position.qty < 0 and rsi2 <= 100 - p["rsi2_exit"]:
+                if profit_dist < min_dist:
+                    return None
+                if p.get("scale_out_half", False) and symbol not in self._scaled_out and abs(ctx.position.qty) >= 2:
+                    self._scaled_out.add(symbol)
                     return Signal(
                         symbol=symbol,
-                        action=action,
-                        confidence=0.9,
+                        action=SignalAction.SCALE_OUT_HALF,
+                        confidence=0.85,
                         strategy=self.name,
-                        reason=f"RSI(2) profit normalization ({norm_label}, {rsi2:.0f}, +{r_mult:.1f}R)",
+                        reason=f"RSI(2) profit normalization to {rsi2:.0f} (scale out half / bank 50%)",
                         price=close,
                     )
+                return Signal(
+                    symbol=symbol,
+                    action=SignalAction.EXIT,
+                    confidence=0.9,
+                    strategy=self.name,
+                    reason=f"RSI(2) profit normalization to {rsi2:.0f}",
+                    price=close,
+                )
             return None
+            # =============================================================================
 
         ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
-        ema50_now = float(last["ema50"]) if pd.notna(last.get("ema50")) else 0.0
         vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
+
+        from zoneinfo import ZoneInfo
+        now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
+        mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
+
+        if mins_since_open > 30:
+            structural_uptrend = ema20_now > vwap_now
+            structural_downtrend = ema20_now < vwap_now
+        else:
+            et_date = df.index[-1].tz_convert(ZoneInfo("America/New_York")).date()
+            session_open = float(df[df.index.tz_convert(ZoneInfo("America/New_York")).date == et_date].iloc[0]["open"])
+            structural_uptrend = session_open > ema20_now
+            structural_downtrend = session_open < ema20_now
 
         bar_tr = float(last["high"]) - float(last["low"])
         effective_atr = max(atr, bar_tr)
@@ -155,62 +233,89 @@ class Rsi2Reversion(Strategy):
         if atr <= 0:
             return None
 
-        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Strict RSI(2) Oversold Entry Check
+        # ORIGINAL INTENT: Added prev_rsi2 to catch delayed entries on old dips.
+        # REASON FOR CHANGE: Triggered 118 choppy entries on stale momentum. Restoring 51cb247
+        # strict entry condition ensures only pristine, active oversold dips trigger signals.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # prev_bar = df.iloc[-2]
+        # prev_rsi2 = float(prev_bar.get("rsi2", 50.0))
+        # is_oversold_dip = (prev_rsi2 <= p["rsi2_entry"]) or (rsi2 <= p["rsi2_entry"])
+        # ...
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Enforce Volatile Regime Skip & Higher-Low Stabilization (P1-16)
+        # ORIGINAL INTENT: Evaluated rsi2 <= 5.0 without volatile regime gate or candle stabilization,
+        # buying freefall knife dips during market panic.
+        # REASON FOR CHANGE: Enforce stabilization (last bar low > prev bar low) and skip volatile regimes
+        # per 60-day ledger findings (PF 0.36 in panic tapes).
+        # SAFE ROLLBACK: Previous entry condition preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if rsi2 <= p["rsi2_entry"] and close > vwap_now and not structural_downtrend and is_green:
+        #     stop = close - p["atr_stop_mult"] * effective_atr
+        #     normal_risk = p["atr_stop_mult"] * atr
+        #     return Signal(...)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if p.get("skip_volatile_regime", True) and ctx.regime == Regime.VOLATILE:
             return None
 
-        # Do not buy panic dips on market trend-down days (avoid falling knives)
-        if ctx.regime == Regime.TREND_DOWN:
-            return None
+        prev_bar = df.iloc[-2] if len(df) >= 2 else last
+        stabilized_long = not p.get("require_stabilization", True) or float(last["low"]) >= float(prev_bar["low"])
+        stabilized_short = not p.get("require_stabilization", True) or float(last["high"]) <= float(prev_bar["high"])
 
-        prev_bar = df.iloc[-2]
-        prev_rsi2 = float(prev_bar.get("rsi2", 50.0))
-        stabilized_long = not self.params["require_stabilization"] or float(last["low"]) >= float(prev_bar["low"])
-        stabilized_short = not self.params["require_stabilization"] or float(last["high"]) <= float(prev_bar["high"])
-
-        # Macro Trend Filters: Strict VWAP & EMA alignment prevents longing falling knives
-        macro_uptrend = (close >= vwap_now) and (ema20_now >= ema50_now or close >= ema50_now)
-        macro_downtrend = (close <= vwap_now) and (ema20_now <= ema50_now or close <= ema50_now)
-
-        # Long Entry: Extreme RSI(2) panic dip (<= 5) inside an established macro uptrend
-        is_oversold_dip = (prev_rsi2 <= p["rsi2_entry"]) or (rsi2 <= p["rsi2_entry"])
-        if is_oversold_dip and macro_uptrend and is_green and stabilized_long:
-            stop_dist = max(close * p.get("min_stop_pct", 0.006), p["atr_stop_mult"] * effective_atr)
-            stop = close - stop_dist
-            risk = stop_dist
-            min_dip = min(prev_rsi2, rsi2)
+        # Long Entry: RSI2 Oversold in an uptrend, with green reversal & higher low
+        if rsi2 <= p["rsi2_entry"] and close > vwap_now and not structural_downtrend and is_green and stabilized_long:
+            stop = close - p["atr_stop_mult"] * effective_atr
+            normal_risk = p["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=min(0.85, 0.60 + max(0.0, p["rsi2_entry"] - min_dip) * 0.03),
+                confidence=min(0.8, 0.55 + (p["rsi2_entry"] - rsi2) * 0.04),
                 strategy=self.name,
-                reason=f"Extreme RSI(2) {min_dip:.1f} dip in Uptrend (Green Reversal)",
+                reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal)",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(close + p["reward_risk"] * risk, 4),
-                scale_out_target=round(close + 1.2 * risk, 4),
-                trail_stop_dist=round(risk, 4),
+                take_profit=round(close + p["reward_risk"] * normal_risk, 4),
             )
+        # =============================================================================
 
-        # Short Entry: Extreme RSI(2) overbought spike (>= 95) inside an established macro downtrend (only if enable_short=True)
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Gate RSI(2) Short Entry with enable_short=False Default
+        # ORIGINAL INTENT: Unconditionally allowed short entries on rsi2 >= 95.
+        # REASON FOR CHANGE: Forensic audit proved that opening volatility spikes triggered rogue
+        # shorts against top market gappers (e.g., MU short at 9:32 AM, -$363 loss), which locked out
+        # the engine from capturing the subsequent +$1,510 intraday ORB trend. Restoring the proven
+        # enable_short=False default protects dip-buying capital and allows runners to flourish.
+        # SAFE ROLLBACK: Previous ungated condition preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # short_entry_thresh = 100 - p["rsi2_entry"]
+        # if rsi2 >= short_entry_thresh and close < vwap_now and not structural_uptrend and is_red:
+        #     stop = close + p["atr_stop_mult"] * effective_atr
+        #     normal_risk = p["atr_stop_mult"] * atr
+        #     return Signal(...)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if p.get("enable_short", False):
             short_entry_thresh = 100 - p["rsi2_entry"]
-            is_overbought_spike = (prev_rsi2 >= short_entry_thresh) or (rsi2 >= short_entry_thresh)
-            if is_overbought_spike and macro_downtrend and is_red and stabilized_short:
-                stop_dist = max(close * p.get("min_stop_pct", 0.006), p["atr_stop_mult"] * effective_atr)
-                stop = close + stop_dist
-                risk = stop_dist
-                max_spike = max(prev_rsi2, rsi2)
+            if rsi2 >= short_entry_thresh and close < vwap_now and not structural_uptrend and is_red:
+                stop = close + p["atr_stop_mult"] * effective_atr
+                normal_risk = p["atr_stop_mult"] * atr
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.ENTER_SHORT,
-                    confidence=min(0.85, 0.60 + max(0.0, max_spike - short_entry_thresh) * 0.03),
+                    confidence=min(0.8, 0.55 + (rsi2 - short_entry_thresh) * 0.04),
                     strategy=self.name,
-                    reason=f"Extreme RSI(2) {max_spike:.1f} spike in Downtrend (Red Reversal)",
+                    reason=f"RSI(2) {rsi2:.1f} spike below VWAP (Red Reversal)",
                     price=close,
                     stop_loss=round(stop, 4),
-                    take_profit=round(close - p["reward_risk"] * risk, 4),
-                    scale_out_target=round(close - 1.2 * risk, 4),
-                    trail_stop_dist=round(risk, 4),
+                    take_profit=round(close - p["reward_risk"] * normal_risk, 4),
                 )
+        # =============================================================================
 
         return None

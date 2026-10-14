@@ -20,7 +20,20 @@ from app.ai.model import SignalModel
 from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import REGISTRY
 
-MIN_COMPOSITE_SCORE = 0.0
+# =============================================================================
+# [MODIFIED 2026-10-14]: Enforce Positive Composite Floor & Regime Gating (Audit Findings 6, P1-15)
+# ORIGINAL INTENT: MIN_COMPOSITE_SCORE = 0.0 completely disabled composite score gating.
+# REASON FOR CHANGE: Without a composite floor, regime weights only influenced tie-breaking
+# when multiple strategies signaled on the same symbol. Single-candidate entries in incompatible
+# regimes (e.g. breakout in adverse chop) passed unchecked.
+# SAFE ROLLBACK: Previous 0.0 floor preserved below as comment.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# MIN_COMPOSITE_SCORE = 0.0
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+MIN_COMPOSITE_SCORE = 0.20
+# =============================================================================
 
 
 def _regime_weights() -> dict[str, dict[Regime, float]]:
@@ -89,8 +102,37 @@ class SignalPipeline:
             if sig.action in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF):
                 accepted.append(sig)  # never block risk reduction
                 continue
-            ml = self.model.score_action(features, sig.action)
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Explicit Regime Incompatibility Rejection (Audit Finding 6 / Pipeline)
+            # ORIGINAL INTENT: weight only multiplied sig.score; weight=0.0 resulted in score=0.0 which
+            # could still pass if MIN_COMPOSITE_SCORE was 0.0.
+            # REASON FOR CHANGE: Explicitly reject signals when strategy declares zero compatibility with current regime.
+            # SAFE ROLLBACK: Preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # ml = self.model.score_action(features, sig.action)
+            # weight = self.regime_weight(sig.strategy, regime)
+            # sig.ml_probability = round(ml, 4)
+            # sig.score = round(sig.confidence * weight * ml, 4)
+            # threshold = self._effective_threshold(sig.strategy)
+            # if threshold > 0.0 and ml < threshold:
+            #     rejected.append((sig, f"ML confidence {ml:.2f} below threshold {threshold:.2f}"))
+            # elif MIN_COMPOSITE_SCORE > 0.0 and sig.score < MIN_COMPOSITE_SCORE:
+            #     rejected.append(
+            #         (sig, f"composite score {sig.score:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
+            #               f"(regime weight {weight:.2f})")
+            #     )
+            # else:
+            #     entries.append(sig)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             weight = self.regime_weight(sig.strategy, regime)
+            if weight <= 0.0:
+                rejected.append(
+                    (sig, f"regime {regime.value if regime else 'UNKNOWN'} incompatible with strategy '{sig.strategy}' (weight 0.0)")
+                )
+                continue
+            ml = self.model.score_action(features, sig.action)
             sig.ml_probability = round(ml, 4)
             sig.score = round(sig.confidence * weight * ml, 4)
             threshold = self._effective_threshold(sig.strategy)
@@ -103,6 +145,7 @@ class SignalPipeline:
                 )
             else:
                 entries.append(sig)
+            # =============================================================================
 
         # One entry per symbol: highest composite score wins
         if entries:

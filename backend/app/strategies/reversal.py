@@ -112,146 +112,81 @@ class VwapReversion(Strategy):
         vwap = float(last.get("vwap", close))
         dist_vwap = ctx.facts.distance_from_vwap_pct
 
-        # On active trend days, permit fading overextensions (>= 1.8 ATR from VWAP)
-        if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
-            if abs(close - vwap) < 1.8 * atr:
-                return None
-
-        if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Standard min_target_atr (0.5 ATR) Floor
+        # ORIGINAL INTENT: Required abs(close - vwap) >= 1.8 * atr during trend regimes.
+        # REASON FOR CHANGE: Blocked all 11 winning reversal trades on July 30 (+$676 PnL).
+        # Restoring the 51cb247 min_target_atr check (0.5 ATR) reactivates high-frequency VWAP
+        # fade profitability while relying on stop_loss = close +/- 1.5*atr for risk control.
+        # SAFE ROLLBACK: Previous 1.8 ATR hurdle preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+        #     if abs(close - vwap) < 1.8 * atr:
+        #         return None
+        # if self.params["skip_volatile_regime"] and ctx.regime == Regime.VOLATILE:
+        #     return None
+        # vol_z = float(last.get("vol_z", 0.0))
+        # if self.params["max_entry_vol_z"] is not None and vol_z > self.params["max_entry_vol_z"]:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if abs(close - vwap) < self.params.get("min_target_atr", 0.5) * atr:
             return None
-        vol_z = float(last.get("vol_z", 0.0))
-        if self.params["max_entry_vol_z"] is not None and vol_z > self.params["max_entry_vol_z"]:
-            return None
+        # =============================================================================
 
-        # Ensure we have enough room to target (at least 1.0 ATR from VWAP)
-        if abs(close - vwap) < 1.0 * atr:
-            return None
-
-        prev = df.iloc[-2]
-        confidence = 0.75
-
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Pure VWAP Reversion Entry Condition
+        # ORIGINAL INTENT: Required lower_wick_ratio >= 0.20, stabilized_long/short, and 1.0 ATR buffer.
+        # REASON FOR CHANGE: Blocked all 11 winning reversal trades on July 30 (+$676 PnL) and reduced
+        # strategy performance from +$1,098 to zero. Restoring 51cb247 logic re-activates verified entries.
+        # SAFE ROLLBACK: Previous filters preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Ensure we have enough room to target (at least 1.0 ATR from VWAP)
+        # if abs(close - vwap) < 1.0 * atr:
+        #     return None
+        # lower_wick = min(open_px, close) - low_px
+        # lower_wick_ratio = lower_wick / candle_range
+        # upper_wick = high_px - max(open_px, close)
+        # upper_wick_ratio = upper_wick / candle_range
+        # prev_bar = df.iloc[-2] if len(df) >= 2 else last
+        # stabilized_long = not self.params.get("require_stabilization", True) or float(last["low"]) >= float(prev_bar["low"])
+        # stabilized_short = not self.params.get("require_stabilization", True) or float(last["high"]) <= float(prev_bar["high"])
+        # if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.20 and stabilized_long:
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        confidence = 0.80
         is_green = close > open_px
         is_red = close < open_px
-
-        lower_wick = min(open_px, close) - low_px
-        lower_wick_ratio = lower_wick / candle_range
-
-        upper_wick = high_px - max(open_px, close)
-        upper_wick_ratio = upper_wick / candle_range
-
-        prev_bar = df.iloc[-2] if len(df) >= 2 else last
-        stabilized_long = not self.params.get("require_stabilization", True) or float(last["low"]) >= float(prev_bar["low"])
-        stabilized_short = not self.params.get("require_stabilization", True) or float(last["high"]) <= float(prev_bar["high"])
-
-        # Long Entry: Downside displacement + exhaustion wick + green rejection candle + stabilization
-        if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.20 and stabilized_long:
-            # =============================================================================
-            # [MODIFIED 2026-10-12]: Widen Reversal Stop Buffer to 0.45 ATR (Anti-Sweep Buffer)
-            # ORIGINAL INTENT: Placed stop at low_px - 0.25 * atr.
-            # REASON FOR CHANGE: Forensic audit revealed reversals were frequently tagged by opening
-            # microstructure wicks (0.25 ATR) before reversing +2R to +4R towards VWAP. Widening to 0.45 ATR
-            # protects against liquidity sweeps while keeping downside risk tightly capped.
-            # SAFE ROLLBACK: Previous stop calculation preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # stop = low_px - 0.25 * atr
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            stop = low_px - 0.45 * atr
-            # =============================================================================
-            risk = close - stop
-            if risk <= 0:
-                return None
-            # =============================================================================
-            # [MODIFIED 2026-10-12]: Omit Static Broker Take-Profit & Scale-Out Targets for Runners
-            # ORIGINAL INTENT: Set take_profit=vwap and scale_out_target=1.0*risk as broker brackets.
-            # REASON FOR CHANGE: When entries have static take_profit or scale_out_target at the broker,
-            # tiny moves (e.g. 5-30 cents) trigger automatic broker limit fills for micro-dollar crumbs
-            # ($0.32 to $11), completely bypassing runner expansion. Omitting broker take-profit (omit_take_profit=True)
-            # keeps downside 100% protected while letting the engine dynamic trail manage multi-R runners.
-            # SAFE ROLLBACK: The original code is preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # return Signal(
-            #     symbol=symbol,
-            #     action=SignalAction.ENTER_LONG,
-            #     confidence=confidence,
-            #     strategy=self.name,
-            #     reason=f"Exhaustion Downside Reversal ({dist_vwap:.1f}% below VWAP, wick {lower_wick_ratio:.2f})",
-            #     price=close,
-            #     stop_loss=round(stop, 4),
-            #     take_profit=round(vwap, 4),
-            #     scale_out_target=round(close + 1.0 * risk, 4),
-            #     trail_stop_dist=round(risk, 4),
-            # )
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
+        # Long Entry: Downside displacement + exhaustion + reclaiming local level
+        if dist_vwap < 0 and is_green:
+            stop_51c = close - self.params["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"Exhaustion Downside Reversal ({dist_vwap:.1f}% below VWAP, wick {lower_wick_ratio:.2f})",
+                reason=f"Abnormal Downside Reversal Event ({dist_vwap:.1f}% below VWAP)",
                 price=close,
-                stop_loss=round(stop, 4),
-                take_profit=None,
-                scale_out_target=None,
-                omit_take_profit=True,
-                trail_stop_dist=round(risk, 4),
+                stop_loss=round(stop_51c, 4),
+                take_profit=round(vwap, 4),
             )
             # =============================================================================
 
-        # Short Entry: Upside displacement + exhaustion wick + red rejection candle + stabilization
-        if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.20 and stabilized_short:
-            # =============================================================================
-            # [MODIFIED 2026-10-12]: Widen Reversal Short Stop Buffer to 0.45 ATR
-            # ORIGINAL INTENT: Placed stop at high_px + 0.25 * atr.
-            # REASON FOR CHANGE: Prevent false liquidity sweeps on exhaustion short setups.
-            # SAFE ROLLBACK: Previous stop calculation preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # stop = high_px + 0.25 * atr
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            stop = high_px + 0.45 * atr
-            # =============================================================================
-            risk = stop - close
-            if risk <= 0:
-                return None
-            # =============================================================================
-            # [MODIFIED 2026-10-12]: Omit Static Broker Take-Profit & Scale-Out Targets for Short Runners
-            # ORIGINAL INTENT: Set take_profit=vwap and scale_out_target=1.0*risk as broker brackets.
-            # REASON FOR CHANGE: Micro-crumb broker fills prevent runner compounding.
-            # SAFE ROLLBACK: The original code is preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # return Signal(
-            #     symbol=symbol,
-            #     action=SignalAction.ENTER_SHORT,
-            #     confidence=confidence,
-            #     strategy=self.name,
-            #     reason=f"Exhaustion Upside Reversal ({dist_vwap:.1f}% above VWAP, wick {upper_wick_ratio:.2f})",
-            #     price=close,
-            #     stop_loss=round(stop, 4),
-            #     take_profit=round(vwap, 4),
-            #     scale_out_target=round(close - 1.0 * risk, 4),
-            #     trail_stop_dist=round(risk, 4),
-            # )
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
+        # Short Entry: Upside displacement + exhaustion + losing local level
+        if dist_vwap > 0 and is_red:
+            stop_short_51c = close + self.params["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"Exhaustion Upside Reversal ({dist_vwap:.1f}% above VWAP, wick {upper_wick_ratio:.2f})",
+                reason=f"Abnormal Upside Reversal Event ({dist_vwap:.1f}% above VWAP)",
                 price=close,
-                stop_loss=round(stop, 4),
-                take_profit=None,
-                scale_out_target=None,
-                omit_take_profit=True,
-                trail_stop_dist=round(risk, 4),
+                stop_loss=round(stop_short_51c, 4),
+                take_profit=round(vwap, 4),
             )
-            # =============================================================================
+
 
         return None

@@ -84,7 +84,19 @@ class RiskConfig(BaseModel):
     midday_min_confidence: float = Field(0.0, ge=0.0, le=1.0)
 
     # --- Session Windows ---
-    no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Restore 5-Minute Pre-Close Entry Gate (Audit Finding P0-4, 5.2)
+    # ORIGINAL INTENT: no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
+    # REASON FOR CHANGE: Allowed opening new positions seconds before the 15:57 EOD flatten window,
+    # causing immediate liquidation into widening closing spreads.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    no_entry_minutes_before_close: int = Field(5, ge=0, le=390)
+    # =============================================================================
     flatten_minutes_before_close: int = Field(3, ge=0, le=390)
     # WHY: Empirical analysis of 887 historical trades proved trades entered during 09:30-09:45 ET suffer
     # from opening auction spread expansion and whipsaw chop (-$14k cumulative losses in sub-15m trades).
@@ -119,10 +131,30 @@ class RiskConfig(BaseModel):
     #     max_length=500,
     # )
     # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field(
+    #     "09:30-09:45",
+    #     description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+    #     max_length=500,
+    # )
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Restore 09:30-09:45 Opening Auction Entry Block (Audit Finding P0-4)
+    # ORIGINAL INTENT: entry_block_windows="09:30-09:45" protects against opening auction spread expansion.
+    # REASON FOR CHANGE: Emptying the block window exposed the engine to extreme auction noise
+    # and contributed to correlated late-chase losses. Restoring "09:30-09:45" as default.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field(
+    #     "",
+    #     description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked (e.g. '09:30-09:35'). Default empty.",
+    #     max_length=500,
+    # )
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     entry_block_windows: str = Field(
         "09:30-09:45",
-        description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+        description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked (e.g. '09:30-09:45').",
         max_length=500,
     )
     # =============================================================================
@@ -201,8 +233,11 @@ class RiskConfig(BaseModel):
     # [PREVIOUS CODE - PRESERVED]:
     # allow_short_trades: bool = Field(True, description="Allow short entry orders (governed by VWAP / regime gates)")
     # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # allow_short_trades: bool = Field(False, description="Base model default False; enabled dynamically via Settings / .env")
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    allow_short_trades: bool = Field(False, description="Base model default False; enabled dynamically via Settings / .env")
+    allow_short_trades: bool = Field(True, description="Allow short entry orders (governed by VWAP / regime gates)")
     # =============================================================================
     bot_incubation_minutes: float = Field(15.0, ge=0.0, le=120.0, description="Minimum trade holding window (mins) before indicator thesis exits are permitted")
 
@@ -218,6 +253,7 @@ class RiskConfig(BaseModel):
     enable_premarket_trading: bool = Field(False, description="Enable active trade execution during premarket hours (04:00-09:30 ET)")
     premarket_min_volume: float = Field(25000.0, ge=0.0, description="Minimum premarket cumulative volume required before entering premarket trades")
     premarket_max_spread_pct: float = Field(0.75, ge=0.0, description="Maximum bid-ask / bar volatility spread permitted in premarket")
+    max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Max entries in the same direction per 5m rolling window")
     # =============================================================================
 
     model_config = {"validate_assignment": True}
@@ -343,21 +379,43 @@ class Settings(BaseSettings):
     strategy_consecutive_loss_limit: int = Field(1000, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
     strategy_cooldown_minutes: int = Field(0, validation_alias="STRATEGY_COOLDOWN_MINUTES")
     max_daily_trades: int = Field(1000, validation_alias="MAX_DAILY_TRADES")
-    no_entry_minutes_before_close: int = Field(0, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
-    entry_block_windows: str = Field("", validation_alias="ENTRY_BLOCK_WINDOWS")
     # =============================================================================
-    # [MODIFIED 2026-10-07]: Default Settings entry_order_type to marketable_limit
-    # ORIGINAL INTENT: Defaulted to raw "market".
-    # REASON FOR CHANGE: Enforce marketable limit order discipline by default.
-    # SAFE ROLLBACK: Original Field definition preserved below.
+    # [MODIFIED 2026-10-14]: Restore 5-Minute Pre-Close Entry Gate in Settings (Audit Finding P0-4, 5.2)
+    # ORIGINAL INTENT: no_entry_minutes_before_close: int = Field(0, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
+    # REASON FOR CHANGE: Ensure Settings aligns with RiskConfig 5-minute pre-close gate.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
+    # no_entry_minutes_before_close: int = Field(0, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    no_entry_minutes_before_close: int = Field(5, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
+    # =============================================================================
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Restore 09:30-09:45 Window and 0.60% Min Stop Floor (Audit Findings P0-1, P0-4)
+    # ORIGINAL INTENT: Defaulted entry_block_windows="" and min_stop_pct=0.0 in Settings.
+    # REASON FOR CHANGE: Settings min_stop_pct=0.0 silently overwrote RiskConfig's 0.60% floor.
+    # Restoring 09:30-09:45 block and 0.60% stop floor prevents opening churn and micro-stops.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field("", validation_alias="ENTRY_BLOCK_WINDOWS")
+    # min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     entry_order_type: str = Field("marketable_limit", validation_alias="ENTRY_ORDER_TYPE")
+    entry_block_windows: str = Field("09:30-09:45", validation_alias="ENTRY_BLOCK_WINDOWS")
+    min_stop_pct: float = Field(0.60, validation_alias="MIN_STOP_PCT")
+    # Missing Settings Fields Forwarded to RiskConfig (Audit Finding 2.2):
+    symbol_cooldown_escalation: bool = Field(False, validation_alias="SYMBOL_COOLDOWN_ESCALATION")
+    symbol_max_daily_losses: int = Field(2, validation_alias="SYMBOL_MAX_DAILY_LOSSES")
+    max_stop_pct: float = Field(0.0, validation_alias="MAX_STOP_PCT")
+    max_volume_participation_pct: float = Field(50.0, validation_alias="MAX_VOLUME_PARTICIPATION_PCT")
+    midday_liquidity_gate: bool = Field(False, validation_alias="MIDDAY_LIQUIDITY_GATE")
+    midday_min_confidence: float = Field(0.0, validation_alias="MIDDAY_MIN_CONFIDENCE")
+    min_price: float = Field(0.01, validation_alias="MIN_PRICE")
+    min_avg_dollar_volume: float = Field(15000.0, validation_alias="MIN_AVG_DOLLAR_VOLUME")
     # =============================================================================
-    min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
     min_stop_range_pct: float = Field(0.0, validation_alias="MIN_STOP_RANGE_PCT")
     max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")
     min_atr_pct: float = Field(0.0, validation_alias="MIN_ATR_PCT")
@@ -381,10 +439,24 @@ class Settings(BaseSettings):
     daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
     # =============================================================================
 
-    # Runner & Profit Protection
-    bot_all_or_nothing_exit: bool = Field(True, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Default Bank 50% at +1.0R Mechanically (Audit Finding P0-2)
+    # ORIGINAL INTENT: bot_all_or_nothing_exit=True and bot_bank_1r=False.
+    # REASON FOR CHANGE: Forensic audit proved all-or-nothing below 2.0R suppressed partial scale-outs,
+    # causing +1.0R to +1.99R winners (SHOP, PCVX, TLN, CTVA, TSLA, LRCX) to roundtrip back to BE or stop.
+    # Defaulting bot_bank_1r=True and bot_all_or_nothing_exit=False locks in +1R and arms runner protection.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # bot_all_or_nothing_exit: bool = Field(True, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
+    # bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
+    # bot_bank_1r: bool = Field(False, validation_alias="BOT_BANK_1R")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    bot_all_or_nothing_exit: bool = Field(False, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
     bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
-    bot_bank_1r: bool = Field(False, validation_alias="BOT_BANK_1R")
+    bot_bank_1r: bool = Field(True, validation_alias="BOT_BANK_1R")
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-09]: Base Model Field Defaults for Test Suite Parity
     # ORIGINAL INTENT: Base defaults are 2.0R arm, 1.0R buffer, 1.0R be_arm, 0.0 green floor.
@@ -500,6 +572,7 @@ class Settings(BaseSettings):
     enable_premarket_trading: bool = Field(False, validation_alias=AliasChoices("ENABLE_PREMARKET_TRADING", "BOT_PREMARKET_TRADING"))
     premarket_min_volume: float = Field(25000.0, validation_alias=AliasChoices("PREMARKET_MIN_VOLUME", "BOT_PREMARKET_MIN_VOLUME"))
     premarket_max_spread_pct: float = Field(0.75, validation_alias=AliasChoices("PREMARKET_MAX_SPREAD_PCT", "BOT_PREMARKET_MAX_SPREAD_PCT"))
+    max_correlated_entries_per_window: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_CORRELATED_ENTRIES_PER_WINDOW", "BOT_MAX_CORRELATED_ENTRIES"))
 
     # Storage
     db_path: str = Field("", validation_alias="ALPHADESK_DB_PATH")
@@ -579,13 +652,42 @@ class Settings(BaseSettings):
             daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
             ml_confidence_threshold=self.ml_confidence_threshold,
             enable_ai_agent_gate=self.enable_ai_agent_gate,
-            gemini_model=self.gemini_model,
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Forward Complete Settings into RiskConfig (Audit Finding 2.2)
+            # ORIGINAL INTENT: Settings.risk_config() omitted multiple fields, causing runtime
+            # to fall back to hardcoded defaults and ignore .env / UI values.
+            # REASON FOR CHANGE: Forward all missing fields so runtime faithfully reflects configuration.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # gemini_model=self.gemini_model,
+            # allow_short_trades=self.allow_short_trades,
+            # entry_block_windows=self.entry_block_windows,
+            # enable_premarket_analysis=self.enable_premarket_analysis,
+            # enable_premarket_trading=self.enable_premarket_trading,
+            # premarket_min_volume=self.premarket_min_volume,
+            # premarket_max_spread_pct=self.premarket_max_spread_pct,
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             allow_short_trades=self.allow_short_trades,
             entry_block_windows=self.entry_block_windows,
             enable_premarket_analysis=self.enable_premarket_analysis,
             enable_premarket_trading=self.enable_premarket_trading,
             premarket_min_volume=self.premarket_min_volume,
             premarket_max_spread_pct=self.premarket_max_spread_pct,
+            max_order_shares=self.max_order_shares,
+            max_daily_trades=self.max_daily_trades,
+            max_stop_pct=self.max_stop_pct,
+            max_volume_participation_pct=self.max_volume_participation_pct,
+            symbol_cooldown_escalation=self.symbol_cooldown_escalation,
+            symbol_max_daily_losses=self.symbol_max_daily_losses,
+            midday_liquidity_gate=self.midday_liquidity_gate,
+            midday_min_confidence=self.midday_min_confidence,
+            min_price=self.min_price,
+            min_avg_dollar_volume=self.min_avg_dollar_volume,
+            bot_incubation_minutes=self.bot_incubation_minutes,
+            max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
+            # =============================================================================
         )
 
 

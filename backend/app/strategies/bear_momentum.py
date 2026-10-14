@@ -9,14 +9,38 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.core.domain import OrderSide, Signal, SignalAction
+# =============================================================================
+# [MODIFIED 2026-10-14]: Import Regime enum for macro SPY alignment guard
+# ORIGINAL INTENT: Regime was not imported, causing self.Regime to fail with AttributeError.
+# REASON FOR CHANGE: Fix runtime crash when checking SPY trend regime.
+# SAFE ROLLBACK: Preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# from app.core.domain import OrderSide, Signal, SignalAction
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
+# =============================================================================
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
 
 
 @register
 class BearMomentum(Strategy):
-    enabled_by_default = True
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Align BearMomentum default status with __init__.py specification
+    # ORIGINAL INTENT: Documented as 'Experimental (disabled by default; enable via strategy config)',
+    # but enabled_by_default was set to True.
+    # REASON FOR CHANGE: Activating uncalibrated bear momentum by default caused 5 consecutive
+    # counter-trend short losses (-$310.45) on July 30 and triggered strategy circuit breakers.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enabled_by_default = True
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enabled_by_default = False
+    # =============================================================================
     name = "bear_momentum"
     description = "Bear-side EMA momentum variant: wider stops, breakeven logic, no hard TP"
     default_params = {
@@ -356,7 +380,19 @@ class BearMomentum(Strategy):
             # Macro Market Trend Alignment Guard:
             # Do not short if SPY is in a confirmed bull trend above VWAP,
             # unless the stock shows severe relative weakness (rs_score < 0.35)
-            spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == self.Regime.TREND_UP
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Fix self.Regime.TREND_UP AttributeError (Audit Finding P0-6)
+            # ORIGINAL INTENT: Do not short if SPY is in a confirmed bull trend above VWAP.
+            # REASON FOR CHANGE: self.Regime does not exist on BearMomentum; it raised
+            # AttributeError whenever SPY data was present and evaluated.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == self.Regime.TREND_UP
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP
+            # =============================================================================
             rs = getattr(ctx, "rs_score", None)
             if spy_bullish and rs is not None and rs > 0.35:
                 return None

@@ -413,6 +413,11 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
             end = utcnow()
             start = end - timedelta(days=body.days or 5)
 
+        # Use user-specified strategies or inherit live engine strategy enabled/disabled states
+        strat_overrides = body.strategies
+        if strat_overrides is None and hasattr(engine, "strategies"):
+            strat_overrides = {s.name: {"enabled": s.enabled, "params": s.params} for s in engine.strategies}
+
         params = BacktestParams(
             symbols=[s.upper() for s in body.symbols],
             start=start,
@@ -420,7 +425,7 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
             starting_cash=body.starting_cash,
             use_ml_gate=body.use_ml_gate,
             disable_scanner=body.disable_scanner,
-            strategies=body.strategies,
+            strategies=strat_overrides,
             risk=engine.risk_config,
         )
         try:

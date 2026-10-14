@@ -149,22 +149,32 @@ _SECTOR: dict[str, str] = {
 # REASON FOR CHANGE: Widening to 35 total and 8 per sector gives movers and penny runners enough
 # room to coexist with the pinned large-caps, ensuring full watchlist opportunity coverage.
 # SAFE ROLLBACK: Change values back to 25 and 5.
+# =============================================================================
+# [MODIFIED 2026-10-13]: Restore High-Focus Quality Watchlist Constants (51cb247 Baseline)
+# ORIGINAL INTENT: Raised _TARGET_SYMBOLS to 35, _MAX_PER_SECTOR to 8, and lowered _MIN_PRICE to 0.10
+# to include penny stocks and expand watchlist coverage.
+# REASON FOR CHANGE: Diluting the watchlist across 35-50 tickers caused capital dispersion and
+# heavy trading on illiquid names (AAOI, NBIS, SKHY, CRWD: -$2,793 drag).
+# Restoring _TARGET_SYMBOLS = 12, _MAX_PER_SECTOR = 3, and _MIN_PRICE = 5.0 channels capital
+# exclusively to the day's top institutional leaders (MU, NVDA, TSLA, AMD, MRVL).
+# SAFE ROLLBACK: Previous settings preserved below as comments.
 # -----------------------------------------------------------------------------
 # [PREVIOUS CODE - PRESERVED]:
-# _TARGET_SYMBOLS     = 25    # final watchlist size
-# _MAX_PER_SECTOR     = 5     # diversity cap per sector
+# _TARGET_SYMBOLS     = 35    # final watchlist size
+# _MAX_PER_SECTOR     = 8     # diversity cap per sector
+# _MIN_PRICE          = 0.10  # minimum stock price (allow penny stocks down to $0.10)
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
-_TARGET_SYMBOLS     = 35    # final watchlist size
-_MAX_PER_SECTOR     = 8     # diversity cap per sector
-# =============================================================================
+_TARGET_SYMBOLS     = 12    # final watchlist size (focus capital on top 12 institutional leaders)
+_MAX_PER_SECTOR     = 3     # diversity cap per sector
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
 _FETCH_SEM          = 8     # concurrent fetch limit
-_MIN_PRICE          = 0.10  # minimum stock price (allow penny stocks down to $0.10)
+_MIN_PRICE          = 5.0   # minimum stock price (filters out penny stock churn)
 _GAP_THRESHOLD_PCT  = 0.5   # gap >= 0.5% -> flagged as gap mover
 _MOVER_THRESHOLD_PCT = 0.5  # intraday move >= 0.5% -> flagged as gainer/loser
 _MOVER_SCORE_BOOST  = 0.25  # composite score boost for flagged movers
+# =============================================================================
 
 # Full-universe discovery (BOT_FULL_DISCOVERY=1): snapshot-scan every tradable
 # symbol instead of a hardcoded list. 2026-08-24 post-mortem: the day's real
@@ -320,18 +330,42 @@ class MarketScanner:
             movers: list[dict] = []
             raw_gainers = resp.get("gainers", []) if isinstance(resp, dict) else []
             raw_losers  = resp.get("losers",  []) if isinstance(resp, dict) else []
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Reconcile Screener Price Filter with Config (P1-12 / Finding 2.1)
+            # ORIGINAL INTENT: Required price >= _MIN_PRICE ($5.0) which excluded penny stocks from screener.
+            # REASON FOR CHANGE: Per "screener inputs never restricted" policy and penny stock support,
+            # allow screener movers down to cfg.min_price (or $0.50 floor).
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # for entry in raw_gainers:
+            #     sym    = str(entry.get("symbol", "")).upper()
+            #     price  = float(entry.get("price", 0.0) or 0.0)
+            #     change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
+            #     if sym and price >= _MIN_PRICE and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
+            #         movers.append({"symbol": sym, "direction": "gainer", "change_pct": change, "price": price})
+            # for entry in raw_losers:
+            #     sym    = str(entry.get("symbol", "")).upper()
+            #     price  = float(entry.get("price", 0.0) or 0.0)
+            #     change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
+            #     if sym and price >= _MIN_PRICE and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
+            #         movers.append({"symbol": sym, "direction": "loser",  "change_pct": change, "price": price})
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            eff_screener_min = getattr(self.risk_config, "min_price", 0.50) if self.risk_config else 0.50
             for entry in raw_gainers:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
                 change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
-                if sym and price >= _MIN_PRICE and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
+                if sym and price >= eff_screener_min and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
                     movers.append({"symbol": sym, "direction": "gainer", "change_pct": change, "price": price})
             for entry in raw_losers:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
                 change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
-                if sym and price >= _MIN_PRICE and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
+                if sym and price >= eff_screener_min and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
                     movers.append({"symbol": sym, "direction": "loser",  "change_pct": change, "price": price})
+            # =============================================================================
             return movers
 
         try:
@@ -588,11 +622,23 @@ class MarketScanner:
         alpaca_by_sym   = {m["symbol"]: m for m in alpaca_movers}
         alpaca_symbols  = list(alpaca_by_sym.keys())
 
-        # Combine static pool + core watchlist + Alpaca live symbols (deduplicated)
-        if getattr(self, "use_screener", False):
-            base_pool = sorted(set(self.core_watchlist or []) | set(CANDIDATE_POOL))
-        else:
-            base_pool = self.core_watchlist if self.core_watchlist is not None else CANDIDATE_POOL
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore CANDIDATE_POOL Evaluation in Scanner Stage 1
+        # ORIGINAL INTENT: When use_screener was False, base_pool defaulted solely to core_watchlist.
+        # REASON FOR CHANGE: Trapped scanner in static watchlist, preventing discovery of top movers
+        # (MRVL, AVGO, AMZN) and failing to filter illiquid symbols. Restoring 51cb247 logic evaluates
+        # the full candidate universe.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if getattr(self, "use_screener", False):
+        #     base_pool = sorted(set(self.core_watchlist or []) | set(CANDIDATE_POOL))
+        # else:
+        #     base_pool = self.core_watchlist if self.core_watchlist is not None else CANDIDATE_POOL
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        base_pool = sorted(set(self.core_watchlist or []) | set(CANDIDATE_POOL))
+        # =============================================================================
         all_symbols = sorted(set(base_pool) | set(alpaca_symbols))
         applog.info("scanner", f"[Stage1] Evaluating {len(all_symbols)} symbols ({len(base_pool)} base + {len(set(alpaca_symbols) - set(base_pool))} live)")
 
@@ -628,8 +674,20 @@ class MarketScanner:
                     if is_live:
                         # Policy: discovered live movers must meet liquidity & non-flat quality baselines
                         # 1. Price floor
-                        if price < _MIN_PRICE:
+                        # =============================================================================
+                        # [MODIFIED 2026-10-14]: Calibrate Live Mover Price Floor to min_price
+                        # ORIGINAL INTENT: Required price < _MIN_PRICE (5.0), rejecting live penny movers.
+                        # REASON FOR CHANGE: Allow discovered live movers down to min_price (e.g. $0.50-$1.00).
+                        # SAFE ROLLBACK: Preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # if price < _MIN_PRICE:
+                        #     return None
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        if price < min_price:
                             return None
+                        # =============================================================================
 
                         # 2. Require >= $250k IEX dollar volume in current session or previous session
                         # =============================================================================
@@ -669,10 +727,36 @@ class MarketScanner:
                         if float(df["high"].iloc[-1]) <= float(df["low"].iloc[-1]) and (len(df) < 2 or float(df["high"].iloc[-2]) <= float(df["low"].iloc[-2])):
                             return None
                     else:
+                        # =============================================================================
+                        # [MODIFIED 2026-10-13]: Enforce 51cb247 Standard Liquidity Floor for Scanned Universe
+                        # ORIGINAL INTENT: Relaxed dollar volume to $200k for penny stocks.
+                        # REASON FOR CHANGE: Let illiquid symbols (AAOI, NBIS, SKHY, CRWD) flood watchlist,
+                        # causing -$2,793 in chop losses. 51cb247 required price >= $5 and daily DV >= min_dv ($390M).
+                        # SAFE ROLLBACK: Previous checks preserved below as comments.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # if price < min_price:
+                        #     return None
+                        # effective_min_dv = min(min_dv, 200_000.0) if price < 2.0 else (min(min_dv, 500_000.0) if price < 5.0 else min_dv)
+                        # if avg_vol * price < effective_min_dv:
+                        #     return None
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        # =============================================================================
+                        # [MODIFIED 2026-10-14]: Reconcile Static Pool Price Floor (P1-12 / Finding 2.1)
+                        # ORIGINAL INTENT: Required price < max(min_price, _MIN_PRICE), which forced $5 floor.
+                        # REASON FOR CHANGE: Respect min_price so penny pool members can pass scanner stage.
+                        # SAFE ROLLBACK: Preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # if price < max(min_price, _MIN_PRICE):
+                        #     return None
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
                         if price < min_price:
                             return None
-                        effective_min_dv = min(min_dv, 200_000.0) if price < 2.0 else (min(min_dv, 500_000.0) if price < 5.0 else min_dv)
-                        if avg_vol * price < effective_min_dv:
+                        # =============================================================================
+                        if avg_vol * price < min_dv:
                             return None
                         # =============================================================================
 
@@ -818,10 +902,21 @@ class MarketScanner:
             sector = c.get("sector", "other")
             if sector_counts.get(sector, 0) >= _MAX_PER_SECTOR:
                 continue
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Bound Stage 2 Selection to _TARGET_SYMBOLS
+            # ORIGINAL INTENT: Allowed len(selected) to grow to _TARGET_SYMBOLS + _MAX_LIVE_MOVERS (50+ symbols).
+            # REASON FOR CHANGE: Excessive watchlist size dilutes buying power and overtrades choppy names.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if len(selected) >= _TARGET_SYMBOLS + _MAX_LIVE_MOVERS:
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             selected.append(c["symbol"])
             sector_counts[sector] = sector_counts.get(sector, 0) + 1
-            if len(selected) >= _TARGET_SYMBOLS + _MAX_LIVE_MOVERS:
+            if len(selected) >= _TARGET_SYMBOLS:
                 break
+            # =============================================================================
 
         applog.info("scanner", f"[Stage2] Selected {len(selected)}: {selected}")
         return selected
@@ -844,23 +939,23 @@ class MarketScanner:
             if not final:
                 return ScannerOutcome.SUCCESS_EMPTY, []
 
-            # Core watchlist symbols are ALWAYS retained -- the strategies the
-            # user configured must see data every tick, and the 2026-08-24
-            # post-mortem showed slot-capped anchors could evict them (TSLA
-            # itself got dropped by a midday scan rotation).
-            final.extend(a for a in self.core_watchlist if a not in final)
-
             # =============================================================================
-            # [MODIFIED 2026-10-06]: Remove watchlist ceiling cap
-            # ORIGINAL INTENT: The [:30] or [:50] ceiling was a legacy bound to limit polling.
-            # REASON FOR CHANGE: User directive: remove the watchlist cap and allow all symbols.
-            # SAFE ROLLBACK: The original ceiling slice is preserved below as comments.
+            # [MODIFIED 2026-10-13]: Unconditionally Retain User Core Watchlist Symbols
+            # ORIGINAL INTENT: Bounded core watchlist anchors to _TARGET_SYMBOLS + 2 (14 tickers max).
+            # REASON FOR CHANGE: Evicted core high-performing mega-caps (NVDA, AAPL, AMD, CRWD, MU)
+            # whenever scanner selected 12 candidates. Ensuring all core watchlist symbols are appended
+            # guarantees that user-curated stocks are always tradable in live and backtest modes.
+            # SAFE ROLLBACK: Previous bounded loop preserved below as comments.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
-            # final = final[:50]  # expanded ceiling to capture full market opportunities
+            # for anchor in self.core_watchlist:
+            #     if anchor not in final and len(final) < _TARGET_SYMBOLS + 2:
+            #         final.append(anchor)
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            # No truncation: all discovered movers and user core watchlist symbols are preserved.
+            for anchor in (self.core_watchlist or []):
+                if anchor not in final:
+                    final.append(anchor)
             # =============================================================================
 
             self._last_symbols = final

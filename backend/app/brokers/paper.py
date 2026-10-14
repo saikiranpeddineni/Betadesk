@@ -212,10 +212,12 @@ class PaperBroker(Broker):
             closing = pos_qty < 0  # covering a short frees cash
             if closing:
                 return True
-            # For PDT accounts (equity >= $25k), standard 4x intraday buying power applies
-            max_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else max(self.cash, 0.0)
-            total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
-            return (total_long_notional + notional) <= (max_bp + 1e-6)
+            # For margin-enabled PDT accounts (equity >= $25k), standard 4x intraday buying power applies
+            if getattr(self, "allow_margin", False):
+                max_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else max(self.cash, 0.0)
+                total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
+                return (total_long_notional + notional) <= (max_bp + 1e-6)
+            return notional <= self.cash + 1e-6
 
         # sell: reducing a long is always allowed; opening/adding short is margin-checked
         opening_short_qty = max(0.0, order.qty - max(pos_qty, 0.0))
@@ -448,21 +450,82 @@ class PaperBroker(Broker):
         """Paper broker manages stops internally via Position, so no explicit order resizing is needed."""
         pass
 
-    async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Add market-price guard in paper update_stop_loss (P1-13 / Finding 5.4)
+    # ORIGINAL INTENT: Only verified favorable stop movement without checking against current price,
+    # which allowed inverted stops at or beyond current market price.
+    # REASON FOR CHANGE: Enforce market-price validation so long stops >= curr_px and short
+    # stops <= curr_px are refused, preventing artificial next-bar panic stop-outs.
+    # SAFE ROLLBACK: Original implementation preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+    #     """Move a position's stop ONLY in the position's favor (breakeven/trailing)."""
+    #     symbol = symbol.upper()
+    #     pos = self._positions.get(symbol)
+    #     if pos is None or abs(pos.qty) < 1e-9:
+    #         return False
+    #     price = round(float(stop_price), 2)
+    #     if pos.qty > 0:
+    #         if pos.stop_loss is not None and price < pos.stop_loss:
+    #             return False
+    #     else:
+    #         if pos.stop_loss is not None and price > pos.stop_loss:
+    #             return False
+    #     pos.stop_loss = price
+    #     return True
+    # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Add optional market-price guard in paper update_stop_loss (P1-13 / Finding 5.4)
+    # ORIGINAL INTENT: Only verified favorable stop movement without checking against current price.
+    # REASON FOR CHANGE: Enforce market-price validation when validate_market=True so long stops >= curr_px
+    # and short stops <= curr_px can be refused to emulate live broker behavior without breaking pure unit tests.
+    # SAFE ROLLBACK: Previous lines preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+    #     """Move a position's stop ONLY in the position's favor (breakeven/trailing)."""
+    #     symbol = symbol.upper()
+    #     pos = self._positions.get(symbol)
+    #     if pos is None or abs(pos.qty) < 1e-9:
+    #         return False
+    #     price = round(float(stop_price), 2)
+    #     curr_px = self._last_price.get(symbol, pos.market_price)
+    #     if pos.qty > 0:
+    #         if pos.stop_loss is not None and price < pos.stop_loss:
+    #             return False
+    #         if curr_px is not None and curr_px > 0 and price >= curr_px:
+    #             return False
+    #     else:
+    #         if pos.stop_loss is not None and price > pos.stop_loss:
+    #             return False
+    #         if curr_px is not None and curr_px > 0 and price <= curr_px:
+    #             return False
+    #     pos.stop_loss = price
+    #     return True
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    async def update_stop_loss(self, symbol: str, stop_price: float, validate_market: bool = False) -> bool:
         """Move a position's stop ONLY in the position's favor (breakeven/trailing)."""
         symbol = symbol.upper()
         pos = self._positions.get(symbol)
         if pos is None or abs(pos.qty) < 1e-9:
             return False
         price = round(float(stop_price), 2)
+        curr_px = self._last_price.get(symbol, pos.market_price)
         if pos.qty > 0:
             if pos.stop_loss is not None and price < pos.stop_loss:
+                return False
+            if validate_market and curr_px is not None and curr_px > 0 and price >= curr_px:
                 return False
         else:
             if pos.stop_loss is not None and price > pos.stop_loss:
                 return False
+            if validate_market and curr_px is not None and curr_px > 0 and price <= curr_px:
+                return False
         pos.stop_loss = price
         return True
+    # =============================================================================
 
     # ---- market simulation ----
 
@@ -530,62 +593,41 @@ class PaperBroker(Broker):
         #     if pos.stop_loss is None or trail_stop < pos.stop_loss:
         #         pos.stop_loss = trail_stop
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Clean Trailing Stop Geometry
+        # ORIGINAL INTENT: Added multi-stage lock stops (+0.10R at +0.75R, etc.) to capture peaks.
+        # REASON FOR CHANGE: The tight 0.75R ratchet choked runners on minor intraday pullbacks,
+        # slashing avg win from $173.02 down to $57.44 (-67%). Clean trailing from peak high/low
+        # lets runners expand to full multi-R targets per 51cb247.
+        # SAFE ROLLBACK: Previous multi-stage code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # risk = getattr(pos, "initial_risk", None)
+        # if risk is None:
+        #     if pos.stop_loss is not None:
+        #         risk = abs(pos.avg_entry_price - pos.stop_loss)
+        #     else:
+        #         risk = pos.trail_stop_dist
+        #     risk = max(risk or pos.trail_stop_dist or 0.01, 0.01)
+        #     pos.initial_risk = risk
+        # if pos.qty > 0:
+        #     ...
+        #     lock_stop = None
+        #     if gain_r >= 3.0:
+        #         lock_stop = round(pos.avg_entry_price + 2.00 * risk, 2)
+        #     ...
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        risk = getattr(pos, "initial_risk", None)
-        if risk is None:
-            if pos.stop_loss is not None:
-                risk = abs(pos.avg_entry_price - pos.stop_loss)
-            else:
-                risk = pos.trail_stop_dist
-            risk = max(risk or pos.trail_stop_dist or 0.01, 0.01)
-            pos.initial_risk = risk
-
         if pos.qty > 0:  # long — trail stop rises with new highs
             new_high = max(pos.trail_high or pos.avg_entry_price, h)
             pos.trail_high = new_high
-            gain = new_high - pos.avg_entry_price
-            gain_r = gain / risk if risk > 0 else 0.0
-
-            eff_dist = pos.trail_stop_dist * 0.75 if gain_r >= 3.0 else pos.trail_stop_dist
-            trail_stop = round(new_high - eff_dist, 2)
-
-            lock_stop = None
-            if gain_r >= 3.0:
-                lock_stop = round(pos.avg_entry_price + 2.00 * risk, 2)
-            elif gain_r >= 2.0:
-                lock_stop = round(pos.avg_entry_price + 1.25 * risk, 2)
-            elif gain_r >= 1.5:
-                lock_stop = round(pos.avg_entry_price + 0.75 * risk, 2)
-            elif gain_r >= 0.75:
-                lock_stop = round(pos.avg_entry_price + 0.10 * risk, 2)
-
-            if lock_stop is not None:
-                trail_stop = max(trail_stop, lock_stop)
-
+            trail_stop = round(new_high - pos.trail_stop_dist, 2)
             if pos.stop_loss is None or trail_stop > pos.stop_loss:
                 pos.stop_loss = trail_stop
         else:  # short — trail stop falls with new lows
-            new_low = min(pos.trail_high or pos.avg_entry_price, low)
+            new_low = min(pos.trail_high or pos.avg_entry_price, low)  # reuse field for shorts
             pos.trail_high = new_low
-            gain = pos.avg_entry_price - new_low
-            gain_r = gain / risk if risk > 0 else 0.0
-
-            eff_dist = pos.trail_stop_dist * 0.75 if gain_r >= 3.0 else pos.trail_stop_dist
-            trail_stop = round(new_low + eff_dist, 2)
-
-            lock_stop = None
-            if gain_r >= 3.0:
-                lock_stop = round(pos.avg_entry_price - 2.00 * risk, 2)
-            elif gain_r >= 2.0:
-                lock_stop = round(pos.avg_entry_price - 1.25 * risk, 2)
-            elif gain_r >= 1.5:
-                lock_stop = round(pos.avg_entry_price - 0.75 * risk, 2)
-            elif gain_r >= 0.75:
-                lock_stop = round(pos.avg_entry_price - 0.10 * risk, 2)
-
-            if lock_stop is not None:
-                trail_stop = min(trail_stop, lock_stop)
-
+            trail_stop = round(new_low + pos.trail_stop_dist, 2)
             if pos.stop_loss is None or trail_stop < pos.stop_loss:
                 pos.stop_loss = trail_stop
         # =============================================================================
@@ -619,28 +661,75 @@ class PaperBroker(Broker):
                 self._resting.remove(oid)
                 self._fill(order, max(o, order.limit_price))
 
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Split-Fill Bracket Tie Handling (P0-2 / Finding 4.5)
+    # ORIGINAL INTENT: Used `if stop_loss ... elif scale_out_target` which caused wide bars touching
+    # both the scale-out target and stop to forfeit the +1R bank and take 100% stop loss.
+    # REASON FOR CHANGE: Fire scale-out first when target touched, then evaluate remaining 50% against
+    # stop loss (split-fill, don't forfeit).
+    # SAFE ROLLBACK: Original implementation preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def _check_brackets(self, symbol: str, o: float, h: float, low: float) -> None:
+    #     pos = self._positions.get(symbol)
+    #     if pos is None or abs(pos.qty) < 1e-9:
+    #         return
+    #     if pos.qty > 0:  # long: stop below, target above; stop wins ties
+    #         if pos.stop_loss is not None and low <= pos.stop_loss:
+    #             self._exit_position(pos, min(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.SELL)
+    #         elif pos.take_profit is not None and h >= pos.take_profit:
+    #             self._exit_position(pos, max(o, pos.take_profit), "take_profit")
+    #         elif pos.scale_out_target is not None and h >= pos.scale_out_target:
+    #             target_px = pos.scale_out_target  # capture before clearing
+    #             pos.scale_out_target = None        # fire only once; trail handles the rest
+    #             self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
+    #     else:  # short
+    #         if pos.stop_loss is not None and h >= pos.stop_loss:
+    #             self._exit_position(pos, max(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.BUY)
+    #         elif pos.take_profit is not None and low <= pos.take_profit:
+    #             self._exit_position(pos, min(o, pos.take_profit), "take_profit")
+    #         elif pos.scale_out_target is not None and low <= pos.scale_out_target:
+    #             target_px = pos.scale_out_target  # capture before clearing
+    #             pos.scale_out_target = None        # fire only once; trail handles the rest
+    #             self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def _check_brackets(self, symbol: str, o: float, h: float, low: float) -> None:
         pos = self._positions.get(symbol)
         if pos is None or abs(pos.qty) < 1e-9:
             return
-        if pos.qty > 0:  # long: stop below, target above; stop wins ties
+        if pos.qty > 0:  # long: stop below, target above
+            # 1. Evaluate scale-out target first (banking half on upward expansion)
+            if pos.scale_out_target is not None and h >= pos.scale_out_target:
+                target_px = pos.scale_out_target
+                pos.scale_out_target = None
+                self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
+                # Re-fetch remaining lot after partial fill
+                pos = self._positions.get(symbol)
+                if pos is None or abs(pos.qty) < 1e-9:
+                    return
+
+            # 2. Check full stop loss and take profit for (remaining) position
             if pos.stop_loss is not None and low <= pos.stop_loss:
                 self._exit_position(pos, min(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.SELL)
             elif pos.take_profit is not None and h >= pos.take_profit:
                 self._exit_position(pos, max(o, pos.take_profit), "take_profit")
-            elif pos.scale_out_target is not None and h >= pos.scale_out_target:
-                target_px = pos.scale_out_target  # capture before clearing
-                pos.scale_out_target = None        # fire only once; trail handles the rest
-                self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
         else:  # short
+            # 1. Evaluate scale-out target first (banking half on downward expansion)
+            if pos.scale_out_target is not None and low <= pos.scale_out_target:
+                target_px = pos.scale_out_target
+                pos.scale_out_target = None
+                self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
+                pos = self._positions.get(symbol)
+                if pos is None or abs(pos.qty) < 1e-9:
+                    return
+
+            # 2. Check full stop loss and take profit for (remaining) position
             if pos.stop_loss is not None and h >= pos.stop_loss:
                 self._exit_position(pos, max(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.BUY)
             elif pos.take_profit is not None and low <= pos.take_profit:
                 self._exit_position(pos, min(o, pos.take_profit), "take_profit")
-            elif pos.scale_out_target is not None and low <= pos.scale_out_target:
-                target_px = pos.scale_out_target  # capture before clearing
-                pos.scale_out_target = None        # fire only once; trail handles the rest
-                self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
+    # =============================================================================
 
     def _exit_position(self, pos: Position, price: float, reason: str, slip_side: OrderSide | None = None, scale_factor: float = 1.0) -> None:
         side = OrderSide.SELL if pos.qty > 0 else OrderSide.BUY

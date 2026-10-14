@@ -33,7 +33,27 @@ class TrendPullback(Strategy):
     # ml_threshold = 0.53
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    ml_threshold = 0.48
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Restore High-Conviction Trend Pullback Thresholds
+    # ORIGINAL INTENT: Relaxed min_er20 to 0.25, min_wick_ratio to 0.15, max_vol_z to 1.5,
+    # and ml_threshold to 0.48 to capture more frequent trend retracements.
+    # REASON FOR CHANGE: Relaxed thresholds caused 362 chop trades (-$385 PnL) with repeated
+    # loss streaks on AMD/MU/TSLA. Restoring the 51cb247 baseline (min_er20 0.35, min_wick 0.40,
+    # max_vol_z 0.5, ml_threshold 0.53) filters out chop and restores quality.
+    # SAFE ROLLBACK: Previous settings preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_threshold = 0.48
+    # default_params = {
+    #     "min_er20": 0.25,
+    #     "max_vol_z": 1.5,
+    #     "min_wick_ratio": 0.15,
+    #     "reward_risk": 2.5,
+    #     "stop_atr_buffer": 0.75,
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    ml_threshold = 0.53
     # =============================================================================
     evaluation_horizons = ["60m", "close"]
     regime_weights = {
@@ -43,11 +63,11 @@ class TrendPullback(Strategy):
         Regime.VOLATILE: 0.80,
     }
     default_params = {
-        "min_er20": 0.25,       # Efficiency Ratio -- allows healthy 1-min trend pullbacks without demanding vertical runaway trends
-        "max_vol_z": 1.5,       # allow institutional support volume on the bounce
-        "min_wick_ratio": 0.15, # rejection wick must be >= 15% of candle range
-        "reward_risk": 2.5,
-        "stop_atr_buffer": 0.75, # breathing room below swing low to eliminate 1-min noise shakeouts
+        "min_er20": 0.35,       # Efficiency Ratio -- trend strength gate
+        "max_vol_z": 0.5,       # max volume Z on the pullback (low-volume dip required)
+        "min_wick_ratio": 0.40, # rejection wick must be >= 40% of candle range
+        "reward_risk": 3.0,
+        "stop_atr_buffer": 0.75, # ATR buffer below swing pivot to absorb noise
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -170,9 +190,20 @@ class TrendPullback(Strategy):
         et_dates = df.index.tz_convert(ET).date
         today = et_dates[-1]
 
-        # Only trade once per symbol per day
-        if not self._entry_allowed(ctx, symbol, today):
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore Strict Once-Per-Day per Symbol Gate
+        # ORIGINAL INTENT: Used _entry_allowed(ctx, symbol, today) which allowed repeat entries.
+        # REASON FOR CHANGE: Prevents repeat loss churn on choppy days; matches 51cb247 logic.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self._entry_allowed(ctx, symbol, today):
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if (symbol, today) in self._traded:
             return None
+        # =============================================================================
 
         p = self.params
 
@@ -201,11 +232,28 @@ class TrendPullback(Strategy):
 
         vwap = float(last_row["vwap"]) if "vwap" in last_row and pd.notna(last_row["vwap"]) else None
 
-        is_uptrend = (ema20 > ema50) and ((ema20 - ema50) / ema50 >= 0.001)
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Disciplined Trend Pullback Gates
+        # ORIGINAL INTENT: Relaxed RSI range to 35-65, lowered trend threshold to 0.001, and inflated confidence.
+        # REASON FOR CHANGE: The relaxed gates generated 362 noisy trades that choked the risk manager.
+        # Restoring 51cb247 parameters (40-55 RSI, 0.002 spread, 0.5 ATR zone) eliminates false entries.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # is_uptrend = (ema20 > ema50) and ((ema20 - ema50) / ema50 >= 0.001)
+        # ...
+        # is_downtrend = (ema20 < ema50) and ((ema50 - ema20) / ema50 >= 0.001)
+        # ...
+        # if (low_px <= ema20 * 1.002 or prev_low <= ema20 * 1.002) and low_px >= (ema50 - 0.75 * atr14):
+        #     if 35.0 <= rsi14 <= 65.0:
+        # ...
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        is_uptrend = (ema20 > ema50) and ((ema20 - ema50) / ema50 >= 0.002)
         if vwap is not None and close_px < vwap:
             is_uptrend = False # Structural check: don't buy if price is below VWAP
 
-        is_downtrend = (ema20 < ema50) and ((ema50 - ema20) / ema50 >= 0.001)
+        is_downtrend = (ema20 < ema50) and ((ema50 - ema20) / ema50 >= 0.002)
         if vwap is not None and close_px > vwap:
             is_downtrend = False # Structural check: don't short if price is above VWAP
 
@@ -215,72 +263,55 @@ class TrendPullback(Strategy):
 
         reward_risk = p["reward_risk"]
 
-        prev_row = df.iloc[-2]
-        prev_low = float(prev_row["low"])
-        prev_high = float(prev_row["high"])
-
         # Long Setup (uptrend pullback)
         if is_uptrend:
             # Price dipped into the value zone (between EMA20 and EMA50 ± buffer)
-            if (low_px <= ema20 * 1.002 or prev_low <= ema20 * 1.002) and low_px >= (ema50 - 0.75 * atr14):
+            if low_px <= ema20 and low_px >= (ema50 - 0.5 * atr14):
                 # RSI is cooled down (not overbought, not in freefall)
-                if 35.0 <= rsi14 <= 65.0:
+                if 40.0 <= rsi14 <= 55.0:
                     lower_wick = min(open_px, close_px) - low_px
                     wick_ratio = lower_wick / candle_range
-                    # Trigger: confirmed bullish rejection candle closing green with mandatory wick
-                    if close_px > open_px and close_px >= ema20 * 0.998 and wick_ratio >= p["min_wick_ratio"]:
-                        confidence = min(0.90, 0.60 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
-                        # Structural swing-low stop: below the bounce pivot with noise breathing room
-                        swing_low = min(low_px, prev_low)
-                        stop_buf = p.get("stop_atr_buffer", 0.75) * atr14
-                        stop = swing_low - stop_buf
-                        risk = close_px - stop
-                        if risk <= 0 or risk < stop_buf:
-                            stop = close_px - max(stop_buf, 0.75 * atr14)
-                            risk = close_px - stop
-
+                    # Trigger: bullish rejection candle closing back above EMA20
+                    if close_px > open_px and close_px > ema20 and wick_ratio >= p["min_wick_ratio"]:
+                        confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
+                        stop = ema50 - 0.5 * atr14
+                        self._traded.add((symbol, today))
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.ENTER_LONG,
                             confidence=round(confidence, 4),
                             strategy=self.name,
-                            reason=f"Trend pullback long confirmation (er20 {er20:.2f}, wick {wick_ratio:.2f})",
+                            reason=f"Trend pullback long (er20 {er20:.2f}, wick {wick_ratio:.2f})",
                             price=close_px,
                             stop_loss=round(stop, 4),
-                            scale_out_target=round(close_px + risk * reward_risk, 4),
-                            trail_stop_dist=round(risk, 4),
+                            scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
+                            trail_stop_dist=round(close_px - stop, 4),
                         )
 
         # Short Setup (downtrend pullback)
         elif is_downtrend:
             # Price popped into the value zone
-            if (high_px >= ema20 * 0.998 or prev_high >= ema20 * 0.998) and high_px <= (ema50 + 0.75 * atr14):
+            if high_px >= ema20 and high_px <= (ema50 + 0.5 * atr14):
                 # RSI cooled (not oversold, not racing upward)
-                if 35.0 <= rsi14 <= 65.0:
+                if 45.0 <= rsi14 <= 60.0:
                     upper_wick = high_px - max(open_px, close_px)
                     wick_ratio = upper_wick / candle_range
-                    # Trigger: confirmed bearish rejection candle closing red with mandatory wick
-                    if close_px < open_px and close_px <= ema20 * 1.002 and wick_ratio >= p["min_wick_ratio"]:
-                        confidence = min(0.90, 0.60 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
-                        # Structural swing-high stop: above the bounce pivot with noise breathing room
-                        swing_high = max(high_px, prev_high)
-                        stop_buf = p.get("stop_atr_buffer", 0.75) * atr14
-                        stop = swing_high + stop_buf
-                        risk = stop - close_px
-                        if risk <= 0 or risk < stop_buf:
-                            stop = close_px + max(stop_buf, 0.75 * atr14)
-                            risk = stop - close_px
-
+                    # Trigger: bearish rejection candle closing back below EMA20
+                    if close_px < open_px and close_px < ema20 and wick_ratio >= p["min_wick_ratio"]:
+                        confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
+                        stop = ema50 + 0.5 * atr14
+                        self._traded.add((symbol, today))
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.ENTER_SHORT,
                             confidence=round(confidence, 4),
                             strategy=self.name,
-                            reason=f"Trend pullback short confirmation (er20 {er20:.2f}, wick {wick_ratio:.2f})",
+                            reason=f"Trend pullback short (er20 {er20:.2f}, wick {wick_ratio:.2f})",
                             price=close_px,
                             stop_loss=round(stop, 4),
-                            scale_out_target=round(close_px - risk * reward_risk, 4),
-                            trail_stop_dist=round(risk, 4),
+                            scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
+                            trail_stop_dist=round(stop - close_px, 4),
                         )
 
         return None
+        # =============================================================================
