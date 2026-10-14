@@ -613,8 +613,14 @@ class TradingEngine:
                     "last_harvest_eval_r": dict(self._last_harvest_eval_r),
                     "trail_water": dict(self._trail_water),
                     "peak_r": dict(self._peak_r),
-                    # [MODIFIED 2026-10-15]: persist hit ladder rungs (see restore above)
-                    "rungs_hit": {sym: sorted(hit) for sym, hit in getattr(self, "_harvest_rungs_hit", {}).items()},
+                    # [MODIFIED 2026-10-15]: persist hit ladder rungs (see restore above).
+                    # Filtered to open lots — a closed symbol's rungs must not survive
+                    # restart and suppress the next trade's 1R bank via has_unhit_rung.
+                    "rungs_hit": {
+                        sym: sorted(hit)
+                        for sym, hit in getattr(self, "_harvest_rungs_hit", {}).items()
+                        if sym in {str(s).upper() for s in (getattr(getattr(self, "portfolio", None), "_lots", {}) or {})}
+                    },
                 }
                 self.db.set_setting("harvest_state", harvest_payload, mode=self.mode)
                 if getattr(self, "risk", None) is not None and hasattr(self.risk, "get_risk_state"):
@@ -694,8 +700,10 @@ class TradingEngine:
             # =============================================================================
             # [MODIFIED 2026-10-15]: Daily DB retention purge (P2-24 wiring)
             # ORIGINAL INTENT: purge_old_data() existed with zero callers; orders/equity grew
-            # unbounded. Retention (default 30d) keeps every window _restore_state reads
-            # (last 200 orders / 500 trades / 1000 equity rows), so restore is unaffected.
+            # unbounded. Retention (default 30d) covers every window _restore_state reads for
+            # orders (last 200) and equity (last 2000 rows); trades/backtests are append-only
+            # audit trail and are never purged. Positions open >30d keep their lots in memory;
+            # only their ancient entry-order rows age out (initial-risk falls back to live stop).
             # Runs at most once per session rollover; failures only log.
             # SAFE ROLLBACK: Delete this block; DB grows unbounded (legacy behavior).
             # -----------------------------------------------------------------------------
@@ -2459,6 +2467,23 @@ class TradingEngine:
                     sym_u = fill.symbol.upper()
                     self._scaled_out_symbols.discard(sym_u)
                     self._active_stops.pop(sym_u, None)
+                    # (2026-10-15: also purge rung + runner state so the NEXT trade in this
+                    # symbol re-arms its 1R bank instead of inheriting hit rungs.)
+                    rungs_all = getattr(self, "_harvest_rungs_hit", None)
+                    if isinstance(rungs_all, dict):
+                        rungs_all.pop(sym_u, None)
+                    self._trail_water.pop(sym_u, None)
+                    self._banked_1r.discard(sym_u)
+                    self._exhaustion_harvested.discard(sym_u)
+                    self._floor_requested.pop(sym_u, None)
+                    # (getattr-guarded: _drain_fills can run before _protect_open_winners
+                    # lazily creates these maps, e.g. synthetic-stop-only ticks.)
+                    bank_targets = getattr(self, "_bank_target_r", None)
+                    if isinstance(bank_targets, dict):
+                        bank_targets.pop(sym_u, None)
+                    last_eval = getattr(self, "_last_harvest_eval_r", None)
+                    if isinstance(last_eval, dict):
+                        last_eval.pop(sym_u, None)
                     if hasattr(self.broker, "_trail_meta") and isinstance(getattr(self.broker, "_trail_meta", None), dict):
                         self.broker._trail_meta.pop(sym_u, None)
                 # =============================================================================
@@ -2661,6 +2686,15 @@ class TradingEngine:
             active_stops = self._active_stops = {}
         for stale in [k for k in list(active_stops) if k not in positioned]:
             del active_stops[stale]
+        # (2026-10-15: also sweep rung hits + trail watermarks — otherwise a closed
+        # symbol's hit 1R permanently suppresses the next trade's bank via has_unhit_rung.)
+        rungs_all = getattr(self, "_harvest_rungs_hit", None)
+        if rungs_all is None:
+            rungs_all = self._harvest_rungs_hit = {}
+        for stale in [k for k in list(rungs_all) if k not in positioned]:
+            del rungs_all[stale]
+        for stale in [k for k in list(self._trail_water) if k not in positioned]:
+            del self._trail_water[stale]
 
         settings = getattr(self, "settings", None)
         # =============================================================================
@@ -3139,21 +3173,43 @@ class TradingEngine:
                             target_rung = r_val
                             break
 
-                    if target_rung is not None and pos_qty >= 2:
-                        if target_rung == 1.0:
+                    if target_rung is not None:
+                        if pos_qty < 2:
+                            # (2026-10-15: odd-lot runner — 1 share cannot split. Record the
+                            # rung so has_unhit_rung stops re-firing Gemini every tick; the
+                            # floor ratchet below remains the sole protection.)
+                            sym_rungs.add(target_rung)
+                            bank_qty = 0.0  # skip the sale block below
+                            self._persist_runtime_state()
+                        elif target_rung == 1.0:
                             bank_qty = float(int(pos_qty // 2))
                             rung_desc = "1R Bank (50%)"
                         else:  # 5.0R: take profit ALL — peak harvest, no decoration stub
-                            applog.info(
-                                "engine",
-                                f"{sym}: 5R PEAK HARVEST: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})",
-                            )
-                            await self._close_position_and_record(sym, reason=f"5R Peak Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})")
-                            sym_rungs.add(target_rung)
-                            self._banked_1r.add(sym)
-                            self._scaled_out_symbols.add(sym)
-                            self._persist_runtime_state()
-                            continue
+                            # (2026-10-15: marks are success-gated — a failed close must not
+                            # phantom-bank (it would block the strategy scale guard via
+                            # _scaled_out_symbols). Cleanup runs immediately, not next tick,
+                            # so the persisted snapshot never covers a closed symbol.)
+                            order_5r = await self._close_position_and_record(sym, reason=f"5R Peak Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})")
+                            if order_5r is None:
+                                applog.warning("engine", f"{sym}: 5R peak harvest close failed — rung left unmarked, floor ratchet continues")
+                                bank_qty = 0.0  # skip the sale block below; fall through to Leg 2 / floor ratchet
+                            else:
+                                applog.info(
+                                    "engine",
+                                    f"{sym}: 5R PEAK HARVEST: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})",
+                                )
+                                sym_rungs.add(target_rung)
+                                self._banked_1r.add(sym)
+                                self._scaled_out_symbols.add(sym)
+                                self._floor_requested.pop(sym, None)
+                                self._active_stops.pop(sym, None)
+                                self._trail_water.pop(sym, None)
+                                self._bank_target_r.pop(sym, None)
+                                self._last_harvest_eval_r.pop(sym, None)
+                                if hasattr(self.broker, "_trail_meta") and isinstance(getattr(self.broker, "_trail_meta", None), dict):
+                                    self.broker._trail_meta.pop(sym, None)
+                                self._persist_runtime_state()
+                                continue
                         # -----------------------------------------------------------------------------
 
                         if bank_qty >= 1:

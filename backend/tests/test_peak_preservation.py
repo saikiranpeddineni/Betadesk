@@ -229,6 +229,127 @@ def test_two_step_ladder_bank_1r_then_full_harvest_at_5r(monkeypatch):
     assert asyncio.run(run())
 
 
+def test_5r_failed_close_marks_nothing_and_floor_continues(monkeypatch):
+    """A failed 5R full close must not phantom-bank: no rung/banked/scaled marks,
+    position stays open, and the floor ratchet still protects it."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.delenv("BOT_ALL_OR_NOTHING_EXIT", raising=False)
+    monkeypatch.delenv("BOT_BANK_1R", raising=False)
+
+    async def run():
+        b = PaperBroker(starting_cash=100_000, slippage_bps=0, fill_market_on="immediate")
+        eng = _mk_engine(b)
+        t0 = NOW
+        b.update_price("SYM", 100.0, t0)
+
+        entry = await b.submit(OrderRequest(symbol="SYM", side=OrderSide.BUY, qty=10,
+                                            order_type=OrderType.MARKET, stop_loss=98.0,
+                                            strategy="momentum", reason="entry"))
+        eng.recent_orders.appendleft(entry)
+        await eng._drain_fills(t0)
+
+        # +1.2R: normal 1R bank first
+        b12 = _bar(101.5, 102.4, 101.0, 102.4)
+        b.process_bar("SYM", b12, t0 + timedelta(minutes=1))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b12])})
+        await eng._drain_fills(t0 + timedelta(minutes=1))
+        assert (await b.positions())[0].qty == pytest.approx(5.0)
+
+        # Broker close fails from here on
+        b.close_position = AsyncMock(return_value=None)
+
+        # +5R: close attempt fails — nothing marked, position open, floor locked
+        b50 = _bar(109.0, 110.0, 108.5, 110.0)
+        b.process_bar("SYM", b50, t0 + timedelta(minutes=2))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b50])})
+        await eng._drain_fills(t0 + timedelta(minutes=2))
+        assert len(await b.positions()) == 1, "failed close must leave the position open"
+        assert 5.0 not in eng._harvest_rungs_hit.get("SYM", set()), "failed close must not mark the rung"
+        assert (await b.positions())[0].stop_loss == pytest.approx(108.5), "floor ratchet must continue after failed close"
+        return True
+
+    assert asyncio.run(run())
+
+
+def test_closed_trade_rearms_next_trade_1r_bank(monkeypatch):
+    """After a full close, the next trade in the same symbol must bank 1R again
+    (no stale rung/banked state suppressing it)."""
+    monkeypatch.delenv("BOT_ALL_OR_NOTHING_EXIT", raising=False)
+    monkeypatch.delenv("BOT_BANK_1R", raising=False)
+
+    async def run():
+        b = PaperBroker(starting_cash=100_000, slippage_bps=0, fill_market_on="immediate")
+        eng = _mk_engine(b)
+        t0 = NOW
+        b.update_price("SYM", 100.0, t0)
+
+        async def open_and_bank_1r(start):
+            entry = await b.submit(OrderRequest(symbol="SYM", side=OrderSide.BUY, qty=10,
+                                                order_type=OrderType.MARKET, stop_loss=98.0,
+                                                strategy="momentum", reason="entry"))
+            eng.recent_orders.appendleft(entry)
+            await eng._drain_fills(start)
+            bar = _bar(101.5, 102.4, 101.0, 102.4)
+            b.process_bar("SYM", bar, start + timedelta(minutes=1))
+            await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([bar])})
+            await eng._drain_fills(start + timedelta(minutes=1))
+
+        # Trade 1: bank 1R (10 -> 5 sh), then stop out the runner below the floor
+        await open_and_bank_1r(t0)
+        assert (await b.positions())[0].qty == pytest.approx(5.0)
+        dump = _bar(100.5, 100.6, 99.0, 99.1)
+        b.process_bar("SYM", dump, t0 + timedelta(minutes=2))
+        await eng._drain_fills(t0 + timedelta(minutes=2))
+        assert len(await b.positions()) == 0, "runner must stop out"
+
+        # Trade 2: fresh entry must bank 1R again (10 -> 5 sh)
+        t1 = t0 + timedelta(minutes=10)
+        b.update_price("SYM", 100.0, t1)
+        await open_and_bank_1r(t1)
+        assert (await b.positions())[0].qty == pytest.approx(5.0), "re-armed trade must bank 1R again"
+        return True
+
+    assert asyncio.run(run())
+
+
+def test_odd_lot_runner_records_rung_without_spinning(monkeypatch):
+    """A 1-share runner cannot split: the rung is recorded (no per-tick Gemini
+    re-evaluation) and the position is left to the floor ratchet."""
+    monkeypatch.delenv("BOT_ALL_OR_NOTHING_EXIT", raising=False)
+    monkeypatch.delenv("BOT_BANK_1R", raising=False)
+
+    async def run():
+        b = PaperBroker(starting_cash=100_000, slippage_bps=0, fill_market_on="immediate")
+        eng = _mk_engine(b)
+        t0 = NOW
+        b.update_price("SYM", 100.0, t0)
+
+        entry = await b.submit(OrderRequest(symbol="SYM", side=OrderSide.BUY, qty=1,
+                                            order_type=OrderType.MARKET, stop_loss=98.0,
+                                            strategy="momentum", reason="entry"))
+        eng.recent_orders.appendleft(entry)
+        await eng._drain_fills(t0)
+
+        bar = _bar(104.0, 105.0, 103.5, 105.0)  # +2.5R on 1 share
+        b.process_bar("SYM", bar, t0 + timedelta(minutes=1))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([bar])})
+        await eng._drain_fills(t0 + timedelta(minutes=1))
+        assert (await b.positions())[0].qty == pytest.approx(1.0), "1 share cannot split"
+        assert 1.0 in eng._harvest_rungs_hit.get("SYM", set()), "rung recorded so evaluation does not spin"
+
+        # Second tick pushes higher (+3R): evaluation runs again (milestone delta)
+        # but still sells nothing — 1 share cannot split, 5R unreached
+        bar2 = _bar(105.5, 106.0, 104.5, 106.0)
+        b.process_bar("SYM", bar2, t0 + timedelta(minutes=2))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([bar2])})
+        await eng._drain_fills(t0 + timedelta(minutes=2))
+        assert (await b.positions())[0].qty == pytest.approx(1.0)
+        return True
+
+    assert asyncio.run(run())
+
+
 def test_all_or_nothing_peak_r_harvest_at_multi_r(monkeypatch):
     """Verify that All-or-Nothing mode executes 100% position exit at >= 2.0R when harvest is called."""
     monkeypatch.setenv("BOT_ALL_OR_NOTHING_EXIT", "1")
