@@ -3324,22 +3324,28 @@ class TradingEngine:
 
             curr_px = pos.market_price
             bars = new_closed.get(sym)
-            bar_close = float(bars.iloc[-1]["close"]) if bars is not None and not bars.empty else curr_px
+            bar_close = float(bars.iloc[-1]["close"]) if bars is not None and not bars.empty else None
+            if curr_px is None:
+                curr_px = bar_close
+            if curr_px is None and bar_close is None:
+                continue
 
             breached = False
             if pos.qty > 0:
                 # Long: breached if current price or latest bar close is at/below stop
-                if curr_px <= stop_loss or bar_close <= stop_loss:
+                if (curr_px is not None and curr_px <= stop_loss) or (bar_close is not None and bar_close <= stop_loss):
                     breached = True
             elif pos.qty < 0:
                 # Short: breached if current price or latest bar close is at/above stop
-                if curr_px >= stop_loss or bar_close >= stop_loss:
+                if (curr_px is not None and curr_px >= stop_loss) or (bar_close is not None and bar_close >= stop_loss):
                     breached = True
 
             if breached:
+                curr_str = f"{curr_px:.2f}" if curr_px is not None else "N/A"
+                close_str = f"{bar_close:.2f}" if bar_close is not None else "N/A"
                 applog.warning(
                     "engine",
-                    f"{sym}: Synthetic Stop Guard breached (curr_px={curr_px:.2f}, close={bar_close:.2f} vs stop={stop_loss:.2f}) -- triggering immediate market exit",
+                    f"{sym}: Synthetic Stop Guard breached (curr_px={curr_str}, close={close_str} vs stop={stop_loss:.2f}) -- triggering immediate market exit",
                 )
                 try:
                     # =============================================================================
