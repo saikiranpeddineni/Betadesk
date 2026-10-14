@@ -220,7 +220,20 @@ class MomentumCross(Strategy):
 
             return None
 
-        # (Removed once-per-day block that was added later)
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Wire Canonical Re-entry Gate to Momentum (P1-17)
+        # ORIGINAL INTENT: Lacked canonical _entry_allowed gate on candidate entries.
+        # REASON FOR CHANGE: Enforce P1-17: unify re-entry and day-gate under _entry_allowed.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # (Removed once-per-day block that was added later)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        today = df.index[-1].tz_convert(ET).date()
+        if not self._entry_allowed(ctx, symbol, today):
+            return None
+        # =============================================================================
 
         if atr <= 0 or vol_z < p["vol_z_min"]:
             return None

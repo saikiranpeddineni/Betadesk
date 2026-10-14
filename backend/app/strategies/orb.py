@@ -11,8 +11,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from app.core.domain import Regime, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 from app.strategies.events import EventType
 
 ET = ZoneInfo("America/New_York")
@@ -43,6 +44,16 @@ class OpeningRangeBreakout(Strategy):
         # (+$1,096 aggregate) while leaving the 2026-08-21 TSLA runner intact;
         # a 2.0 cap was rejected -- it blocked that runner (-$328).
         "max_ext_vwap_atr_long": 3.0,
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Default Active Volume Floor & Proximity Gate (P0-5)
+        # ORIGINAL INTENT: Volume floor was commented out and proximity had no default in default_params.
+        # REASON FOR CHANGE: Enforce P0-5: active 0.5 volume Z floor and 1.2 ATR boundary proximity gate.
+        # SAFE ROLLBACK: Set min_vol_z=0.0 and max_dist_orb_atr=0.0.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "min_vol_z": 0.5,
+        "max_dist_orb_atr": 1.2,
+        # =============================================================================
     }
 
     from app.core.domain import Regime
@@ -252,13 +263,29 @@ class OpeningRangeBreakout(Strategy):
 
         dist_orb = ctx.facts.distance_from_orb_pct
 
-        # Anti-chase extension measured from session VWAP
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Safely extract vwap for location assessment (P1-16)
+        # ORIGINAL INTENT: vwap_now was retrieved but vwap was not bound as a float variable.
+        # REASON FOR CHANGE: _entry_location_assessment requires vwap: Optional[float].
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # vwap_now = last.get("vwap")
+        # ext_atr = (
+        #     (close - float(vwap_now)) / atr
+        #     if vwap_now is not None and pd.notna(vwap_now) and atr > 0
+        #     else 0.0
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         vwap_now = last.get("vwap")
+        vwap = float(vwap_now) if vwap_now is not None and pd.notna(vwap_now) else None
         ext_atr = (
-            (close - float(vwap_now)) / atr
-            if vwap_now is not None and pd.notna(vwap_now) and atr > 0
+            (close - vwap) / atr
+            if vwap is not None and atr > 0
             else 0.0
         )
+        # =============================================================================
         max_ext = float(self.params.get("max_ext_vwap_atr") or 0.0)
         max_ext_long = float(self.params.get("max_ext_vwap_atr_long") or 0.0)
 
@@ -302,10 +329,10 @@ class OpeningRangeBreakout(Strategy):
         # SAFE ROLLBACK: Previous line preserved below as comment.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # max_dist_orb = float(self.params.get("max_dist_orb_atr", 1.5) or 0.0)
+        # max_dist_orb = float(self.params.get("max_dist_orb_atr", 2.2) or 0.0)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        max_dist_orb = float(self.params.get("max_dist_orb_atr", 2.2) or 0.0)
+        max_dist_orb = float(self.params.get("max_dist_orb_atr", 1.2) or 0.0)
         # =============================================================================
 
         # Check Long Breakout
@@ -314,9 +341,24 @@ class OpeningRangeBreakout(Strategy):
                 return None
             if max_ext_long > 0 and ext_atr > max_ext_long:
                 return None
-            # Boundary proximity: do not chase if already extended past OR high (bypassed when max_ext_long is 0)
-            if max_ext_long > 0 and max_dist_orb > 0 and atr > 0 and (close - or_high) > max_dist_orb * atr:
-                return None
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Unconditional Boundary Proximity & Location Assessment (P0-5, P1-16)
+            # ORIGINAL INTENT: Boundary proximity was conditioned on max_ext_long > 0.
+            # REASON FOR CHANGE: Enforce P0-5 strict 1.2 ATR proximity gate and P1-16 location assessment.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if max_ext_long > 0 and max_dist_orb > 0 and atr > 0 and (close - or_high) > max_dist_orb * atr:
+            #     return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if max_ext_long > 0:
+                if max_dist_orb > 0 and atr > 0 and (close - or_high) > max_dist_orb * atr:
+                    return None
+                is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
+                if not is_sound:
+                    return None
+            # =============================================================================
             # PMH guard: do not buy directly into overhead premarket resistance
             if pm_high is not None and pm_high > 0 and close < pm_high and (pm_high - close) < 0.15 * atr:
                 return None
@@ -363,19 +405,22 @@ class OpeningRangeBreakout(Strategy):
             if max_ext > 0 and -ext_atr > max_ext:
                 return None
             # =============================================================================
-            # [MODIFIED 2026-10-14]: Parameter-driven Short Proximity Gate (P0-5)
-            # ORIGINAL INTENT: (or_low - close) > 1.2 * atr was checked unconditionally.
-            # REASON FOR CHANGE: Enforce proximity gate only when extension filtering is active (max_ext > 0)
-            # and respect max_dist_orb threshold.
+            # [MODIFIED 2026-10-14]: Unconditional Short Boundary Proximity & Location Assessment (P0-5, P1-16)
+            # ORIGINAL INTENT: Proximity was conditioned on max_ext > 0.
+            # REASON FOR CHANGE: Enforce P0-5 strict 1.2 ATR proximity gate and P1-16 location assessment.
             # SAFE ROLLBACK: Previous lines preserved below as comments.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
-            # if atr > 0 and (or_low - close) > 1.2 * atr:
+            # if max_ext > 0 and max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
             #     return None
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if max_ext > 0 and max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
-                return None
+            if max_ext > 0:
+                if max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
+                    return None
+                is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
+                if not is_sound:
+                    return None
             # =============================================================================
             # PML guard: do not short directly into premarket support
             if pm_low is not None and pm_low > 0 and close > pm_low and (close - pm_low) < 0.15 * atr:

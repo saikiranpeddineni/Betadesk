@@ -15,8 +15,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from app.core.domain import Regime, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 
 ET = ZoneInfo("America/New_York")
 
@@ -407,10 +408,24 @@ class GapAndGo(Strategy):
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
+            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
             if close_px < 5.0 and stop <= 0:
                 stop = max(0.01, round(close_px * 0.85, 4))
-            self._traded.add((symbol, today))
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -424,10 +439,24 @@ class GapAndGo(Strategy):
             )
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
+            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
             if close_px < 5.0 and (stop - close_px) > close_px * 0.25:
                 stop = round(close_px * 1.20, 4)
-            self._traded.add((symbol, today))
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

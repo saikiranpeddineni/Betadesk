@@ -41,7 +41,18 @@ class NewsBreakout(Strategy):
         "reward_risk": 2.0,         # 2.0R profit target
         "entry_cutoff_time": "15:30",  # Allow morning and afternoon catalyst continuation drives
         "start_time": "09:45",      # Configurable start time (engine configures 09:30)
-        "max_stretch_atr": 5.5,     # Allow explosive catalyst runners without chasing blowoffs > 5.5 ATR
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Normalize Catalyst Stretch Cap to 3.5 ATR (P1-16)
+        # ORIGINAL INTENT: max_stretch_atr was 5.5 ATR, which chased exhausted blowoffs.
+        # REASON FOR CHANGE: Enforce uniform 3.5 ATR stretch cap across catalyst strategies.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "max_stretch_atr": 5.5,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "max_stretch_atr": 3.5,
+        # =============================================================================
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -197,8 +208,18 @@ class NewsBreakout(Strategy):
         dist_open = ctx.facts.distance_from_open_pct or 0.0
         gap_pct = ctx.facts.gap_pct or 0.0
 
-        # Only process genuine SHOCK events OR massive intraday volume spikes (z > 3.0)
-        if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Strict EventType.SHOCK Requirement (P1-16)
+        # ORIGINAL INTENT: Allowed non-SHOCK events if vol_z > 3.0.
+        # REASON FOR CHANGE: Enforce P1-16: news breakout strictly requires EventType.SHOCK events.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if ctx.event_type != EventType.SHOCK:
             return None
         # =============================================================================
 
@@ -298,8 +319,18 @@ class NewsBreakout(Strategy):
 
             stop = close_px - self.params["atr_stop_mult"] * atr
             target = close_px + (close_px - stop) * rr_long
-
-            self._traded.add((symbol, today))
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -361,8 +392,18 @@ class NewsBreakout(Strategy):
 
             stop = close_px + self.params["atr_stop_mult"] * atr
             target = close_px - (stop - close_px) * rr_short
-
-            self._traded.add((symbol, today))
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

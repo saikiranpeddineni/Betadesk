@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.core.domain import Regime, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 
 
 @register
@@ -43,6 +44,11 @@ class Rsi2Reversion(Strategy):
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled=enabled)
         self._scaled_out: set[str] = set()
+        self._traded: set[tuple[str, object]] = set()
+
+    def reset(self) -> None:
+        self._scaled_out.clear()
+        self._traded.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         p = self.params
@@ -215,15 +221,18 @@ class Rsi2Reversion(Strategy):
         from zoneinfo import ZoneInfo
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
         mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
+        et_date = df.index[-1].tz_convert(ZoneInfo("America/New_York")).date()
 
         if mins_since_open > 30:
             structural_uptrend = ema20_now > vwap_now
             structural_downtrend = ema20_now < vwap_now
         else:
-            et_date = df.index[-1].tz_convert(ZoneInfo("America/New_York")).date()
             session_open = float(df[df.index.tz_convert(ZoneInfo("America/New_York")).date == et_date].iloc[0]["open"])
             structural_uptrend = session_open > ema20_now
             structural_downtrend = session_open < ema20_now
+
+        if not self._entry_allowed(ctx, symbol, et_date):
+            return None
 
         bar_tr = float(last["high"]) - float(last["low"])
         effective_atr = max(atr, bar_tr)
@@ -269,7 +278,12 @@ class Rsi2Reversion(Strategy):
         stabilized_short = not p.get("require_stabilization", True) or float(last["high"]) <= float(prev_bar["high"])
 
         # Long Entry: RSI2 Oversold in an uptrend, with green reversal & higher low
-        if rsi2 <= p["rsi2_entry"] and close > vwap_now and not structural_downtrend and is_green and stabilized_long:
+        # Proximity to VWAP: prevent buying extended post-reclaim tops (P1-16)
+        vwap_stretch_ok = (close - vwap_now) <= 1.0 * effective_atr
+        if rsi2 <= p["rsi2_entry"] and close > vwap_now and vwap_stretch_ok and not structural_downtrend and is_green and stabilized_long:
+            is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = close - p["atr_stop_mult"] * effective_atr
             normal_risk = p["atr_stop_mult"] * atr
             return Signal(
@@ -303,7 +317,11 @@ class Rsi2Reversion(Strategy):
         # [NEW CODE]:
         if p.get("enable_short", False):
             short_entry_thresh = 100 - p["rsi2_entry"]
-            if rsi2 >= short_entry_thresh and close < vwap_now and not structural_uptrend and is_red:
+            vwap_stretch_short_ok = (vwap_now - close) <= 1.0 * effective_atr
+            if rsi2 >= short_entry_thresh and close < vwap_now and vwap_stretch_short_ok and not structural_uptrend and is_red:
+                is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.SELL, max_stretch_atr=3.5)
+                if not is_sound:
+                    return None
                 stop = close + p["atr_stop_mult"] * effective_atr
                 normal_risk = p["atr_stop_mult"] * atr
                 return Signal(

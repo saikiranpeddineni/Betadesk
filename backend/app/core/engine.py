@@ -1282,8 +1282,38 @@ class TradingEngine:
 
     def _rolling_day_trades(self, now: datetime) -> int:
         """Day trades closed within the rolling 5-business-day PDT window."""
-        cutoff = now - timedelta(days=7)
-        return sum(1 for t in self.portfolio.trades if t.exit_at >= cutoff)
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Count Only FINRA Same-Day Roundtrips over 5 Business Days (P1-18)
+        # ORIGINAL INTENT: Counted all trade closes over 7 calendar days, treating overnight swings
+        # and multi-lot scale-outs as multiple separate day trades.
+        # REASON FOR CHANGE: Enforce FINRA Rule 4210: a day trade strictly requires opening and closing
+        # on the same day (entry_at.date() == exit_at.date()) within 5 business days, grouped by (symbol, date).
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # cutoff = now - timedelta(days=7)
+        # return sum(1 for t in self.portfolio.trades if t.exit_at >= cutoff)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        cur = now.date() if hasattr(now, "date") else now
+        biz_days = 0
+        days_back = 0
+        while biz_days < 5 and days_back < 14:
+            days_back += 1
+            d = cur - timedelta(days=days_back)
+            if d.weekday() < 5:  # Mon-Fri
+                biz_days += 1
+        cutoff_date = cur - timedelta(days=days_back)
+
+        day_trades: set[tuple[str, object]] = set()
+        for t in self.portfolio.trades:
+            if getattr(t, "exit_at", None) and getattr(t, "entry_at", None):
+                exit_d = t.exit_at.date() if hasattr(t.exit_at, "date") else None
+                entry_d = t.entry_at.date() if hasattr(t.entry_at, "date") else None
+                if exit_d and entry_d and exit_d == entry_d and exit_d >= cutoff_date:
+                    day_trades.add((t.symbol.upper(), exit_d))
+        return len(day_trades)
+        # =============================================================================
 
     async def _build_entry_ctx(self) -> AccountContext:
         assert self.broker and self.portfolio and self.risk
@@ -1367,7 +1397,7 @@ class TradingEngine:
         if df.empty or len(df) < 30:
             return
 
-        regime, details = detect_regime(df)
+        regime, details = detect_regime(df, prev_regime=self._regimes.get(symbol))
         if self._regimes.get(symbol) != regime:
             self._regimes[symbol] = regime
             self.publish("insight", self.insights.on_regime_change(symbol, regime, details).model_dump(mode="json"))
@@ -2832,7 +2862,23 @@ class TradingEngine:
             bank_1r_on = (bank_1r_env != "0") if bank_1r_env is not None else (getattr(settings, "bot_bank_1r", True) if settings else True)
 
             gemini_council = getattr(self, "gemini_council", None)
-            if is_new_milestone and sym not in self._banked_1r and lot.strategy and lot.strategy != "manual":
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Multi-Rung Ladder Evaluation (P0-2)
+            # ORIGINAL INTENT: sym not in self._banked_1r blocked all evaluations after 1.0R bank.
+            # REASON FOR CHANGE: Allow runner positions to climb and harvest at 2R, 3R, and 5R rungs.
+            # SAFE ROLLBACK: Previous condition preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if is_new_milestone and sym not in self._banked_1r and lot.strategy and lot.strategy != "manual":
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            rungs_hit_eval = getattr(self, "_harvest_rungs_hit", None)
+            if rungs_hit_eval is None:
+                rungs_hit_eval = {}
+                self._harvest_rungs_hit = rungs_hit_eval
+            has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 2.0, 3.0, 5.0))
+            if (is_new_milestone or has_unhit_rung) and lot.strategy and lot.strategy != "manual":
+            # =============================================================================
             # =============================================================================
                 self._last_harvest_eval_r[sym] = peak_r
                 bars_df = bars if bars is not None and not bars.empty else pd.DataFrame()
@@ -2969,32 +3015,95 @@ class TradingEngine:
                             continue
                 # =============================================================================
 
-                    if pos_qty >= 2:
-                        bank_qty = float(int(pos_qty // 2))
-                        self._scaled_out_symbols.add(sym)
-                        try:
-                            res = self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
-                            if asyncio.iscoroutine(res):
-                                await res
-                        except Exception as exc:  # noqa: BLE001
-                            applog.warning("engine", f"{sym}: protective resize before bank failed: {exc}")
-                        bank_reason = f"Banked 50% at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})"
-                        req = OrderRequest(
-                            symbol=sym,
-                            side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
-                            qty=bank_qty,
-                            order_type=OrderType.MARKET,
-                            strategy=lot.strategy,
-                            reason=bank_reason,
-                        )
-                        res = self.broker.submit(req)
-                        order = await res if asyncio.iscoroutine(res) else res
-                        if order is not None:
-                            self.recent_orders.appendleft(order)
-                            if hasattr(self, "db") and hasattr(self.db, "save_order"):
-                                self.db.save_order(order, getattr(self, "mode", "paper"))
-                        self._banked_1r.add(sym)
-                        applog.info("engine", f"{sym}: banked {bank_qty:.0f} sh at +{peak_r:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                    # =============================================================================
+                    # [MODIFIED 2026-10-14]: Multi-Tier 1R / 2R / 3R / 5R Sale Ladder Rungs (P0-2)
+                    # ORIGINAL INTENT: Executed a single 50% bank at +1.0R and never sold another share
+                    # until full trade exit, relying only on trailing stop ratchet.
+                    # REASON FOR CHANGE: Enforce P0-2 requirement: implement sale rungs at 1R (50%), 2R (33%),
+                    # 3R (33%), and 5R (50%) so profits are banked incrementally as runners expand.
+                    # SAFE ROLLBACK: Previous single 50% bank code preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if pos_qty >= 2:
+                    #     bank_qty = float(int(pos_qty // 2))
+                    #     self._scaled_out_symbols.add(sym)
+                    #     try:
+                    #         res = self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
+                    #         if asyncio.iscoroutine(res):
+                    #             await res
+                    #     except Exception as exc:  # noqa: BLE001
+                    #         applog.warning("engine", f"{sym}: protective resize before bank failed: {exc}")
+                    #     bank_reason = f"Banked 50% at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})"
+                    #     req = OrderRequest(
+                    #         symbol=sym,
+                    #         side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
+                    #         qty=bank_qty,
+                    #         order_type=OrderType.MARKET,
+                    #         strategy=lot.strategy,
+                    #         reason=bank_reason,
+                    #     )
+                    #     res = self.broker.submit(req)
+                    #     order = await res if asyncio.iscoroutine(res) else res
+                    #     if order is not None:
+                    #         self.recent_orders.appendleft(order)
+                    #         if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                    #             self.db.save_order(order, getattr(self, "mode", "paper"))
+                    #     self._banked_1r.add(sym)
+                    #     applog.info("engine", f"{sym}: banked {bank_qty:.0f} sh at +{peak_r:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    rungs_hit = getattr(self, "_harvest_rungs_hit", None)
+                    if rungs_hit is None:
+                        rungs_hit = {}
+                        self._harvest_rungs_hit = rungs_hit
+                    sym_rungs = rungs_hit.setdefault(sym, set())
+
+                    target_rung = None
+                    for r_val in (1.0, 2.0, 3.0, 5.0):
+                        if peak_r >= r_val and r_val not in sym_rungs:
+                            target_rung = r_val
+                            break
+
+                    if target_rung is not None and pos_qty >= 2:
+                        if target_rung == 1.0:
+                            bank_qty = float(int(pos_qty // 2))
+                            rung_desc = "1R Bank (50%)"
+                        elif target_rung in (2.0, 3.0):
+                            bank_qty = max(1.0, float(int(pos_qty * 0.33)))
+                            bank_qty = min(bank_qty, pos_qty - 1.0)
+                            rung_desc = f"{target_rung:.0f}R Ladder Scale (33%)"
+                        else:  # 5.0R
+                            bank_qty = max(1.0, float(int(pos_qty // 2)))
+                            bank_qty = min(bank_qty, pos_qty - 1.0)
+                            rung_desc = "5R Major Expansion Harvest"
+
+                        if bank_qty >= 1:
+                            self._scaled_out_symbols.add(sym)
+                            try:
+                                res = self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
+                                if asyncio.iscoroutine(res):
+                                    await res
+                            except Exception as exc:  # noqa: BLE001
+                                applog.warning("engine", f"{sym}: protective resize before ladder bank failed: {exc}")
+                            bank_reason = f"Ladder Rung +{target_rung:.1f}R: {rung_desc} ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})"
+                            req = OrderRequest(
+                                symbol=sym,
+                                side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
+                                qty=bank_qty,
+                                order_type=OrderType.MARKET,
+                                strategy=lot.strategy,
+                                reason=bank_reason,
+                            )
+                            res = self.broker.submit(req)
+                            order = await res if asyncio.iscoroutine(res) else res
+                            if order is not None:
+                                self.recent_orders.appendleft(order)
+                                if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                                    self.db.save_order(order, getattr(self, "mode", "paper"))
+                            sym_rungs.add(target_rung)
+                            self._banked_1r.add(sym)
+                            applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                    # =============================================================================
 
             # Leg 2: Statistical Exhaustion Harvest (Selling directly into Parabolic Blow-offs)
             if peak_r >= 1.75 and sym not in harvested and last_bar is not None:

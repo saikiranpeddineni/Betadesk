@@ -11,8 +11,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from app.core.domain import Regime, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 from app.strategies.events import EventType
 
 ET = ZoneInfo("America/New_York")
@@ -135,7 +136,22 @@ class RelativeStrength(Strategy):
 
         # Long setup (Sector strong, stock lagged but is breaking out)
         if ctx.rs_score is not None and ctx.rs_score > 0.8 and dist_vwap < 0 and close_px > local_high:
-            self._traded.add((symbol, today))
+            vwap_val = float(last_row.get("vwap", close_px))
+            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap_val, atr, OrderSide.BUY, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -149,7 +165,22 @@ class RelativeStrength(Strategy):
 
         # Short setup (Sector weak, stock lagged but is breaking down)
         if ctx.rs_score is not None and ctx.rs_score < 0.2 and dist_vwap > 0 and close_px < local_low:
-            self._traded.add((symbol, today))
+            vwap_val = float(last_row.get("vwap", close_px))
+            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap_val, atr, OrderSide.SELL, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

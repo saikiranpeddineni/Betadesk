@@ -76,7 +76,19 @@ class PaperBroker(Broker):
 
     async def account(self) -> AccountSnapshot:
         eq = self.equity()
-        return AccountSnapshot(equity=round(eq, 2), cash=round(self.cash, 2), buying_power=round(eq * 2, 2), ts=self._now)
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Align Reported Buying Power to Enforced 4x DTBP (P1-18)
+        # ORIGINAL INTENT: Reported eq * 2 (2x overnight margin) while enforcing 4x DTBP intraday.
+        # REASON FOR CHANGE: Report active intraday DTBP (4x equity for margin accounts >= $25k) matching enforcement.
+        # SAFE ROLLBACK: Previous return AccountSnapshot line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return AccountSnapshot(equity=round(eq, 2), cash=round(self.cash, 2), buying_power=round(eq * 2, 2), ts=self._now)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        bp = (eq * 4.0) if (getattr(self, "allow_margin", False) and eq >= 25_000.0) else max(self.cash, 0.0)
+        return AccountSnapshot(equity=round(eq, 2), cash=round(self.cash, 2), buying_power=round(bp, 2), ts=self._now)
+        # =============================================================================
 
     async def positions(self) -> list[Position]:
         return [p for p in self._positions.values() if abs(p.qty) > 1e-9]

@@ -11,8 +11,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from app.core.domain import Regime, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 
 ET = ZoneInfo("America/New_York")
 
@@ -52,8 +53,24 @@ class TrendPullback(Strategy):
     #     "stop_atr_buffer": 0.75,
     # }
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Normalize Pullback Island Parameters (P1-16)
+    # ORIGINAL INTENT: ml_threshold was 0.53, max_vol_z 0.5, min_wick_ratio 0.40, creating an overly restrictive island.
+    # REASON FOR CHANGE: Enforce P1-16: normalize ml_threshold to 0.50, max_vol_z to 1.0, and min_wick_ratio to 0.20.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_threshold = 0.53
+    # default_params = {
+    #     "min_er20": 0.35,
+    #     "max_vol_z": 0.5,
+    #     "min_wick_ratio": 0.40,
+    #     "reward_risk": 3.0,
+    #     "stop_atr_buffer": 0.75,
+    # }
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    ml_threshold = 0.53
+    ml_threshold = 0.50
     # =============================================================================
     evaluation_horizons = ["60m", "close"]
     regime_weights = {
@@ -64,8 +81,8 @@ class TrendPullback(Strategy):
     }
     default_params = {
         "min_er20": 0.35,       # Efficiency Ratio -- trend strength gate
-        "max_vol_z": 0.5,       # max volume Z on the pullback (low-volume dip required)
-        "min_wick_ratio": 0.40, # rejection wick must be >= 40% of candle range
+        "max_vol_z": 1.0,       # max volume Z on the pullback (normalized from 0.5)
+        "min_wick_ratio": 0.20, # rejection wick must be >= 20% of candle range (normalized from 0.40)
         "reward_risk": 3.0,
         "stop_atr_buffer": 0.75, # ATR buffer below swing pivot to absorb noise
     }
@@ -274,9 +291,23 @@ class TrendPullback(Strategy):
                     wick_ratio = lower_wick / candle_range
                     # Trigger: bullish rejection candle closing back above EMA20
                     if close_px > open_px and close_px > ema20 and wick_ratio >= p["min_wick_ratio"]:
+                        is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr14, OrderSide.BUY, max_stretch_atr=3.5)
+                        if not is_sound:
+                            return None
                         confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
                         stop = ema50 - 0.5 * atr14
-                        self._traded.add((symbol, today))
+                        # =============================================================================
+                        # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+                        # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+                        # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+                        # SAFE ROLLBACK: Previous line preserved below as comment.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # self._traded.add((symbol, today))
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        # Consumed via mark_traded(symbol, today) on engine order approval
+                        # =============================================================================
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.ENTER_LONG,
@@ -299,9 +330,23 @@ class TrendPullback(Strategy):
                     wick_ratio = upper_wick / candle_range
                     # Trigger: bearish rejection candle closing back below EMA20
                     if close_px < open_px and close_px < ema20 and wick_ratio >= p["min_wick_ratio"]:
+                        is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr14, OrderSide.SELL, max_stretch_atr=3.5)
+                        if not is_sound:
+                            return None
                         confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
                         stop = ema50 + 0.5 * atr14
-                        self._traded.add((symbol, today))
+                        # =============================================================================
+                        # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+                        # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+                        # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+                        # SAFE ROLLBACK: Previous line preserved below as comment.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # self._traded.add((symbol, today))
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        # Consumed via mark_traded(symbol, today) on engine order approval
+                        # =============================================================================
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.ENTER_SHORT,

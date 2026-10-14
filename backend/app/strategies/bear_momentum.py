@@ -19,10 +19,13 @@ import pandas as pd
 # from app.core.domain import OrderSide, Signal, SignalAction
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+from zoneinfo import ZoneInfo
+
 from app.core.domain import OrderSide, Regime, Signal, SignalAction
-# =============================================================================
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
+
+ET = ZoneInfo("America/New_York")
 
 
 @register
@@ -238,6 +241,18 @@ class BearMomentum(Strategy):
 
         if atr <= 0 or vol_z < p["vol_z_min"]:
             return None
+
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Wire Canonical Re-entry Gate to Bear Momentum (P1-17)
+        # ORIGINAL INTENT: Lacked canonical _entry_allowed gate on candidate entries.
+        # REASON FOR CHANGE: Enforce P1-17: unify re-entry and day-gate under _entry_allowed.
+        # SAFE ROLLBACK: Remove this check.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        today = df.index[-1].tz_convert(ET).date()
+        if not self._entry_allowed(ctx, symbol, today):
+            return None
+        # =============================================================================
 
         cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
         if now_time > cutoff_t:

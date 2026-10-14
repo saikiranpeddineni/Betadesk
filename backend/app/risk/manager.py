@@ -676,33 +676,59 @@ class RiskManager:
         trade architecture and approves high-conviction breakout and trend continuation setups.
         """
         cfg = self.config
+        self._last_stop_reject_reason = None
         stop_loss = signal.stop_loss
         atr = None
         if not bars.empty and "atr14" in bars.columns and pd.notna(bars["atr14"].iloc[-1]):
             atr = float(bars["atr14"].iloc[-1])
 
-        if stop_loss is None:
-            if atr is None or atr <= 0:
-                return None
-            stop_loss = (
-                price - 1.5 * atr if signal.action == SignalAction.ENTER_LONG else price + 1.5 * atr
-            )
-
         # =============================================================================
-        # [MODIFIED 2026-10-14]: Enforce Daily-Range ATR Stop Cushion (Audit Finding P0-1)
+        # [MODIFIED 2026-10-14]: Enforce Daily-Range ATR Stop Cushion & Prior Day Floor (Audit Finding P0-1)
         # ORIGINAL INTENT: Applied tiered min_stop_pct (0.50% large caps, 0.80% penny stocks).
         # REASON FOR CHANGE: Forensic post-mortem (2026-08-24) identified 0.35%-0.9% 1-min ATR stops
         # as primary failure point against 3%-5% daily ranges. Anchoring minimum stop to at least
         # 20% of average daily range and reinstating 0.60% minimum floor prevents noise stop-outs.
+        # Synthesizing stops when signal.stop_loss is None incorporates min_dist directly,
+        # while explicit strategy stops below floor are strictly rejected.
         # SAFE ROLLBACK: Previous code preserved below as comments.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # if cfg.min_stop_pct > 0:
-        #     eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.50)
-        #     min_dist = price * (eff_min_pct / 100.0)
+        # if stop_loss is None:
+        #     if atr is None or atr <= 0:
+        #         return None
+        #     stop_loss = (
+        #         price - 1.5 * atr if signal.action == SignalAction.ENTER_LONG else price + 1.5 * atr
+        #     )
+        # daily_floor_dist = 0.0
+        # if not bars.empty:
+        #     try:
+        #         dates = bars.index.tz_convert(ET).date
+        #         unique_dates = list(dict.fromkeys(dates))
+        #         daily_ranges = []
+        #         for d in unique_dates[-5:]:
+        #             day_b = bars[dates == d]
+        #             if len(day_b) >= 10:
+        #                 daily_ranges.append(float(day_b["high"].max()) - float(day_b["low"].min()))
+        #         if daily_ranges:
+        #             avg_daily_range = sum(daily_ranges) / len(daily_ranges)
+        #             daily_floor_dist = avg_daily_range * 0.20
+        #     except Exception:
+        #         pass
+        # if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
+        #     eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.60)
+        #     min_pct_dist = price * (eff_min_pct / 100.0)
+        #     min_dist = max(min_pct_dist, daily_floor_dist)
         #     if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
+        #         actual_dist = price - stop_loss
+        #         self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+        #         if getattr(cfg, "reject_sub_floor_stops", True):
+        #             return None
         #         stop_loss = round(price - min_dist, 4)
         #     elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
+        #         actual_dist = stop_loss - price
+        #         self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+        #         if getattr(cfg, "reject_sub_floor_stops", True):
+        #             return None
         #         stop_loss = round(price + min_dist, 4)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
@@ -711,8 +737,10 @@ class RiskManager:
             try:
                 dates = bars.index.tz_convert(ET).date
                 unique_dates = list(dict.fromkeys(dates))
+                # Only use prior completed sessions for daily range computation
+                prior_dates = unique_dates[:-1] if len(unique_dates) > 1 else []
                 daily_ranges = []
-                for d in unique_dates[-5:]:
+                for d in prior_dates[-5:]:
                     day_b = bars[dates == d]
                     if len(day_b) >= 10:
                         daily_ranges.append(float(day_b["high"].max()) - float(day_b["low"].min()))
@@ -722,35 +750,32 @@ class RiskManager:
             except Exception:
                 pass
 
+        eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.60)
+        min_pct_dist = price * (eff_min_pct / 100.0)
+        min_dist = max(min_pct_dist, daily_floor_dist)
+
+        if stop_loss is None:
+            if atr is None or atr <= 0:
+                return None
+            synth_dist = max(1.5 * atr, min_dist)
+            stop_loss = (
+                price - synth_dist if signal.action == SignalAction.ENTER_LONG else price + synth_dist
+            )
+        else:
+            if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
+                if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
+                    actual_dist = price - stop_loss
+                    self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+                    if getattr(cfg, "reject_sub_floor_stops", True):
+                        return None
+                    stop_loss = round(price - min_dist, 4)
+                elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
+                    actual_dist = stop_loss - price
+                    self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+                    if getattr(cfg, "reject_sub_floor_stops", True):
+                        return None
+                    stop_loss = round(price + min_dist, 4)
         # =============================================================================
-        # [MODIFIED 2026-10-14]: Return float or None in compute_effective_stop (P0-1)
-        # ORIGINAL INTENT: Returned RiskDecision object directly from compute_effective_stop,
-        # which broke caller contract expecting float | None.
-        # REASON FOR CHANGE: Method signature requires float | None. Return None when reject_sub_floor_stops
-        # is enabled or widen to institutional floor when widening is permitted.
-        # SAFE ROLLBACK: Previous return RiskDecision code preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
-        #     actual_dist = price - stop_loss
-        #     return RiskDecision(False, f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)")
-        # elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
-        #     actual_dist = stop_loss - price
-        #     return RiskDecision(False, f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)")
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
-            eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.60)
-            min_pct_dist = price * (eff_min_pct / 100.0)
-            min_dist = max(min_pct_dist, daily_floor_dist)
-            if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
-                if getattr(cfg, "reject_sub_floor_stops", False) or os.environ.get("REJECT_SUB_FLOOR_STOPS") == "1":
-                    return None
-                stop_loss = round(price - min_dist, 4)
-            elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
-                if getattr(cfg, "reject_sub_floor_stops", False) or os.environ.get("REJECT_SUB_FLOOR_STOPS") == "1":
-                    return None
-                stop_loss = round(price + min_dist, 4)
         # =============================================================================
         # =============================================================================
 
@@ -1059,7 +1084,18 @@ class RiskManager:
                 return RiskDecision(False, f"long stop must be below entry ({signal.stop_loss:.4f} >= {price:.4f})")
             if signal.action == SignalAction.ENTER_SHORT and signal.stop_loss and signal.stop_loss <= price:
                 return RiskDecision(False, f"short stop must be above entry ({signal.stop_loss:.4f} <= {price:.4f})")
-            return RiskDecision(False, "invalid stop geometry")
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Return Exact Sub-Floor Rejection Diagnostic (P0-1)
+            # ORIGINAL INTENT: Collapsed sub-floor rejection to generic "invalid stop geometry".
+            # REASON FOR CHANGE: Expose exact failure reason with actual distance vs minimum required floor.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # return RiskDecision(False, "invalid stop geometry")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            return RiskDecision(False, getattr(self, "_last_stop_reject_reason", None) or "invalid stop geometry")
+            # =============================================================================
 
         stop_distance = abs(price - stop_loss)
         # =============================================================================
@@ -1096,8 +1132,6 @@ class RiskManager:
         if atr is not None and atr > 0:
             min_noise = max(0.60 * atr, price * 0.005, 0.01)
             if stop_distance < min_noise:
-                if getattr(cfg, "reject_sub_floor_stops", False) or os.environ.get("REJECT_SUB_FLOOR_STOPS") == "1":
-                    return RiskDecision(False, f"stop distance {stop_distance:.4f} below noise floor {min_noise:.4f} (0.60 ATR)")
                 stop_distance = min_noise
                 stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
         # =============================================================================

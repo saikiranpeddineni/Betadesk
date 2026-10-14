@@ -168,6 +168,15 @@ class RiskConfig(BaseModel):
     # WHY: Raw 1-min ATR stops under 0.50% (e.g. 0.11% on XLK, 0.28% on BA) get clipped by normal market noise,
     # leaving massive +5R to +8R rallies on the table. A 0.60% minimum cushion gives runners breathing room.
     min_stop_pct: float = Field(0.60, ge=0.0)
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Default Sub-Floor Stop Rejection (P0-1)
+    # ORIGINAL INTENT: Sub-floor stops were silently rewritten/widened by default.
+    # REASON FOR CHANGE: Enforce P0-1 requirement: reject sub-floor stop geometry by default.
+    # SAFE ROLLBACK: Set reject_sub_floor_stops=False to restore legacy cushioning behavior.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    reject_sub_floor_stops: bool = Field(True, description="Reject sub-floor stop geometry rather than silently widening")
+    # =============================================================================
     # WHY: Disabled artificial stop cap (0.0) to avoid truncating structural invalidation levels on volatile runners
     max_stop_pct: float = Field(0.0, ge=0.0)
     min_stop_range_pct: float = Field(0.0, ge=0.0)
@@ -406,6 +415,15 @@ class Settings(BaseSettings):
     entry_order_type: str = Field("marketable_limit", validation_alias="ENTRY_ORDER_TYPE")
     entry_block_windows: str = Field("09:30-09:45", validation_alias="ENTRY_BLOCK_WINDOWS")
     min_stop_pct: float = Field(0.60, validation_alias="MIN_STOP_PCT")
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Default Sub-Floor Stop Rejection in Settings (P0-1)
+    # ORIGINAL INTENT: Settings lacked reject_sub_floor_stops, causing risk_config to use defaults.
+    # REASON FOR CHANGE: Enforce P0-1: reject sub-floor stop geometry by default with env override.
+    # SAFE ROLLBACK: Set REJECT_SUB_FLOOR_STOPS=0 or reject_sub_floor_stops=False.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    reject_sub_floor_stops: bool = Field(True, validation_alias="REJECT_SUB_FLOOR_STOPS")
+    # =============================================================================
     # Missing Settings Fields Forwarded to RiskConfig (Audit Finding 2.2):
     symbol_cooldown_escalation: bool = Field(False, validation_alias="SYMBOL_COOLDOWN_ESCALATION")
     symbol_max_daily_losses: int = Field(2, validation_alias="SYMBOL_MAX_DAILY_LOSSES")
@@ -687,6 +705,7 @@ class Settings(BaseSettings):
             min_avg_dollar_volume=self.min_avg_dollar_volume,
             bot_incubation_minutes=self.bot_incubation_minutes,
             max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
+            reject_sub_floor_stops=self.reject_sub_floor_stops,
             # =============================================================================
         )
 

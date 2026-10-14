@@ -11,8 +11,9 @@ from datetime import datetime
 
 import pandas as pd
 
-from app.core.domain import Regime, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 
 EVENT_WINDOW_BARS = 3  # bars to confirm after the initial breakout
 
@@ -272,6 +273,9 @@ class BollingerBandSqueeze(Strategy):
         confidence = min(0.85, 0.55 + 0.08 * max(0.0, vol_z))
 
         if confirmed_long:
+            is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.BUY, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = close - p["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,
@@ -286,6 +290,9 @@ class BollingerBandSqueeze(Strategy):
             )
 
         if confirmed_short:
+            is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.SELL, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = close + p["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,

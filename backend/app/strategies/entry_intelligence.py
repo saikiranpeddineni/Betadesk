@@ -18,8 +18,20 @@ def _entry_location_assessment(
 
     Returns (approved, reason).
     """
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Fail-Closed on Missing VWAP or ATR (P1-16 / P1-19)
+    # ORIGINAL INTENT: Failed open (returned True) when VWAP or ATR was None or <= 0.
+    # REASON FOR CHANGE: Enforce P1-16 / P1-19 requirement: fail-closed on uncalculated / missing indicators.
+    # SAFE ROLLBACK: Previous return True line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # if vwap is None or effective_atr is None or effective_atr <= 0:
+    #     return True, "Missing VWAP or ATR, allowing by default"
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     if vwap is None or effective_atr is None or effective_atr <= 0:
-        return True, "Missing VWAP or ATR, allowing by default"
+        return False, "Missing VWAP or ATR: entry location unverified"
+    # =============================================================================
 
     distance_to_vwap = price - vwap
 

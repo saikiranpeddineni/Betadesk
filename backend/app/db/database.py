@@ -249,5 +249,35 @@ class Database:
             s.merge(SettingRow(key=k, value=json.dumps(value, default=str)))
             s.commit()
 
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: DB Retention Purge & VACUUM (P2-24)
+    # ORIGINAL INTENT: Database grew unbounded with zero purge, retention, or VACUUM.
+    # REASON FOR CHANGE: Enforce P2-24: periodically prune old orders and equity snapshots
+    # older than retention_days (default 30) and reclaim disk pages via VACUUM.
+    # SAFE ROLLBACK: Remove purge_old_data or avoid calling it.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def purge_old_data(self, retention_days: int = 30) -> dict[str, int]:
+        """Purge orders and equity snapshots older than retention_days, then VACUUM."""
+        from datetime import timedelta
+        from sqlalchemy import delete, text
+        cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+        purged = {"orders": 0, "equity_snapshots": 0}
+        with self._session() as s:
+            res_orders = s.execute(delete(OrderRow).where(OrderRow.ts < cutoff))
+            purged["orders"] = res_orders.rowcount or 0
+            res_equity = s.execute(delete(EquityRow).where(EquityRow.ts < cutoff))
+            purged["equity_snapshots"] = res_equity.rowcount or 0
+            s.commit()
+
+        # VACUUM requires autocommit connection in SQLite
+        try:
+            with self.engine.connect() as conn:
+                conn.execution_options(isolation_level="AUTOCOMMIT").execute(text("VACUUM"))
+        except Exception:  # noqa: BLE001
+            pass
+        return purged
+    # =============================================================================
+
     def close(self) -> None:
         self.engine.dispose()
