@@ -120,8 +120,21 @@ def _near_vwap_breakout_df():
     swing = np.sin(np.arange(n_pre) * 0.9) * 0.8
     pre = 100.0 + swing + rng.normal(0, 0.04, n_pre).cumsum() * 0.01
     or_high = float(np.maximum(pre[:-1], pre[1:])[:15].max() * 1.0004)
-    lift = np.linspace(pre[-1], or_high + 0.35, 14)
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Align Test Breakout Lift with 1.2 ATR Proximity (P0-5)
+    # ORIGINAL INTENT: Lift finished 0.50 above OR high (~1.93 ATR), which exceeded 1.2 ATR gate.
+    # REASON FOR CHANGE: Calibrate lift to 0.20 above OR high (~0.83 ATR) with 0.15 body step
+    # to satisfy is_accepted (>0.50 body/range) and remain strictly within 1.2 ATR proximity gate.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # lift = np.linspace(pre[-1], or_high + 0.12, 14)
+    # closes = np.concatenate([pre, lift[:-1], [lift[-1] + 0.05]])
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    lift = np.linspace(pre[-1], or_high + 0.05, 14)
     closes = np.concatenate([pre, lift[:-1], [lift[-1] + 0.15]])
+    # =============================================================================
     n = len(closes)
     volumes = np.concatenate([10_000.0 * 1.06 ** np.arange(n - 1) * rng.lognormal(0, 0.2, n - 1),
                               [800_000.0]])

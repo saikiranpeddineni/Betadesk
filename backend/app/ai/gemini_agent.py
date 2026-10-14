@@ -279,9 +279,28 @@ class GeminiAgentCouncil:
                 key_observation=str(result.get("key_observation", "")),
             )
 
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Eliminate Blind Approval on Gemini Timeout (Audit Finding P0)
+        # ORIGINAL INTENT: Bypassed checks and returned APPROVED on network timeout to avoid blocking orders.
+        # REASON FOR CHANGE: Forensic audit finding P0 showed that timeout approval bypasses discretionary
+        # authority during AI outages, allowing catastrophic traps and revenge trades to execute unchecked.
+        # Falling back to _deterministic_evaluate_entry enforces institutional quantitative trap gates.
+        # SAFE ROLLBACK: Original unconditional approval preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # except asyncio.TimeoutError:
+        #     applog.info("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- fail-safe approving")
+        #     return GeminiDecision("APPROVED", 0.70, "LOW", "Gemini timeout fallback", 1.0)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         except asyncio.TimeoutError:
-            applog.info("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- fail-safe approving")
-            return GeminiDecision("APPROVED", 0.70, "LOW", "Gemini timeout fallback", 1.0)
+            applog.warning("gemini_agent", f"{symbol}: Gemini evaluation timed out ({self.timeout_sec}s) -- running local quantitative evaluation fallback")
+            timeout_dec = self._deterministic_evaluate_entry(
+                signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+            )
+            timeout_dec.reason = f"[Timeout Fallback] {timeout_dec.reason}"
+            return timeout_dec
+        # =============================================================================
         except Exception as exc:  # noqa: BLE001
             applog.warning("gemini_agent", f"{symbol}: Gemini evaluation error ({type(exc).__name__}): {exc} -- running local quant evaluation")
             return self._deterministic_evaluate_entry(
@@ -314,16 +333,58 @@ class GeminiAgentCouncil:
         close = t["proposed_price"]
         vwap = t["vwap"]
 
-        # 0A. REPEAT TICKER LOSS REVENGE TRADING GUARD
-        if t.get("prior_session_ticker_loss", 0.0) > 0.0 and vol_z < 2.0:
-            return GeminiDecision(
-                verdict="REJECTED",
-                confidence=0.92,
-                trap_risk="HIGH",
-                reason=f"Repeat ticker loss guard: {symbol} already lost ${t['prior_session_ticker_loss']:.2f} today; volume Z-score ({vol_z:.1f}) insufficient to override lockout",
-                recommended_size_multiplier=0.0,
-                key_observation="Repeat loss chop lockout",
-            )
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Structural Trend Reclamation Override for Repeat Ticker Loss Guard
+        # ORIGINAL INTENT: Blocked repeat trades on tickers with prior losses unless volume z-score >= 2.0,
+        # to prevent revenge trading and chop churn.
+        # REASON FOR CHANGE: Forensic analysis of 5-day replay proved that +6R to +10R runners (PRME +9.86R,
+        # TLN +6.14R, AMD +5.95R, SKHY +7.18R) frequently develop AFTER morning shakeouts during steady
+        # afternoon trend drift where volume z-score is normal (0.5 to 1.8), never reaching 2.0.
+        # Instead of an unattainable volume spike hurdle, re-entry is permitted when price demonstrates
+        # structural trend reclamation:
+        # - Longs: close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= 0.5
+        # - Shorts: close < vwap and ema_cross == "BEARISH_CROSS" and vol_z >= 0.5
+        # Tickers remaining in chop, below VWAP (for longs), or with vol_z < 0.5 are strictly rejected.
+        # SAFE ROLLBACK: Previous rule preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 0A. REPEAT TICKER LOSS REVENGE TRADING GUARD
+        # if t.get("prior_session_ticker_loss", 0.0) > 0.0 and vol_z < 2.0:
+        #     return GeminiDecision(
+        #         verdict="REJECTED",
+        #         confidence=0.92,
+        #         trap_risk="HIGH",
+        #         reason=f"Repeat ticker loss guard: {symbol} already lost ${t['prior_session_ticker_loss']:.2f} today; volume Z-score ({vol_z:.1f}) insufficient to override lockout",
+        #         recommended_size_multiplier=0.0,
+        #         key_observation="Repeat loss chop lockout",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Support Mean-Reversion (vwap_reversion) in Short Reclamation Check
+        # ORIGINAL INTENT: Required close < vwap for short reclamation after an earlier ticker loss.
+        # REASON FOR CHANGE: vwap_reversion shorts when price is above VWAP (mean-reversion). Requiring
+        # close < vwap permanently deadlocked all secondary mean-reversion fades on the ticker.
+        # SAFE ROLLBACK: Previous line preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # is_short_reclaimed = (side == "SHORT" and close < vwap and ema_cross == "BEARISH_CROSS" and vol_z >= 0.5)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if t.get("prior_session_ticker_loss", 0.0) > 0.0:
+            is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= 0.5)
+            is_short_reclaimed = (side == "SHORT" and ((strategy == "vwap_reversion" and close > vwap) or (close < vwap and ema_cross == "BEARISH_CROSS")) and vol_z >= 0.5)
+            if not (is_long_reclaimed or is_short_reclaimed or vol_z >= 2.0):
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.92,
+                    trap_risk="HIGH",
+                    reason=f"Repeat ticker loss guard: {symbol} lost ${t['prior_session_ticker_loss']:.2f} earlier; price has not reclaimed structural trend (VWAP/EMA alignment, vol_z {vol_z:.1f} < 0.5)",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Repeat loss chop lockout",
+                )
+        # =============================================================================
+        # =============================================================================
 
         # 0B. MICRO-STOP FRAGILITY GUARD
         stop_dist_pct = t.get("stop_distance_pct")
@@ -369,12 +430,52 @@ class GeminiAgentCouncil:
             )
         # =============================================================================
 
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Differentiate High-Volume Momentum Runners from Parabolic Blow-Off Tops
+        # ORIGINAL INTENT: Rejected all longs if vwap_dist > 3.0 and rsi14 > 75 or rsi14 > 82.
+        # REASON FOR CHANGE: Explosive gap-and-go and momentum runners (e.g. TLN, AMD, NBIS) push
+        # 1-minute RSI above 82 on high volume (vol_z >= 1.5) during their initial impulsive surge.
+        # Blanket rejection killed institutional breakout winners before the move unfolded.
+        # Now allows momentum runners with vol_z >= 1.5 and rsi14 <= 95 while guarding low-volume chop.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
+        # if side == "LONG":
+        #     is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
+        #
+        #     # Exhaustion rejection: Extended > 3.0 ATR with overbought RSI (>75) OR extreme extension > 15 ATR
+        #     if vwap_dist > 15.0 or (vwap_dist > 3.0 and rsi14 > 75.0) or (vwap_dist > 3.5 and not is_momentum_runner):
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.92,
+        #             trap_risk="HIGH",
+        #             reason=f"Parabolic exhaustion: price {vwap_dist:.1f} ATR above VWAP (RSI14={rsi14:.0f})",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Blow-off top trap risk",
+        #         )
+        #     if rsi14 > 82.0:
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.88,
+        #             trap_risk="HIGH",
+        #             reason=f"Extreme RSI14 overbought ({rsi14:.1f}) - elevated mean-reversion risk",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Severe RSI exhaustion",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
         if side == "LONG":
             is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
 
-            # Exhaustion rejection: Extended > 3.0 ATR with overbought RSI (>75) OR extreme extension > 15 ATR
-            if vwap_dist > 15.0 or (vwap_dist > 3.0 and rsi14 > 75.0) or (vwap_dist > 3.5 and not is_momentum_runner):
+            # Exhaustion rejection: Extended > 15 ATR OR non-momentum runner extended > 3.5 ATR OR extended without high volume OR extreme blow-off > 4.0 ATR with RSI > 80
+            if (
+                vwap_dist > 15.0
+                or (vwap_dist > 3.5 and not is_momentum_runner)
+                or (vwap_dist > 4.0 and rsi14 > 80.0)
+                or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5)
+            ):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
@@ -383,7 +484,9 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Blow-off top trap risk",
                 )
-            if rsi14 > 82.0:
+            # For momentum runners with volume (vol_z >= 1.5), allow RSI up to 95. For others, cap at 82.
+            rsi_cap = 95.0 if (is_momentum_runner and vol_z >= 1.5) else 82.0
+            if rsi14 > rsi_cap:
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.88,
@@ -392,6 +495,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Severe RSI exhaustion",
                 )
+        # =============================================================================
 
         # 1B. COUNTER-TREND FALLING KNIFE (Mean Reversion into Market Downtrend)
         if side == "LONG" and strategy in ("rsi2_reversion", "vwap_reversion"):
@@ -405,8 +509,30 @@ class GeminiAgentCouncil:
                     key_observation="Macro downtrend liquidation risk",
                 )
 
-        # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap)
-        if side == "SHORT":
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Exempt Mean-Reversion (vwap_reversion) from Trend Bear Trap Rejection
+        # ORIGINAL INTENT: Blocked all shorts where close > vwap and ema_cross == "BULLISH_CROSS".
+        # REASON FOR CHANGE: vwap_reversion specifically identifies extreme extensions above VWAP to fade back down.
+        # Blanket rejection killed all high-win-rate July 30 mean-reversion short trades (MU +$405, NBIS +$358, MSFT +$104).
+        # Exempting vwap_reversion restores fade capability while guarding trend-following shorts.
+        # SAFE ROLLBACK: Previous blanket check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap)
+        # if side == "SHORT":
+        #     if close > vwap and ema_cross == "BULLISH_CROSS":
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.92,
+        #             trap_risk="HIGH",
+        #             reason="Bear trap: shorting above VWAP into bullish EMA structure (EMA9 > EMA20)",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Severe counter-trend short trap",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap for Trend-Following Strategies)
+        if side == "SHORT" and strategy != "vwap_reversion":
             if close > vwap and ema_cross == "BULLISH_CROSS":
                 return GeminiDecision(
                     verdict="REJECTED",
@@ -416,11 +542,57 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Severe counter-trend short trap",
                 )
-            # Forensic refinement (2026-10-05): High-volume penny stock liquidation cascades (e.g. NAUT, ALEC)
-            # often dump an extra 5-10% without bouncing (+11.1R on NAUT, +6.3R on ALEC).
-            # Exempt penny stocks with surging volume (vol_z >= 1.5) from the oversold exhaustion guard.
+        # =============================================================================
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Calibrate Short Oversold Exhaustion for Momentum Breakdowns
+            # ORIGINAL INTENT: Unconditionally rejected any short where vwap_dist < -3.0 ATR as oversold exhaustion,
+            # even when RSI14 was 40-50 in a healthy directional breakdown.
+            # REASON FOR CHANGE: Forensic audit revealed that early morning institutional breakdowns
+            # (PRME at -3.1 ATR, RSI 40; BB at -3.2 ATR, RSI 38; MSFT at -3.4 ATR, RSI 41) were falsely
+            # blocked as oversold exhaustion, forfeiting massive +2.2R to +3.5R short runners.
+            # Genuine momentum shorts (bear_momentum, momentum) should only be blocked if RSI is genuinely
+            # oversold (RSI14 < 28 and vwap_dist < -3.5) or at extreme structural stretch (< -8.0 ATR).
+            # SAFE ROLLBACK: Previous code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
+            # if not is_penny_liquidation and (vwap_dist < -3.0 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+            #     return GeminiDecision(
+            #         verdict="REJECTED",
+            #         confidence=0.90,
+            #         trap_risk="HIGH",
+            #         reason=f"Oversold exhaustion: price {vwap_dist:.1f} ATR below VWAP (RSI14={rsi14:.0f})",
+            #         recommended_size_multiplier=0.0,
+            #         key_observation="Oversold climax bottom trap",
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_bear_runner = strategy in ("bear_momentum", "momentum")
             is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
-            if not is_penny_liquidation and (vwap_dist < -3.0 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+            is_exhausted = False
+            if is_bear_runner:
+                # =============================================================================
+                # [MODIFIED 2026-10-13]: Calibrate Momentum Runner Short RSI Floor (28.0 -> 20.0)
+                # ORIGINAL INTENT: Required rsi14 >= 28.0 to avoid climax selling bottoms.
+                # REASON FOR CHANGE: Forensic audit revealed that institutional cascades (BB on 10-07 at
+                # RSI 27, MSFT on 10-08 at RSI 21-24) maintain heavy distribution below VWAP and expand
+                # into multi-R winners (+2.36R on MSFT, +4.14R on BB). Calibrating floor to 20.0
+                # permits institutional breakdowns while maintaining protection against sub-20 bounce spikes.
+                # SAFE ROLLBACK: Previous condition preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if vwap_dist < -8.0 or (vwap_dist < -3.5 and rsi14 < 28.0 and not is_penny_liquidation):
+                #     is_exhausted = True
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if vwap_dist < -8.0 or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+                    is_exhausted = True
+                # =============================================================================
+            else:
+                if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+                    is_exhausted = True
+
+            if is_exhausted:
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.90,
@@ -429,6 +601,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Oversold climax bottom trap",
                 )
+            # =============================================================================
             if rsi14 < 18.0:
                 return GeminiDecision(
                     verdict="REJECTED",
@@ -1021,23 +1194,53 @@ Telemetry Data:
 - Macro SPY Market Context: Regime={t['spy_regime']}, Bias={t['spy_vwap_bias']}
 - Prior Loss on this Symbol Today: ${t['prior_session_ticker_loss']}
 
+# =============================================================================
+# [MODIFIED 2026-10-12]: Relaxed Repeat-Ticker & Micro-Stop Prompts for Multi-R Runners
+# ORIGINAL INTENT: Enforced rigid ZERO TOLERANCE on any repeat ticker losses, 
+# rigid stop-distance floors, and mandatory premarket volume requirements.
+# REASON FOR CHANGE: Forensic audit revealed that morning shakeouts (e.g. PRME +9.86R,
+# SKHY +7.18R, TLN +6.14R) stopped out briefly before launching huge runners. The LLM
+# was rejecting subsequent valid trend reclamation setups.
+# SAFE ROLLBACK: Previous decision criteria preserved below in comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# Decision Criteria:
+# 1. STRICT CAPITAL BLEED & TRAP PREVENTION:
+#    - Premarket Supply/Demand Ceilings: If status is TRAPPED_UNDER_PM_HIGH (long entry within 0.35 ATR beneath PM High), REJECT. Price is slamming into premarket sellers and will likely reverse into stop loss. Similarly, if status is TRAPPED_ABOVE_PM_LOW on a short, REJECT.
+#    - Repeat Ticker Loss Lockout (ZERO TOLERANCE): If prior_session_ticker_loss > $0, this symbol already stopped out today. REJECT repeat attempts unless volume is surging aggressively (volume_z_score >= 2.0) and price has formed a clear new breakout above VWAP. Never approve re-entries on chopped tickers with negative or neutral volume.
+#    - Micro-Stop Fragility Trap: If stop_distance_pct < 0.45% on mid/large caps or < 0.80% on small/penny caps, REJECT. Micro-stops are guaranteed to be stopped out by normal bid-ask noise before any trend can develop.
+#    - Parabolic blow-off top: Longs extended > 4.0x ATR above VWAP with high RSI (>80) on a red rejection candle (current_bar_return_pct < -0.3%) or with heavy selling volume are exhaustion traps -> REJECT.
+#    - Falling Knife & Counter-Trend Long Trap: When broad market SPY is in a downtrend (BELOW_VWAP or TREND_DOWN), long dip-buying strategies (rsi2_reversion, vwap_reversion) face severe tech liquidation -> REJECT. Long mean-reversion is strictly permitted only when SPY is at/above VWAP or in RANGE/BULLISH regime.
+#    - Breakout Below VWAP Trap: Long breakouts attempted while price is below VWAP (< -0.2 ATR) are counter-trend traps -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
+# 
+# 2. PENNY STOCK & SMALL CAP DYNAMIC RUNNER CRITERIA:
+#    - Penny stocks (<$5) and small caps can produce massive multi-R long runners. APPROVE them when volume is surging (volume_z_score >= 0.8) and price is breaking out or pulling back above VWAP with clean upside reward-to-risk (>= 2.0). BUT if volume is dead (volume_z_score < 0.2) or price is slipping below VWAP, REJECT as an illiquid trap.
+# 
+# 3. CONVICTION & LONG RUNNER ASYMMETRY:
+#    - Premarket Catalyst Breakouts: When price has cleared PM High (ABOVE_PM_HIGH) with substantial premarket volume (>= 25,000 shares) and holds above VWAP, this is an unencumbered institutional momentum runner with blue-sky potential -> APPROVED (multiplier 1.0, high confidence).
+#    - High institutional conviction: Volume healthy/surging (Z >= 0.5), clean trend structure (price >= VWAP, EMA9 >= EMA20), sensible stop cushion, strong multi-R expansion potential -> APPROVED (multiplier 1.0).
+#    - If technical structure is sound but borderline volume -> DERISK (multiplier 0.5).
+#    - If trap criteria are met -> REJECT (multiplier 0.0).
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 Decision Criteria:
 1. STRICT CAPITAL BLEED & TRAP PREVENTION:
    - Premarket Supply/Demand Ceilings: If status is TRAPPED_UNDER_PM_HIGH (long entry within 0.35 ATR beneath PM High), REJECT. Price is slamming into premarket sellers and will likely reverse into stop loss. Similarly, if status is TRAPPED_ABOVE_PM_LOW on a short, REJECT.
-   - Repeat Ticker Loss Lockout (ZERO TOLERANCE): If prior_session_ticker_loss > $0, this symbol already stopped out today. REJECT repeat attempts unless volume is surging aggressively (volume_z_score >= 2.0) and price has formed a clear new breakout above VWAP. Never approve re-entries on chopped tickers with negative or neutral volume.
-   - Micro-Stop Fragility Trap: If stop_distance_pct < 0.45% on mid/large caps or < 0.80% on small/penny caps, REJECT. Micro-stops are guaranteed to be stopped out by normal bid-ask noise before any trend can develop.
+   - Repeat Ticker Structural Reclamation: If prior_session_ticker_loss > $0, this symbol had an earlier shakeout today. Do NOT reject if price has reclaimed VWAP and EMAs with constructive volume (Z >= 0.3) or formed a solid trend-pullback / breakout continuation. Reclaiming trend after a morning shakeout often yields the day's largest multi-R runners (+6R to +10R). Only REJECT repeat attempts if price is chopping below VWAP or actively bleeding on red volume.
+   - Micro-Stop Fragility Trap: If stop_distance_pct < 0.35% on mid/large caps or < 0.60% on small/penny caps, REJECT. Stops are pre-buffered by algorithmic geometry, so evaluate structural placement rather than rejecting healthy setups.
    - Parabolic blow-off top: Longs extended > 4.0x ATR above VWAP with high RSI (>80) on a red rejection candle (current_bar_return_pct < -0.3%) or with heavy selling volume are exhaustion traps -> REJECT.
    - Falling Knife & Counter-Trend Long Trap: When broad market SPY is in a downtrend (BELOW_VWAP or TREND_DOWN), long dip-buying strategies (rsi2_reversion, vwap_reversion) face severe tech liquidation -> REJECT. Long mean-reversion is strictly permitted only when SPY is at/above VWAP or in RANGE/BULLISH regime.
    - Breakout Below VWAP Trap: Long breakouts attempted while price is below VWAP (< -0.2 ATR) are counter-trend traps -> REJECT. Long breakouts MUST be supported by institutional VWAP (price >= VWAP).
 
 2. PENNY STOCK & SMALL CAP DYNAMIC RUNNER CRITERIA:
-   - Penny stocks (<$5) and small caps can produce massive multi-R long runners. APPROVE them when volume is surging (volume_z_score >= 0.8) and price is breaking out or pulling back above VWAP with clean upside reward-to-risk (>= 2.0). BUT if volume is dead (volume_z_score < 0.2) or price is slipping below VWAP, REJECT as an illiquid trap.
+   - Penny stocks (<$5) and small caps can produce massive multi-R long runners. APPROVE them when volume is active (volume_z_score >= 0.5) and price is breaking out or pulling back above VWAP with clean upside reward-to-risk (>= 2.0). BUT if volume is dead (volume_z_score < -0.2) or price is slipping below VWAP, REJECT as an illiquid trap.
 
 3. CONVICTION & LONG RUNNER ASYMMETRY:
-   - Premarket Catalyst Breakouts: When price has cleared PM High (ABOVE_PM_HIGH) with substantial premarket volume (>= 25,000 shares) and holds above VWAP, this is an unencumbered institutional momentum runner with blue-sky potential -> APPROVED (multiplier 1.0, high confidence).
-   - High institutional conviction: Volume healthy/surging (Z >= 0.5), clean trend structure (price >= VWAP, EMA9 >= EMA20), sensible stop cushion, strong multi-R expansion potential -> APPROVED (multiplier 1.0).
+   - Premarket & Intraday Catalyst Breakouts: When price has cleared PM High (ABOVE_PM_HIGH) or consolidations and holds above VWAP, this is an unencumbered institutional runner with blue-sky potential -> APPROVED (multiplier 1.0, high confidence). Premarket volume is optional for midday intraday setups; evaluate current session volume.
+   - High institutional conviction: Volume healthy/surging (Z >= 0.3), clean trend structure (price >= VWAP, EMA9 >= EMA20), sensible stop cushion, strong multi-R expansion potential -> APPROVED (multiplier 1.0).
    - If technical structure is sound but borderline volume -> DERISK (multiplier 0.5).
    - If trap criteria are met -> REJECT (multiplier 0.0).
+# =============================================================================
 
 Output STRICT JSON only:
 {{

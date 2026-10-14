@@ -412,3 +412,69 @@ def test_risk_manager_locks_out_symbol_after_max_daily_losses():
     assert "maximum daily loss limit" in dec.reason
 
 
+def test_repeat_ticker_loss_structural_reentry_unlock():
+    """Verify Gemini Council allows repeat ticker re-entry upon structural trend reclamation."""
+    from app.ai.gemini_agent import GeminiAgentCouncil
+    council = GeminiAgentCouncil()
+    
+    idx = pd.date_range("2026-10-06 14:00", periods=50, freq="1min", tz="UTC")
+    # Base frame with bullish structure: close > vwap, ema9 > ema20, vol_z = 0.8
+    df_reclaimed = pd.DataFrame({
+        "open": [100.0] * 50,
+        "high": [101.5] * 50,
+        "low": [99.5] * 50,
+        "close": [101.0] * 50,
+        "volume": [10000.0] * 50,
+        "vwap": [100.2] * 50,
+        "ema9": [100.8] * 50,
+        "ema20": [100.4] * 50,
+        "vol_z": [0.8] * 50,
+        "atr14": [0.6] * 50,
+        "rsi14": [55.0] * 50,
+    }, index=idx)
+    
+    sig = Signal(symbol="TLN", action=SignalAction.ENTER_LONG, price=101.0, stop_loss=99.8, strategy="momentum", confidence=0.85)
+    
+    # 1. Structural reclamation with prior loss -> APPROVED or DERISK (allowed with positive size multiplier)
+    dec = council._deterministic_evaluate_entry(
+        signal=sig, symbol="TLN", df=df_reclaimed, account_equity=100000.0,
+        spy_regime=None, spy_vwap_bias=None, prior_ticker_loss=150.0
+    )
+    assert dec.verdict in ("APPROVED", "DERISK")
+    assert dec.recommended_size_multiplier > 0.0
+    
+    # 2. Below VWAP or choppy (not reclaimed) -> REJECTED
+    df_broken = df_reclaimed.copy()
+    df_broken["close"] = 99.8  # below VWAP (100.2)
+    dec_broken = council._deterministic_evaluate_entry(
+        signal=sig, symbol="TLN", df=df_broken, account_equity=100000.0,
+        spy_regime=None, spy_vwap_bias=None, prior_ticker_loss=150.0
+    )
+    assert dec_broken.verdict == "REJECTED"
+    assert "Repeat ticker loss guard" in dec_broken.reason
+
+
+def test_strategy_blocked_today_cooling_window():
+    """Verify strategy_blocked_today unlocks after 15m cooling even if earlier trade took a loss."""
+    from datetime import datetime, UTC
+    from app.core.domain import Regime
+    now = datetime(2026, 10, 6, 15, 0, tzinfo=UTC)
+    
+    # Trade exited 5 mins ago (< 15 mins) -> BLOCKED
+    ctx_hot = StrategyContext(
+        position=None, equity=100000.0, regime=Regime.TREND_UP, now=now,
+        trades_today_by_strategy={"trend_pullback": {"AMD": -100.0}},
+        last_trade_exit_at={("trend_pullback", "AMD"): now - timedelta(minutes=5)}
+    )
+    assert ctx_hot.strategy_blocked_today("trend_pullback", "AMD") is True
+    
+    # Trade exited 20 mins ago (>= 15 mins) -> UNLOCKED
+    ctx_cooled = StrategyContext(
+        position=None, equity=100000.0, regime=Regime.TREND_UP, now=now,
+        trades_today_by_strategy={"trend_pullback": {"AMD": -100.0}},
+        last_trade_exit_at={("trend_pullback", "AMD"): now - timedelta(minutes=20)}
+    )
+    assert ctx_cooled.strategy_blocked_today("trend_pullback", "AMD") is False
+
+
+

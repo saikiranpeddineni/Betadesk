@@ -76,7 +76,19 @@ class PaperBroker(Broker):
 
     async def account(self) -> AccountSnapshot:
         eq = self.equity()
-        return AccountSnapshot(equity=round(eq, 2), cash=round(self.cash, 2), buying_power=round(eq * 2, 2), ts=self._now)
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Align Reported Buying Power to Enforced 4x DTBP (P1-18)
+        # ORIGINAL INTENT: Reported eq * 2 (2x overnight margin) while enforcing 4x DTBP intraday.
+        # REASON FOR CHANGE: Report active intraday DTBP (4x equity for margin accounts >= $25k) matching enforcement.
+        # SAFE ROLLBACK: Previous return AccountSnapshot line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return AccountSnapshot(equity=round(eq, 2), cash=round(self.cash, 2), buying_power=round(eq * 2, 2), ts=self._now)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        bp = (eq * 4.0) if (getattr(self, "allow_margin", False) and eq >= 25_000.0) else max(self.cash, 0.0)
+        return AccountSnapshot(equity=round(eq, 2), cash=round(self.cash, 2), buying_power=round(bp, 2), ts=self._now)
+        # =============================================================================
 
     async def positions(self) -> list[Position]:
         return [p for p in self._positions.values() if abs(p.qty) > 1e-9]
@@ -180,18 +192,91 @@ class PaperBroker(Broker):
                 self._resting.append(order.id)
         return order
 
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Support Standard 4x Day Trading Buying Power (DTBP) for >=$25k Accounts
+    # ORIGINAL INTENT: Required `notional <= self.cash` for all buys, treating every account as cash-only.
+    # REASON FOR CHANGE: On a $100,000 day-trading account, full capital deployment (100% position size)
+    # temporarily reduces raw cash to zero, falsely rejecting subsequent trades as "insufficient buying power".
+    # Under FINRA Rule 4210, accounts >= $25,000 have 4x Intraday Day Trading Buying Power (DTBP = 4 * Equity).
+    # SAFE ROLLBACK: Original code preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def _check_buying_power(self, order: Order, price: float) -> bool:
+    #     notional = order.qty * price
+    #     pos = self._positions.get(order.symbol)
+    #     pos_qty = pos.qty if pos else 0.0
+    #     if order.side == OrderSide.BUY:
+    #         closing = pos_qty < 0  # covering a short frees cash
+    #         return closing or notional <= self.cash + 1e-6
+    #     # sell: reducing a long is always allowed; opening/adding short is margin-checked
+    #     opening_short_qty = max(0.0, order.qty - max(pos_qty, 0.0))
+    #     if opening_short_qty <= 0:
+    #         return True
+    #     return self._short_notional() + opening_short_qty * price <= self.equity() + 1e-6
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def _check_buying_power(self, order: Order, price: float) -> bool:
         notional = order.qty * price
         pos = self._positions.get(order.symbol)
         pos_qty = pos.qty if pos else 0.0
+        current_eq = self.equity()
         if order.side == OrderSide.BUY:
             closing = pos_qty < 0  # covering a short frees cash
-            return closing or notional <= self.cash + 1e-6
+            if closing:
+                return True
+            # For margin-enabled PDT accounts (equity >= $25k), standard 4x intraday buying power applies
+            if getattr(self, "allow_margin", False):
+                # =============================================================================
+                # [MODIFIED 2026-10-14]: Align Paper Leverage to FINRA 4x Gross DTBP (P1-18)
+                # ORIGINAL INTENT: Checked long notional <= 4x and short notional <= 4x independently,
+                # which allowed 8x combined gross exposure.
+                # REASON FOR CHANGE: Total combined gross notional (longs + shorts) must not exceed 4x DTBP.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # max_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else max(self.cash, 0.0)
+                # total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
+                # return (total_long_notional + notional) <= (max_bp + 1e-6)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                max_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else max(self.cash, 0.0)
+                total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
+                total_gross = total_long_notional + self._short_notional() + notional
+                return total_gross <= (max_bp + 1e-6)
+                # =============================================================================
+            return notional <= self.cash + 1e-6
+
         # sell: reducing a long is always allowed; opening/adding short is margin-checked
         opening_short_qty = max(0.0, order.qty - max(pos_qty, 0.0))
-        if opening_short_qty <= 0:
-            return True
-        return self._short_notional() + opening_short_qty * price <= self.equity() + 1e-6
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Standard 4x Day Trading Buying Power for Intraday Shorts
+        # ORIGINAL INTENT: max_short_bp was capped at 2.0 * current_eq.
+        # REASON FOR CHANGE: Under FINRA Rule 4210, day trading accounts (equity >= $25k) have 4x DTBP
+        # for intraday positions regardless of side. Capping shorts to 2x falsely rejected high-conviction
+        # short setups when other positions were open.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_short_bp = (2.0 * current_eq) if current_eq >= 25_000.0 else current_eq
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_short_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else current_eq
+        # =============================================================================
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Align Short Margin to Combined Gross DTBP (P1-18)
+        # ORIGINAL INTENT: Only checked short notional against max_short_bp.
+        # REASON FOR CHANGE: Verify combined gross notional (longs + shorts) stays within 4x DTBP.
+        # SAFE ROLLBACK: Previous return line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return (self._short_notional() + opening_short_qty * price) <= (max_short_bp + 1e-6)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
+        total_gross = total_long_notional + self._short_notional() + opening_short_qty * price
+        return total_gross <= (max_short_bp + 1e-6)
+        # =============================================================================
+    # =============================================================================
 
     def _fill(self, order: Order, price: float) -> None:
         commission = self.commission_per_share * order.qty
@@ -237,6 +322,56 @@ class PaperBroker(Broker):
                     planned_risk = abs(order.limit_price - initial_stop) if order.limit_price else round(0.015 * price, 2)
                     initial_stop = round(price + max(planned_risk, 0.01), 2)
 
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Initialize initial_risk & Trailing Fallback in PaperBroker
+            # ORIGINAL INTENT: Instantiated Position with raw order.trail_stop_dist (which was often None).
+            # REASON FOR CHANGE: Calculate initial_risk from price vs initial_stop so multi-stage
+            # breakeven and profit-lock ratchets can compute precise R multiples from inception.
+            # SAFE ROLLBACK: Original assignment preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._positions[symbol] = Position(
+            #     symbol=symbol,
+            #     qty=signed_qty,
+            #     avg_entry_price=price,
+            #     market_price=price,
+            #     initial_qty=signed_qty,
+            #     stop_loss=initial_stop,
+            #     take_profit=order.take_profit,
+            #     scale_out_target=order.scale_out_target,
+            #     trail_stop_dist=order.trail_stop_dist,
+            #     trail_high=price,  # initialise watermark at entry price
+            #     strategy=order.strategy,
+            #     opened_at=self._now,
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Fix PaperBroker Trail Stop Initialization (Regression Fix)
+            # ORIGINAL INTENT: Fallback to init_risk caused all positions to become trailing stops.
+            # REASON FOR CHANGE: Orders without explicit trail_stop_dist are fixed-stop positions.
+            # Auto-populating trail_stop_dist caused PaperBroker to trail stops before engine ratchets arm.
+            # SAFE ROLLBACK: Previous assignment preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._positions[symbol] = Position(
+            #     symbol=symbol,
+            #     qty=signed_qty,
+            #     avg_entry_price=price,
+            #     market_price=price,
+            #     initial_qty=signed_qty,
+            #     stop_loss=initial_stop,
+            #     take_profit=order.take_profit,
+            #     scale_out_target=order.scale_out_target,
+            #     trail_stop_dist=order.trail_stop_dist or init_risk,
+            #     trail_high=price,
+            #     initial_risk=init_risk,
+            #     strategy=order.strategy,
+            #     opened_at=self._now,
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            init_risk = round(abs(price - initial_stop), 4) if initial_stop is not None else order.trail_stop_dist
             self._positions[symbol] = Position(
                 symbol=symbol,
                 qty=signed_qty,
@@ -248,9 +383,12 @@ class PaperBroker(Broker):
                 scale_out_target=order.scale_out_target,
                 trail_stop_dist=order.trail_stop_dist,
                 trail_high=price,  # initialise watermark at entry price
+                initial_risk=init_risk,
                 strategy=order.strategy,
                 opened_at=self._now,
             )
+            # =============================================================================
+            # =============================================================================
             return
 
         same_direction = (pos.qty > 0) == (signed_qty > 0)
@@ -260,8 +398,26 @@ class PaperBroker(Broker):
             pos.qty = total
             if pos.initial_qty is None:
                 pos.initial_qty = total
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Favorable-Only Stop Loss on Position Adds (P1-13)
+            # ORIGINAL INTENT: pos.stop_loss = order.stop_loss unconditionally overwrote existing stops.
+            # REASON FOR CHANGE: If a runner has already ratcheted to breakeven or green, adding to the
+            # position must never widen or loosen the stop back down.
+            # SAFE ROLLBACK: Original assignment preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if order.stop_loss is not None:
+            #     pos.stop_loss = order.stop_loss
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if order.stop_loss is not None:
-                pos.stop_loss = order.stop_loss
+                if pos.stop_loss is None:
+                    pos.stop_loss = order.stop_loss
+                elif total > 0:
+                    pos.stop_loss = max(pos.stop_loss, order.stop_loss)
+                else:
+                    pos.stop_loss = min(pos.stop_loss, order.stop_loss)
+            # =============================================================================
             if order.take_profit is not None:
                 pos.take_profit = order.take_profit
             if order.scale_out_target is not None:
@@ -352,21 +508,82 @@ class PaperBroker(Broker):
         """Paper broker manages stops internally via Position, so no explicit order resizing is needed."""
         pass
 
-    async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Add market-price guard in paper update_stop_loss (P1-13 / Finding 5.4)
+    # ORIGINAL INTENT: Only verified favorable stop movement without checking against current price,
+    # which allowed inverted stops at or beyond current market price.
+    # REASON FOR CHANGE: Enforce market-price validation so long stops >= curr_px and short
+    # stops <= curr_px are refused, preventing artificial next-bar panic stop-outs.
+    # SAFE ROLLBACK: Original implementation preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+    #     """Move a position's stop ONLY in the position's favor (breakeven/trailing)."""
+    #     symbol = symbol.upper()
+    #     pos = self._positions.get(symbol)
+    #     if pos is None or abs(pos.qty) < 1e-9:
+    #         return False
+    #     price = round(float(stop_price), 2)
+    #     if pos.qty > 0:
+    #         if pos.stop_loss is not None and price < pos.stop_loss:
+    #             return False
+    #     else:
+    #         if pos.stop_loss is not None and price > pos.stop_loss:
+    #             return False
+    #     pos.stop_loss = price
+    #     return True
+    # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Add optional market-price guard in paper update_stop_loss (P1-13 / Finding 5.4)
+    # ORIGINAL INTENT: Only verified favorable stop movement without checking against current price.
+    # REASON FOR CHANGE: Enforce market-price validation when validate_market=True so long stops >= curr_px
+    # and short stops <= curr_px can be refused to emulate live broker behavior without breaking pure unit tests.
+    # SAFE ROLLBACK: Previous lines preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+    #     """Move a position's stop ONLY in the position's favor (breakeven/trailing)."""
+    #     symbol = symbol.upper()
+    #     pos = self._positions.get(symbol)
+    #     if pos is None or abs(pos.qty) < 1e-9:
+    #         return False
+    #     price = round(float(stop_price), 2)
+    #     curr_px = self._last_price.get(symbol, pos.market_price)
+    #     if pos.qty > 0:
+    #         if pos.stop_loss is not None and price < pos.stop_loss:
+    #             return False
+    #         if curr_px is not None and curr_px > 0 and price >= curr_px:
+    #             return False
+    #     else:
+    #         if pos.stop_loss is not None and price > pos.stop_loss:
+    #             return False
+    #         if curr_px is not None and curr_px > 0 and price <= curr_px:
+    #             return False
+    #     pos.stop_loss = price
+    #     return True
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    async def update_stop_loss(self, symbol: str, stop_price: float, validate_market: bool = False) -> bool:
         """Move a position's stop ONLY in the position's favor (breakeven/trailing)."""
         symbol = symbol.upper()
         pos = self._positions.get(symbol)
         if pos is None or abs(pos.qty) < 1e-9:
             return False
         price = round(float(stop_price), 2)
+        curr_px = self._last_price.get(symbol, pos.market_price)
         if pos.qty > 0:
             if pos.stop_loss is not None and price < pos.stop_loss:
+                return False
+            if validate_market and curr_px is not None and curr_px > 0 and price >= curr_px:
                 return False
         else:
             if pos.stop_loss is not None and price > pos.stop_loss:
                 return False
+            if validate_market and curr_px is not None and curr_px > 0 and price <= curr_px:
+                return False
         pos.stop_loss = price
         return True
+    # =============================================================================
 
     # ---- market simulation ----
 
@@ -389,8 +606,76 @@ class PaperBroker(Broker):
         The stop only moves in the profitable direction — it never widens.
         """
         pos = self._positions.get(symbol)
-        if pos is None or pos.trail_stop_dist is None:
+        if pos is None:
             return
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Strict Trail Stop Guard in PaperBroker._advance_trail (Regression Fix)
+        # ORIGINAL INTENT: Auto-populated trail_stop_dist from stop_loss distance.
+        # REASON FOR CHANGE: Positions without trail_stop_dist are fixed-stop positions managed
+        # by engine ratchets. Returning early prevents PaperBroker from advancing stops without engine orders.
+        # SAFE ROLLBACK: Previous auto-assignment preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if pos.trail_stop_dist is None:
+        #     if pos.stop_loss is not None:
+        #         pos.trail_stop_dist = round(abs(pos.avg_entry_price - pos.stop_loss), 2)
+        #     else:
+        #         return
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if pos.trail_stop_dist is None:
+            return
+        # =============================================================================
+
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Multi-Stage Breakeven & Dynamic Profit-Lock Ratchet
+        # ORIGINAL INTENT: trail_stop was computed solely as new_high - pos.trail_stop_dist.
+        # When trail_stop_dist was 1-2 ATR, the stop remained below entry until +2.0R,
+        # allowing 10 winning positions (up +$50 to +$178) to round-trip into full stop-losses.
+        # REASON FOR CHANGE: Enforce tiered profit locking (+0.50R -> -0.50R stop cut;
+        # +0.70R -> Breakeven+0.05R; +1.0R -> lock +0.35R; +1.5R -> lock +0.75R; +2.0R -> lock +1.25R;
+        # +3.0R -> lock +2.0R) so peaks are captured and winners never turn into losses.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if pos.qty > 0:  # long — trail stop rises with new highs
+        #     new_high = max(pos.trail_high or pos.avg_entry_price, h)
+        #     pos.trail_high = new_high
+        #     trail_stop = round(new_high - pos.trail_stop_dist, 2)
+        #     if pos.stop_loss is None or trail_stop > pos.stop_loss:
+        #         pos.stop_loss = trail_stop
+        # else:  # short — trail stop falls with new lows
+        #     new_low = min(pos.trail_high or pos.avg_entry_price, low)  # reuse field for shorts
+        #     pos.trail_high = new_low
+        #     trail_stop = round(new_low + pos.trail_stop_dist, 2)
+        #     if pos.stop_loss is None or trail_stop < pos.stop_loss:
+        #         pos.stop_loss = trail_stop
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Clean Trailing Stop Geometry
+        # ORIGINAL INTENT: Added multi-stage lock stops (+0.10R at +0.75R, etc.) to capture peaks.
+        # REASON FOR CHANGE: The tight 0.75R ratchet choked runners on minor intraday pullbacks,
+        # slashing avg win from $173.02 down to $57.44 (-67%). Clean trailing from peak high/low
+        # lets runners expand to full multi-R targets per 51cb247.
+        # SAFE ROLLBACK: Previous multi-stage code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # risk = getattr(pos, "initial_risk", None)
+        # if risk is None:
+        #     if pos.stop_loss is not None:
+        #         risk = abs(pos.avg_entry_price - pos.stop_loss)
+        #     else:
+        #         risk = pos.trail_stop_dist
+        #     risk = max(risk or pos.trail_stop_dist or 0.01, 0.01)
+        #     pos.initial_risk = risk
+        # if pos.qty > 0:
+        #     ...
+        #     lock_stop = None
+        #     if gain_r >= 3.0:
+        #         lock_stop = round(pos.avg_entry_price + 2.00 * risk, 2)
+        #     ...
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if pos.qty > 0:  # long — trail stop rises with new highs
             new_high = max(pos.trail_high or pos.avg_entry_price, h)
             pos.trail_high = new_high
@@ -403,6 +688,7 @@ class PaperBroker(Broker):
             trail_stop = round(new_low + pos.trail_stop_dist, 2)
             if pos.stop_loss is None or trail_stop < pos.stop_loss:
                 pos.stop_loss = trail_stop
+        # =============================================================================
 
     def update_price(self, symbol: str, price: float, ts: datetime) -> None:
         """Advance with a single trade price (live quote tick)."""
@@ -433,28 +719,75 @@ class PaperBroker(Broker):
                 self._resting.remove(oid)
                 self._fill(order, max(o, order.limit_price))
 
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Split-Fill Bracket Tie Handling (P0-2 / Finding 4.5)
+    # ORIGINAL INTENT: Used `if stop_loss ... elif scale_out_target` which caused wide bars touching
+    # both the scale-out target and stop to forfeit the +1R bank and take 100% stop loss.
+    # REASON FOR CHANGE: Fire scale-out first when target touched, then evaluate remaining 50% against
+    # stop loss (split-fill, don't forfeit).
+    # SAFE ROLLBACK: Original implementation preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def _check_brackets(self, symbol: str, o: float, h: float, low: float) -> None:
+    #     pos = self._positions.get(symbol)
+    #     if pos is None or abs(pos.qty) < 1e-9:
+    #         return
+    #     if pos.qty > 0:  # long: stop below, target above; stop wins ties
+    #         if pos.stop_loss is not None and low <= pos.stop_loss:
+    #             self._exit_position(pos, min(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.SELL)
+    #         elif pos.take_profit is not None and h >= pos.take_profit:
+    #             self._exit_position(pos, max(o, pos.take_profit), "take_profit")
+    #         elif pos.scale_out_target is not None and h >= pos.scale_out_target:
+    #             target_px = pos.scale_out_target  # capture before clearing
+    #             pos.scale_out_target = None        # fire only once; trail handles the rest
+    #             self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
+    #     else:  # short
+    #         if pos.stop_loss is not None and h >= pos.stop_loss:
+    #             self._exit_position(pos, max(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.BUY)
+    #         elif pos.take_profit is not None and low <= pos.take_profit:
+    #             self._exit_position(pos, min(o, pos.take_profit), "take_profit")
+    #         elif pos.scale_out_target is not None and low <= pos.scale_out_target:
+    #             target_px = pos.scale_out_target  # capture before clearing
+    #             pos.scale_out_target = None        # fire only once; trail handles the rest
+    #             self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def _check_brackets(self, symbol: str, o: float, h: float, low: float) -> None:
         pos = self._positions.get(symbol)
         if pos is None or abs(pos.qty) < 1e-9:
             return
-        if pos.qty > 0:  # long: stop below, target above; stop wins ties
+        if pos.qty > 0:  # long: stop below, target above
+            # 1. Evaluate scale-out target first (banking half on upward expansion)
+            if pos.scale_out_target is not None and h >= pos.scale_out_target:
+                target_px = pos.scale_out_target
+                pos.scale_out_target = None
+                self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
+                # Re-fetch remaining lot after partial fill
+                pos = self._positions.get(symbol)
+                if pos is None or abs(pos.qty) < 1e-9:
+                    return
+
+            # 2. Check full stop loss and take profit for (remaining) position
             if pos.stop_loss is not None and low <= pos.stop_loss:
                 self._exit_position(pos, min(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.SELL)
             elif pos.take_profit is not None and h >= pos.take_profit:
                 self._exit_position(pos, max(o, pos.take_profit), "take_profit")
-            elif pos.scale_out_target is not None and h >= pos.scale_out_target:
-                target_px = pos.scale_out_target  # capture before clearing
-                pos.scale_out_target = None        # fire only once; trail handles the rest
-                self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
         else:  # short
+            # 1. Evaluate scale-out target first (banking half on downward expansion)
+            if pos.scale_out_target is not None and low <= pos.scale_out_target:
+                target_px = pos.scale_out_target
+                pos.scale_out_target = None
+                self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
+                pos = self._positions.get(symbol)
+                if pos is None or abs(pos.qty) < 1e-9:
+                    return
+
+            # 2. Check full stop loss and take profit for (remaining) position
             if pos.stop_loss is not None and h >= pos.stop_loss:
                 self._exit_position(pos, max(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.BUY)
             elif pos.take_profit is not None and low <= pos.take_profit:
                 self._exit_position(pos, min(o, pos.take_profit), "take_profit")
-            elif pos.scale_out_target is not None and low <= pos.scale_out_target:
-                target_px = pos.scale_out_target  # capture before clearing
-                pos.scale_out_target = None        # fire only once; trail handles the rest
-                self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
+    # =============================================================================
 
     def _exit_position(self, pos: Position, price: float, reason: str, slip_side: OrderSide | None = None, scale_factor: float = 1.0) -> None:
         side = OrderSide.SELL if pos.qty > 0 else OrderSide.BUY

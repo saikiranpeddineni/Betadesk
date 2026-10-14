@@ -77,17 +77,75 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     # Confirmation primitives
     atr_pct = atr / close * 100.0
 
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Restore Proven High-Conviction Event Detection Thresholds
+    # ORIGINAL INTENT: Broadened SHOCK to 1.2% gap & prioritized it ahead of EXPANSION,
+    # lowered REVERSAL threshold to 0.8% VWAP distance, and relaxed EXPANSION volume z to 0.4.
+    # REASON FOR CHANGE: Lowered SHOCK hijacked ORB breakouts into 355 failing news_breakout
+    # trades (-$2,594), while loosened REVERSAL entered prematurely into falling knives (-$2,599).
+    # Restoring the 51cb247 baseline restores +$3,162 ORB and +$1,098 VWAP Reversion profitability.
+    # SAFE ROLLBACK: The previous code is preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # # "is_extended": significantly far from VWAP relative to volatility
+    # is_extended = abs(dist_vwap) > max(0.8, atr_pct * 0.9)
+    #
+    # # "is_rejected": prominent upper/lower shadow on recent bars
+    # bar_range = float(last["high"]) - float(last["low"])
+    # body = abs(close - open_px)
+    # is_rejected = bar_range > 0 and (body / bar_range < 0.40)
+    #
+    # # "is_accepted": price is holding its ground without immediate reversal
+    # # e.g., if we broke an ORB, are we closing near the highs of the breakout bar?
+    # is_accepted = bar_range > 0 and (body / bar_range > 0.45)
+    #
+    # facts = MarketFacts(
+    #     distance_from_vwap_pct=dist_vwap,
+    #     distance_from_open_pct=dist_open,
+    #     distance_from_orb_pct=dist_orb,
+    #     volume_z=vol_z,
+    #     gap_pct=gap_pct,
+    #     is_extended=is_extended,
+    #     is_rejected=is_rejected,
+    #     is_accepted=is_accepted,
+    # )
+    #
+    # # Event Classification
+    #
+    # # 1. REVERSAL (Abnormal Panic/Euphoria)
+    # # Price is extended from VWAP and showing rejection wick
+    # if is_extended and is_rejected and abs(dist_vwap) > max(0.8, atr_pct * 0.9):
+    #     return EventType.REVERSAL, facts
+    #
+    # # 2. SHOCK (News Gap or Intraday Catalyst Surge)
+    # # Catalyst shocks take priority over generic expansion because they represent high-velocity order flow
+    # is_gap_shock = abs(gap_pct) >= 1.2 and vol_z >= 1.0
+    # is_intraday_surge = abs(dist_open) >= 1.2 and vol_z >= 1.2
+    # if is_gap_shock or is_intraday_surge:
+    #     return EventType.SHOCK, facts
+    #
+    # # 3. EXPANSION (Genuine Breakout)
+    # # Price breaking out outside opening range with volume and directional acceptance
+    # if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 0.4:
+    #     return EventType.EXPANSION, facts
+    #
+    # # 4. RELATIVE LAG / LEADER
+    # if rs_score is not None:
+    #     if rs_score >= 0.65 or rs_score <= 0.35:
+    #         return EventType.RELATIVE_LAG, facts
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     # "is_extended": significantly far from VWAP relative to volatility
-    is_extended = abs(dist_vwap) > max(0.8, atr_pct * 0.9)
+    is_extended = abs(dist_vwap) > max(1.5, atr_pct * 1.5)
 
-    # "is_rejected": prominent upper/lower shadow on recent bars
+    # "is_rejected": long upper/lower shadow on recent bars
     bar_range = float(last["high"]) - float(last["low"])
     body = abs(close - open_px)
-    is_rejected = bar_range > 0 and (body / bar_range < 0.40)
+    is_rejected = bar_range > 0 and (body / bar_range < 0.3)
 
     # "is_accepted": price is holding its ground without immediate reversal
     # e.g., if we broke an ORB, are we closing near the highs of the breakout bar?
-    is_accepted = bar_range > 0 and (body / bar_range > 0.45)
+    is_accepted = bar_range > 0 and (body / bar_range > 0.5)
 
     facts = MarketFacts(
         distance_from_vwap_pct=dist_vwap,
@@ -102,26 +160,23 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
 
     # Event Classification
 
-    # 1. REVERSAL (Abnormal Panic/Euphoria)
-    # Price is extended from VWAP and showing rejection wick
-    if is_extended and is_rejected and abs(dist_vwap) > max(0.8, atr_pct * 0.9):
-        return EventType.REVERSAL, facts
-
-    # 2. SHOCK (News Gap or Intraday Catalyst Surge)
-    # Catalyst shocks take priority over generic expansion because they represent high-velocity order flow
-    is_gap_shock = abs(gap_pct) >= 1.2 and vol_z >= 1.0
-    is_intraday_surge = abs(dist_open) >= 1.2 and vol_z >= 1.2
-    if is_gap_shock or is_intraday_surge:
+    # 1. SHOCK (News/Event Gap)
+    if abs(gap_pct) > 3.0 and vol_z > 3.0:
         return EventType.SHOCK, facts
 
+    # 2. REVERSAL (Abnormal Panic/Euphoria)
+    # Price is extremely extended, and selling/buying is starting to get rejected
+    if is_extended and is_rejected and abs(dist_vwap) > max(2.0, atr_pct * 2.0):
+        return EventType.REVERSAL, facts
+
     # 3. EXPANSION (Genuine Breakout)
-    # Price breaking out outside opening range with volume and directional acceptance
-    if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 0.4:
+    if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 1.0:
         return EventType.EXPANSION, facts
 
-    # 4. RELATIVE LAG / LEADER
+    # 4. RELATIVE LAG
     if rs_score is not None:
-        if rs_score >= 0.65 or rs_score <= 0.35:
+        if (rs_score > 0.8 and dist_vwap < 0) or (rs_score < 0.2 and dist_vwap > 0):
             return EventType.RELATIVE_LAG, facts
+    # =============================================================================
 
     return EventType.NONE, facts

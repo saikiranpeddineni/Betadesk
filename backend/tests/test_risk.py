@@ -61,7 +61,19 @@ def test_position_sizing_from_stop_distance(rm: RiskManager, bars):
 
 def test_size_capped_by_max_position_pct(rm: RiskManager, bars):
     price = float(bars["close"].iloc[-1])
-    stop = price - 0.10  # tiny stop would imply a giant position
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Align Stop with P0-1 0.60% Minimum Floor
+    # ORIGINAL INTENT: stop = price - 0.10 (0.10%) was used to test position size capping.
+    # REASON FOR CHANGE: P0-1 strictly rejects sub-floor stops (<0.60%). A 0.70 stop (~0.71%)
+    # is floor-compliant while still requiring 1,428 shares ($140k), testing max_position_pct cap.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # stop = price - 0.10  # tiny stop would imply a giant position
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    stop = price - 0.70  # tight stop (0.71% > 0.60% floor) implies 1,428 shares on $1k risk, capped by max_position_pct
+    # =============================================================================
     decision = rm.evaluate_entry(long_signal(price=price, stop=stop), ctx(), bars, now=MID_SESSION)
     assert decision.approved
     assert decision.order.qty * price <= 100_000 * 0.5 + price  # max_position_pct=50

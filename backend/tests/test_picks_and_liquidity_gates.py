@@ -130,8 +130,8 @@ def test_volume_participation_cap():
 
 
 def test_min_stop_pct_cushion_prevents_micro_stops():
-    """Verify that min_stop_pct (0.50%) forces at least 50 bps stop cushion on large caps."""
-    cfg = RiskConfig(min_stop_pct=0.50)
+    """Verify that min_stop_pct (0.50%) forces at least 50 bps stop cushion when reject_sub_floor_stops=False."""
+    cfg = RiskConfig(min_stop_pct=0.50, reject_sub_floor_stops=False)
     rm = RiskManager(cfg, MarketClock(always_open=True))
 
     ctx = AccountContext(
@@ -159,6 +159,36 @@ def test_min_stop_pct_cushion_prevents_micro_stops():
     assert decision.approved is True
     # Stop loss must be adjusted to at least 0.50% ($1.00 cushion) -> 199.00
     assert decision.order.stop_loss <= 199.00
+
+
+def test_sub_floor_stop_rejected_with_exact_reason():
+    """Verify that sub-floor stop geometry is rejected by default with explicit diagnostic reason (P0-1)."""
+    cfg = RiskConfig(min_stop_pct=0.60)
+    rm = RiskManager(cfg, MarketClock(always_open=True))
+
+    ctx = AccountContext(
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=100_000.0,
+        positions=[],
+        day_pnl=0.0,
+        session_start_equity=100_000.0,
+        peak_equity=100_000.0,
+        day_trades_today=0,
+    )
+
+    sig = Signal(
+        symbol="CRWD",
+        action=SignalAction.ENTER_LONG,
+        price=200.00,
+        stop_loss=199.90,  # 0.05% stop vs 0.60% minimum floor ($1.20)
+        confidence=0.8,
+        strategy="rsi2_reversion",
+    )
+    bars = _make_bars(n=40, base_px=200.0, volume=5000.0)
+    decision = rm.evaluate_entry(sig, ctx, bars)
+    assert decision.approved is False
+    assert "below minimum floor" in decision.reason
 
 
 def test_rsi2_reversion_breathing_room_and_vwap_alignment():

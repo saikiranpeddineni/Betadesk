@@ -157,20 +157,61 @@ def bollinger(series: pd.Series, period: int = 20, num_std: float = 2.0) -> pd.D
     )
 
 
+# =============================================================================
+# [MODIFIED 2026-10-13]: Regular Trading Hours (RTH) Opening Bell VWAP Anchoring
+# ORIGINAL INTENT: session = df.index.tz_convert(ET).date accumulated all volume from 04:00 AM premarket.
+# When premarket trading occurred, thin off-hours auction volume permanently skewed regular session
+# intraday VWAP (e.g. MSFT on 10-09 opened at 528 with 532.87 VWAP from premarket, causing false short entries).
+# REASON FOR CHANGE: Reset VWAP at 09:30 ET opening bell so regular market hours have institutional RTH VWAP,
+# while pre-09:30 bars maintain clean premarket auction VWAP.
+# SAFE ROLLBACK: The original code is preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def session_vwap_bands(df: pd.DataFrame) -> pd.DataFrame:
+#     """Volume-weighted average price and standard deviation dispersion bands anchored to ET date."""
+#     high = pd.to_numeric(df["high"], errors="coerce")
+#     low = pd.to_numeric(df["low"], errors="coerce")
+#     close = pd.to_numeric(df["close"], errors="coerce")
+#     typical = (high + low + close) / 3.0
+#     vol = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
+#     session = df.index.tz_convert(ET).date
+#
+#     pv_cum = (typical * vol).groupby(session).cumsum()
+#     v_cum = vol.groupby(session).cumsum().replace(0.0, np.nan)
+#     vwap = pv_cum / v_cum
+#
+#     p2v_cum = ((typical ** 2) * vol).groupby(session).cumsum()
+#     variance = (p2v_cum / v_cum) - (vwap ** 2)
+#     vwap_std = pd.Series(np.sqrt(np.maximum(variance.fillna(0.0), 0.0)), index=df.index)
+#
+#     return pd.DataFrame({
+#         "vwap": vwap,
+#         "vwap_std": vwap_std,
+#         "vwap_upper_1": vwap + vwap_std,
+#         "vwap_lower_1": vwap - vwap_std,
+#         "vwap_upper_2": vwap + 2.0 * vwap_std,
+#         "vwap_lower_2": vwap - 2.0 * vwap_std,
+#     })
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 def session_vwap_bands(df: pd.DataFrame) -> pd.DataFrame:
-    """Volume-weighted average price and standard deviation dispersion bands anchored to ET date."""
+    """Volume-weighted average price and standard deviation dispersion bands anchored to ET date and RTH."""
     high = pd.to_numeric(df["high"], errors="coerce")
     low = pd.to_numeric(df["low"], errors="coerce")
     close = pd.to_numeric(df["close"], errors="coerce")
     typical = (high + low + close) / 3.0
     vol = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
-    session = df.index.tz_convert(ET).date
+    
+    et_index = df.index.tz_convert(ET)
+    session_date = et_index.date
+    is_rth = et_index.time >= time(9, 30)
+    session_group = [session_date, is_rth]
 
-    pv_cum = (typical * vol).groupby(session).cumsum()
-    v_cum = vol.groupby(session).cumsum().replace(0.0, np.nan)
+    pv_cum = (typical * vol).groupby(session_group).cumsum()
+    v_cum = vol.groupby(session_group).cumsum().replace(0.0, np.nan)
     vwap = pv_cum / v_cum
 
-    p2v_cum = ((typical ** 2) * vol).groupby(session).cumsum()
+    p2v_cum = ((typical ** 2) * vol).groupby(session_group).cumsum()
     variance = (p2v_cum / v_cum) - (vwap ** 2)
     vwap_std = pd.Series(np.sqrt(np.maximum(variance.fillna(0.0), 0.0)), index=df.index)
 
@@ -182,6 +223,7 @@ def session_vwap_bands(df: pd.DataFrame) -> pd.DataFrame:
         "vwap_upper_2": vwap + 2.0 * vwap_std,
         "vwap_lower_2": vwap - 2.0 * vwap_std,
     })
+# =============================================================================
 
 
 def session_vwap(df: pd.DataFrame) -> pd.Series:
@@ -250,5 +292,23 @@ REQUIRED_ENRICHED_COLUMNS = (
 )
 
 
+# =============================================================================
+# [MODIFIED 2026-10-14]: Recompute Indicators on New Bars (P1-15)
+# ORIGINAL INTENT: is_enriched only verified column existence. Appending a new bar
+# with NaN indicator values caused is_enriched to return True, leaving the latest bar un-enriched.
+# REASON FOR CHANGE: If the latest bar has NaN for core indicators (e.g. ema9), is_enriched returns
+# False so enrich() recalculates indicators for the newest tick/bar.
+# SAFE ROLLBACK: Original implementation preserved below as comment.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def is_enriched(df: pd.DataFrame) -> bool:
+#     return all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS)
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 def is_enriched(df: pd.DataFrame) -> bool:
-    return all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS)
+    if not all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS):
+        return False
+    if not df.empty and pd.isna(df["ema9"].iloc[-1]):
+        return False
+    return True
+# =============================================================================

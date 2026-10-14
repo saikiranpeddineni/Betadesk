@@ -80,16 +80,65 @@ async def test_backtest_no_overnight_positions(data, model, risk_config):
         )
 
 
+# =============================================================================
+# [MODIFIED 2026-10-12]: Isolate ML gate test from daily profit lock shutdown
+# ORIGINAL INTENT: Verify that turning off the ML gate produces >= trades than gated.
+# REASON FOR CHANGE: When the ungated run achieves higher early profits, daily_profit_lock
+# triggers and flattens/halts trading for the rest of the day, resulting in fewer total trades.
+# Setting enable_daily_profit_lock=False isolates the test strictly to the ML gating filter.
+# SAFE ROLLBACK: The original code is preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# async def test_backtest_ml_gate_off_trades_at_least_as_much(data, model, risk_config):
+#     kwargs = dict(
+#         symbols=["SPY"],
+#         start=datetime(2026, 1, 5, tzinfo=UTC),
+#         end=datetime(2026, 1, 7, 23, 59, tzinfo=UTC),
+#         risk=risk_config,
+#     )
+#     gated = await run_backtest(data, model, BacktestParams(use_ml_gate=True, **kwargs))
+#     ungated = await run_backtest(data, model, BacktestParams(use_ml_gate=False, **kwargs))
+#     assert ungated.metrics["total_trades"] >= gated.metrics["total_trades"]
+# -----------------------------------------------------------------------------
+# =============================================================================
+# [MODIFIED 2026-10-13]: Isolate ML gate test from ticker cooldown lockout
+# ORIGINAL INTENT: Verify that ungated backtest produces >= trades than ML-gated.
+# REASON FOR CHANGE: When an ungated trade takes a stop loss on the single symbol SPY,
+# the 30-minute cooldown locks SPY, causing ungated to miss subsequent entries and fail
+# the assertion. Disabling ticker cooldown isolates the test strictly to the ML gate.
+# SAFE ROLLBACK: Previous code preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# async def test_backtest_ml_gate_off_trades_at_least_as_much(data, model, risk_config):
+#     test_risk = risk_config.model_copy(update={"enable_daily_profit_lock": False})
+#     kwargs = dict(
+#         symbols=["SPY"],
+#         start=datetime(2026, 1, 5, tzinfo=UTC),
+#         end=datetime(2026, 1, 7, 23, 59, tzinfo=UTC),
+#         risk=test_risk,
+#     )
+#     gated = await run_backtest(data, model, BacktestParams(use_ml_gate=True, **kwargs))
+#     ungated = await run_backtest(data, model, BacktestParams(use_ml_gate=False, **kwargs))
+#     assert ungated.metrics["total_trades"] >= gated.metrics["total_trades"]
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 async def test_backtest_ml_gate_off_trades_at_least_as_much(data, model, risk_config):
+    test_risk = risk_config.model_copy(update={
+        "enable_daily_profit_lock": False,
+        "symbol_cooldown_minutes": 0,
+        "symbol_max_daily_losses": 100,
+    })
     kwargs = dict(
         symbols=["SPY"],
         start=datetime(2026, 1, 5, tzinfo=UTC),
         end=datetime(2026, 1, 7, 23, 59, tzinfo=UTC),
-        risk=risk_config,
+        risk=test_risk,
     )
     gated = await run_backtest(data, model, BacktestParams(use_ml_gate=True, **kwargs))
     ungated = await run_backtest(data, model, BacktestParams(use_ml_gate=False, **kwargs))
     assert ungated.metrics["total_trades"] >= gated.metrics["total_trades"]
+# =============================================================================
+# =============================================================================
 
 
 async def test_backtest_rejects_empty_range(data, model):

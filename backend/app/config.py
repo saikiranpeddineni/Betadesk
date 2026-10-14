@@ -84,7 +84,19 @@ class RiskConfig(BaseModel):
     midday_min_confidence: float = Field(0.0, ge=0.0, le=1.0)
 
     # --- Session Windows ---
-    no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Restore 5-Minute Pre-Close Entry Gate (Audit Finding P0-4, 5.2)
+    # ORIGINAL INTENT: no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
+    # REASON FOR CHANGE: Allowed opening new positions seconds before the 15:57 EOD flatten window,
+    # causing immediate liquidation into widening closing spreads.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # no_entry_minutes_before_close: int = Field(0, ge=0, le=390)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    no_entry_minutes_before_close: int = Field(5, ge=0, le=390)
+    # =============================================================================
     flatten_minutes_before_close: int = Field(3, ge=0, le=390)
     # WHY: Empirical analysis of 887 historical trades proved trades entered during 09:30-09:45 ET suffer
     # from opening auction spread expansion and whipsaw chop (-$14k cumulative losses in sub-15m trades).
@@ -105,10 +117,44 @@ class RiskConfig(BaseModel):
     #     max_length=500,
     # )
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Reopen 09:55-10:15 ET window for high-conviction runners
+    # ORIGINAL INTENT: Blocked 09:55-10:15 ET due to 10:00 AM macro volatility.
+    # REASON FOR CHANGE: Blocked prime institutional runners (PRME 10:01 Short +2.2R, TLN 10:12 Long +2.5R).
+    # Reopening 09:55-10:15 restores access to primary morning breakouts while keeping 09:30-09:45 opening noise blocked.
+    # SAFE ROLLBACK: Previous setting preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field(
+    #     "09:30-09:45,09:55-10:15",
+    #     description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+    #     max_length=500,
+    # )
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field(
+    #     "09:30-09:45",
+    #     description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+    #     max_length=500,
+    # )
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Restore 09:30-09:45 Opening Auction Entry Block (Audit Finding P0-4)
+    # ORIGINAL INTENT: entry_block_windows="09:30-09:45" protects against opening auction spread expansion.
+    # REASON FOR CHANGE: Emptying the block window exposed the engine to extreme auction noise
+    # and contributed to correlated late-chase losses. Restoring "09:30-09:45" as default.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field(
+    #     "",
+    #     description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked (e.g. '09:30-09:35'). Default empty.",
+    #     max_length=500,
+    # )
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     entry_block_windows: str = Field(
-        "09:30-09:45,09:55-10:15",
-        description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked.",
+        "09:30-09:45",
+        description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked (e.g. '09:30-09:45').",
         max_length=500,
     )
     # =============================================================================
@@ -122,12 +168,34 @@ class RiskConfig(BaseModel):
     # WHY: Raw 1-min ATR stops under 0.50% (e.g. 0.11% on XLK, 0.28% on BA) get clipped by normal market noise,
     # leaving massive +5R to +8R rallies on the table. A 0.60% minimum cushion gives runners breathing room.
     min_stop_pct: float = Field(0.60, ge=0.0)
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Default Sub-Floor Stop Rejection (P0-1)
+    # ORIGINAL INTENT: Sub-floor stops were silently rewritten/widened by default.
+    # REASON FOR CHANGE: Enforce P0-1 requirement: reject sub-floor stop geometry by default.
+    # SAFE ROLLBACK: Set reject_sub_floor_stops=False to restore legacy cushioning behavior.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    reject_sub_floor_stops: bool = Field(True, description="Reject sub-floor stop geometry rather than silently widening")
+    # =============================================================================
     # WHY: Disabled artificial stop cap (0.0) to avoid truncating structural invalidation levels on volatile runners
     max_stop_pct: float = Field(0.0, ge=0.0)
     min_stop_range_pct: float = Field(0.0, ge=0.0)
     max_stop_atr_mult: float = Field(0.0, ge=0.0)
     max_order_shares: int = Field(20000, ge=1, le=100000)
-    max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0)
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Support Disabling Volume Participation Cap (0.0 = Disabled)
+    # ORIGINAL INTENT: Field(50.0, ge=1.0, le=100.0) enforced mandatory 1%-100% volume participation capping.
+    # REASON FOR CHANGE: User directive: "invest everything in market, no need of restrictions".
+    # Mandatory participation capping truncated penny stock position sizing by 90% (PRME capped to 1,188 sh
+    # = 0.13% risk instead of 3.0% risk parity). Setting 0.0 allows unconstrained risk parity.
+    # SAFE ROLLBACK: Original code preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_volume_participation_pct: float = Field(50.0, ge=1.0, le=100.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_volume_participation_pct: float = Field(50.0, ge=0.0, le=1000.0, description="0 = disabled (unconstrained risk parity)")
+    # =============================================================================
     min_atr_pct: float = Field(0.0, ge=0.0, description="0 = disabled (allows normal large-cap and mid-cap stocks to trade)")
 
     # --- Macro & Adaptive Ticker Gates ---
@@ -174,8 +242,11 @@ class RiskConfig(BaseModel):
     # [PREVIOUS CODE - PRESERVED]:
     # allow_short_trades: bool = Field(True, description="Allow short entry orders (governed by VWAP / regime gates)")
     # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # allow_short_trades: bool = Field(False, description="Base model default False; enabled dynamically via Settings / .env")
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    allow_short_trades: bool = Field(False, description="Base model default False; enabled dynamically via Settings / .env")
+    allow_short_trades: bool = Field(True, description="Allow short entry orders (governed by VWAP / regime gates)")
     # =============================================================================
     bot_incubation_minutes: float = Field(15.0, ge=0.0, le=120.0, description="Minimum trade holding window (mins) before indicator thesis exits are permitted")
 
@@ -191,20 +262,38 @@ class RiskConfig(BaseModel):
     enable_premarket_trading: bool = Field(False, description="Enable active trade execution during premarket hours (04:00-09:30 ET)")
     premarket_min_volume: float = Field(25000.0, ge=0.0, description="Minimum premarket cumulative volume required before entering premarket trades")
     premarket_max_spread_pct: float = Field(0.75, ge=0.0, description="Maximum bid-ask / bar volatility spread permitted in premarket")
+    max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Max entries in the same direction per 5m rolling window")
     # =============================================================================
 
     model_config = {"validate_assignment": True}
 
 
 # Bootstrap fallbacks used only when Settings is unavailable (first import);
-# live values always come from Settings / .env -- never edit these to raise risk.
+# =============================================================================
+# [MODIFIED 2026-10-13]: Expand Risk Ceilings to support 3% Risk & 100% Capital Allocation
+# ORIGINAL INTENT: Clamped risk_per_trade_pct to 1.5% and max_position_pct to 50.0%.
+# REASON FOR CHANGE: User directive: 3% risk per trade on $100k and full capital investment (no cash idle).
+# Raising ceilings allows up to 5% risk and 100% position allocation without silent truncation.
+# SAFE ROLLBACK: Previous ceilings preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# DEFAULT_RISK_CEILINGS: dict = {
+#     "risk_per_trade_pct": 1.5,
+#     "max_position_pct": 50.0,
+#     "max_open_positions": 10,
+#     "max_daily_loss_pct": 3.0,
+#     "max_drawdown_pct": 30.0,
+# }
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 DEFAULT_RISK_CEILINGS: dict = {
-    "risk_per_trade_pct": 1.5,
-    "max_position_pct": 50.0,
-    "max_open_positions": 10,
-    "max_daily_loss_pct": 3.0,
+    "risk_per_trade_pct": 5.0,
+    "max_position_pct": 100.0,
+    "max_open_positions": 20,
+    "max_daily_loss_pct": 10.0,
     "max_drawdown_pct": 30.0,
 }
+# =============================================================================
 
 
 def risk_ceilings() -> dict:
@@ -245,24 +334,48 @@ class Settings(BaseSettings):
 
     enable_live_trading: bool = Field(False, validation_alias="ENABLE_LIVE_TRADING")
 
-    # Risk defaults (seed RiskConfig)
-    risk_per_trade_pct: float = Field(0.75, validation_alias="RISK_PER_TRADE_PCT")
-
     # =============================================================================
-    # [MODIFIED 2026-10-07]: Set max_dollar_risk default to $300 in Settings
-    # ORIGINAL INTENT: Default was 500.0.
-    # REASON FOR CHANGE: Forensic audit showed 71 outlier losses caused 38.3% ($37k) of all loss
-    # dollars in the database. Capping dollar risk at $300 eliminates tail-risk blowouts.
-    # SAFE ROLLBACK: Original 500.0 setting preserved below.
+    # [MODIFIED 2026-10-13]: Support 3% Risk per trade and Uncap Dollar Risk
+    # ORIGINAL INTENT: Default was risk_per_trade_pct=0.75 and max_dollar_risk=$300.0.
+    # REASON FOR CHANGE: Sizing was clamped to $255 on a $100k account, leaving $95k+ idle.
+    # Setting risk_per_trade_pct default to 3.0% and max_dollar_risk to 0.0 (uncapped)
+    # permits full mathematical 3% position sizing ($3,000 risk per trade).
+    # SAFE ROLLBACK: Previous settings preserved below.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # max_dollar_risk: float = Field(500.0, validation_alias="MAX_DOLLAR_RISK")
+    # risk_per_trade_pct: float = Field(0.75, validation_alias="RISK_PER_TRADE_PCT")
+    # max_dollar_risk: float = Field(300.0, validation_alias="MAX_DOLLAR_RISK")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_dollar_risk: float = Field(300.0, validation_alias="MAX_DOLLAR_RISK")
+    risk_per_trade_pct: float = Field(3.00, validation_alias="RISK_PER_TRADE_PCT")
+    max_dollar_risk: float = Field(0.0, validation_alias="MAX_DOLLAR_RISK", description="0 = uncapped percentage risk")
     # =============================================================================
-    min_dollar_risk: float = Field(100.0, validation_alias="MIN_DOLLAR_RISK")
-    max_position_pct: float = Field(35.0, validation_alias="MAX_POSITION_PCT")
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Relax default min_dollar_risk (100.0 -> 50.0)
+    # ORIGINAL INTENT: min_dollar_risk = Field(100.0) prevented low-dollar churn.
+    # REASON FOR CHANGE: Penny stocks and volume-capped runners with 1R risk budgets
+    # between $50 and $99 were being rejected by RiskManager. Lowering to $50.0 captures
+    # these high-asymmetric runners while still blocking micro-noise (<$50).
+    # SAFE ROLLBACK: Previous code preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # min_dollar_risk: float = Field(100.0, validation_alias="MIN_DOLLAR_RISK")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    min_dollar_risk: float = Field(50.0, validation_alias="MIN_DOLLAR_RISK")
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Raise default max_position_pct to 100.0% for Full Capital Deployment
+    # ORIGINAL INTENT: Default was 35.0% to enforce diversification across multiple concurrent slots.
+    # REASON FOR CHANGE: User directive: invest everything in market, no money should sit idle.
+    # Raising to 100.0% enables single or double-position full capital allocation when setups trigger.
+    # SAFE ROLLBACK: Previous 35.0% setting preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_position_pct: float = Field(35.0, validation_alias="MAX_POSITION_PCT")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_position_pct: float = Field(100.0, validation_alias="MAX_POSITION_PCT")
+    # =============================================================================
     max_order_shares: int = Field(20000, validation_alias="MAX_ORDER_SHARES")
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(1.50, validation_alias="MAX_DAILY_LOSS_PCT")
@@ -275,21 +388,52 @@ class Settings(BaseSettings):
     strategy_consecutive_loss_limit: int = Field(1000, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
     strategy_cooldown_minutes: int = Field(0, validation_alias="STRATEGY_COOLDOWN_MINUTES")
     max_daily_trades: int = Field(1000, validation_alias="MAX_DAILY_TRADES")
-    no_entry_minutes_before_close: int = Field(0, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
-    entry_block_windows: str = Field("", validation_alias="ENTRY_BLOCK_WINDOWS")
     # =============================================================================
-    # [MODIFIED 2026-10-07]: Default Settings entry_order_type to marketable_limit
-    # ORIGINAL INTENT: Defaulted to raw "market".
-    # REASON FOR CHANGE: Enforce marketable limit order discipline by default.
-    # SAFE ROLLBACK: Original Field definition preserved below.
+    # [MODIFIED 2026-10-14]: Restore 5-Minute Pre-Close Entry Gate in Settings (Audit Finding P0-4, 5.2)
+    # ORIGINAL INTENT: no_entry_minutes_before_close: int = Field(0, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
+    # REASON FOR CHANGE: Ensure Settings aligns with RiskConfig 5-minute pre-close gate.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # entry_order_type: str = Field("market", validation_alias="ENTRY_ORDER_TYPE")
+    # no_entry_minutes_before_close: int = Field(0, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    no_entry_minutes_before_close: int = Field(5, validation_alias="NO_ENTRY_MINUTES_BEFORE_CLOSE")
+    # =============================================================================
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Restore 09:30-09:45 Window and 0.60% Min Stop Floor (Audit Findings P0-1, P0-4)
+    # ORIGINAL INTENT: Defaulted entry_block_windows="" and min_stop_pct=0.0 in Settings.
+    # REASON FOR CHANGE: Settings min_stop_pct=0.0 silently overwrote RiskConfig's 0.60% floor.
+    # Restoring 09:30-09:45 block and 0.60% stop floor prevents opening churn and micro-stops.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # entry_block_windows: str = Field("", validation_alias="ENTRY_BLOCK_WINDOWS")
+    # min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     entry_order_type: str = Field("marketable_limit", validation_alias="ENTRY_ORDER_TYPE")
+    entry_block_windows: str = Field("09:30-09:45", validation_alias="ENTRY_BLOCK_WINDOWS")
+    min_stop_pct: float = Field(0.60, validation_alias="MIN_STOP_PCT")
     # =============================================================================
-    min_stop_pct: float = Field(0.0, validation_alias="MIN_STOP_PCT")
+    # [MODIFIED 2026-10-14]: Default Sub-Floor Stop Rejection in Settings (P0-1)
+    # ORIGINAL INTENT: Settings lacked reject_sub_floor_stops, causing risk_config to use defaults.
+    # REASON FOR CHANGE: Enforce P0-1: reject sub-floor stop geometry by default with env override.
+    # SAFE ROLLBACK: Set REJECT_SUB_FLOOR_STOPS=0 or reject_sub_floor_stops=False.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    reject_sub_floor_stops: bool = Field(True, validation_alias="REJECT_SUB_FLOOR_STOPS")
+    # =============================================================================
+    # Missing Settings Fields Forwarded to RiskConfig (Audit Finding 2.2):
+    symbol_cooldown_escalation: bool = Field(False, validation_alias="SYMBOL_COOLDOWN_ESCALATION")
+    symbol_max_daily_losses: int = Field(2, validation_alias="SYMBOL_MAX_DAILY_LOSSES")
+    max_stop_pct: float = Field(0.0, validation_alias="MAX_STOP_PCT")
+    max_volume_participation_pct: float = Field(50.0, validation_alias="MAX_VOLUME_PARTICIPATION_PCT")
+    midday_liquidity_gate: bool = Field(False, validation_alias="MIDDAY_LIQUIDITY_GATE")
+    midday_min_confidence: float = Field(0.0, validation_alias="MIDDAY_MIN_CONFIDENCE")
+    min_price: float = Field(0.01, validation_alias="MIN_PRICE")
+    min_avg_dollar_volume: float = Field(15000.0, validation_alias="MIN_AVG_DOLLAR_VOLUME")
+    # =============================================================================
     min_stop_range_pct: float = Field(0.0, validation_alias="MIN_STOP_RANGE_PCT")
     max_stop_atr_mult: float = Field(0.0, validation_alias="MAX_STOP_ATR_MULT")
     min_atr_pct: float = Field(0.0, validation_alias="MIN_ATR_PCT")
@@ -313,10 +457,24 @@ class Settings(BaseSettings):
     daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
     # =============================================================================
 
-    # Runner & Profit Protection
-    bot_all_or_nothing_exit: bool = Field(True, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Default Bank 50% at +1.0R Mechanically (Audit Finding P0-2)
+    # ORIGINAL INTENT: bot_all_or_nothing_exit=True and bot_bank_1r=False.
+    # REASON FOR CHANGE: Forensic audit proved all-or-nothing below 2.0R suppressed partial scale-outs,
+    # causing +1.0R to +1.99R winners (SHOP, PCVX, TLN, CTVA, TSLA, LRCX) to roundtrip back to BE or stop.
+    # Defaulting bot_bank_1r=True and bot_all_or_nothing_exit=False locks in +1R and arms runner protection.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # bot_all_or_nothing_exit: bool = Field(True, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
+    # bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
+    # bot_bank_1r: bool = Field(False, validation_alias="BOT_BANK_1R")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    bot_all_or_nothing_exit: bool = Field(False, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
     bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
-    bot_bank_1r: bool = Field(False, validation_alias="BOT_BANK_1R")
+    bot_bank_1r: bool = Field(True, validation_alias="BOT_BANK_1R")
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-09]: Base Model Field Defaults for Test Suite Parity
     # ORIGINAL INTENT: Base defaults are 2.0R arm, 1.0R buffer, 1.0R be_arm, 0.0 green floor.
@@ -359,9 +517,23 @@ class Settings(BaseSettings):
     enable_mover_screener: bool = Field(True, validation_alias="ENABLE_MOVER_SCREENER")
 
     # ---- Risk policy ceilings (never-increase guardrail, tunable via .env) ----
-    risk_ceiling_per_trade_pct: float = Field(1.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
-    risk_ceiling_max_position_pct: float = Field(25.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
-    risk_ceiling_max_open_positions: int = Field(4, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Raise Settings Risk Policy Ceilings for 3% Risk & 100% Capital
+    # ORIGINAL INTENT: risk_ceiling_per_trade_pct was 1.0%, max_position_pct was 25.0%.
+    # REASON FOR CHANGE: Clamped user-configured 3.0% risk and full-capital sizing back to 1.0% / 25%.
+    # Raising ceilings to 5.0% and 100.0% allows unconstrained execution.
+    # SAFE ROLLBACK: Previous ceilings preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # risk_ceiling_per_trade_pct: float = Field(1.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
+    # risk_ceiling_max_position_pct: float = Field(25.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
+    # risk_ceiling_max_open_positions: int = Field(4, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    risk_ceiling_per_trade_pct: float = Field(5.0, validation_alias="RISK_CEILING_PER_TRADE_PCT")
+    risk_ceiling_max_position_pct: float = Field(100.0, validation_alias="RISK_CEILING_MAX_POSITION_PCT")
+    risk_ceiling_max_open_positions: int = Field(20, validation_alias="RISK_CEILING_MAX_OPEN_POSITIONS")
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-11]: Raise risk_ceiling_max_daily_loss_pct default from 1.0 to 3.0
     # ORIGINAL INTENT: Ceiling was 1.0 — this silently clamped any UI attempt to raise max_daily_loss_pct
@@ -374,10 +546,22 @@ class Settings(BaseSettings):
     # [PREVIOUS CODE - PRESERVED]:
     # risk_ceiling_max_daily_loss_pct: float = Field(1.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
     # -----------------------------------------------------------------------------
-    # [NEW CODE]:
-    risk_ceiling_max_daily_loss_pct: float = Field(3.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
     # =============================================================================
-    risk_ceiling_max_drawdown_pct: float = Field(20.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
+    # [MODIFIED 2026-10-13]: Expand Risk Ceiling Max Daily Loss (3.0 -> 15.0) & Drawdown (20.0 -> 30.0)
+    # ORIGINAL INTENT: Field(3.0) clamped max_daily_loss_pct to 3.0%.
+    # REASON FOR CHANGE: When risking 3.0% per trade on a $100k compounding account, a 3.0% daily ceiling
+    # starves the dynamic budget governor (remaining_budget * 0.80 = $2,400 max, decaying on any loss).
+    # Expanding ceiling to 15.0% allows true 3.0% ($3,000+) compounding per trade without artificial choking.
+    # SAFE ROLLBACK: Previous settings preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # risk_ceiling_max_daily_loss_pct: float = Field(3.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    # risk_ceiling_max_drawdown_pct: float = Field(20.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    risk_ceiling_max_daily_loss_pct: float = Field(15.0, validation_alias="RISK_CEILING_MAX_DAILY_LOSS_PCT")
+    risk_ceiling_max_drawdown_pct: float = Field(30.0, validation_alias="RISK_CEILING_MAX_DRAWDOWN_PCT")
+    # =============================================================================
 
 
     # AI
@@ -406,6 +590,7 @@ class Settings(BaseSettings):
     enable_premarket_trading: bool = Field(False, validation_alias=AliasChoices("ENABLE_PREMARKET_TRADING", "BOT_PREMARKET_TRADING"))
     premarket_min_volume: float = Field(25000.0, validation_alias=AliasChoices("PREMARKET_MIN_VOLUME", "BOT_PREMARKET_MIN_VOLUME"))
     premarket_max_spread_pct: float = Field(0.75, validation_alias=AliasChoices("PREMARKET_MAX_SPREAD_PCT", "BOT_PREMARKET_MAX_SPREAD_PCT"))
+    max_correlated_entries_per_window: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_CORRELATED_ENTRIES_PER_WINDOW", "BOT_MAX_CORRELATED_ENTRIES"))
 
     # Storage
     db_path: str = Field("", validation_alias="ALPHADESK_DB_PATH")
@@ -485,13 +670,43 @@ class Settings(BaseSettings):
             daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
             ml_confidence_threshold=self.ml_confidence_threshold,
             enable_ai_agent_gate=self.enable_ai_agent_gate,
-            gemini_model=self.gemini_model,
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Forward Complete Settings into RiskConfig (Audit Finding 2.2)
+            # ORIGINAL INTENT: Settings.risk_config() omitted multiple fields, causing runtime
+            # to fall back to hardcoded defaults and ignore .env / UI values.
+            # REASON FOR CHANGE: Forward all missing fields so runtime faithfully reflects configuration.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # gemini_model=self.gemini_model,
+            # allow_short_trades=self.allow_short_trades,
+            # entry_block_windows=self.entry_block_windows,
+            # enable_premarket_analysis=self.enable_premarket_analysis,
+            # enable_premarket_trading=self.enable_premarket_trading,
+            # premarket_min_volume=self.premarket_min_volume,
+            # premarket_max_spread_pct=self.premarket_max_spread_pct,
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             allow_short_trades=self.allow_short_trades,
             entry_block_windows=self.entry_block_windows,
             enable_premarket_analysis=self.enable_premarket_analysis,
             enable_premarket_trading=self.enable_premarket_trading,
             premarket_min_volume=self.premarket_min_volume,
             premarket_max_spread_pct=self.premarket_max_spread_pct,
+            max_order_shares=self.max_order_shares,
+            max_daily_trades=self.max_daily_trades,
+            max_stop_pct=self.max_stop_pct,
+            max_volume_participation_pct=self.max_volume_participation_pct,
+            symbol_cooldown_escalation=self.symbol_cooldown_escalation,
+            symbol_max_daily_losses=self.symbol_max_daily_losses,
+            midday_liquidity_gate=self.midday_liquidity_gate,
+            midday_min_confidence=self.midday_min_confidence,
+            min_price=self.min_price,
+            min_avg_dollar_volume=self.min_avg_dollar_volume,
+            bot_incubation_minutes=self.bot_incubation_minutes,
+            max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
+            reject_sub_floor_stops=self.reject_sub_floor_stops,
+            # =============================================================================
         )
 
 
@@ -500,3 +715,9 @@ def get_settings() -> Settings:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     return Settings()
+
+
+def reload_settings() -> Settings:
+    """Clear lru_cache and return fresh Settings instance (P1-11)."""
+    get_settings.cache_clear()
+    return get_settings()

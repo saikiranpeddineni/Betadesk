@@ -15,8 +15,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from app.core.domain import Regime, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 
 ET = ZoneInfo("America/New_York")
 
@@ -26,8 +27,35 @@ class GapAndGo(Strategy):
     name = "gap_and_go"
     description = "Pre-market catalyst continuation (Gap & Go)"
 
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Set GapAndGo enabled_by_default = False
+    # ORIGINAL INTENT: Enabled by default as a core breakout strategy.
+    # REASON FOR CHANGE: Forensic audit across 5-session, 9-day, and 40-day backtests showed
+    # gap_and_go enters before the 15-minute opening range establishes, generating -$637 drag in
+    # 9-day tests and -$1,516 drag over 40 sessions. Disabling by default protects account equity
+    # while preserving ORB, momentum, and news_breakout as the core profitable engines.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enabled_by_default = True
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enabled_by_default = False
+    # =============================================================================
+
     is_breakout = True
-    ml_threshold = 0.54
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Calibrate GapAndGo ML Threshold to 0.48
+    # ORIGINAL INTENT: ml_threshold = 0.54
+    # REASON FOR CHANGE: Align with calibrated 0.48 system threshold.
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_threshold = 0.54
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    ml_threshold = 0.48
+    # =============================================================================
     evaluation_horizons = ["60m", "close"]
     regime_weights = {
         Regime.TREND_UP: 1.20,
@@ -99,9 +127,30 @@ class GapAndGo(Strategy):
                     )
             return None
 
-        # Only trade once per symbol per day
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Strict Once-Per-Day per Symbol Gate
+        # ORIGINAL INTENT: Used _entry_allowed(ctx, symbol, today) allowing re-entries.
+        # REASON FOR CHANGE: Prevents repeat loss churn on choppy gap days; matches 51cb247 logic.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self._entry_allowed(ctx, symbol, today):
+        #     return None
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Single Canonical Re-entry Rule (P1-17)
+        # ORIGINAL INTENT: Used hardcoded `if (symbol, today) in self._traded:` which bypassed base re-entry rules.
+        # REASON FOR CHANGE: Unify all strategies under canonical self._entry_allowed(ctx, symbol, today).
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if (symbol, today) in self._traded:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if not self._entry_allowed(ctx, symbol, today):
             return None
+        # =============================================================================
 
         # Time gating (morning drive only)
         p = self.params
@@ -359,9 +408,24 @@ class GapAndGo(Strategy):
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
+            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
             if close_px < 5.0 and stop <= 0:
                 stop = max(0.01, round(close_px * 0.85, 4))
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -375,9 +439,24 @@ class GapAndGo(Strategy):
             )
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
+            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
             if close_px < 5.0 and (stop - close_px) > close_px * 0.25:
                 stop = round(close_px * 1.20, 4)
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

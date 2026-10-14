@@ -156,6 +156,27 @@ async def test_gemini_timeout_fail_safe(sample_df):
 
 
 @pytest.mark.asyncio
+async def test_gemini_timeout_rejects_trap(sample_df):
+    """Network timeout on a trap setup must fall back to deterministic rejection, NOT blind approval."""
+    council = GeminiAgentCouncil(api_key="mock_key", enabled=True, timeout_sec=0.01)
+    # Stop distance of only 0.10 on a 101.50 stock is < 0.10%, triggering micro-stop fragility guard
+    sig = Signal(symbol="TRAP", action=SignalAction.ENTER_LONG, confidence=0.80, strategy="momentum", reason="Cross", price=101.5, stop_loss=101.40)
+
+    async def slow_post(*args, **kwargs):
+        await asyncio.sleep(0.05)
+        raise asyncio.TimeoutError()
+
+    with patch("httpx.AsyncClient.post", slow_post):
+        decision = await council.evaluate_entry(sig, "TRAP", sample_df)
+        assert decision.verdict == "REJECTED"
+        assert decision.trap_risk == "HIGH"
+        assert "timeout" in decision.reason.lower()
+        assert "micro-stop" in decision.reason.lower()
+    await council.close()
+
+
+
+@pytest.mark.asyncio
 async def test_gemini_exit_evaluation(sample_df):
     """Verifies active position exit advisory."""
     council = GeminiAgentCouncil(api_key="mock_key", enabled=True)

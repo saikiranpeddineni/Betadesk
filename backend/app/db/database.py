@@ -21,31 +21,66 @@ class Base(DeclarativeBase):
     pass
 
 
+# =============================================================================
+# [MODIFIED 2026-10-14]: Add Indexing to Core DB Rows (P2-24)
+# ORIGINAL INTENT: ts, mode, exit_at, and symbol lacked indices, leading to full-table scans.
+# REASON FOR CHANGE: Index query-critical fields to optimize dashboard, telemetry, and order lookups.
+# SAFE ROLLBACK: Previous unindexed mappings preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# class OrderRow(Base):
+#     __tablename__ = "orders"
+#     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+#     ts: Mapped[datetime]
+#     mode: Mapped[str] = mapped_column(String(10))
+#     payload: Mapped[str] = mapped_column(Text)
+# 
+# 
+# class TradeRow(Base):
+#     __tablename__ = "trades"
+#     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+#     exit_at: Mapped[datetime]
+#     symbol: Mapped[str] = mapped_column(String(12))
+#     pnl: Mapped[float]
+#     mode: Mapped[str] = mapped_column(String(10))
+#     payload: Mapped[str] = mapped_column(Text)
+# 
+# 
+# class EquityRow(Base):
+#     __tablename__ = "equity_snapshots"
+#     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+#     ts: Mapped[datetime]
+#     mode: Mapped[str] = mapped_column(String(10))
+#     equity: Mapped[float]
+#     cash: Mapped[float]
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 class OrderRow(Base):
     __tablename__ = "orders"
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
-    ts: Mapped[datetime]
-    mode: Mapped[str] = mapped_column(String(10))
+    ts: Mapped[datetime] = mapped_column(index=True)
+    mode: Mapped[str] = mapped_column(String(10), index=True)
     payload: Mapped[str] = mapped_column(Text)
 
 
 class TradeRow(Base):
     __tablename__ = "trades"
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
-    exit_at: Mapped[datetime]
-    symbol: Mapped[str] = mapped_column(String(12))
+    exit_at: Mapped[datetime] = mapped_column(index=True)
+    symbol: Mapped[str] = mapped_column(String(12), index=True)
     pnl: Mapped[float]
-    mode: Mapped[str] = mapped_column(String(10))
+    mode: Mapped[str] = mapped_column(String(10), index=True)
     payload: Mapped[str] = mapped_column(Text)
 
 
 class EquityRow(Base):
     __tablename__ = "equity_snapshots"
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    ts: Mapped[datetime]
-    mode: Mapped[str] = mapped_column(String(10))
+    ts: Mapped[datetime] = mapped_column(index=True)
+    mode: Mapped[str] = mapped_column(String(10), index=True)
     equity: Mapped[float]
     cash: Mapped[float]
+# =============================================================================
 
 
 class BacktestRow(Base):
@@ -174,15 +209,75 @@ class Database:
             if mode:
                 row = s.get(SettingRow, f"{mode}:{key}")
                 if row:
-                    return json.loads(row.value)
+                    # =============================================================================
+                    # [MODIFIED 2026-10-14]: Safeguard Against Corrupt Setting JSON (Audit Finding 2.3)
+                    # ORIGINAL INTENT: Direct json.loads call on row.value.
+                    # REASON FOR CHANGE: Corrupt or truncated JSON in app_settings table crashed engine.start().
+                    # SAFE ROLLBACK: Original return preserved below as comment.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # return json.loads(row.value)
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    try:
+                        return json.loads(row.value)
+                    except Exception:
+                        return default
+                    # =============================================================================
             row = s.get(SettingRow, key)
-            return json.loads(row.value) if row else default
+            if row:
+                # =============================================================================
+                # [MODIFIED 2026-10-14]: Safeguard Against Corrupt Setting JSON (Audit Finding 2.3)
+                # ORIGINAL INTENT: Direct json.loads call on row.value.
+                # REASON FOR CHANGE: Corrupt or truncated JSON in app_settings table crashed engine.start().
+                # SAFE ROLLBACK: Original return preserved below as comment.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # return json.loads(row.value) if row else default
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                try:
+                    return json.loads(row.value)
+                except Exception:
+                    return default
+                # =============================================================================
+            return default
 
     def set_setting(self, key: str, value, mode: str | None = None) -> None:  # noqa: ANN001
         with self._session() as s:
             k = f"{mode}:{key}" if mode else key
             s.merge(SettingRow(key=k, value=json.dumps(value, default=str)))
             s.commit()
+
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: DB Retention Purge & VACUUM (P2-24)
+    # ORIGINAL INTENT: Database grew unbounded with zero purge, retention, or VACUUM.
+    # REASON FOR CHANGE: Enforce P2-24: periodically prune old orders and equity snapshots
+    # older than retention_days (default 30) and reclaim disk pages via VACUUM.
+    # SAFE ROLLBACK: Remove purge_old_data or avoid calling it.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def purge_old_data(self, retention_days: int = 30) -> dict[str, int]:
+        """Purge orders and equity snapshots older than retention_days, then VACUUM."""
+        from datetime import timedelta
+        from sqlalchemy import delete, text
+        cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+        purged = {"orders": 0, "equity_snapshots": 0}
+        with self._session() as s:
+            res_orders = s.execute(delete(OrderRow).where(OrderRow.ts < cutoff))
+            purged["orders"] = res_orders.rowcount or 0
+            res_equity = s.execute(delete(EquityRow).where(EquityRow.ts < cutoff))
+            purged["equity_snapshots"] = res_equity.rowcount or 0
+            s.commit()
+
+        # VACUUM requires autocommit connection in SQLite
+        try:
+            with self.engine.connect() as conn:
+                conn.execution_options(isolation_level="AUTOCOMMIT").execute(text("VACUUM"))
+        except Exception:  # noqa: BLE001
+            pass
+        return purged
+    # =============================================================================
 
     def close(self) -> None:
         self.engine.dispose()

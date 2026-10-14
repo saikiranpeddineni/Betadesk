@@ -9,14 +9,41 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.core.domain import OrderSide, Signal, SignalAction
+# =============================================================================
+# [MODIFIED 2026-10-14]: Import Regime enum for macro SPY alignment guard
+# ORIGINAL INTENT: Regime was not imported, causing self.Regime to fail with AttributeError.
+# REASON FOR CHANGE: Fix runtime crash when checking SPY trend regime.
+# SAFE ROLLBACK: Preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# from app.core.domain import OrderSide, Signal, SignalAction
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+from zoneinfo import ZoneInfo
+
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
+
+ET = ZoneInfo("America/New_York")
 
 
 @register
 class BearMomentum(Strategy):
-    enabled_by_default = True
+    # =============================================================================
+    # [MODIFIED 2026-10-13]: Align BearMomentum default status with __init__.py specification
+    # ORIGINAL INTENT: Documented as 'Experimental (disabled by default; enable via strategy config)',
+    # but enabled_by_default was set to True.
+    # REASON FOR CHANGE: Activating uncalibrated bear momentum by default caused 5 consecutive
+    # counter-trend short losses (-$310.45) on July 30 and triggered strategy circuit breakers.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enabled_by_default = True
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enabled_by_default = False
+    # =============================================================================
     name = "bear_momentum"
     description = "Bear-side EMA momentum variant: wider stops, breakeven logic, no hard TP"
     default_params = {
@@ -113,17 +140,70 @@ class BearMomentum(Strategy):
                             strategy=self.name, reason="Breakeven Stop (Hit entry after +1.5R)", price=close
                         )
 
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Runner Immunity & Comprehensive Invalidation Guard for Bear Momentum
+            # ORIGINAL INTENT: Required profit_dist >= 1.20 ATR to declare runner, and left Momentum faded
+            # (Close > VWAP + 1.5 ATR) unguarded outside the runner block, dumping runners on normal pullbacks.
+            # REASON FOR CHANGE: Forensic audit showed winning short runners being dumped prematurely by indicator
+            # exits. Lowering runner threshold to 0.80 ATR, extending incubation to 8 mins, and guarding all
+            # indicator fade exits behind 'not has_runner' lets the engine dynamic ratchet manage the runner to peak R.
+            # SAFE ROLLBACK: Previous code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # initial = ctx.position.initial_qty
+            # entry_px = ctx.position.avg_entry_price
+            # profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
+            # has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * effective_atr)
+            #
+            # # Once expanded into a runner or scaled out, do not kill on routine EMA crosses -- let engine profit ladder manage it
+            # if not has_runner:
+            #     opened_at = getattr(ctx.position, "opened_at", None)
+            #     trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+            #     if trade_age_mins >= 5.0:
+            #         if ctx.position.qty > 0 and crossed_down and close < (vwap_val - 0.3 * effective_atr):
+            #             return Signal(
+            #                 symbol=symbol,
+            #                 action=SignalAction.EXIT,
+            #                 confidence=0.9,
+            #                 strategy=self.name,
+            #                 reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
+            #                 price=close,
+            #             )
+            #         if ctx.position.qty < 0 and crossed_up and close > (vwap_val + 0.3 * effective_atr):
+            #             return Signal(
+            #                 symbol=symbol,
+            #                 action=SignalAction.EXIT,
+            #                 confidence=0.9,
+            #                 strategy=self.name,
+            #                 reason="EMA9 crossed above EMA20 and reclaimed VWAP -- momentum faded",
+            #                 price=close,
+            #             )
+            #
+            # # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below/above VWAP)
+            # if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason="Momentum faded (Close < VWAP - 1.5 ATR)", price=close
+            #     )
+            # elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason="Momentum faded (Close > VWAP + 1.5 ATR)", price=close
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price
             profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
-            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * effective_atr)
+            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 0.80 * effective_atr)
 
-            # Once expanded into a runner or scaled out, do not kill on routine EMA crosses -- let engine profit ladder manage it
+            # Once expanded into a runner or scaled out, do not kill on routine EMA crosses or VWAP taps --
+            # let the engine's dynamic profit ladder and trailing stop manage the multi-R runner!
             if not has_runner:
                 opened_at = getattr(ctx.position, "opened_at", None)
                 trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
-                if trade_age_mins >= 5.0:
-                    if ctx.position.qty > 0 and crossed_down and close < (vwap_val - 0.3 * effective_atr):
+                if trade_age_mins >= 8.0:
+                    if ctx.position.qty > 0 and crossed_down and close < (vwap_val - 0.5 * effective_atr):
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,
@@ -132,7 +212,7 @@ class BearMomentum(Strategy):
                             reason="EMA9 crossed below EMA20 and lost VWAP -- momentum faded",
                             price=close,
                         )
-                    if ctx.position.qty < 0 and crossed_up and close > (vwap_val + 0.3 * effective_atr):
+                    if ctx.position.qty < 0 and crossed_up and close > (vwap_val + 0.5 * effective_atr):
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,
@@ -142,17 +222,18 @@ class BearMomentum(Strategy):
                             price=close,
                         )
 
-            # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below/above VWAP)
-            if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close < VWAP - 1.5 ATR)", price=close
-                )
-            elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
-                return Signal(
-                    symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="Momentum faded (Close > VWAP + 1.5 ATR)", price=close
-                )
+                # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below/above VWAP) only if not runner
+                if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
+                    return Signal(
+                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                        strategy=self.name, reason="Momentum faded (Close < VWAP - 1.5 ATR)", price=close
+                    )
+                elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
+                    return Signal(
+                        symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+                        strategy=self.name, reason="Momentum faded (Close > VWAP + 1.5 ATR)", price=close
+                    )
+            # =============================================================================
 
             return None
 
@@ -160,6 +241,18 @@ class BearMomentum(Strategy):
 
         if atr <= 0 or vol_z < p["vol_z_min"]:
             return None
+
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Wire Canonical Re-entry Gate to Bear Momentum (P1-17)
+        # ORIGINAL INTENT: Lacked canonical _entry_allowed gate on candidate entries.
+        # REASON FOR CHANGE: Enforce P1-17: unify re-entry and day-gate under _entry_allowed.
+        # SAFE ROLLBACK: Remove this check.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        today = df.index[-1].tz_convert(ET).date()
+        if not self._entry_allowed(ctx, symbol, today):
+            return None
+        # =============================================================================
 
         cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
         if now_time > cutoff_t:
@@ -190,12 +283,28 @@ class BearMomentum(Strategy):
         else:
             # In the first 30 min, EMA20 vs session-VWAP is unreliable (VWAP resets at open).
             # Use gap direction â€” today's open vs yesterday's EMA20 â€” as structural bias.
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Use 09:30 Regular Market Open for Opening Gap Trend Bias
+            # ORIGINAL INTENT: df[...].iloc[0]["open"] fetched the 04:00 AM premarket open.
+            # REASON FOR CHANGE: When premarket bars are present, 04:00 AM price distorts regular market
+            # opening drive gap direction. Use the 09:30 AM regular market opening bar.
+            # SAFE ROLLBACK: Original code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # session_open = float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
+            # structural_uptrend = session_open > ema20_now
+            # structural_downtrend = session_open < ema20_now
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            from datetime import time as _time
             from zoneinfo import ZoneInfo as _ZI
             _ET = _ZI("America/New_York")
             et_date = df.index[-1].tz_convert(_ET).date()
-            session_open = float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
+            rth_bars = df[(df.index.tz_convert(_ET).date == et_date) & (df.index.tz_convert(_ET).time >= _time(9, 30))]
+            session_open = float(rth_bars.iloc[0]["open"]) if not rth_bars.empty else float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
             structural_uptrend = session_open > ema20_now
             structural_downtrend = session_open < ema20_now
+            # =============================================================================
 
         is_long_structurally_sound, long_block_reason = _entry_location_assessment(
             symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=2.5
@@ -228,19 +337,77 @@ class BearMomentum(Strategy):
         )
         short_trigger = crossed_down or continuation_short
 
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Climax Exhaustion Short Filter (RSI >= 35, VWAP stretch <= 2.2 ATR)
+        # ORIGINAL INTENT: Allowed shorts down to RSI 22.0 (100 - rsi_max) and up to 2.5 ATR stretch.
+        # REASON FOR CHANGE: Forensic analysis revealed 55 direct failures (-$6,052 loss) from selling into
+        # climax flush exhaustion at the exact bottom of moves before mean-reversion spikes. Requiring
+        # rsi >= 35.0 and price within 2.2 ATR of VWAP prevents shorting into exhausted sellers.
+        # SAFE ROLLBACK: Previous entry condition preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if (
+        #     short_trigger
+        #     and close < vwap_now
+        #     and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
+        #     and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
+        #     and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
+        #     and is_short_structurally_sound
+        #     and not is_bnf_panic
+        # ):
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Permit High-Volume Capitulation Breakdowns in BearMomentum
+        # ORIGINAL INTENT: Required rsi >= 35.0 unconditionally to prevent selling exhausted bottoms.
+        # REASON FOR CHANGE: Blocked textbook institutional capitulation flushes (BB 10-07 at RSI 23
+        # with 3.4x vol; MSFT 10-08 at RSI 20 with 4.1x vol). When vol_z >= 2.5, heavy volume confirms
+        # distribution continuation rather than retail bounce exhaustion.
+        # SAFE ROLLBACK: Previous unconditional rsi < 35 check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # is_exhausted_short = (rsi < 35.0) or ((vwap_now - close) > 2.2 * effective_atr)
+        # if (
+        #     short_trigger
+        #     and close < vwap_now
+        #     and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
+        #     and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
+        #     and not is_exhausted_short
+        #     and not structural_uptrend
+        #     and is_short_structurally_sound
+        #     and not is_bnf_panic
+        # ):
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # Low-volume oversold is exhausted; high-volume surge (vol_z >= 2.5) is institutional cascade
+        is_exhausted_short = (rsi < 35.0 and vol_z < 2.5) or ((vwap_now - close) > 3.0 * effective_atr)
+        rsi_floor = 15.0 if vol_z >= 2.5 else (100.0 - p["rsi_max"])
         if (
             short_trigger
             and close < vwap_now
             and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
-            and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
+            and rsi_floor <= rsi <= (100.0 - p["rsi_min"])
+            and not is_exhausted_short
             and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
             and is_short_structurally_sound
             and not is_bnf_panic
         ):
+        # =============================================================================
             # Macro Market Trend Alignment Guard:
             # Do not short if SPY is in a confirmed bull trend above VWAP,
             # unless the stock shows severe relative weakness (rs_score < 0.35)
-            spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == self.Regime.TREND_UP
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Fix self.Regime.TREND_UP AttributeError (Audit Finding P0-6)
+            # ORIGINAL INTENT: Do not short if SPY is in a confirmed bull trend above VWAP.
+            # REASON FOR CHANGE: self.Regime does not exist on BearMomentum; it raised
+            # AttributeError whenever SPY data was present and evaluated.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == self.Regime.TREND_UP
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP
+            # =============================================================================
             rs = getattr(ctx, "rs_score", None)
             if spy_bullish and rs is not None and rs > 0.35:
                 return None

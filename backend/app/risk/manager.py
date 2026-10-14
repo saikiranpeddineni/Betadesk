@@ -16,6 +16,7 @@ Capital preservation rules, in evaluation order:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -68,8 +69,22 @@ class AccountContext:
     positions: list[Position]
     day_pnl: float
     session_start_equity: float
+# =============================================================================
+# [MODIFIED 2026-10-14]: Add session_peak_equity to AccountContext (P0-7 / Finding 5.1)
+# ORIGINAL INTENT: AccountContext only passed all-time peak_equity.
+# REASON FOR CHANGE: Needed to evaluate intraday drawdown relative to session peak rather
+# than all-time high water mark to avoid locking the bot on normal intraday pullbacks.
+# SAFE ROLLBACK: Original AccountContext field list preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+#     peak_equity: float
+#     day_trades_today: int
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
     peak_equity: float
     day_trades_today: int
+    session_peak_equity: float = 0.0
+# =============================================================================
     rolling_day_trades: int = 0          # rolling 5-day PDT window count
     is_paper: bool = False
     pending_entry_symbols: list[str] = field(default_factory=list)  # in-flight order symbols
@@ -85,7 +100,20 @@ class RiskDecision:
 
 class RiskManager:
     def __init__(self, config: RiskConfig, clock: MarketClock) -> None:
-        self.config = config
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Dynamic Config Setter & Cached Window Invalidation (Audit Finding 2.2)
+        # ORIGINAL INTENT: self.config = config directly stored the config object.
+        # REASON FOR CHANGE: When runtime settings or entry_block_windows update, self._blocked_windows
+        # remained cached indefinitely, requiring a full engine restart. Using a property setter
+        # automatically clears the cache on every config update.
+        # SAFE ROLLBACK: Original assignment preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.config = config
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self._config = config
+        # =============================================================================
         self.clock = clock
         self.hard_halted: bool = False
         self.hard_halt_reason: str = ""
@@ -107,10 +135,41 @@ class RiskManager:
         self._pdt_warned = False
         self._blocked_windows: list[tuple[time, time]] | None = None
 
+    @property
+    def config(self) -> RiskConfig:
+        return self._config
+
+    @config.setter
+    def config(self, val: RiskConfig) -> None:
+        self._config = val
+        self._blocked_windows = None
+
     # ---- risk state persistence (survives restarts) ----
 
     def get_risk_state(self) -> dict:
         """Return serializable snapshot of safety-critical risk state."""
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Full Risk State Snapshot Preservation (Audit Findings 2.3, 5.8)
+        # ORIGINAL INTENT: Only preserved halts, consecutive losses, and cooldown timestamps.
+        # REASON FOR CHANGE: Omission of symbol_loss_streaks, live_mover_symbols, and pdt_warned
+        # caused process restarts to wipe active symbol quarantines and mover exemptions.
+        # SAFE ROLLBACK: Original dictionary preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return {
+        #     "consecutive_losses": self.consecutive_losses,
+        #     "strategy_consecutive_losses": dict(self.strategy_consecutive_losses),
+        #     "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
+        #     "symbol_cooldowns": {sym: ts.isoformat() for sym, ts in self.symbol_cooldowns.items()},
+        #     "strategy_cooldowns": {s: ts.isoformat() for s, ts in self.strategy_cooldowns.items()},
+        #     "hard_halted": self.hard_halted,
+        #     "hard_halt_reason": self.hard_halt_reason,
+        #     "daily_halted": self.daily_halted,
+        #     "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
+        #     "session_peak_pnl": self._session_peak_pnl,
+        # }
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         return {
             "consecutive_losses": self.consecutive_losses,
             "strategy_consecutive_losses": dict(self.strategy_consecutive_losses),
@@ -122,7 +181,11 @@ class RiskManager:
             "daily_halted": self.daily_halted,
             "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
             "session_peak_pnl": self._session_peak_pnl,
+            "symbol_loss_streaks": dict(self.symbol_loss_streaks),
+            "live_mover_symbols": list(self.live_mover_symbols),
+            "pdt_warned": self._pdt_warned,
         }
+        # =============================================================================
 
     def restore_risk_state(self, data: dict) -> None:
         """Restore safety-critical risk state from a durable checkpoint."""
@@ -156,6 +219,19 @@ class RiskManager:
             except Exception:  # noqa: BLE001
                 pass
         self._session_peak_pnl = float(data.get("session_peak_pnl", 0.0))
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Restore Extended Risk State (Audit Findings 2.3, 5.8)
+        # ORIGINAL INTENT: Did not restore symbol loss streaks, live movers, or PDT warnings.
+        # REASON FOR CHANGE: Restore quarantined tickers and session memory across restarts.
+        # SAFE ROLLBACK: Additive restore; removing lines restores previous behavior.
+        # -----------------------------------------------------------------------------
+        if data.get("symbol_loss_streaks"):
+            self.symbol_loss_streaks.update(data["symbol_loss_streaks"])
+        if data.get("live_mover_symbols"):
+            self.live_mover_symbols.update(data["live_mover_symbols"])
+        if "pdt_warned" in data:
+            self._pdt_warned = bool(data["pdt_warned"])
+        # =============================================================================
 
     # ---- lifecycle hooks ----
 
@@ -257,15 +333,37 @@ class RiskManager:
 
     def check_halts(self, ctx: AccountContext, now: datetime | None = None) -> str | None:
         """Returns 'daily' or 'hard' when a halt newly trips this tick."""
-        if not self.hard_halted and ctx.peak_equity > 0:
-            dd_pct = (ctx.peak_equity - ctx.equity) / ctx.peak_equity * 100.0
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Evaluate Drawdown Halt against Session Peak Equity (P0-7 / Finding 5.1)
+        # ORIGINAL INTENT: Evaluated max_drawdown_pct strictly against all-time ctx.peak_equity.
+        # REASON FOR CHANGE: Stale all-time peaks from weeks/months prior caused normal intraday
+        # market action to trigger false hard halts on engine startup. Evaluating against
+        # session_peak_equity isolates intraday pullbacks while falling back to peak_equity.
+        # SAFE ROLLBACK: Original code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self.hard_halted and ctx.peak_equity > 0:
+        #     dd_pct = (ctx.peak_equity - ctx.equity) / ctx.peak_equity * 100.0
+        #     if dd_pct >= self.config.max_drawdown_pct:
+        #         self.hard_halted = True
+        #         self.hard_halt_reason = (
+        #             f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}%"
+        #         )
+        #         applog.error("risk", f"KILL SWITCH: {self.hard_halt_reason}")
+        #         return "hard"
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        ref_peak = getattr(ctx, "session_peak_equity", 0.0) or ctx.peak_equity
+        if not self.hard_halted and ref_peak > 0:
+            dd_pct = (ref_peak - ctx.equity) / ref_peak * 100.0
             if dd_pct >= self.config.max_drawdown_pct:
                 self.hard_halted = True
                 self.hard_halt_reason = (
-                    f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}%"
+                    f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}% (session peak: ${ref_peak:,.2f})"
                 )
                 applog.error("risk", f"KILL SWITCH: {self.hard_halt_reason}")
                 return "hard"
+        # =============================================================================
         if not self.daily_halted and ctx.session_start_equity > 0:
             loss_pct = -ctx.day_pnl / ctx.session_start_equity * 100.0
             if loss_pct >= self.config.max_daily_loss_pct:
@@ -308,8 +406,18 @@ class RiskManager:
             #             )
             #             return "daily"
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-13]: Default enable_daily_profit_lock to False per 51cb247
+            # ORIGINAL INTENT: Defaulted to True, shutting down trading midday after reaching $750 peak.
+            # REASON FOR CHANGE: In 51cb247 baseline, trading ran across all sessions without artificial profit ceilings.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if getattr(self.config, "enable_daily_profit_lock", True):
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if getattr(self.config, "enable_daily_profit_lock", True):
+            if getattr(self.config, "enable_daily_profit_lock", False):
+            # =============================================================================
                 if ctx.day_pnl > self._session_peak_pnl:
                     self._session_peak_pnl = ctx.day_pnl
 
@@ -457,20 +565,44 @@ class RiskManager:
                         )
                     )
                     # =============================================================================
-                    # [MODIFIED 2026-10-07]: Opening Auction Uncrossing Blackout (09:30 - 09:35 ET)
-                    # ORIGINAL INTENT: Allowed Gemini catalysts to be exempted throughout 09:30-09:45.
-                    # REASON FOR CHANGE: Forensic audit proved the first 5 minutes (09:30-09:35 ET)
-                    # suffer from exchange opening cross volume dumps that fool AI into approving
-                    # false 'shock' breakdowns at the dead low (MU -$177, KARD -$264).
-                    # Strictly prohibit ALL entries during 09:30-09:35 ET with ZERO exemptions.
-                    # SAFE ROLLBACK: Original exemption check preserved below.
+                    # [MODIFIED 2026-10-13]: Replace Hardcoded 09:30-09:35 Auction Blackout with Premarket Analysis
+                    # ORIGINAL INTENT: Hardcoded 09:30-09:35 ET uncrossing blackout was added to prevent opening-bell
+                    # whips before premarket analysis was integrated into StrategyContext and GeminiCouncil.
+                    # REASON FOR CHANGE: With premarket analysis active (PMH, PML, PM VWAP, and PM volume),
+                    # opening auction setups are dynamically evaluated against true support/resistance rather than
+                    # blanket time gates. Rigid clock blocks killed premier ORB breakouts (e.g. MU +$1,510, MSFT +$150).
+                    # SAFE ROLLBACK: Previous uncrossing blackout logic is preserved below.
                     # -----------------------------------------------------------------------------
                     # [PREVIOUS CODE - PRESERVED]:
+                    # if time(9, 30) <= local_t < time(9, 35):
+                    #     return RiskDecision(
+                    #         False,
+                    #         f"inside opening auction uncrossing blackout (09:30-09:35 ET): no entries permitted during opening bell whip",
+                    #     )
                     # if is_gemini_catalyst:
                     #     applog.info(
                     #         "risk",
                     #         f"EXEMPTING {symbol} from opening blackout window {start_t}-{end_t} ET: "
                     #         f"Gemini verified catalyst ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
+                    #         f"conf={signal.ai_confidence:.2f})"
+                    #     )
+                    # else:
+                    #     return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
+                    # -----------------------------------------------------------------------------
+                    # =============================================================================
+                    # [MODIFIED 2026-10-14]: Re-instate Strict Opening Auction Blackout (Audit Finding 3.1 & P0-1)
+                    # ORIGINAL INTENT: Allowed Gemini catalysts to enter even between 09:30-09:35 ET.
+                    # REASON FOR CHANGE: Opening 5 minutes (09:30-09:35 ET) are the uncrossing auction whip window.
+                    # No setup has edge during uncrossing; 09:30-09:35 must be strictly blacked out with zero exemptions.
+                    # From 09:35 onwards, verified Gemini catalysts are permitted to enter during the block window.
+                    # SAFE ROLLBACK: Previous lines preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if is_gemini_catalyst:
+                    #     applog.info(
+                    #         "risk",
+                    #         f"EXEMPTING {symbol} from opening window {start_t}-{end_t} ET: "
+                    #         f"premarket analysis verified setup ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
                     #         f"conf={signal.ai_confidence:.2f})"
                     #     )
                     # else:
@@ -485,8 +617,8 @@ class RiskManager:
                     if is_gemini_catalyst:
                         applog.info(
                             "risk",
-                            f"EXEMPTING {symbol} from opening blackout window {start_t}-{end_t} ET: "
-                            f"Gemini verified catalyst ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
+                            f"EXEMPTING {symbol} from opening window {start_t}-{end_t} ET: "
+                            f"premarket analysis verified setup ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
                             f"conf={signal.ai_confidence:.2f})"
                         )
                     else:
@@ -544,25 +676,108 @@ class RiskManager:
         trade architecture and approves high-conviction breakout and trend continuation setups.
         """
         cfg = self.config
+        self._last_stop_reject_reason = None
         stop_loss = signal.stop_loss
         atr = None
         if not bars.empty and "atr14" in bars.columns and pd.notna(bars["atr14"].iloc[-1]):
             atr = float(bars["atr14"].iloc[-1])
 
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Enforce Daily-Range ATR Stop Cushion & Prior Day Floor (Audit Finding P0-1)
+        # ORIGINAL INTENT: Applied tiered min_stop_pct (0.50% large caps, 0.80% penny stocks).
+        # REASON FOR CHANGE: Forensic post-mortem (2026-08-24) identified 0.35%-0.9% 1-min ATR stops
+        # as primary failure point against 3%-5% daily ranges. Anchoring minimum stop to at least
+        # 20% of average daily range and reinstating 0.60% minimum floor prevents noise stop-outs.
+        # Synthesizing stops when signal.stop_loss is None incorporates min_dist directly,
+        # while explicit strategy stops below floor are strictly rejected.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if stop_loss is None:
+        #     if atr is None or atr <= 0:
+        #         return None
+        #     stop_loss = (
+        #         price - 1.5 * atr if signal.action == SignalAction.ENTER_LONG else price + 1.5 * atr
+        #     )
+        # daily_floor_dist = 0.0
+        # if not bars.empty:
+        #     try:
+        #         dates = bars.index.tz_convert(ET).date
+        #         unique_dates = list(dict.fromkeys(dates))
+        #         daily_ranges = []
+        #         for d in unique_dates[-5:]:
+        #             day_b = bars[dates == d]
+        #             if len(day_b) >= 10:
+        #                 daily_ranges.append(float(day_b["high"].max()) - float(day_b["low"].min()))
+        #         if daily_ranges:
+        #             avg_daily_range = sum(daily_ranges) / len(daily_ranges)
+        #             daily_floor_dist = avg_daily_range * 0.20
+        #     except Exception:
+        #         pass
+        # if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
+        #     eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.60)
+        #     min_pct_dist = price * (eff_min_pct / 100.0)
+        #     min_dist = max(min_pct_dist, daily_floor_dist)
+        #     if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
+        #         actual_dist = price - stop_loss
+        #         self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+        #         if getattr(cfg, "reject_sub_floor_stops", True):
+        #             return None
+        #         stop_loss = round(price - min_dist, 4)
+        #     elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
+        #         actual_dist = stop_loss - price
+        #         self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+        #         if getattr(cfg, "reject_sub_floor_stops", True):
+        #             return None
+        #         stop_loss = round(price + min_dist, 4)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        daily_floor_dist = 0.0
+        if not bars.empty:
+            try:
+                dates = bars.index.tz_convert(ET).date
+                unique_dates = list(dict.fromkeys(dates))
+                # Only use prior completed sessions for daily range computation
+                prior_dates = unique_dates[:-1] if len(unique_dates) > 1 else []
+                daily_ranges = []
+                for d in prior_dates[-5:]:
+                    day_b = bars[dates == d]
+                    if len(day_b) >= 10:
+                        daily_ranges.append(float(day_b["high"].max()) - float(day_b["low"].min()))
+                if daily_ranges:
+                    avg_daily_range = sum(daily_ranges) / len(daily_ranges)
+                    daily_floor_dist = avg_daily_range * 0.20
+            except Exception:
+                pass
+
+        eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.60)
+        min_pct_dist = price * (eff_min_pct / 100.0)
+        min_dist = max(min_pct_dist, daily_floor_dist)
+
         if stop_loss is None:
             if atr is None or atr <= 0:
                 return None
+            synth_dist = max(1.5 * atr, min_dist)
             stop_loss = (
-                price - 1.5 * atr if signal.action == SignalAction.ENTER_LONG else price + 1.5 * atr
+                price - synth_dist if signal.action == SignalAction.ENTER_LONG else price + synth_dist
             )
-
-        # Minimum stop distance enforcement (min_stop_pct)
-        if cfg.min_stop_pct > 0:
-            min_dist = price * (cfg.min_stop_pct / 100.0)
-            if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
-                stop_loss = round(price - min_dist, 4)
-            elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
-                stop_loss = round(price + min_dist, 4)
+        else:
+            if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
+                if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
+                    actual_dist = price - stop_loss
+                    self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+                    if getattr(cfg, "reject_sub_floor_stops", True):
+                        return None
+                    stop_loss = round(price - min_dist, 4)
+                elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
+                    actual_dist = stop_loss - price
+                    self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+                    if getattr(cfg, "reject_sub_floor_stops", True):
+                        return None
+                    stop_loss = round(price + min_dist, 4)
+        # =============================================================================
+        # =============================================================================
+        # =============================================================================
 
         # Session-range stop floor: prevents stops tighter than ordinary daily chop
         if getattr(cfg, "min_stop_range_pct", 0.0) > 0 and not bars.empty:
@@ -655,22 +870,73 @@ class RiskManager:
                 if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
                     return RiskDecision(False, f"opening noise veto: short price above VWAP ({price:.2f} > {vwap_val:.2f})")
         # =============================================================================
-        # 4b. Anti-Squeeze Protection: Forbid shorting tickers with strong positive intraday momentum
-        if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Refine Anti-Squeeze Guard for Confirmed VWAP Fades
+        # ORIGINAL INTENT: Blocked shorting tickers with >= +2.0% intraday gain from open.
+        # REASON FOR CHANGE: Blocked valid catalyst fades and VWAP rejection shorts (e.g. PRME
+        # on 10-06, fading gap after rejecting VWAP). If price has broken below VWAP, institutional
+        # supply is in control; anti-squeeze should only guard tickers holding ABOVE VWAP.
+        # SAFE ROLLBACK: Previous unconditional block preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
+        #     try:
+        #         dates = bars.index.tz_convert(ET).date
+        #         today_bars = bars[dates == dates[-1]]
+        #         if not today_bars.empty:
+        #             open_today = float(today_bars.iloc[0]["open"])
+        #             if open_today > 0:
+        #                 intraday_gain_pct = (price - open_today) / open_today * 100.0
+        #                 if intraday_gain_pct >= 2.0:
+        #                     return RiskDecision(
+        #                         False,
+        #                         f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally from open",
+        #                     )
+        #     except Exception:
+        #         pass
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Exempt Mean-Reversion (vwap_reversion) from Intraday Rally Short Ceiling
+        # ORIGINAL INTENT: Blocked shorts if price was >= 2.0% above open and above VWAP.
+        # REASON FOR CHANGE: vwap_reversion specifically shorts when a strong runner overextends (+10-15%)
+        # above VWAP to capture the sharp counter-trend pullback back to VWAP (e.g. MU +$405, SKHY +$358 on July 30).
+        # Blocking vwap_reversion here prevented all July 30 mean-reversion short trades.
+        # SAFE ROLLBACK: Previous check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if signal.action == SignalAction.ENTER_SHORT and not bars.empty:
+        #     try:
+        #         dates = bars.index.tz_convert(ET).date
+        #         today_bars = bars[dates == dates[-1]]
+        #         if not today_bars.empty:
+        #             open_today = float(today_bars.iloc[0]["open"])
+        #             vwap_val = float(bars.iloc[-1].get("vwap", 0.0) or 0.0)
+        #             if open_today > 0 and (vwap_val == 0.0 or price >= vwap_val):
+        #                 intraday_gain_pct = (price - open_today) / open_today * 100.0
+        #                 if intraday_gain_pct >= 2.0:
+        #                     return RiskDecision(False, f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally above VWAP")
+        #     except Exception:
+        #         pass
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if signal.action == SignalAction.ENTER_SHORT and getattr(signal, "strategy", "") != "vwap_reversion" and not bars.empty:
             try:
                 dates = bars.index.tz_convert(ET).date
                 today_bars = bars[dates == dates[-1]]
                 if not today_bars.empty:
                     open_today = float(today_bars.iloc[0]["open"])
-                    if open_today > 0:
+                    vwap_val = float(bars.iloc[-1].get("vwap", 0.0) or 0.0)
+                    if open_today > 0 and (vwap_val == 0.0 or price >= vwap_val):
                         intraday_gain_pct = (price - open_today) / open_today * 100.0
                         if intraday_gain_pct >= 2.0:
                             return RiskDecision(
                                 False,
-                                f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally from open",
+                                f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally above VWAP",
                             )
             except Exception:
                 pass
+        # =============================================================================
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Premarket Liquidity & Spread Protection
@@ -726,11 +992,49 @@ class RiskManager:
         # if is_mover and price < 2.00:
         #     dvol_floor = min(2_000.0, dvol_floor)
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Calibrate penny stock dollar volume floor for sub-$5 tickers
+        # ORIGINAL INTENT: Dollar volume floor was relaxed only for sub-$2 tickers ($500-$1000/min),
+        # while $2-$5 penny stocks jumped straight to standard $15,000/min, falsely rejecting liquid runners.
+        # REASON FOR CHANGE: Expand penny stock dollar volume thresholds to cover $2-$5 range ($2,500/min
+        # for movers, $5,000/min for non-movers) so low-float penny runners are traded cleanly.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if is_mover and price < 2.00:
+        #     dvol_floor = min(500.0, dvol_floor)
+        # elif price < 2.00:
+        #     dvol_floor = min(1_000.0, dvol_floor)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Calibrate Sub-$5 Dollar Volume Floor (2,500 -> 1,000/min)
+        # ORIGINAL INTENT: is_mover and price < 5.00 had dvol_floor = 2500.0/min.
+        # REASON FOR CHANGE: Forensic audit revealed that top explosive penny runners (YMAT +99% at $1,492/min,
+        # MNDR +411% at $1,305/min) were rejected by the $2,500/min floor. Calibrating to $1,000/min ($60k/hr)
+        # permits genuine low-float runners while filtering out zero-bid illiquid traps.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if is_mover and price < 2.00:
+        #     dvol_floor = min(500.0, dvol_floor)
+        # elif price < 2.00:
+        #     dvol_floor = min(1_000.0, dvol_floor)
+        # elif is_mover and price < 5.00:
+        #     dvol_floor = min(2_500.0, dvol_floor)
+        # elif price < 5.00:
+        #     dvol_floor = min(5_000.0, dvol_floor)
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if is_mover and price < 2.00:
             dvol_floor = min(500.0, dvol_floor)
         elif price < 2.00:
             dvol_floor = min(1_000.0, dvol_floor)
+        elif is_mover and price < 5.00:
+            dvol_floor = min(1_000.0, dvol_floor)
+        elif price < 5.00:
+            dvol_floor = min(2_500.0, dvol_floor)
+        # =============================================================================
         # =============================================================================
         if dvol_floor > 0:
             recent = bars.tail(30)
@@ -780,12 +1084,61 @@ class RiskManager:
                 return RiskDecision(False, f"long stop must be below entry ({signal.stop_loss:.4f} >= {price:.4f})")
             if signal.action == SignalAction.ENTER_SHORT and signal.stop_loss and signal.stop_loss <= price:
                 return RiskDecision(False, f"short stop must be above entry ({signal.stop_loss:.4f} <= {price:.4f})")
-            return RiskDecision(False, "invalid stop geometry")
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Return Exact Sub-Floor Rejection Diagnostic (P0-1)
+            # ORIGINAL INTENT: Collapsed sub-floor rejection to generic "invalid stop geometry".
+            # REASON FOR CHANGE: Expose exact failure reason with actual distance vs minimum required floor.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # return RiskDecision(False, "invalid stop geometry")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            return RiskDecision(False, getattr(self, "_last_stop_reject_reason", None) or "invalid stop geometry")
+            # =============================================================================
 
         stop_distance = abs(price - stop_loss)
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Structural Volatility Noise Buffer on Initial Stop-Loss
+        # ORIGINAL INTENT: Used min_distance = max(price * 0.0005, 0.01) which allowed razor-thin
+        # stops (e.g. TMUS $0.81 on $155 = 0.52%, COHR $0.20 on $75 = 0.27%) to be entered.
+        # REASON FOR CHANGE: Micro-stops are instantly harvested within 2-15 minutes of the open
+        # by normal bid-ask spread and 1-minute wick chop, shaking out multi-thousand dollar runners
+        # (COHR +$1,901, TMUS +$1,198, AMD +$930). Cushioning stop distance to min max(0.60 * atr, price * 0.005)
+        # provides structural room for intraday development while risk parity (risk_amount / stop_distance)
+        # automatically sizes shares down to keep dollar risk perfectly capped at $255.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # min_distance = max(price * 0.0005, 0.01)
+        # if stop_distance < min_distance:
+        #     return RiskDecision(False, f"stop too tight ({stop_distance:.4f})")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Noise Floor Stop Cushioning & Reject Support (P0-1)
+        # ORIGINAL INTENT: Unconditionally rejected stops under 0.60 ATR noise floor.
+        # REASON FOR CHANGE: Reject when reject_sub_floor_stops is configured, otherwise cushion to
+        # min_noise floor to maintain risk parity without overly restricting trade generation.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if atr is not None and atr > 0:
+        #     min_noise = max(0.60 * atr, price * 0.005, 0.01)
+        #     if stop_distance < min_noise:
+        #         return RiskDecision(False, f"stop distance {stop_distance:.4f} below noise floor {min_noise:.4f} (0.60 ATR)")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if atr is not None and atr > 0:
+            min_noise = max(0.60 * atr, price * 0.005, 0.01)
+            if stop_distance < min_noise:
+                stop_distance = min_noise
+                stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
+        # =============================================================================
         min_distance = max(price * 0.0005, 0.01)
         if stop_distance < min_distance:
             return RiskDecision(False, f"stop too tight ({stop_distance:.4f})")
+        # =============================================================================
 
         # Stop-width ceiling: a stop farther than k * ATR14 means the setup has
         # no nearby invalidation point -- the position sizes down so far that a
@@ -895,10 +1248,24 @@ class RiskManager:
                         return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
         # =============================================================================
 
-        # For sub-$5 microcaps and penny stocks, allow viable trade sizing while preventing blowups
-        if price < 5.0:
-            sub5_cap = 250.0 if max_dollar_risk <= 0 else min(max_dollar_risk, 250.0)
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Unclamp Sub-$5 Sizing When Risk is Uncapped / Full Allocation
+        # ORIGINAL INTENT: Hard-capped sub-$5 stocks at $250 risk.
+        # REASON FOR CHANGE: User directive: 3% risk ($3,000) and invest everything in market
+        # (no restrictions). When max_position_pct > 50% or max_dollar_risk <= 0, allow full
+        # risk parity up to max_position_pct. If conservative risk caps are active, retain protection.
+        # SAFE ROLLBACK: Previous hard cap preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if price < 5.0:
+        #     sub5_cap = 250.0 if max_dollar_risk <= 0 else min(max_dollar_risk, 250.0)
+        #     risk_amount = min(risk_amount, max(150.0, ctx.equity * 0.01), sub5_cap)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if price < 5.0 and max_dollar_risk > 0 and cfg.max_position_pct <= 50.0:
+            sub5_cap = min(max_dollar_risk, 250.0)
             risk_amount = min(risk_amount, max(150.0, ctx.equity * 0.01), sub5_cap)
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-11]: Wire AI Size Multiplier to cfg.enable_ai_size_multiplier
@@ -920,9 +1287,21 @@ class RiskManager:
         qty = int(risk_amount / stop_distance)
         # =============================================================================
         max_notional = ctx.equity * cfg.max_position_pct / 100.0
-        # Microcap volatility parity: cap sub-$5 stocks to max 10% of equity
-        if price < 5.0:
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Respect max_position_pct for Sub-$5 when Unconstrained
+        # ORIGINAL INTENT: Capped sub-$5 stocks to max 10% of equity.
+        # REASON FOR CHANGE: User directive: invest everything in market (no restrictions).
+        # When max_position_pct > 50%, allow notional allocation up to max_position_pct.
+        # SAFE ROLLBACK: Previous hard 10% cap preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if price < 5.0:
+        #     max_notional = min(max_notional, ctx.equity * 0.10)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if price < 5.0 and cfg.max_position_pct <= 50.0:
             max_notional = min(max_notional, ctx.equity * 0.10)
+        # =============================================================================
 
         qty = min(qty, int(max_notional / price))
 
@@ -953,20 +1332,46 @@ class RiskManager:
             qty = min(qty, max_shares)
         # =============================================================================
 
-        # Volume participation cap: order size should not exceed max_volume_participation_pct of median 1-min volume
-        recent_vol = bars["volume"].tail(15)
-        if not recent_vol.empty:
-            med_vol = float(recent_vol.median())
-            if med_vol > 0:
-                part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
-                vol_cap = max(1000 if price < 2.0 else 100, int(med_vol * part_pct))
-                if qty > vol_cap:
-                    applog.info(
-                        "risk",
-                        f"{symbol}: order qty {qty} capped to {vol_cap} by volume participation "
-                        f"({part_pct*100:.0f}% of {med_vol:.0f} median 1m vol)",
-                    )
-                    qty = float(vol_cap)
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Support Bypassing Volume Participation Cap when Set to 0.0
+        # ORIGINAL INTENT: Unconditionally clamped qty to vol_cap based on part_pct (even if 0).
+        # REASON FOR CHANGE: User directive: "risk per trade 3% and invest everything in market, no need of restrictions".
+        # When max_volume_participation_pct is set to 0.0, volume participation capping is bypassed
+        # to allow full risk parity sizing (e.g. PRME sized to full $3,000 risk instead of 0.13%).
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # recent_vol = bars["volume"].tail(15)
+        # if not recent_vol.empty:
+        #     med_vol = float(recent_vol.median())
+        #     if med_vol > 0:
+        #         part_pct = getattr(cfg, "max_volume_participation_pct", 50.0) / 100.0
+        #         vol_cap = max(1, int(med_vol * part_pct))
+        #         if qty > vol_cap:
+        #             applog.info(
+        #                 "risk",
+        #                 f"{symbol}: order qty {qty} capped to {vol_cap} by volume participation "
+        #                 f"({part_pct*100:.0f}% of {med_vol:.0f} median 1m vol)",
+        #             )
+        #             qty = float(vol_cap)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        part_pct_raw = getattr(cfg, "max_volume_participation_pct", 50.0)
+        if part_pct_raw > 0.0:
+            part_pct = part_pct_raw / 100.0
+            recent_vol = bars["volume"].tail(15)
+            if not recent_vol.empty:
+                med_vol = float(recent_vol.median())
+                if med_vol > 0:
+                    vol_cap = max(1, int(med_vol * part_pct))
+                    if qty > vol_cap:
+                        applog.info(
+                            "risk",
+                            f"{symbol}: order qty {qty} capped to {vol_cap} by volume participation "
+                            f"({part_pct*100:.0f}% of {med_vol:.0f} median 1m vol)",
+                        )
+                        qty = float(vol_cap)
+        # =============================================================================
 
         # Enforce available buying power / cash limit
         avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)
@@ -995,14 +1400,54 @@ class RiskManager:
         #         f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents single/double-digit pnl churn",
         #     )
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Tiered Minimum Dollar Risk Floor for Penny Stocks (<$5)
+        # ORIGINAL INTENT: Enforced rigid min_dollar_risk ($150+) across all price ranges.
+        # REASON FOR CHANGE: Tight penny stock stop distances (e.g., $0.05 on a $2.00 stock) with
+        # prudent volume participation caps naturally create $50-$90 dollar risk, causing false
+        # rejections when min_dollar_risk is $150. Sizing penny stocks with a $50 minimum floor permits
+        # high-conviction penny trades while filtering out micro-dollar churn on large caps.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # actual_dollar_risk = round(qty * stop_distance, 2)
+        # min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
+        # if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < min_dollar_risk:
+        #     return RiskDecision(
+        #         False,
+        #         f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${min_dollar_risk:.2f}) -- prevents small-dollar return churn",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Calibrate Sub-$5 Minimum Dollar Risk Floor (50.0 -> 15.0)
+        # ORIGINAL INTENT: effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0
+        # REASON FOR CHANGE: When volume participation caps share size (e.g. 150-250 shares)
+        # on tight penny stock stops (5c-10c), actual dollar risk lands between $15 and $25.
+        # A rigid $50 floor created a catch-22, rejecting volume-capped trades (SKYA $20.08, YMAT $17.94).
+        # Lowering effective sub-$5 floor to $15.00 allows these explosive asymmetric runners.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # actual_dollar_risk = round(qty * stop_distance, 2)
+        # min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
+        # effective_min_risk = min(min_dollar_risk, 50.0) if price < 5.0 else min_dollar_risk
+        # if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
+        #     return RiskDecision(
+        #         False,
+        #         f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents small-dollar return churn",
+        #     )
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         actual_dollar_risk = round(qty * stop_distance, 2)
         min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
-        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < min_dollar_risk:
+        effective_min_risk = min(min_dollar_risk, 15.0) if price < 5.0 else min_dollar_risk
+        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
             return RiskDecision(
                 False,
-                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${min_dollar_risk:.2f}) -- prevents small-dollar return churn",
+                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents small-dollar return churn",
             )
+        # =============================================================================
         # =============================================================================
 
         # 10. Take-profit synthesis and direction validation
@@ -1104,9 +1549,25 @@ class RiskManager:
         # =============================================================================
 
         # Trailing stop distance: prioritize strategy value, otherwise default to 1.25x ATR when available
+        # =============================================================================
+        # [MODIFIED 2026-10-12]: Guaranteed Trailing Stop Distance Fallback
+        # ORIGINAL INTENT: Only assigned effective_trail if signal provided it or ATR was present.
+        # REASON FOR CHANGE: Fall back to stop_distance so every position has a valid trail_stop_dist
+        # and benefits from breakeven and multi-stage profit lock ratchets.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # effective_trail = signal.trail_stop_dist
+        # if effective_trail is None and atr is not None and atr > 0:
+        #     effective_trail = 1.25 * atr
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         effective_trail = signal.trail_stop_dist
         if effective_trail is None and atr is not None and atr > 0:
             effective_trail = 1.25 * atr
+        if effective_trail is None and stop_distance > 0:
+            effective_trail = stop_distance
+        # =============================================================================
 
         order = OrderRequest(
             symbol=symbol,

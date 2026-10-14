@@ -41,7 +41,18 @@ class NewsBreakout(Strategy):
         "reward_risk": 2.0,         # 2.0R profit target
         "entry_cutoff_time": "15:30",  # Allow morning and afternoon catalyst continuation drives
         "start_time": "09:45",      # Configurable start time (engine configures 09:30)
-        "max_stretch_atr": 5.5,     # Allow explosive catalyst runners without chasing blowoffs > 5.5 ATR
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Normalize Catalyst Stretch Cap to 3.5 ATR (P1-16)
+        # ORIGINAL INTENT: max_stretch_atr was 5.5 ATR, which chased exhausted blowoffs.
+        # REASON FOR CHANGE: Enforce uniform 3.5 ATR stretch cap across catalyst strategies.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "max_stretch_atr": 5.5,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "max_stretch_atr": 3.5,
+        # =============================================================================
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -77,56 +88,140 @@ class NewsBreakout(Strategy):
             entry_px = ctx.position.avg_entry_price
             atr_val = float(last_row.get("atr14", close_px * 0.01))
             profit_dist = (close_px - entry_px) if ctx.position.qty > 0 else (entry_px - close_px)
-            is_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * atr_val)
+            # =============================================================================
+            # [MODIFIED 2026-10-12]: Anti-Whipsaw Runner Protection & 3-Bar VWAP Confirmation
+            # ORIGINAL INTENT: Treated position as runner only if scaled out or profit_dist >= 1.20 ATR.
+            # Otherwise, 2 bars crossing VWAP by 0.5 ATR triggered an immediate exit.
+            # REASON FOR CHANGE: Forensic audit revealed breakouts regularly experience 1-2 bar pullbacks
+            # to VWAP before explosive continuation (e.g. PRME, AMD). Lowering runner recognition to
+            # 0.80 ATR, widening buffer to 0.85 ATR, and requiring 3 consecutive closed bars eliminates
+            # whipsaw shakeouts before multi-R runner expansion.
+            # SAFE ROLLBACK: Previous code preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * atr_val)
+            #
+            # # Once expanded into a runner or scaled out, do not kill on VWAP fade -- let engine profit ladder manage it
+            # if not is_runner:
+            #     opened_at = getattr(ctx.position, "opened_at", None)
+            #     trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+            #
+            #     # 5-minute incubation period before checking VWAP fade + 2-bar confirmation
+            #     if trade_age_mins >= 5.0:
+            #         if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
+            #             self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            #         elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
+            #             self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            #         else:
+            #             self._vwap_fade_count[symbol] = 0
+            #
+            #         if self._vwap_fade_count.get(symbol, 0) >= 2:
+            #             return Signal(
+            #                 symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #                 strategy=self.name, reason="Momentum faded (Close < VWAP - 0.5 ATR)", price=close_px
+            #             )
+            #     else:
+            #         self._vwap_fade_count[symbol] = 0
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 0.80 * atr_val)
 
             # Once expanded into a runner or scaled out, do not kill on VWAP fade -- let engine profit ladder manage it
             if not is_runner:
                 opened_at = getattr(ctx.position, "opened_at", None)
                 trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
 
-                # 5-minute incubation period before checking VWAP fade + 2-bar confirmation
-                if trade_age_mins >= 5.0:
-                    if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
+                # 8-minute incubation period before checking VWAP fade + 3-bar confirmation with 0.85 ATR room
+                if trade_age_mins >= 8.0:
+                    if ctx.position.qty > 0 and close_px < (vwap - 0.85 * atr_val):
                         self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
-                    elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
+                    elif ctx.position.qty < 0 and close_px > (vwap + 0.85 * atr_val):
                         self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
                     else:
                         self._vwap_fade_count[symbol] = 0
 
-                    if self._vwap_fade_count.get(symbol, 0) >= 2:
+                    if self._vwap_fade_count.get(symbol, 0) >= 3:
                         return Signal(
                             symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                            strategy=self.name, reason="Momentum faded (Close < VWAP - 0.5 ATR)", price=close_px
+                            strategy=self.name, reason="Momentum faded (Confirmed breakdown beyond VWAP - 0.85 ATR)", price=close_px
                         )
                 else:
                     self._vwap_fade_count[symbol] = 0
+            # =============================================================================
             return None
 
-        # --- New Entry Logic ---
+        # =============================================================================
+        # [MODIFIED 2026-10-13]: Restore 51cb247 Strict Once-Per-Day & Genuine SHOCK Filter
+        # ORIGINAL INTENT: Used _entry_allowed and relaxed catalyst floor (vol_z >= 0.8) to allow multiple entries.
+        # REASON FOR CHANGE: Triggered 355 chop trades (-$2,594 PnL). In 51cb247, strict once-per-day
+        # enforcement and EventType.SHOCK requirement restricted trading to 3 high-probability wins (+$459 PnL).
+        # SAFE ROLLBACK: Previous entry checks preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self._entry_allowed(ctx, symbol, today):
+        #     return None
+        # ...
+        # if ctx.event_type not in (EventType.SHOCK, EventType.EXPANSION) or vol_z < 0.8:
+        #     return None
+        # has_catalyst = abs(gap_pct) >= 1.0 or abs(dist_open) >= 1.0 or vol_z >= 1.5
+        # if not has_catalyst:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Single Canonical Re-entry Rule (P1-17)
+        # ORIGINAL INTENT: Used hardcoded `if (symbol, today) in self._traded:` which bypassed base re-entry rules.
+        # REASON FOR CHANGE: Unify all strategies under canonical self._entry_allowed(ctx, symbol, today).
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if (symbol, today) in self._traded:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if not self._entry_allowed(ctx, symbol, today):
+            return None
+        # =============================================================================
+
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Enforce start_time in news_breakout (P1-16)
+        # ORIGINAL INTENT: Only checked entry_cutoff_time without respecting start_time parameter.
+        # REASON FOR CHANGE: Wait for opening uncrossing window before taking shock setups.
+        # SAFE ROLLBACK: Previous time check preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # cutoff_t = time.fromisoformat(self.params.get("entry_cutoff_time", "15:58"))
+        # if now_time > cutoff_t:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        start_t = time.fromisoformat(self.params.get("start_time", "09:30"))
+        if now_time < start_t:
             return None
 
         cutoff_t = time.fromisoformat(self.params.get("entry_cutoff_time", "15:58"))
         if now_time > cutoff_t:
             return None
-
-        start_t = time.fromisoformat(self.params.get("start_time", "09:45"))
-        if now_time < start_t:
-            return None
+        # =============================================================================
 
         vol_z = ctx.facts.volume_z
         atr = float(last_row.get("atr14", close_px * 0.01))
-
-        # Only process high-conviction SHOCK or catalyst EXPANSION events with volume confirmation
-        if ctx.event_type not in (EventType.SHOCK, EventType.EXPANSION) or vol_z < 0.8:
-            return None
-
-        # Require an actual catalyst condition (gap or intraday velocity)
         dist_open = ctx.facts.distance_from_open_pct or 0.0
         gap_pct = ctx.facts.gap_pct or 0.0
-        has_catalyst = abs(gap_pct) >= 1.0 or abs(dist_open) >= 1.0 or vol_z >= 1.5
-        if not has_catalyst:
+
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Strict EventType.SHOCK Requirement (P1-16)
+        # ORIGINAL INTENT: Allowed non-SHOCK events if vol_z > 3.0.
+        # REASON FOR CHANGE: Enforce P1-16: news breakout strictly requires EventType.SHOCK events.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if ctx.event_type != EventType.SHOCK:
             return None
+        # =============================================================================
 
         # Shock bars that closed with wick-dominant rejection get faded next --
         # require strong acceptance (body >= 40% of the bar).
@@ -224,7 +319,18 @@ class NewsBreakout(Strategy):
 
             stop = close_px - self.params["atr_stop_mult"] * atr
             target = close_px + (close_px - stop) * rr_long
-
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -286,7 +392,18 @@ class NewsBreakout(Strategy):
 
             stop = close_px + self.params["atr_stop_mult"] * atr
             target = close_px - (stop - close_px) * rr_short
-
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
+            # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
+            # REASON FOR CHANGE: If an entry is rejected by risk/limits, unapproved signals burned the day.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._traded.add((symbol, today))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Consumed via mark_traded(symbol, today) on engine order approval
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

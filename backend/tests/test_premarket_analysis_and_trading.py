@@ -313,7 +313,19 @@ def test_news_breakout_pmh_guard_and_expansion():
             "high": [108.0] * 20,
             "low": [99.5] * 20,
             "close": [107.5] * 20,
-            "vwap": [102.0] * 20,
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Align Mock VWAP with P1-16 3.5 ATR Uniform Stretch Cap
+            # ORIGINAL INTENT: vwap was [102.0], creating 5.5 ATR stretch from 107.5 close.
+            # REASON FOR CHANGE: P1-16 sets uniform 3.5 ATR stretch cap. Siting VWAP at PMH (105.0)
+            # gives 2.5 ATR stretch (<3.5 ATR), testing PMH breakout expansion properly.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # "vwap": [102.0] * 20,
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            "vwap": [105.0] * 20,
+            # =============================================================================
             "atr14": [1.0] * 20,
         },
         index=idx,

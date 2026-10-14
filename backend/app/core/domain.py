@@ -154,6 +154,16 @@ class Position(BaseModel):
     scale_out_target: float | None = None
     trail_stop_dist: float | None = None  # if set, stop ratchets up by this distance
     trail_high: float | None = None       # high watermark for the trailing stop
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Initial Risk per Share Tracking for Dynamic Ratchets
+    # ORIGINAL INTENT: Position only tracked trail_stop_dist without preserving initial 1R risk.
+    # REASON FOR CHANGE: Tracking initial_risk allows PaperBroker and TradingEngine to calculate
+    # exact R multiples (gain_r = gain / initial_risk) for breakeven and profit locking.
+    # SAFE ROLLBACK: Remove initial_risk field below.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    initial_risk: float | None = None
+    # =============================================================================
     strategy: str = "manual"
     opened_at: datetime = Field(default_factory=utcnow)
 

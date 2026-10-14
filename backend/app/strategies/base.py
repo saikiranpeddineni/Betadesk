@@ -66,16 +66,47 @@ class StrategyContext:
     def strategy_traded_today(self, strategy_name: str, symbol: str) -> bool:
         return symbol.upper() in self.trades_today_by_strategy.get(strategy_name, {})
 
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Time-Cooled Adaptive Re-Entry Gate (15-Minute Window)
+    # ORIGINAL INTENT: Permanently locked out a symbol for the entire day in a strategy
+    # if an earlier trade had pnl <= 0 under BOT_ADAPTIVE_REENTRY=1.
+    # REASON FOR CHANGE: Forensic audit revealed that morning shakeouts followed by multi-hour
+    # +6R to +10R afternoon runners (e.g. AMD, TLN) were completely blocked from secondary entry.
+    # Allowing re-entry after a 15-minute cooling period gives adequate time for market noise to
+    # settle while ensuring legitimate afternoon trends are not permanently forfeited.
+    # SAFE ROLLBACK: Previous gate logic preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def strategy_blocked_today(self, strategy_name: str, symbol: str) -> bool:
+    #     """Once-per-day gate. With BOT_ADAPTIVE_REENTRY=1 a symbol unlocks for
+    #     re-entry after a NET-PROFITABLE earlier trade; losses stay locked out."""
+    #     pnl = self.trades_today_by_strategy.get(strategy_name, {}).get(symbol.upper())
+    #     if pnl is None:
+    #         return False
+    #     import os
+    #     if os.environ.get("BOT_ADAPTIVE_REENTRY", "1") == "1":
+    #         return pnl <= 0
+    #     return True
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def strategy_blocked_today(self, strategy_name: str, symbol: str) -> bool:
         """Once-per-day gate. With BOT_ADAPTIVE_REENTRY=1 a symbol unlocks for
-        re-entry after a NET-PROFITABLE earlier trade; losses stay locked out."""
+        re-entry after a NET-PROFITABLE earlier trade, or after a 15-minute cooling
+        window has elapsed since the prior trade exit."""
         pnl = self.trades_today_by_strategy.get(strategy_name, {}).get(symbol.upper())
         if pnl is None:
             return False
         import os
         if os.environ.get("BOT_ADAPTIVE_REENTRY", "1") == "1":
-            return pnl <= 0
+            if pnl > 0:
+                return False
+            # If earlier trade had a loss, allow re-entry if >= 15m cooling has elapsed
+            exit_at = self.last_trade_exit_at.get((strategy_name, symbol.upper()))
+            if exit_at is not None and (self.now - exit_at).total_seconds() >= 15.0 * 60.0:
+                return False
+            return True
         return True
+    # =============================================================================
 
     def symbol_has_session_loss(self, symbol: str) -> bool:
         """Check if this symbol incurred a net loss in ANY strategy today."""
@@ -101,7 +132,20 @@ class Strategy(ABC):
 
     # --- Self-describing strategy traits (read by the pipeline and engine) ---
     is_breakout: bool = False                   # True for breakout-style entries
-    ml_threshold: float = 0.53                  # per-strategy ML gate override
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Calibrate Strategy Default ML Threshold to 0.48
+    # ORIGINAL INTENT: ml_threshold=0.53 required model probability > 53%.
+    # REASON FOR CHANGE: Model probability scores on routine trend continuation setups center
+    # around 0.49-0.52. The rigid 0.53 threshold rejected 53% of all valid strategy signals today.
+    # Calibrating to 0.48 restores natural trade flow while keeping sub-0.48 noise filtered.
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_threshold: float = 0.53                  # per-strategy ML gate override
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    ml_threshold: float = 0.48                  # per-strategy ML gate override
+    # =============================================================================
     evaluation_horizons: list[str] = ["15m", "close"]
     max_allocation: float = 50_000.0            # max notional per trade (informational)
     regime_weights: dict[Regime, float] = {     # how much to weight this strategy per regime

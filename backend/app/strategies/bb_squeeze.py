@@ -11,8 +11,9 @@ from datetime import datetime
 
 import pandas as pd
 
-from app.core.domain import Regime, Signal, SignalAction
+from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
+from app.strategies.entry_intelligence import _entry_location_assessment
 
 EVENT_WINDOW_BARS = 3  # bars to confirm after the initial breakout
 
@@ -24,7 +25,18 @@ class BollingerBandSqueeze(Strategy):
     enabled_by_default = True
 
     is_breakout = True
-    ml_threshold = 0.53
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Calibrate BollingerBandSqueeze ML Threshold to 0.48
+    # ORIGINAL INTENT: ml_threshold = 0.53
+    # REASON FOR CHANGE: Align with calibrated 0.48 system threshold.
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_threshold = 0.53
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    ml_threshold = 0.48
+    # =============================================================================
     evaluation_horizons = ["60m", "close"]
     regime_weights = {
         Regime.TREND_UP: 1.20,
@@ -153,6 +165,18 @@ class BollingerBandSqueeze(Strategy):
         if mins_since_open < p.get("min_minutes_since_open", 0):
             return None
 
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Canonical Re-entry Management for BB Squeeze (P1-17)
+        # ORIGINAL INTENT: Squeeze strategy lacked canonical _entry_allowed check, relying only on emitted set.
+        # REASON FOR CHANGE: Enforce system-wide re-entry and relock policy via _entry_allowed.
+        # SAFE ROLLBACK: Remove this check.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        today = now_et.date()
+        if not self._entry_allowed(ctx, symbol, today):
+            return None
+        # =============================================================================
+
         # Block midday dead-volume chop (11:45 to 12:45 ET) if block_lunch is explicitly enabled
         minute_of_day = now_et.hour * 60 + now_et.minute
         if p.get("block_lunch", False) and (11 * 60 + 45) <= minute_of_day < (12 * 60 + 45):
@@ -249,6 +273,9 @@ class BollingerBandSqueeze(Strategy):
         confidence = min(0.85, 0.55 + 0.08 * max(0.0, vol_z))
 
         if confirmed_long:
+            is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.BUY, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = close - p["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,
@@ -263,6 +290,9 @@ class BollingerBandSqueeze(Strategy):
             )
 
         if confirmed_short:
+            is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.SELL, max_stretch_atr=3.5)
+            if not is_sound:
+                return None
             stop = close + p["atr_stop_mult"] * atr
             return Signal(
                 symbol=symbol,

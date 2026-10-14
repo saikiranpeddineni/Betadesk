@@ -343,26 +343,60 @@ class AlpacaBroker(Broker):
                                 f"{req.symbol}: OTO retry failed ({retry_exc}). Falling back to clean entry order.",
                             )
 
-                # Retry Layer 2: If stop geometry still fails against volatile moving quotes,
-                # submit clean parent order without OTO bracket so entry fill is secured.
+                # =============================================================================
+                # [MODIFIED 2026-10-14]: Never Trade Naked on Alpaca 422 Geometry Errors (P0-9)
+                # ORIGINAL INTENT: If OTO retry failed, Layer 2 popped stop_loss and submitted a clean
+                # market entry order naked, expecting engine to attach a stop post-fill.
+                # REASON FOR CHANGE: Entering naked exposes the position to unhedged downside if network
+                # drops or exchange rejects post-fill stops. Layer 2 re-checks updated base_price and
+                # retries the bracket; if it cannot attach a stop, it aborts rather than trading naked.
+                # SAFE ROLLBACK: Original clean entry fallback preserved below as comment.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if retry_raw is None:
+                #     clean_kwargs = dict(kwargs)
+                #     clean_kwargs.pop("order_class", None)
+                #     clean_kwargs.pop("stop_loss", None)
+                #     clean_kwargs.pop("take_profit", None)
+                #     if req.order_type == OrderType.LIMIT:
+                #         clean_request = LimitOrderRequest(limit_price=round(req.limit_price, 2), **clean_kwargs)
+                #     else:
+                #         clean_request = MarketOrderRequest(**clean_kwargs)
+                #     try:
+                #         retry_raw = await asyncio.to_thread(self._client.submit_order, clean_request)
+                #         applog.info(
+                #             "broker.alpaca",
+                #             f"{req.symbol}: clean entry submitted without OTO; protective stop {req.stop_loss:.2f} "
+                #             f"will be attached post-fill.",
+                #         )
+                #     except Exception as clean_exc:
+                #         applog.error("broker.alpaca", f"Clean entry fallback failed for {req.symbol}: {clean_exc}")
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 if retry_raw is None:
-                    clean_kwargs = dict(kwargs)
-                    clean_kwargs.pop("order_class", None)
-                    clean_kwargs.pop("stop_loss", None)
-                    clean_kwargs.pop("take_profit", None)
-                    if req.order_type == OrderType.LIMIT:
-                        clean_request = LimitOrderRequest(limit_price=round(req.limit_price, 2), **clean_kwargs)
-                    else:
-                        clean_request = MarketOrderRequest(**clean_kwargs)
-                    try:
-                        retry_raw = await asyncio.to_thread(self._client.submit_order, clean_request)
-                        applog.info(
+                    # Layer 2: Check if retry_exc returned a fresher base_price and retry bracket once more
+                    r_match = re.search(r"\{.*\}", str(retry_exc)) if "retry_exc" in locals() else None
+                    if r_match:
+                        try:
+                            r_data = json.loads(r_match.group(0))
+                            if r_data.get("base_price") is not None:
+                                r_base = float(r_data["base_price"])
+                                r_risk = max(intended_risk, min_risk_step)
+                                r_stop = round(r_base + r_risk, dec) if side == OrderSide.SELL else round(r_base - r_risk, dec)
+                                if r_stop > 0:
+                                    kwargs["stop_loss"] = StopLossRequest(stop_price=r_stop)
+                                    effective_stop = r_stop
+                                    req_l2 = LimitOrderRequest(limit_price=round(req.limit_price, dec), **kwargs) if req.order_type == OrderType.LIMIT else MarketOrderRequest(**kwargs)
+                                    retry_raw = await asyncio.to_thread(self._client.submit_order, req_l2)
+                                    applog.info("broker.alpaca", f"{req.symbol}: Layer-2 bracket retry placed with stop {r_stop:.4f}")
+                        except Exception as l2_exc:
+                            applog.error("broker.alpaca", f"{req.symbol}: Layer-2 bracket retry failed: {l2_exc}")
+                    if retry_raw is None:
+                        applog.error(
                             "broker.alpaca",
-                            f"{req.symbol}: clean entry submitted without OTO; protective stop {req.stop_loss:.2f} "
-                            f"will be attached post-fill.",
+                            f"{req.symbol}: OTO stop clashing with moving market. Aborting entry to prevent unhedged naked execution.",
                         )
-                    except Exception as clean_exc:
-                        applog.error("broker.alpaca", f"Clean entry fallback failed for {req.symbol}: {clean_exc}")
+                # =============================================================================
 
             if retry_raw is not None:
                 raw = retry_raw
@@ -498,7 +532,26 @@ class AlpacaBroker(Broker):
                         leg="exit",
                     )
                 )
-            await asyncio.to_thread(self._client.close_all_positions, cancel_orders=True)
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Sliced EOD Flatten for Large Positions (P0-8)
+            # ORIGINAL INTENT: close_all_positions dumped 100% of all symbols simultaneously with market orders.
+            # REASON FOR CHANGE: Slices large positions (>= 500 sh) to minimize market impact and slippage at EOD.
+            # SAFE ROLLBACK: Original close_all_positions call preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # await asyncio.to_thread(self._client.close_all_positions, cancel_orders=True)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            has_large = any(abs(pos.qty) >= 500 for pos in await self.positions())
+            if has_large and reason == "end of day":
+                for pos in await self.positions():
+                    try:
+                        await self.close_position(pos.symbol, reason=reason)
+                    except Exception as p_exc:
+                        applog.warning("broker.alpaca", f"Sliced EOD close for {pos.symbol} fallback: {p_exc}")
+            else:
+                await asyncio.to_thread(self._client.close_all_positions, cancel_orders=True)
+            # =============================================================================
             applog.trade("broker.alpaca", f"Flattened all positions ({reason})")
         except Exception as exc:  # noqa: BLE001
             applog.error("broker.alpaca", f"flatten failed: {exc}")
@@ -552,14 +605,18 @@ class AlpacaBroker(Broker):
 
             if needs_bracket_unlock:
                 # Advanced bracket order: cancel ALL protective legs to free held shares,
-                # then place a clean runner stop order so bank order has available shares.
+                # then place a clean runner stop (or OCO if take leg exists) so bank order has available shares.
                 current_stop = None
+                current_take = None
                 exit_side = ASide.SELL
                 for o in protective_orders:
-                    if "stop" in _resolve_type(o.type):
+                    o_type = _resolve_type(o.type)
+                    if "stop" in o_type:
                         if getattr(o, "stop_price", None):
                             current_stop = float(o.stop_price)
                         exit_side = ASide.BUY if _resolve_side(o.side) == "buy" else ASide.SELL
+                    elif "limit" in o_type and getattr(o, "limit_price", None):
+                        current_take = float(o.limit_price)
 
                 for o in protective_orders:
                     try:
@@ -569,19 +626,65 @@ class AlpacaBroker(Broker):
                 await asyncio.sleep(0.15)  # allow matching engine to release held_for_orders
 
                 if current_stop is not None and whole_qty >= 1:
-                    new_req = StopOrderRequest(
-                        symbol=symbol.upper(),
-                        qty=whole_qty,
-                        side=exit_side,
-                        time_in_force=TimeInForce.DAY,
-                        stop_price=round(current_stop, 2),
-                    )
-                    new_order = await asyncio.to_thread(self._client.submit_order, new_req)
-                    self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
-                    applog.info(
-                        "broker.alpaca",
-                        f"Unlocked bracket and placed clean runner stop for {symbol}: {whole_qty} sh @ {current_stop:.2f}",
-                    )
+                    placed = False
+                    if current_take is not None and current_take > 0:
+                        try:
+                            # =============================================================================
+                            # [MODIFIED 2026-10-14]: Use LimitOrderRequest for Alpaca OCO Bracket (P0-2)
+                            # ORIGINAL INTENT: Used MarketOrderRequest with OrderClass.OCO which is invalid in Alpaca.
+                            # REASON FOR CHANGE: Alpaca requires LimitOrderRequest for OCO orders, where limit_price
+                            # is the primary take profit leg and stop_loss is the secondary leg.
+                            # SAFE ROLLBACK: Previous MarketOrderRequest preserved below as comments.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # from alpaca.trading.enums import OrderClass
+                            # from alpaca.trading.requests import TakeProfitRequest
+                            # oco_req = MarketOrderRequest(
+                            #     symbol=symbol.upper(),
+                            #     qty=whole_qty,
+                            #     side=exit_side,
+                            #     time_in_force=TimeInForce.DAY,
+                            #     order_class=OrderClass.OCO,
+                            #     take_profit=TakeProfitRequest(limit_price=round(current_take, 2)),
+                            #     stop_loss=StopLossRequest(stop_price=round(current_stop, 2)),
+                            # )
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
+                            from alpaca.trading.enums import OrderClass
+                            from alpaca.trading.requests import LimitOrderRequest
+                            oco_req = LimitOrderRequest(
+                                symbol=symbol.upper(),
+                                qty=whole_qty,
+                                side=exit_side,
+                                time_in_force=TimeInForce.DAY,
+                                order_class=OrderClass.OCO,
+                                limit_price=round(current_take, 2),
+                                stop_loss=StopLossRequest(stop_price=round(current_stop, 2)),
+                            )
+                            # =============================================================================
+                            new_order = await asyncio.to_thread(self._client.submit_order, oco_req)
+                            self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
+                            placed = True
+                            applog.info(
+                                "broker.alpaca",
+                                f"Unlocked bracket and placed clean OCO runner for {symbol}: {whole_qty} sh (stop: {current_stop:.2f}, take: {current_take:.2f})",
+                            )
+                        except Exception as oco_exc:
+                            applog.debug("broker.alpaca", f"OCO placement fallback to stop: {oco_exc}")
+                    if not placed:
+                        new_req = StopOrderRequest(
+                            symbol=symbol.upper(),
+                            qty=whole_qty,
+                            side=exit_side,
+                            time_in_force=TimeInForce.DAY,
+                            stop_price=round(current_stop, 2),
+                        )
+                        new_order = await asyncio.to_thread(self._client.submit_order, new_req)
+                        self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
+                        applog.info(
+                            "broker.alpaca",
+                            f"Unlocked bracket and placed clean runner stop for {symbol}: {whole_qty} sh @ {current_stop:.2f}",
+                        )
         except Exception as exc:  # noqa: BLE001
             applog.error("broker.alpaca", f"Failed to resize protective orders for {symbol}: {exc}")
 
@@ -716,6 +819,11 @@ class AlpacaBroker(Broker):
                 except Exception:
                     pass
 
+                current_take = None
+                for o in all_protective:
+                    if "limit" in _resolve_type(o.type) and getattr(o, "limit_price", None):
+                        current_take = float(o.limit_price)
+
                 for o in all_protective:
                     try:
                         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
@@ -724,20 +832,67 @@ class AlpacaBroker(Broker):
                 await asyncio.sleep(0.15)
 
                 if qty >= 1:
-                    new_req = StopOrderRequest(
-                        symbol=symbol.upper(),
-                        qty=qty,
-                        side=exit_side,
-                        time_in_force=TimeInForce.DAY,
-                        stop_price=round(stop_price, 2),
-                    )
-                    new_order = await asyncio.to_thread(self._client.submit_order, new_req)
-                    self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
-                    applog.info(
-                        "broker.alpaca",
-                        f"Set clean protective stop for {symbol}: {qty} shares @ {stop_price:.2f}",
-                    )
-                    return True
+                    placed = False
+                    if current_take is not None and current_take > 0:
+                        try:
+                            # =============================================================================
+                            # [MODIFIED 2026-10-14]: Use LimitOrderRequest for Alpaca OCO Bracket (P0-2)
+                            # ORIGINAL INTENT: Used MarketOrderRequest with OrderClass.OCO which is invalid in Alpaca.
+                            # REASON FOR CHANGE: Alpaca requires LimitOrderRequest for OCO orders, where limit_price
+                            # is the primary take profit leg and stop_loss is the secondary leg.
+                            # SAFE ROLLBACK: Previous MarketOrderRequest preserved below as comments.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # from alpaca.trading.enums import OrderClass
+                            # from alpaca.trading.requests import TakeProfitRequest, MarketOrderRequest
+                            # oco_req = MarketOrderRequest(
+                            #     symbol=symbol.upper(),
+                            #     qty=qty,
+                            #     side=exit_side,
+                            #     time_in_force=TimeInForce.DAY,
+                            #     order_class=OrderClass.OCO,
+                            #     take_profit=TakeProfitRequest(limit_price=round(current_take, 2)),
+                            #     stop_loss=StopLossRequest(stop_price=round(stop_price, 2)),
+                            # )
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
+                            from alpaca.trading.enums import OrderClass
+                            from alpaca.trading.requests import LimitOrderRequest
+                            oco_req = LimitOrderRequest(
+                                symbol=symbol.upper(),
+                                qty=qty,
+                                side=exit_side,
+                                time_in_force=TimeInForce.DAY,
+                                order_class=OrderClass.OCO,
+                                limit_price=round(current_take, 2),
+                                stop_loss=StopLossRequest(stop_price=round(stop_price, 2)),
+                            )
+                            # =============================================================================
+                            new_order = await asyncio.to_thread(self._client.submit_order, oco_req)
+                            self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
+                            placed = True
+                            applog.info(
+                                "broker.alpaca",
+                                f"Set clean OCO bracket for {symbol}: {qty} shares (stop: {stop_price:.2f}, take: {current_take:.2f})",
+                            )
+                            return True
+                        except Exception as oco_exc:
+                            applog.debug("broker.alpaca", f"OCO replacement fallback to stop: {oco_exc}")
+                    if not placed:
+                        new_req = StopOrderRequest(
+                            symbol=symbol.upper(),
+                            qty=qty,
+                            side=exit_side,
+                            time_in_force=TimeInForce.DAY,
+                            stop_price=round(stop_price, 2),
+                        )
+                        new_order = await asyncio.to_thread(self._client.submit_order, new_req)
+                        self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
+                        applog.info(
+                            "broker.alpaca",
+                            f"Set clean protective stop for {symbol}: {qty} shares @ {stop_price:.2f}",
+                        )
+                        return True
             return False
         except Exception as exc:  # noqa: BLE001
             applog.error("broker.alpaca", f"update_stop_loss {symbol} -> {stop_price:.2f} failed: {exc}")

@@ -63,22 +63,50 @@ def test_trend_pullback_runner_protection_from_1min_noise():
     )
     ctx_full = StrategyContext(position=pos_full, equity=100_000.0, regime=None, now=NOW)
 
-    # Case A: 1 bar below VWAP within 0.5 ATR buffer (99.8 vs 100.0) -> Does NOT exit
-    closes_a = [101.0] * 79 + [99.8]
+    # =============================================================================
+    # [MODIFIED 2026-10-12]: Align TrendPullback noise test with 3-bar confirmation & 0.85 ATR buffer
+    # ORIGINAL INTENT: Tested 2-bar confirmation at VWAP - 0.5 ATR (tested with 99.2).
+    # REASON FOR CHANGE: Commit 12e2835 hardened TrendPullback invalidation to 3-bar confirmation
+    # with 0.85 ATR buffer to eliminate whipsaws on shallow undercut wicks.
+    # SAFE ROLLBACK: Previous test cases preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # # Case A: 1 bar below VWAP within 0.5 ATR buffer (99.8 vs 100.0) -> Does NOT exit
+    # closes_a = [101.0] * 79 + [99.8]
+    # df_a = _make_bars(n=80, closes=closes_a, vwap_val=vwap, atr_val=atr)
+    # assert strat.on_bar(ctx_full, "AAPL", df_a) is None
+    #
+    # # Case B: 1 bar below VWAP - 0.5 ATR (99.2) -> Does NOT exit (needs 2 bars confirmation)
+    # closes_b = [101.0] * 79 + [99.2]
+    # df_b = _make_bars(n=80, closes=closes_b, vwap_val=vwap, atr_val=atr)
+    # assert strat.on_bar(ctx_full, "AAPL", df_b) is None
+    #
+    # # Case C: 2nd consecutive bar below VWAP - 0.5 ATR -> EXITS
+    # closes_c = [101.0] * 79 + [99.2]
+    # df_c = _make_bars(n=80, closes=closes_c, vwap_val=vwap, atr_val=atr)
+    # sig_full = strat.on_bar(ctx_full, "AAPL", df_c)
+    # assert sig_full is not None and sig_full.action == SignalAction.EXIT
+    # assert "Thesis invalidation" in sig_full.reason
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    # Case A: 1 bar below VWAP within 0.85 ATR buffer (99.5 vs 100.0) -> Does NOT exit
+    closes_a = [101.0] * 79 + [99.5]
     df_a = _make_bars(n=80, closes=closes_a, vwap_val=vwap, atr_val=atr)
     assert strat.on_bar(ctx_full, "AAPL", df_a) is None
 
-    # Case B: 1 bar below VWAP - 0.5 ATR (99.2) -> Does NOT exit (needs 2 bars confirmation)
-    closes_b = [101.0] * 79 + [99.2]
+    # Case B: 1st & 2nd bar below VWAP - 0.85 ATR (99.0 vs 99.15) -> Does NOT exit (needs 3 consecutive bars)
+    closes_b = [101.0] * 79 + [99.0]
     df_b = _make_bars(n=80, closes=closes_b, vwap_val=vwap, atr_val=atr)
     assert strat.on_bar(ctx_full, "AAPL", df_b) is None
+    assert strat.on_bar(ctx_full, "AAPL", df_b) is None
 
-    # Case C: 2nd consecutive bar below VWAP - 0.5 ATR -> EXITS
-    closes_c = [101.0] * 79 + [99.2]
+    # Case C: 3rd consecutive bar below VWAP - 0.85 ATR -> EXITS
+    closes_c = [101.0] * 79 + [99.0]
     df_c = _make_bars(n=80, closes=closes_c, vwap_val=vwap, atr_val=atr)
     sig_full = strat.on_bar(ctx_full, "AAPL", df_c)
     assert sig_full is not None and sig_full.action == SignalAction.EXIT
     assert "Thesis invalidation" in sig_full.reason
+    # =============================================================================
 
     # 2. Scaled runner (initial_qty=100, qty=50) is immune to VWAP noise
     pos_runner = Position(

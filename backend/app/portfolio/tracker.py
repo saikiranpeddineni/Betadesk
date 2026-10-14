@@ -24,6 +24,7 @@ class _OpenLot:
     strategy: str
     stop_loss: float | None = None
     initial_risk_per_share: float | None = None
+    peak_r: float = 0.0
 
 
 @dataclass
@@ -34,7 +35,40 @@ class PortfolioTracker:
     day_realized_pnl: float = 0.0
     session_date: date | None = None
     session_start_equity: float | None = None
+# =============================================================================
+# [MODIFIED 2026-10-14]: Track session_peak_equity and reset at roll_session (P0-7 / Finding 5.1)
+# ORIGINAL INTENT: Only tracked all-time peak_equity which never reset per session,
+# causing normal pullbacks after multi-day green runs to trip max_drawdown_pct and lock the bot.
+# REASON FOR CHANGE: Tracking session_peak_equity isolates intraday drawdown from multi-day
+# historical highs, preventing false hard-halts while preserving all-time peak for reporting.
+# SAFE ROLLBACK: Original definitions preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+#     peak_equity: float = 0.0
+#     day_trades_today: int = 0
+#
+#     trades: list[TradeRecord] = field(default_factory=list)
+#     equity_curve: list[tuple[datetime, float]] = field(default_factory=list)
+#     _lots: dict[str, _OpenLot] = field(default_factory=dict)
+#
+#     # ---- session lifecycle ----
+#
+#     def roll_session(self, session: date, equity: float) -> bool:
+#         """Start a new trading session; returns True when the date changed."""
+#         if self.session_date == session:
+#             return False
+#         self.session_date = session
+#         self.session_start_equity = equity
+#         self.day_realized_pnl = 0.0
+#         self.day_trades_today = 0
+#         return True
+#
+#     def mark_equity(self, equity: float, ts: datetime) -> None:
+#         self.peak_equity = max(self.peak_equity, equity)
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
     peak_equity: float = 0.0
+    session_peak_equity: float = 0.0
     day_trades_today: int = 0
 
     trades: list[TradeRecord] = field(default_factory=list)
@@ -49,12 +83,15 @@ class PortfolioTracker:
             return False
         self.session_date = session
         self.session_start_equity = equity
+        self.session_peak_equity = equity
         self.day_realized_pnl = 0.0
         self.day_trades_today = 0
         return True
 
     def mark_equity(self, equity: float, ts: datetime) -> None:
         self.peak_equity = max(self.peak_equity, equity)
+        self.session_peak_equity = max(self.session_peak_equity, equity)
+# =============================================================================
         curve = self.equity_curve
         if curve and curve[-1][0] == ts:
             curve[-1] = (ts, equity)
@@ -82,6 +119,12 @@ class PortfolioTracker:
         if lot and stop_loss is not None:
             lot.stop_loss = stop_loss
             lot.initial_risk_per_share = max(1e-4, abs(lot.avg_price - stop_loss))
+
+    def update_peak_r(self, symbol: str, peak_r: float) -> None:
+        """Update intra-trade peak R-multiple on active open lot (P1-14)."""
+        lot = self._lots.get(symbol.upper())
+        if lot is not None and peak_r > getattr(lot, "peak_r", 0.0):
+            lot.peak_r = peak_r
 
     # ---- fills ----
 
@@ -153,6 +196,7 @@ class PortfolioTracker:
             pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0,
             r_multiple=r_multiple,
             initial_risk_per_share=round(lot.initial_risk_per_share, 4) if lot.initial_risk_per_share else None,
+            peak_r=round(lot.peak_r, 2) if getattr(lot, "peak_r", 0.0) else None,
             strategy=lot.strategy,
             exit_reason=fill.reason or "exit",
         )
@@ -189,6 +233,7 @@ class PortfolioTracker:
             if lot.initial_risk_per_share:
                 prev.r_multiple = round(tot_pnl / (lot.initial_risk_per_share * tot_qty), 2)
                 prev.initial_risk_per_share = round(lot.initial_risk_per_share, 4)
+            prev.peak_r = max(prev.peak_r or 0.0, trade.peak_r or 0.0) if (prev.peak_r or trade.peak_r) else None
             # =============================================================================
             prev.exit_at = trade.exit_at
             trade = prev

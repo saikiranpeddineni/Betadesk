@@ -64,6 +64,26 @@ def compute_metrics(
     gross_loss = abs(sum(t.pnl for t in losses))
     r_values = [t.r_multiple for t in trades if t.r_multiple is not None]
 
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: Peak-vs-Realized Efficiency Metrics (P1-14 / Finding 4.4)
+    # ORIGINAL INTENT: Only tracked avg_r without capturing peak excursion surrender.
+    # REASON FOR CHANGE: Report harvest efficiency (realized_r / peak_r) and alert on
+    # round-trips where trades peaked >= 1R but surrendered gains to <= 0.2R.
+    # SAFE ROLLBACK: Original dictionary keys preserved below.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    peak_r_values = [getattr(t, "peak_r", None) for t in trades if getattr(t, "peak_r", None) is not None]
+    harvest_ratios = [
+        t.r_multiple / t.peak_r
+        for t in trades
+        if t.r_multiple is not None and getattr(t, "peak_r", None) and t.peak_r > 0
+    ]
+    round_trips = sum(
+        1 for t in trades
+        if getattr(t, "peak_r", 0.0) is not None and t.peak_r >= 1.0 and (t.r_multiple is None or t.r_multiple <= 0.2)
+    )
+    # =============================================================================
+
     return {
         "starting_equity": round(starting_equity, 2),
         "final_equity": round(final_equity, 2),
@@ -77,6 +97,9 @@ def compute_metrics(
         "profit_factor": round(gross_win / gross_loss, 2) if gross_loss > 0 else None,
         "expectancy": round((gross_win - gross_loss) / len(trades), 2) if trades else 0.0,
         "avg_r": round(float(np.mean(r_values)), 2) if r_values else None,
+        "avg_peak_r": round(float(np.mean(peak_r_values)), 2) if peak_r_values else None,
+        "harvest_efficiency": round(float(np.mean(harvest_ratios)), 2) if harvest_ratios else None,
+        "round_trip_trades": round_trips,
         "avg_win": round(gross_win / len(wins), 2) if wins else 0.0,
         "avg_loss": round(-gross_loss / len(losses), 2) if losses else 0.0,
         "best_trade": round(max((t.pnl for t in trades), default=0.0), 2),
