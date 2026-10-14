@@ -136,8 +136,18 @@ class GapAndGo(Strategy):
         # if not self._entry_allowed(ctx, symbol, today):
         #     return None
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Single Canonical Re-entry Rule (P1-17)
+        # ORIGINAL INTENT: Used hardcoded `if (symbol, today) in self._traded:` which bypassed base re-entry rules.
+        # REASON FOR CHANGE: Unify all strategies under canonical self._entry_allowed(ctx, symbol, today).
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if (symbol, today) in self._traded:
+        #     return None
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if (symbol, today) in self._traded:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
         # =============================================================================
 

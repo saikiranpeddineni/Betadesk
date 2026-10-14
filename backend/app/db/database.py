@@ -21,31 +21,66 @@ class Base(DeclarativeBase):
     pass
 
 
+# =============================================================================
+# [MODIFIED 2026-10-14]: Add Indexing to Core DB Rows (P2-24)
+# ORIGINAL INTENT: ts, mode, exit_at, and symbol lacked indices, leading to full-table scans.
+# REASON FOR CHANGE: Index query-critical fields to optimize dashboard, telemetry, and order lookups.
+# SAFE ROLLBACK: Previous unindexed mappings preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# class OrderRow(Base):
+#     __tablename__ = "orders"
+#     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+#     ts: Mapped[datetime]
+#     mode: Mapped[str] = mapped_column(String(10))
+#     payload: Mapped[str] = mapped_column(Text)
+# 
+# 
+# class TradeRow(Base):
+#     __tablename__ = "trades"
+#     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+#     exit_at: Mapped[datetime]
+#     symbol: Mapped[str] = mapped_column(String(12))
+#     pnl: Mapped[float]
+#     mode: Mapped[str] = mapped_column(String(10))
+#     payload: Mapped[str] = mapped_column(Text)
+# 
+# 
+# class EquityRow(Base):
+#     __tablename__ = "equity_snapshots"
+#     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+#     ts: Mapped[datetime]
+#     mode: Mapped[str] = mapped_column(String(10))
+#     equity: Mapped[float]
+#     cash: Mapped[float]
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 class OrderRow(Base):
     __tablename__ = "orders"
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
-    ts: Mapped[datetime]
-    mode: Mapped[str] = mapped_column(String(10))
+    ts: Mapped[datetime] = mapped_column(index=True)
+    mode: Mapped[str] = mapped_column(String(10), index=True)
     payload: Mapped[str] = mapped_column(Text)
 
 
 class TradeRow(Base):
     __tablename__ = "trades"
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
-    exit_at: Mapped[datetime]
-    symbol: Mapped[str] = mapped_column(String(12))
+    exit_at: Mapped[datetime] = mapped_column(index=True)
+    symbol: Mapped[str] = mapped_column(String(12), index=True)
     pnl: Mapped[float]
-    mode: Mapped[str] = mapped_column(String(10))
+    mode: Mapped[str] = mapped_column(String(10), index=True)
     payload: Mapped[str] = mapped_column(Text)
 
 
 class EquityRow(Base):
     __tablename__ = "equity_snapshots"
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    ts: Mapped[datetime]
-    mode: Mapped[str] = mapped_column(String(10))
+    ts: Mapped[datetime] = mapped_column(index=True)
+    mode: Mapped[str] = mapped_column(String(10), index=True)
     equity: Mapped[float]
     cash: Mapped[float]
+# =============================================================================
 
 
 class BacktestRow(Base):

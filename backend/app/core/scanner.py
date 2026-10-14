@@ -357,13 +357,13 @@ class MarketScanner:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
                 change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
-                if sym and price >= eff_screener_min and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
+                if sym and price >= eff_screener_min:
                     movers.append({"symbol": sym, "direction": "gainer", "change_pct": change, "price": price})
             for entry in raw_losers:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
                 change = float(entry.get("percent_change", 0.0) or entry.get("change_percent", 0.0) or 0.0)
-                if sym and price >= eff_screener_min and (len(sym) <= 4 or not sym.endswith(("F", "Y"))):
+                if sym and price >= eff_screener_min:
                     movers.append({"symbol": sym, "direction": "loser",  "change_pct": change, "price": price})
             # =============================================================================
             return movers
@@ -889,11 +889,12 @@ class MarketScanner:
         # limited scanner discoveries to 3 per scan (2026-08-25 fix).
         selected: list[str] = []
         sector_counts: dict[str, int] = {}
+        max_live = min(8, _TARGET_SYMBOLS)
         for c in ranked:
             if c.get("source") != "live":
                 continue
             selected.append(c["symbol"])
-            if len(selected) >= _MAX_LIVE_MOVERS:
+            if len(selected) >= max_live:
                 break
 
         for c in ranked:
@@ -954,7 +955,7 @@ class MarketScanner:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             for anchor in (self.core_watchlist or []):
-                if anchor not in final:
+                if anchor not in final and len(final) < _TARGET_SYMBOLS + 3:
                     final.append(anchor)
             # =============================================================================
 

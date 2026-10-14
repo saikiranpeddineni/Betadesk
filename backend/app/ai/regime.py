@@ -26,7 +26,20 @@ def detect_regime(df: pd.DataFrame) -> tuple[Regime, dict]:
     if df.empty or len(df) < 60 or "er20" not in df.columns:
         return Regime.RANGE, details
 
-    er = df["er20"].iloc[-1]
+    # =============================================================================
+    # [MODIFIED 2026-10-14]: 2-Bar Hysteresis for Regime Detection (P1-15)
+    # ORIGINAL INTENT: Evaluated er20 on iloc[-1] only, causing 1-minute bar noise to flip
+    # regimes back and forth erratically.
+    # REASON FOR CHANGE: Smooth ER over the last 2 bars to introduce hysteresis and eliminate whip.
+    # SAFE ROLLBACK: Previous single-bar line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # er = df["er20"].iloc[-1]
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    er_series = df["er20"].iloc[-2:] if len(df) >= 2 else df["er20"].iloc[-1:]
+    er = er_series.mean() if not er_series.empty else df["er20"].iloc[-1]
+    # =============================================================================
     atr_pct = (df["atr14"] / df["close"] * 100.0).tail(390).dropna()
     current_vol = atr_pct.iloc[-1] if len(atr_pct) else float("nan")
     vol_percentile = (

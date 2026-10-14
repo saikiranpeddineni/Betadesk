@@ -164,6 +164,18 @@ class BollingerBandSqueeze(Strategy):
         if mins_since_open < p.get("min_minutes_since_open", 0):
             return None
 
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Canonical Re-entry Management for BB Squeeze (P1-17)
+        # ORIGINAL INTENT: Squeeze strategy lacked canonical _entry_allowed check, relying only on emitted set.
+        # REASON FOR CHANGE: Enforce system-wide re-entry and relock policy via _entry_allowed.
+        # SAFE ROLLBACK: Remove this check.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        today = now_et.date()
+        if not self._entry_allowed(ctx, symbol, today):
+            return None
+        # =============================================================================
+
         # Block midday dead-volume chop (11:45 to 12:45 ET) if block_lunch is explicitly enabled
         minute_of_day = now_et.hour * 60 + now_et.minute
         if p.get("block_lunch", False) and (11 * 60 + 45) <= minute_of_day < (12 * 60 + 45):

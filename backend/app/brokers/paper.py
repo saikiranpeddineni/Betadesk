@@ -214,9 +214,24 @@ class PaperBroker(Broker):
                 return True
             # For margin-enabled PDT accounts (equity >= $25k), standard 4x intraday buying power applies
             if getattr(self, "allow_margin", False):
+                # =============================================================================
+                # [MODIFIED 2026-10-14]: Align Paper Leverage to FINRA 4x Gross DTBP (P1-18)
+                # ORIGINAL INTENT: Checked long notional <= 4x and short notional <= 4x independently,
+                # which allowed 8x combined gross exposure.
+                # REASON FOR CHANGE: Total combined gross notional (longs + shorts) must not exceed 4x DTBP.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # max_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else max(self.cash, 0.0)
+                # total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
+                # return (total_long_notional + notional) <= (max_bp + 1e-6)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 max_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else max(self.cash, 0.0)
                 total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
-                return (total_long_notional + notional) <= (max_bp + 1e-6)
+                total_gross = total_long_notional + self._short_notional() + notional
+                return total_gross <= (max_bp + 1e-6)
+                # =============================================================================
             return notional <= self.cash + 1e-6
 
         # sell: reducing a long is always allowed; opening/adding short is margin-checked
@@ -235,7 +250,20 @@ class PaperBroker(Broker):
         # [NEW CODE]:
         max_short_bp = (4.0 * current_eq) if current_eq >= 25_000.0 else current_eq
         # =============================================================================
-        return (self._short_notional() + opening_short_qty * price) <= (max_short_bp + 1e-6)
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Align Short Margin to Combined Gross DTBP (P1-18)
+        # ORIGINAL INTENT: Only checked short notional against max_short_bp.
+        # REASON FOR CHANGE: Verify combined gross notional (longs + shorts) stays within 4x DTBP.
+        # SAFE ROLLBACK: Previous return line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return (self._short_notional() + opening_short_qty * price) <= (max_short_bp + 1e-6)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        total_long_notional = sum(p.qty * self._last_price.get(sym, p.avg_entry_price) for sym, p in self._positions.items() if p.qty > 0)
+        total_gross = total_long_notional + self._short_notional() + opening_short_qty * price
+        return total_gross <= (max_short_bp + 1e-6)
+        # =============================================================================
     # =============================================================================
 
     def _fill(self, order: Order, price: float) -> None:

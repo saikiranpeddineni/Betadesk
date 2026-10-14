@@ -191,17 +191,18 @@ class TrendPullback(Strategy):
         today = et_dates[-1]
 
         # =============================================================================
-        # [MODIFIED 2026-10-13]: Restore Strict Once-Per-Day per Symbol Gate
-        # ORIGINAL INTENT: Used _entry_allowed(ctx, symbol, today) which allowed repeat entries.
-        # REASON FOR CHANGE: Prevents repeat loss churn on choppy days; matches 51cb247 logic.
+        # [MODIFIED 2026-10-14]: Unify Canonical Re-Entry Management (P1-17)
+        # ORIGINAL INTENT: (symbol, today) in self._traded hard-blocked any re-entry.
+        # REASON FOR CHANGE: Enforce canonical _entry_allowed(ctx, symbol, today) so re-entries
+        # are managed uniformly across all strategies via adaptive relock.
         # SAFE ROLLBACK: Previous line preserved below as comment.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # if not self._entry_allowed(ctx, symbol, today):
+        # if (symbol, today) in self._traded:
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if (symbol, today) in self._traded:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
         # =============================================================================
 

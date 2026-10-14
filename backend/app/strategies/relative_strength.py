@@ -79,8 +79,22 @@ class RelativeStrength(Strategy):
         # if ctx.rs_score is not None and ctx.rs_score >= 0.65 and close_px > local_high:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if (symbol, today) in self._traded:
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Unify Re-Entry Policy & Fix Lookback (P1-16, P1-17)
+        # ORIGINAL INTENT: (symbol, today) in self._traded permanently blocked same-day re-entry,
+        # and iloc[-30:-1] yielded only 29 closed bars.
+        # REASON FOR CHANGE: Enforce single canonical re-entry owner via _entry_allowed, and look back
+        # full 30 closed bars (-31:-1) excluding current forming bar.
+        # SAFE ROLLBACK: Previous code preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if (symbol, today) in self._traded:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if not self._entry_allowed(ctx, symbol, today):
             return None
+        # =============================================================================
 
         if ctx.event_type != EventType.RELATIVE_LAG:
             return None
@@ -112,7 +126,7 @@ class RelativeStrength(Strategy):
         # =============================================================================
 
         # Local 30-bar high/low for breakout confirmation
-        local_df = df.iloc[-30:-1]
+        local_df = df.iloc[-31:-1]
         if local_df.empty:
             return None
 

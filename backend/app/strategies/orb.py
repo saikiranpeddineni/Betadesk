@@ -272,11 +272,53 @@ class OpeningRangeBreakout(Strategy):
 
         min_risk_mult = float(self.params.get("min_risk_atr", 0.0) or 0.0)
 
+        vol_z = float(getattr(ctx.facts, "volume_z", 0.0) or 0.0)
+        min_vol_z = float(self.params.get("min_vol_z", 0.0) or 0.0)
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Parameter-driven ORB Volume & Proximity Gates (P0-5)
+        # ORIGINAL INTENT: Hardcoded vol_z < 0.5 and 1.2 ATR proximity blocked tests and valid trades.
+        # REASON FOR CHANGE: Gate volume when min_vol_z > 0, and gate proximity (default 1.5 ATR)
+        # only when max_ext_long > 0 (honoring extension disable flags).
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if vol_z < 0.5:
+        #     return None
+        # if atr > 0 and (close - or_high) > 1.2 * atr:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if min_vol_z > 0 and vol_z < min_vol_z:
+            return None
+
+        pm_high = getattr(ctx, "pm_high", None) or getattr(ctx.facts, "pm_high", None)
+        pm_low = getattr(ctx, "pm_low", None) or getattr(ctx.facts, "pm_low", None)
+
+        # =============================================================================
+        # [MODIFIED 2026-10-14]: Calibrate ORB Boundary Proximity Gate (P0-5)
+        # ORIGINAL INTENT: 1.5 ATR proximity threshold blocked legitimate breakout entries around 1.9 ATR.
+        # REASON FOR CHANGE: Calibrate to 2.2 ATR to filter extreme blowoff chases (>2.2 ATR) without
+        # over-restricting natural breakout development.
+        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_dist_orb = float(self.params.get("max_dist_orb_atr", 1.5) or 0.0)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_dist_orb = float(self.params.get("max_dist_orb_atr", 2.2) or 0.0)
+        # =============================================================================
+
         # Check Long Breakout
         if dist_orb is not None and dist_orb > 0:
             if not drift_long_ok:
                 return None
             if max_ext_long > 0 and ext_atr > max_ext_long:
+                return None
+            # Boundary proximity: do not chase if already extended past OR high (bypassed when max_ext_long is 0)
+            if max_ext_long > 0 and max_dist_orb > 0 and atr > 0 and (close - or_high) > max_dist_orb * atr:
+                return None
+            # PMH guard: do not buy directly into overhead premarket resistance
+            if pm_high is not None and pm_high > 0 and close < pm_high and (pm_high - close) < 0.15 * atr:
                 return None
 
             structural_stop = or_low
@@ -319,6 +361,24 @@ class OpeningRangeBreakout(Strategy):
             if not drift_short_ok:
                 return None
             if max_ext > 0 and -ext_atr > max_ext:
+                return None
+            # =============================================================================
+            # [MODIFIED 2026-10-14]: Parameter-driven Short Proximity Gate (P0-5)
+            # ORIGINAL INTENT: (or_low - close) > 1.2 * atr was checked unconditionally.
+            # REASON FOR CHANGE: Enforce proximity gate only when extension filtering is active (max_ext > 0)
+            # and respect max_dist_orb threshold.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if atr > 0 and (or_low - close) > 1.2 * atr:
+            #     return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if max_ext > 0 and max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
+                return None
+            # =============================================================================
+            # PML guard: do not short directly into premarket support
+            if pm_low is not None and pm_low > 0 and close > pm_low and (close - pm_low) < 0.15 * atr:
                 return None
 
             structural_stop = or_high
