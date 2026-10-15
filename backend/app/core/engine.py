@@ -1238,14 +1238,33 @@ class TradingEngine:
         # [NEW CODE]:
         be_stop = None
         if risk and risk > 0:
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Calibrate Lowest Breakeven Ratchet to 0.70R (Chop Defense)
+            # ORIGINAL INTENT: Required peak_r >= 0.75 to set be_stop at Entry + 0.10R.
+            # REASON FOR CHANGE: Harmonize with Chop-Adaptive Take-Profit at 0.70R-0.75R so that
+            # positions taking early profit immediately secure Entry + 0.05R on the remaining half.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if peak_r >= 3.0:
+            #     be_stop = round(position.avg_entry_price + (direction * 2.00 * risk), 2)
+            # elif peak_r >= 2.0:
+            #     be_stop = round(position.avg_entry_price + (direction * 1.25 * risk), 2)
+            # elif peak_r >= 1.5:
+            #     be_stop = round(position.avg_entry_price + (direction * 0.75 * risk), 2)
+            # elif peak_r >= 0.75:
+            #     be_stop = round(position.avg_entry_price + (direction * 0.10 * risk), 2)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if peak_r >= 3.0:
                 be_stop = round(position.avg_entry_price + (direction * 2.00 * risk), 2)
             elif peak_r >= 2.0:
                 be_stop = round(position.avg_entry_price + (direction * 1.25 * risk), 2)
             elif peak_r >= 1.5:
                 be_stop = round(position.avg_entry_price + (direction * 0.75 * risk), 2)
-            elif peak_r >= 0.75:
-                be_stop = round(position.avg_entry_price + (direction * 0.10 * risk), 2)
+            elif peak_r >= 0.70:
+                be_stop = round(position.avg_entry_price + (direction * 0.05 * risk), 2)
+            # =============================================================================
         # =============================================================================
 
         # Dynamic Incubation & Proof-Before-Trail Engine:
@@ -1794,13 +1813,32 @@ class TradingEngine:
                 risk = abs(position.avg_entry_price * 0.01)
             dir_mult = 1.0 if position.qty > 0 else -1.0
             cur_r = ((position.market_price - position.avg_entry_price) * dir_mult) / risk if risk > 0 else 0.0
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Allow Chop Defense Scale-Outs at >= 0.70R
+            # ORIGINAL INTENT: Unconditionally suppressed scale-outs below 1.0R.
+            # REASON FOR CHANGE: In choppy regimes, breakouts peak at +0.70R to +0.80R before
+            # mean-reverting. Allowing Chop Defense scale-outs at >= 0.70R locks profit early.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # peak_r = max(getattr(self, "_peak_r", {}).get(symbol.upper(), 0.0), cur_r)
+            # if peak_r < 1.0:
+            #     applog.info(
+            #         "engine",
+            #         f"{symbol}: suppressing premature scale-out ({sig.reason}) at +{peak_r:.2f}R (< 1.0R) -- holding full position for runner expansion",
+            #     )
+            #     continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             peak_r = max(getattr(self, "_peak_r", {}).get(symbol.upper(), 0.0), cur_r)
-            if peak_r < 1.0:
+            min_scale_r = 0.70 if ("chop" in sig.reason.lower() or self._regimes.get(symbol.upper()) in (Regime.RANGE, Regime.VOLATILE)) else 1.0
+            if peak_r < min_scale_r:
                 applog.info(
                     "engine",
-                    f"{symbol}: suppressing premature scale-out ({sig.reason}) at +{peak_r:.2f}R (< 1.0R) -- holding full position for runner expansion",
+                    f"{symbol}: suppressing premature scale-out ({sig.reason}) at +{peak_r:.2f}R (< {min_scale_r:.2f}R) -- holding full position for runner expansion",
                 )
                 continue
+            # =============================================================================
 
             settings = getattr(self, "settings", None)
             all_or_nothing_env = os.environ.get("BOT_ALL_OR_NOTHING_EXIT")
@@ -1868,8 +1906,33 @@ class TradingEngine:
                 self.db.save_order(order, getattr(self, "mode", "paper"))
             await self._drain_fills(now)
 
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Midday Chop Preservation Entry Suppression
+        # ORIGINAL INTENT: Emitted an insight telemetry event at 11:45-14:00 without actually blocking entries.
+        # REASON FOR CHANGE: Breakouts entered into the midday liquidity vacuum (11:45-14:00) when >=40% of
+        # the watchlist is range-bound suffer negative expectancy and slippage stop-outs.
+        # Enforce holding fire on new entries during confirmed midday chop.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if entries:
+        #     await self._handle_entries(symbol, entries, df, regime, now)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if entries:
-            await self._handle_entries(symbol, entries, df, regime, now)
+            now_et = now.astimezone(ET).time()
+            is_midday = time(11, 45) <= now_et <= time(14, 0)
+            range_count = sum(1 for r in self._regimes.values() if r == Regime.RANGE)
+            total_reg = max(len(self._regimes), 1)
+            is_midday_chop = is_midday and ((range_count / total_reg) >= 0.40)
+            if is_midday_chop:
+                applog.info(
+                    "engine",
+                    f"{symbol}: suppressing new entry during Midday Chop ({now_et.strftime('%H:%M')} ET, {range_count}/{total_reg} names range-bound) to preserve capital",
+                )
+            else:
+                await self._handle_entries(symbol, entries, df, regime, now)
+        # =============================================================================
 
     def _note_entry_results(self, symbol: str, session: object, entries: list, approved_names: set[str]) -> None:
         strat_by_name = {s.name: s for s in self.strategies}

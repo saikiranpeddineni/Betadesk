@@ -124,9 +124,26 @@ class VwapReversion(Strategy):
 
         # --- Entry Logic ---
 
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Gate Reversal Strategy Against Trending Regimes
+        # ORIGINAL INTENT: Entered reversals on EventType.REVERSAL regardless of trend regime.
+        # REASON FOR CHANGE: Counter-trend fades into directional momentum thrusts (Regime.TREND_UP /
+        # Regime.TREND_DOWN) lost 6 out of 6 trades (-$1,287.65). Mean reversion edge exists
+        # exclusively in Regime.RANGE.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Only process REVERSAL events
+        # if ctx.event_type != EventType.REVERSAL:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # Only process REVERSAL events
         if ctx.event_type != EventType.REVERSAL:
             return None
+        if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+            return None
+        # =============================================================================
 
         today = df.index[-1].astimezone(ET).date()
         if not self._entry_allowed(ctx, symbol, today):

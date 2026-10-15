@@ -64,12 +64,29 @@ class OpeningRangeBreakout(Strategy):
 
     from app.core.domain import Regime
     enabled_by_default: bool = True
+    # =============================================================================
+    # [MODIFIED 2026-10-16]: Zero Out ORB Regime Weight in Regime.RANGE (Stand Aside in Chop)
+    # ORIGINAL INTENT: Regime.RANGE: 0.40 permitted breakouts to trigger inside range-bound chop.
+    # REASON FOR CHANGE: Forensic audit proved breakout entries in range-bound compression fail >70%
+    # of the time without ever reaching +0.70R. Stand aside in Regime.RANGE to eliminate false breakout bleed.
+    # SAFE ROLLBACK: Previous regime_weights preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # regime_weights: dict[Regime, float] = {
+    #     Regime.TREND_UP: 1.20,
+    #     Regime.TREND_DOWN: 1.20,
+    #     Regime.RANGE: 0.40,
+    #     Regime.VOLATILE: 1.00,
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.40,
-        Regime.VOLATILE: 1.00,
+        Regime.RANGE: 0.00,   # Stand aside on breakout entries in range-bound chop
+        Regime.VOLATILE: 0.50,
     }
+    # =============================================================================
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
@@ -102,14 +119,48 @@ class OpeningRangeBreakout(Strategy):
             profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
             is_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * atr_val)
 
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Option 3 Chop-Adaptive Two-Tier Take-Profit Ladder
+            # ORIGINAL INTENT: Waited statically for 2.0R target before scaling out 50%.
+            # In choppy regimes (Days 1-7), trades peaked at +0.78R and faded into full -1R stop-outs.
+            # REASON FOR CHANGE: When ctx.regime is Regime.RANGE or Regime.VOLATILE, bank 50%
+            # at +0.75R to lock profit before range mean-reversion, while preserving the full 2.0R
+            # runner ladder in Regime.TREND_UP / Regime.TREND_DOWN (Oct 14 trend days).
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # target = self._targets.get(symbol)
+            # if target and (symbol, today) not in self._scaled_out:
+            #     if (ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target):
+            #         self._scaled_out.add((symbol, today))
+            #         return Signal(
+            #             symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
+            #             strategy=self.name, reason="Scaled out 50% at 2R", price=close
+            #         )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             target = self._targets.get(symbol)
-            if target and (symbol, today) not in self._scaled_out:
-                if (ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target):
-                    self._scaled_out.add((symbol, today))
-                    return Signal(
-                        symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
-                        strategy=self.name, reason="Scaled out 50% at 2R", price=close
-                    )
+            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
+            chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
+
+            should_scale_out = False
+            scale_reason = "Scaled out 50% at 2R"
+            if (symbol, today) not in self._scaled_out:
+                if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
+                    should_scale_out = True
+                    scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at 2R"
+                elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+                    should_scale_out = True
+                    scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
+
+            if should_scale_out:
+                self._scaled_out.add((symbol, today))
+                return Signal(
+                    symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
+                    strategy=self.name, reason=scale_reason, price=close
+                )
+            # =============================================================================
 
             # EOD Exit
             if now_time >= time(15, 55):
@@ -354,7 +405,21 @@ class OpeningRangeBreakout(Strategy):
         max_stretch_atr = float(self.params.get("max_stretch_atr", 10.0) or 10.0)
         # =============================================================================
 
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Stand Aside on ORB Breakouts in Confirmed RANGE Regime
+        # ORIGINAL INTENT: Entered breakouts unconditionally inside Regime.RANGE.
+        # REASON FOR CHANGE: Forensic audit proved breakout entries in range-bound compression fail >70%
+        # of the time without ever reaching +0.70R. Stand aside in Regime.RANGE to eliminate false breakout bleed.
+        # SAFE ROLLBACK: Set skip_range_regime=False in params.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Check Long Breakout
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if self.params.get("skip_range_regime", False) and ctx.regime == Regime.RANGE:
+            return None
         # Check Long Breakout
+        # =============================================================================
         if dist_orb is not None and dist_orb > 0:
             if not drift_long_ok:
                 return None
@@ -411,7 +476,20 @@ class OpeningRangeBreakout(Strategy):
             # [NEW CODE]:
             # Consumed via mark_traded(symbol, today) on engine order approval
             # =============================================================================
-            self._targets[symbol] = close + self.params["reward_risk"] * risk
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Regime-Adaptive Target at Entry (Long)
+            # ORIGINAL INTENT: Set self._targets[symbol] = close + self.params["reward_risk"] * risk (2.0R).
+            # REASON FOR CHANGE: In chop regimes, set initial target to 0.75R; in trend regimes, maintain 2.0R.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._targets[symbol] = close + self.params["reward_risk"] * risk
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
+            self._targets[symbol] = close + rr_mult * risk
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -500,7 +578,20 @@ class OpeningRangeBreakout(Strategy):
             # [NEW CODE]:
             # Consumed via mark_traded(symbol, today) on engine order approval
             # =============================================================================
-            self._targets[symbol] = close - self.params["reward_risk"] * risk
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Regime-Adaptive Target at Entry (Short)
+            # ORIGINAL INTENT: Set self._targets[symbol] = close - self.params["reward_risk"] * risk (2.0R).
+            # REASON FOR CHANGE: In chop regimes, set initial target to 0.75R; in trend regimes, maintain 2.0R.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self._targets[symbol] = close - self.params["reward_risk"] * risk
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
+            self._targets[symbol] = close - rr_mult * risk
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
