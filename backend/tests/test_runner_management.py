@@ -455,6 +455,13 @@ async def test_gemini_dynamic_profit_harvest_extends_runner():
     # Assert that NO shares were sold (b.submit was NOT called)
     b.submit.assert_not_called()
     assert "WINNER" not in eng._banked_1r
+    # Assert that the 1.0R rung was recorded so has_unhit_rung does not loop
+    assert 1.0 in eng._harvest_rungs_hit.get("WINNER", set())
+
+    # Simulate next tick (5 seconds later) with same price: must NOT re-evaluate or runaway counter
+    await eng._protect_open_winners([pos], {"WINNER": df})
+    assert eng.gemini_council.evaluate_profit_harvest.call_count == 1, "Gemini must not be spammed on every tick"
+    assert eng._bank_target_r["WINNER"] == 2.5, "Target must not compound into 84R+ runaway counter"
 
 
 @pytest.mark.asyncio

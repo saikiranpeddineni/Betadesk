@@ -2994,9 +2994,43 @@ class TradingEngine:
                         current_target_r=target_r,
                     )
 
+                # =============================================================================
+                # [MODIFIED 2026-10-15]: Fix Runaway Counter Bug in Gemini EXTEND_RUNNER
+                # ORIGINAL INTENT: Extended target to max(target_r + 0.5, harvest_dec.target_r)
+                # and called continue.
+                # REASON FOR CHANGE: Because continue bypassed recording the evaluated rung in
+                # _harvest_rungs_hit, has_unhit_rung remained True on every 5-second tick.
+                # Combined with target_r + 0.5, it compounded +0.5R every tick, ballooning
+                # the target to 84.5R / 92.5R and spamming Gemini API into 503 capacity errors.
+                # Fix: Record all evaluated rungs up to peak_r in rungs_hit_eval and anchor
+                # next_target to max(harvest_dec.target_r, peak_r + 0.5).
+                # SAFE ROLLBACK: Previous code preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if harvest_dec and harvest_dec.action == "EXTEND_RUNNER":
+                #     next_target = max(target_r + 0.5, harvest_dec.target_r)
+                #     self._bank_target_r[sym] = next_target
+                #     applog.info(
+                #         "engine",
+                #         f"{sym}: GEMINI EXTENDED RUNNER to +{next_target:.1f}R (100% position riding) -- {harvest_dec.reason}",
+                #     )
+                #     self.publish("insight", {
+                #         "symbol": sym,
+                #         "type": "gemini_runner_extended",
+                #         "target_r": next_target,
+                #         "reason": harvest_dec.reason,
+                #     })
+                #     continue
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 if harvest_dec and harvest_dec.action == "EXTEND_RUNNER":
-                    next_target = max(target_r + 0.5, harvest_dec.target_r)
+                    next_target = max(harvest_dec.target_r, peak_r + 0.5)
                     self._bank_target_r[sym] = next_target
+                    # Mark current rungs as evaluated so has_unhit_rung does not loop every 5-second tick
+                    sym_rungs = rungs_hit_eval.setdefault(sym, set())
+                    for r_val in (1.0, 5.0):
+                        if peak_r >= r_val:
+                            sym_rungs.add(r_val)
                     applog.info(
                         "engine",
                         f"{sym}: GEMINI EXTENDED RUNNER to +{next_target:.1f}R (100% position riding) -- {harvest_dec.reason}",
@@ -3008,6 +3042,7 @@ class TradingEngine:
                         "reason": harvest_dec.reason,
                     })
                     continue
+                # =============================================================================
                 # Enforce runner protection: NEVER full-liquidate (HARVEST_ALL) below +3.0R!
                 # Forensic audit (2026-10-05) showed full liquidations at +1.0R / +1.2R (e.g. PICS at +1.19R)
                 # dumped 100% of shares right before massive +7.8R explosions.
