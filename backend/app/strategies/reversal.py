@@ -190,7 +190,20 @@ class VwapReversion(Strategy):
             is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
             if not is_sound:
                 return None
-            stop_51c = close - self.params["atr_stop_mult"] * atr
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Enforce Minimum 0.45% Stop Cushion in VWAP Reversal Long
+            # ORIGINAL INTENT: Used close - atr_stop_mult * atr, producing 0.13%-0.24% stops on 1m bars.
+            # REASON FOR CHANGE: Micro-stops (<0.40%) triggered systematic Gemini Council rejections.
+            # SAFE ROLLBACK: Previous line preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop_51c = close - self.params["atr_stop_mult"] * atr
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            min_cushion_long = close * 0.0045
+            stop_dist_long = max(self.params["atr_stop_mult"] * atr, min_cushion_long)
+            stop_51c = close - stop_dist_long
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -207,7 +220,20 @@ class VwapReversion(Strategy):
             is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
             if not is_sound:
                 return None
-            stop_short_51c = close + self.params["atr_stop_mult"] * atr
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Enforce Minimum 0.45% Stop Cushion in VWAP Reversal Short
+            # ORIGINAL INTENT: Used close + atr_stop_mult * atr, producing 0.13%-0.24% stops on 1m bars.
+            # REASON FOR CHANGE: Micro-stops (<0.40%) triggered systematic Gemini Council rejections.
+            # SAFE ROLLBACK: Previous line preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # stop_short_51c = close + self.params["atr_stop_mult"] * atr
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            min_cushion_short = close * 0.0045
+            stop_dist_short = max(self.params["atr_stop_mult"] * atr, min_cushion_short)
+            stop_short_51c = close + stop_dist_short
+            # =============================================================================
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

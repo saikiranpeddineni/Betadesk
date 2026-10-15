@@ -750,9 +750,47 @@ class RiskManager:
             except Exception:
                 pass
 
-        eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.60)
+        # =============================================================================
+        # [MODIFIED 2026-10-15]: Harmonize eff_min_pct to 0.45% and Honor reject_sub_floor_stops
+        # ORIGINAL INTENT: Hardcoded 0.60% floor fallback and unconditionally checked reject_sub_floor_stops=True.
+        # REASON FOR CHANGE: With MIN_STOP_PCT=0.45 calibrated, 0.60% forced excessive stop widening on large-caps,
+        # and returning None prevented engine.py from cushioning stops before Gemini Council evaluated them.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # eff_min_pct = max(cfg.min_stop_pct, 0.80) if price < 5.0 else max(cfg.min_stop_pct, 0.60)
+        # min_pct_dist = price * (eff_min_pct / 100.0)
+        # min_dist = max(min_pct_dist, daily_floor_dist)
+        #
+        # if stop_loss is None:
+        #     if atr is None or atr <= 0:
+        #         return None
+        #     synth_dist = max(1.5 * atr, min_dist)
+        #     stop_loss = (
+        #         price - synth_dist if signal.action == SignalAction.ENTER_LONG else price + synth_dist
+        #     )
+        # else:
+        #     if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
+        #         if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
+        #             actual_dist = price - stop_loss
+        #             self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+        #             if getattr(cfg, "reject_sub_floor_stops", True):
+        #                 return None
+        #             stop_loss = round(price - min_dist, 4)
+        #         elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
+        #             actual_dist = stop_loss - price
+        #             self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
+        #             if getattr(cfg, "reject_sub_floor_stops", True):
+        #                 return None
+        #             stop_loss = round(price + min_dist, 4)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        floor_baseline = getattr(cfg, "min_stop_pct", 0.45) or 0.45
+        eff_min_pct = max(floor_baseline, 0.80) if price < 5.0 else max(floor_baseline, 0.45)
         min_pct_dist = price * (eff_min_pct / 100.0)
         min_dist = max(min_pct_dist, daily_floor_dist)
+
+        reject_sub = getattr(cfg, "reject_sub_floor_stops", False) and os.environ.get("REJECT_SUB_FLOOR_STOPS") != "0"
 
         if stop_loss is None:
             if atr is None or atr <= 0:
@@ -766,15 +804,16 @@ class RiskManager:
                 if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
                     actual_dist = price - stop_loss
                     self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
-                    if getattr(cfg, "reject_sub_floor_stops", True):
+                    if reject_sub:
                         return None
                     stop_loss = round(price - min_dist, 4)
                 elif signal.action == SignalAction.ENTER_SHORT and stop_loss < price + min_dist:
                     actual_dist = stop_loss - price
                     self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
-                    if getattr(cfg, "reject_sub_floor_stops", True):
+                    if reject_sub:
                         return None
                     stop_loss = round(price + min_dist, 4)
+        # =============================================================================
         # =============================================================================
         # =============================================================================
         # =============================================================================
@@ -1128,12 +1167,27 @@ class RiskManager:
         #     if stop_distance < min_noise:
         #         return RiskDecision(False, f"stop distance {stop_distance:.4f} below noise floor {min_noise:.4f} (0.60 ATR)")
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-15]: Align Noise Floor with cfg.min_stop_pct (0.45%)
+        # ORIGINAL INTENT: Hardcoded price * 0.005 (0.50%).
+        # REASON FOR CHANGE: Harmonize with MIN_STOP_PCT=0.45 so valid 0.45% stops are not widened to 0.50%.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if atr is not None and atr > 0:
+        #     min_noise = max(0.60 * atr, price * 0.005, 0.01)
+        #     if stop_distance < min_noise:
+        #         stop_distance = min_noise
+        #         stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if atr is not None and atr > 0:
-            min_noise = max(0.60 * atr, price * 0.005, 0.01)
+            min_floor_frac = (cfg.min_stop_pct / 100.0) if getattr(cfg, "min_stop_pct", 0.0) > 0 else 0.0045
+            min_noise = max(0.60 * atr, price * min_floor_frac, 0.01)
             if stop_distance < min_noise:
                 stop_distance = min_noise
                 stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
+        # =============================================================================
         # =============================================================================
         min_distance = max(price * 0.0005, 0.01)
         if stop_distance < min_distance:

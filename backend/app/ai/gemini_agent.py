@@ -567,7 +567,19 @@ class GeminiAgentCouncil:
             #     )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_bear_runner = strategy in ("bear_momentum", "momentum")
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Include news_breakout in is_bear_runner
+            # ORIGINAL INTENT: is_bear_runner only included ("bear_momentum", "momentum").
+            # REASON FOR CHANGE: news_breakout when shorting is an institutional news catalyst cascade
+            # that routinely expands 2.5 - 3.5 ATR below VWAP on heavy volume (e.g. U at 13:49 UTC).
+            # SAFE ROLLBACK: Previous line preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_bear_runner = strategy in ("bear_momentum", "momentum")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_bear_runner = strategy in ("bear_momentum", "momentum", "news_breakout")
+            # =============================================================================
             is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
             is_exhausted = False
             if is_bear_runner:
@@ -602,7 +614,29 @@ class GeminiAgentCouncil:
                     key_observation="Oversold climax bottom trap",
                 )
             # =============================================================================
-            if rsi14 < 18.0:
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Calibrate Short RSI Floor for News Breakout & High-Volume Catalysts
+            # ORIGINAL INTENT: Blanket rejected any short with RSI14 < 18.0.
+            # REASON FOR CHANGE: High-conviction news catalyst breakdowns (e.g. U at 13:49 UTC, RSI 17.8, +1.92R)
+            # naturally reach RSI 15-18 during initial heavy distribution. Permitting RSI down to 15.0 for
+            # news_breakout and high-volume cascades (vol_z >= 1.5) captures winning breakdowns while
+            # preserving strict rejection for severe climax spikes (RSI < 15.0).
+            # SAFE ROLLBACK: Previous condition preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if rsi14 < 18.0:
+            #     return GeminiDecision(
+            #         verdict="REJECTED",
+            #         confidence=0.88,
+            #         trap_risk="HIGH",
+            #         reason=f"Extreme RSI14 oversold ({rsi14:.1f}) - severe squeeze risk on shorts",
+            #         recommended_size_multiplier=0.0,
+            #         key_observation="Extreme oversold bounce risk",
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            rsi_short_floor = 15.0 if (strategy in ("news_breakout", "bear_momentum") or vol_z >= 1.5) else 18.0
+            if rsi14 < rsi_short_floor:
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.88,
@@ -611,6 +645,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Extreme oversold bounce risk",
                 )
+            # =============================================================================
 
         # 3. FALLING KNIFE BREAKOUT LONG TRAP
         if side == "LONG" and strategy in ("momentum", "orb", "gap_and_go", "trend_pullback", "news_breakout", "bb_squeeze"):

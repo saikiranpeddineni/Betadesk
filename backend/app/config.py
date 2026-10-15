@@ -437,12 +437,19 @@ class Settings(BaseSettings):
     # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-14]: Default Sub-Floor Stop Rejection in Settings (P0-1)
-    # ORIGINAL INTENT: Settings lacked reject_sub_floor_stops, causing risk_config to use defaults.
-    # REASON FOR CHANGE: Enforce P0-1: reject sub-floor stop geometry by default with env override.
-    # SAFE ROLLBACK: Set REJECT_SUB_FLOOR_STOPS=0 or reject_sub_floor_stops=False.
+    # =============================================================================
+    # [MODIFIED 2026-10-15]: Set Settings.reject_sub_floor_stops Default to False
+    # ORIGINAL INTENT: reject_sub_floor_stops defaulted to True to reject sub-floor stops.
+    # REASON FOR CHANGE: When True, compute_effective_stop returned None on 1m strategy stops,
+    # preventing stop cushioning to 0.45% and causing Gemini AI Council to reject all setups.
+    # SAFE ROLLBACK: Previous line preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # reject_sub_floor_stops: bool = Field(True, validation_alias="REJECT_SUB_FLOOR_STOPS")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    reject_sub_floor_stops: bool = Field(True, validation_alias="REJECT_SUB_FLOOR_STOPS")
+    reject_sub_floor_stops: bool = Field(False, validation_alias="REJECT_SUB_FLOOR_STOPS")
+    # =============================================================================
     # =============================================================================
     # Missing Settings Fields Forwarded to RiskConfig (Audit Finding 2.2):
     symbol_cooldown_escalation: bool = Field(False, validation_alias="SYMBOL_COOLDOWN_ESCALATION")

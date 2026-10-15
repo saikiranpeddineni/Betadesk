@@ -361,9 +361,26 @@ class OpeningRangeBreakout(Strategy):
             if pm_high is not None and pm_high > 0 and close < pm_high and (pm_high - close) < 0.15 * atr:
                 return None
 
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Enforce Minimum 0.45% Stop Cushion on ORB Longs
+            # ORIGINAL INTENT: Used max(structural_stop, safety_stop), which permitted razor-thin
+            # stops (0.10% - 0.30%) that triggered Gemini Council Micro-Stop Fragility rejections.
+            # REASON FOR CHANGE: Enforcing at least 0.45% cushion guarantees institutional stop geometry
+            # that satisfies Gemini Council and prevents noise stop-outs.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # structural_stop = or_low
+            # safety_stop = close - self.params["atr_stop_mult"] * atr
+            # stop = max(structural_stop, safety_stop)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             structural_stop = or_low
             safety_stop = close - self.params["atr_stop_mult"] * atr
             stop = max(structural_stop, safety_stop)
+            min_stop_cushion = close * 0.0045
+            stop = min(stop, close - min_stop_cushion)
+            # =============================================================================
 
             risk = close - stop
             if risk <= 0:
@@ -433,9 +450,26 @@ class OpeningRangeBreakout(Strategy):
             if pm_low is not None and pm_low > 0 and close > pm_low and (close - pm_low) < 0.15 * atr:
                 return None
 
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Enforce Minimum 0.45% Stop Cushion on ORB Shorts
+            # ORIGINAL INTENT: Used min(structural_stop, safety_stop), which permitted razor-thin
+            # stops (0.10% - 0.30%) that triggered Gemini Council Micro-Stop Fragility rejections.
+            # REASON FOR CHANGE: Enforcing at least 0.45% cushion guarantees institutional stop geometry
+            # that satisfies Gemini Council and prevents noise stop-outs.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # structural_stop = or_high
+            # safety_stop = close + self.params["atr_stop_mult"] * atr
+            # stop = min(structural_stop, safety_stop)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             structural_stop = or_high
             safety_stop = close + self.params["atr_stop_mult"] * atr
             stop = min(structural_stop, safety_stop)
+            min_stop_cushion = close * 0.0045
+            stop = max(stop, close + min_stop_cushion)
+            # =============================================================================
 
             risk = stop - close
             if risk <= 0:
