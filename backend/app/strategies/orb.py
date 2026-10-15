@@ -328,9 +328,27 @@ class OpeningRangeBreakout(Strategy):
         #     self._targets[symbol] = close + self.params["reward_risk"] * risk
         #     return Signal(...)
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Enforce ORB Morning Expansion Entry Cutoff Time
+        # ORIGINAL INTENT: default_params specifies "entry_cutoff_time": "13:30" and test_orb_cutoff_confined_to_morning
+        # verifies that ORB confines entries to the morning expansion window. However, on_bar lacked
+        # the cutoff time check, allowing entries at 14:55, 15:22, and 15:39 into closing chop.
+        # REASON FOR CHANGE: Enforce entry_cutoff_time (13:30 ET default) to eliminate late-session
+        # false breakout stop-outs while preserving prime morning breakout expansions.
+        # SAFE ROLLBACK: Previous entry check preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if not self._entry_allowed(ctx, symbol, today):
+        #     return None
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if not self._entry_allowed(ctx, symbol, today):
             return None
+
+        cutoff_str = self.params.get("entry_cutoff_time", "13:30")
+        if cutoff_str and now_time > time.fromisoformat(cutoff_str):
+            return None
+        # =============================================================================
 
         # Only process EXPANSION events
         if ctx.event_type != EventType.EXPANSION:

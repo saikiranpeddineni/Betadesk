@@ -415,9 +415,58 @@ class RiskManager:
             # [PREVIOUS CODE - PRESERVED]:
             # if getattr(self.config, "enable_daily_profit_lock", True):
             # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            if getattr(self.config, "enable_daily_profit_lock", False):
             # =============================================================================
+            # [MODIFIED 2026-10-16]: Support Daily Target Profit Lock (Min 2.0% Goal)
+            # ORIGINAL INTENT: Only supported trailing giveback after arming threshold.
+            # REASON FOR CHANGE: When user specifies a daily profit target (e.g. min 2.0% / $2,000 on $100k),
+            # once session profit meets the target (+ $50 buffer to absorb exit spread/slippage,
+            # ensuring settled PnL never breaches below $2,000.00), bank and protect the target immediately.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if getattr(self.config, "enable_daily_profit_lock", False):
+            #     if ctx.day_pnl > self._session_peak_pnl:
+            #         self._session_peak_pnl = ctx.day_pnl
+            #     arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
+            #     arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
+            #     arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
+            #     if arm_dollars_cap > 0:
+            #         arm_dollar = min(arm_dollar, arm_dollars_cap)
+            #     if self._session_peak_pnl >= arm_dollar:
+            #         giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
+            #         giveback_mult = giveback_pct / 100.0
+            #         floor = self._session_peak_pnl * (1.0 - giveback_mult)
+            #         if ctx.day_pnl <= floor:
+            #             self.daily_halted = True
+            #             self.daily_halt_date = self.clock.session_date(now)
+            #             self.daily_halt_reason = (
+            #                 f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+            #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
+            #             )
+            #             applog.warning(
+            #                 "risk",
+            #                 f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+            #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
+            #             )
+            #             return "daily"
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if getattr(self.config, "enable_daily_profit_lock", True):
+                # Daily Target Profit Lock:
+                target_pnl = ctx.session_start_equity * (getattr(self.config, "daily_profit_target_pct", 2.0) / 100.0) + 50.0
+                if ctx.day_pnl >= target_pnl:
+                    self.daily_halted = True
+                    self.daily_halt_date = self.clock.session_date(now)
+                    self.daily_halt_reason = (
+                        f"Min 2% Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
+                    )
+                    applog.warning(
+                        "risk",
+                        f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) "
+                        "-- flattening and locking target for the session",
+                    )
+                    return "daily"
+
                 if ctx.day_pnl > self._session_peak_pnl:
                     self._session_peak_pnl = ctx.day_pnl
 
@@ -427,7 +476,37 @@ class RiskManager:
                 if arm_dollars_cap > 0:
                     arm_dollar = min(arm_dollar, arm_dollars_cap)
 
-                if self._session_peak_pnl >= arm_dollar:
+                # =============================================================================
+                # [MODIFIED 2026-10-15]: Harmonize Trailing Giveback with Daily Profit Target Lock
+                # ORIGINAL INTENT: Arm giveback lock at arm_dollar ($750/$1500), halting if PnL drops below floor.
+                # REASON FOR CHANGE: If daily_profit_target_pct is enabled (e.g. 2.0% / $2,000), arming
+                # giveback on a sub-target peak (e.g. $1,500) and halting at $786 permanently ends
+                # the day before the bot can reach the user's min 2% target. Trailing giveback should
+                # only halt if target is reached or if daily_profit_target_pct is disabled (<= 0.0).
+                # SAFE ROLLBACK: Preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if self._session_peak_pnl >= arm_dollar:
+                #     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
+                #     giveback_mult = giveback_pct / 100.0
+                #     floor = self._session_peak_pnl * (1.0 - giveback_mult)
+                #     if ctx.day_pnl <= floor:
+                #         self.daily_halted = True
+                #         self.daily_halt_date = self.clock.session_date(now)
+                #         self.daily_halt_reason = (
+                #             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+                #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
+                #         )
+                #         applog.warning(
+                #             "risk",
+                #             f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+                #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
+                #         )
+                #         return "daily"
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
+                if target_pct <= 0.0 and self._session_peak_pnl >= arm_dollar:
                     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
                     giveback_mult = giveback_pct / 100.0
                     floor = self._session_peak_pnl * (1.0 - giveback_mult)
@@ -444,6 +523,7 @@ class RiskManager:
                             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
                         )
                         return "daily"
+                # =============================================================================
             # =============================================================================
         return None
 

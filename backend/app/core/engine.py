@@ -1921,7 +1921,21 @@ class TradingEngine:
         # [NEW CODE]:
         if entries:
             now_et = now.astimezone(ET).time()
-            is_midday = time(11, 45) <= now_et <= time(14, 0)
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Align Midday Chop Window to 11:00 ET European Close / Lull
+            # ORIGINAL INTENT: is_midday = time(11, 45) <= now_et <= time(14, 0) left an unmonitored
+            # 45-minute window between 11:00 and 11:45 where false breakouts on negative volume z-scores
+            # bled capital inside market-wide chop (>=40% range-bound).
+            # REASON FOR CHANGE: Starting is_midday at 11:00 ET suppresses low-volume chop false breakouts
+            # during European close while preserving high-volume institutional expansions (vol_z >= 1.0).
+            # SAFE ROLLBACK: Previous line preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_midday = time(11, 45) <= now_et <= time(14, 0)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_midday = time(11, 0) <= now_et <= time(14, 0)
+            # =============================================================================
             range_count = sum(1 for r in self._regimes.values() if r == Regime.RANGE)
             total_reg = max(len(self._regimes), 1)
             # =============================================================================

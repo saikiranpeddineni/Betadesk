@@ -232,6 +232,19 @@ class RiskConfig(BaseModel):
     daily_profit_lock_arm_dollars: float = Field(750.0, ge=0.0)
     daily_profit_lock_giveback_pct: float = Field(25.0, ge=1.0, le=90.0)
     # =============================================================================
+    # [MODIFIED 2026-10-15]: Add Daily Target Profit Lock
+    # ORIGINAL INTENT: Bot relied only on peak profit trailing giveback.
+    # REASON FOR CHANGE: User directive: "make sure the bot genuienly makes min2% of profit on any givem day".
+    # Banking target equity gain (default 2.0%) preserves daily returns without giveback decay.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # (daily_profit_target_pct was not defined on RiskConfig)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    daily_profit_target_pct: float = Field(2.0, ge=0.0, description="Target daily net profit % to bank and halt trading for the day")
+    # =============================================================================
+    # =============================================================================
 
     # --- ML & Gemini AI Council Gate ---
     ml_confidence_threshold: float = Field(0.0, ge=0.0, le=1.0)
@@ -483,6 +496,18 @@ class Settings(BaseSettings):
     daily_profit_lock_arm_dollars: float = Field(750.0, validation_alias="DAILY_PROFIT_LOCK_ARM_DOLLARS")
     daily_profit_lock_giveback_pct: float = Field(25.0, validation_alias="DAILY_PROFIT_LOCK_GIVEBACK_PCT")
     # =============================================================================
+    # [MODIFIED 2026-10-15]: Add Daily Target Profit Lock to Settings
+    # ORIGINAL INTENT: Settings lacked DAILY_PROFIT_TARGET_PCT environment variable alias.
+    # REASON FOR CHANGE: Expose daily target profit locking to environment and configuration.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # (daily_profit_target_pct was not defined on Settings)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    daily_profit_target_pct: float = Field(2.0, ge=0.0, validation_alias="DAILY_PROFIT_TARGET_PCT")
+    # =============================================================================
+    # =============================================================================
 
     # =============================================================================
     # [MODIFIED 2026-10-14]: Default Bank 50% at +1.0R Mechanically (Audit Finding P0-2)
@@ -705,7 +730,18 @@ class Settings(BaseSettings):
             # [NEW CODE]:
             daily_profit_lock_arm_dollars=self.daily_profit_lock_arm_dollars,
             # =============================================================================
+            # [MODIFIED 2026-10-15]: Pass daily_profit_target_pct through risk_config() factory
+            # ORIGINAL INTENT: daily_profit_target_pct was not forwarded.
+            # REASON FOR CHANGE: Ensure daily_profit_target_pct from Settings/.env is applied to RiskConfig.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             daily_profit_lock_giveback_pct=self.daily_profit_lock_giveback_pct,
+            daily_profit_target_pct=self.daily_profit_target_pct,
+            # =============================================================================
             ml_confidence_threshold=self.ml_confidence_threshold,
             enable_ai_agent_gate=self.enable_ai_agent_gate,
             # =============================================================================
