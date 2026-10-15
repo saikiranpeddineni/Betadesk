@@ -773,8 +773,18 @@ class TradingEngine:
                 # [PREVIOUS CODE - PRESERVED]:
                 # top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:50]
                 # -----------------------------------------------------------------------------
+                # =============================================================================
+                # [MODIFIED 2026-10-15]: Calibrate Dynamic Movers Cap to 22 (35 Total Watchlist Capacity)
+                # ORIGINAL INTENT: top_scan_movers was capped at [:15] for a 28-symbol total ceiling.
+                # REASON FOR CHANGE: Harmonize with scanner.py _TARGET_SYMBOLS = 22 so that
+                # 13 pinned core anchors + 22 dynamic movers reach the optimal 35-symbol capacity.
+                # SAFE ROLLBACK: Set slice back to [:15].
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:15]
+                # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:15]
+                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:22]
                 # =============================================================================
                 self._session_movers = set(top_scan_movers)
                 symbols = list(dict.fromkeys(sorted(self.pinned_symbols) + top_scan_movers + sorted(protected)))
