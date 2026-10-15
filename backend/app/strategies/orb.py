@@ -79,11 +79,27 @@ class OpeningRangeBreakout(Strategy):
     #     Regime.VOLATILE: 1.00,
     # }
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-10-16]: Calibrate ORB Regime Weight in Regime.RANGE to 0.40
+    # ORIGINAL INTENT: Setting Regime.RANGE: 0.00 zeroed out all entries in RANGE, which inadvertently
+    # blocked the single biggest winner on Oct 08 (AAOI short +3.99R, +$1,016.47) and ORCL (+6.1R).
+    # REASON FOR CHANGE: Restore 0.40 weight so high-conviction volume-backed breakouts can fire,
+    # relying on the Chop-Adaptive Take-Profit ladder (+0.75R bank + breakeven stop) for risk control.
+    # SAFE ROLLBACK: Set Regime.RANGE: 0.00 to fully stand aside.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # regime_weights: dict[Regime, float] = {
+    #     Regime.TREND_UP: 1.20,
+    #     Regime.TREND_DOWN: 1.20,
+    #     Regime.RANGE: 0.00,   # Stand aside on breakout entries in range-bound chop
+    #     Regime.VOLATILE: 0.50,
+    # }
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.00,   # Stand aside on breakout entries in range-bound chop
+        Regime.RANGE: 0.40,   # Calibrated weight (paired with 0.75R chop take-profit)
         Regime.VOLATILE: 0.50,
     }
     # =============================================================================

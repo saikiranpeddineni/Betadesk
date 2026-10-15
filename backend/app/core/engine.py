@@ -1924,14 +1924,35 @@ class TradingEngine:
             is_midday = time(11, 45) <= now_et <= time(14, 0)
             range_count = sum(1 for r in self._regimes.values() if r == Regime.RANGE)
             total_reg = max(len(self._regimes), 1)
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Volume-Gated Midday Chop Suppression
+            # ORIGINAL INTENT: Blocked all entries unconditionally during midday if >=40% names were in RANGE.
+            # REASON FOR CHANGE: Blocked institutional breakouts like AAOI on Oct 08 (+3.99R, +$1,016).
+            # High-volume expansions (vol_z >= 1.0) are permitted; only low-volume chop is suppressed.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_midday_chop = is_midday and ((range_count / total_reg) >= 0.40)
+            # if is_midday_chop:
+            #     applog.info(
+            #         "engine",
+            #         f"{symbol}: suppressing new entry during Midday Chop ({now_et.strftime('%H:%M')} ET, {range_count}/{total_reg} names range-bound) to preserve capital",
+            #     )
+            # else:
+            #     await self._handle_entries(symbol, entries, df, regime, now)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             is_midday_chop = is_midday and ((range_count / total_reg) >= 0.40)
-            if is_midday_chop:
+            vol_z = float(df["vol_z"].iloc[-1]) if ("vol_z" in df.columns and len(df) > 0 and pd.notna(df["vol_z"].iloc[-1])) else 0.0
+            is_institutional_breakout = vol_z >= 1.0
+            if is_midday_chop and not is_institutional_breakout:
                 applog.info(
                     "engine",
-                    f"{symbol}: suppressing new entry during Midday Chop ({now_et.strftime('%H:%M')} ET, {range_count}/{total_reg} names range-bound) to preserve capital",
+                    f"{symbol}: suppressing low-volume entry during Midday Chop ({now_et.strftime('%H:%M')} ET, vol_z {vol_z:.1f} < 1.0, {range_count}/{total_reg} names range-bound) to preserve capital",
                 )
             else:
                 await self._handle_entries(symbol, entries, df, regime, now)
+            # =============================================================================
         # =============================================================================
 
     def _note_entry_results(self, symbol: str, session: object, entries: list, approved_names: set[str]) -> None:
