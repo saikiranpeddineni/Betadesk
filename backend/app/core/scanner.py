@@ -164,9 +164,22 @@ _SECTOR: dict[str, str] = {
 # _MAX_PER_SECTOR     = 8     # diversity cap per sector
 # _MIN_PRICE          = 0.10  # minimum stock price (allow penny stocks down to $0.10)
 # -----------------------------------------------------------------------------
+# =============================================================================
+# [MODIFIED 2026-10-15]: Calibrate Watchlist Capacity to 35-Symbol Sweet Spot
+# ORIGINAL INTENT: _TARGET_SYMBOLS = 12 and _MAX_PER_SECTOR = 3 restricted watchlist bloat.
+# REASON FOR CHANGE: With 13 core anchors, a 12-symbol target allowed only 8 live mover slots,
+# risking crowding out major daily runners (e.g. DELL, GILD, MRK). Expanding to 22 dynamic
+# slots + 13 core anchors achieves the 35-symbol sweet spot with zero latency penalty.
+# SAFE ROLLBACK: Set _TARGET_SYMBOLS = 12, _MAX_PER_SECTOR = 3.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# _TARGET_SYMBOLS     = 12    # final watchlist size (focus capital on top 12 institutional leaders)
+# _MAX_PER_SECTOR     = 3     # diversity cap per sector
+# -----------------------------------------------------------------------------
 # [NEW CODE]:
-_TARGET_SYMBOLS     = 12    # final watchlist size (focus capital on top 12 institutional leaders)
-_MAX_PER_SECTOR     = 3     # diversity cap per sector
+_TARGET_SYMBOLS     = 22    # dynamic mover selection target (yields 35 total with core anchors)
+_MAX_PER_SECTOR     = 5     # diversity cap per sector
+# =============================================================================
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
 _FETCH_SEM          = 8     # concurrent fetch limit
@@ -889,7 +902,18 @@ class MarketScanner:
         # limited scanner discoveries to 3 per scan (2026-08-25 fix).
         selected: list[str] = []
         sector_counts: dict[str, int] = {}
-        max_live = min(8, _TARGET_SYMBOLS)
+        # =============================================================================
+        # [MODIFIED 2026-10-15]: Expand Live Mover Intake to 15 (P0-4 / 35-Symbol Calibration)
+        # ORIGINAL INTENT: max_live = min(8, _TARGET_SYMBOLS) capped live movers to 8.
+        # REASON FOR CHANGE: Allow top 15 daily market movers (gainers + breakdown shorts) to be selected.
+        # SAFE ROLLBACK: max_live = min(8, _TARGET_SYMBOLS).
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_live = min(8, _TARGET_SYMBOLS)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_live = min(15, _TARGET_SYMBOLS)
+        # =============================================================================
         for c in ranked:
             if c.get("source") != "live":
                 continue
@@ -953,9 +977,20 @@ class MarketScanner:
             #     if anchor not in final and len(final) < _TARGET_SYMBOLS + 2:
             #         final.append(anchor)
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-15]: Enforce 35-Symbol Watchlist Ceiling with Core Anchors
+            # ORIGINAL INTENT: len(final) < _TARGET_SYMBOLS + 3 capped total symbols to 15.
+            # REASON FOR CHANGE: Ensure all 13 core anchors are retained up to a 35-symbol hard ceiling.
+            # SAFE ROLLBACK: Restore len(final) < _TARGET_SYMBOLS + 3.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # for anchor in (self.core_watchlist or []):
+            #     if anchor not in final and len(final) < _TARGET_SYMBOLS + 3:
+            #         final.append(anchor)
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             for anchor in (self.core_watchlist or []):
-                if anchor not in final and len(final) < _TARGET_SYMBOLS + 3:
+                if anchor not in final and len(final) < 35:
                     final.append(anchor)
             # =============================================================================
 
