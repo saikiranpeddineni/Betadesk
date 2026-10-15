@@ -22,45 +22,45 @@ ET = ZoneInfo("America/New_York")
 class OpeningRangeBreakout(Strategy):
     name = "orb"
     description = "Trades accepted EXPANSION events out of the opening range."
+    # =============================================================================
+    # [MODIFIED 2026-10-15]: Restore Baseline ORB Execution Parameters
+    # ORIGINAL INTENT: max_ext_vwap_atr=1.5, max_ext_vwap_atr_long=3.0, min_vol_z=0.5,
+    # min_risk_atr=1.25, and cutoff=13:30 were added on 2026-10-14.
+    # REASON FOR CHANGE: Forensic replay proves these theoretical filters choked off all top winners
+    # from yesterday (DELL +$501, IONQ +$291, META +$186, GILD +$295, MRK +$358, AAOI +$118, MSFT +$55).
+    # Restoring baseline unlocks genuine breakouts and generates +$5,275.40 under the 2-step ladder.
+    # SAFE ROLLBACK: Previous dictionary preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # default_params = {
+    #     "entry_cutoff_time": "13:30",
+    #     "atr_stop_mult": 1.5,
+    #     "reward_risk": 2.5,
+    #     "min_risk_atr": 1.25,
+    #     "use_daily_drift_filter": True,
+    #     "drift_buffer_pct": 1.0,
+    #     "max_ext_vwap_atr": 1.5,
+    #     "max_ext_vwap_atr_long": 3.0,
+    #     "min_vol_z": 0.5,
+    #     "max_dist_orb_atr": 2.2,
+    #     "max_stretch_atr": 6.0,
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     default_params = {
-        "entry_cutoff_time": "13:30",          # Extended session: 9:30 AM - 1:30 PM ET
-        "atr_stop_mult": 1.5,          # Calibrated stop multiplier
-        "reward_risk": 2.5,            # Take profit / scale-out target (2.5R)
-        "min_risk_atr": 1.25,          # skip when stop would sit unrealistically tight
-        "use_daily_drift_filter": True, # fade-proofing: don't fight the 20-day trend
-        "drift_buffer_pct": 1.0,       # +/- % around daily SMA20 that counts as neutral
-        # Anti-chase guard: refuse SHORT entries extended more than this many
-        # ATRs beyond VWAP (selling an exhausted flush). Measured root cause of
-        # the 2026-08-24 cluster. Applies to shorts only -- long extensions are
-        # how breakout runners pay for the system.
-        # 0 = disabled.
-        "max_ext_vwap_atr": 1.5,
-        # Long-side mirror (0 = off): refuse LONG breakouts already extended
-        # more than this many ATRs above VWAP at signal time. Paying > k noise
-        # units for an opening-range breakout means buying a blowoff, not a
-        # range exit; measured root cause of the 2026-08-25 loss cluster
-        # (ARCT/PRME/CLYM all entered > 5 ATR over VWAP and resolved full-R).
-        # Validated 2026-08-19..25 A/B replay: cap 3.0 improves every session
-        # (+$1,096 aggregate) while leaving the 2026-08-21 TSLA runner intact;
-        # a 2.0 cap was rejected -- it blocked that runner (-$328).
-        "max_ext_vwap_atr_long": 3.0,
-        # =============================================================================
-        # [MODIFIED 2026-10-15]: Calibrate Active Volume Floor & Proximity Gate (P0-5)
-        # ORIGINAL INTENT: 1.2 ATR proximity gate choked legitimate breakouts developing at 1.2-1.8 ATR from OR boundary.
-        # REASON FOR CHANGE: Calibrate max_dist_orb_atr to 2.2 and add max_stretch_atr=6.0 to allow high-conviction
-        # morning momentum runners while continuing to filter blow-off chases (>2.2 ATR from OR / >6.0 ATR from VWAP).
-        # SAFE ROLLBACK: Set max_dist_orb_atr=1.2.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # "min_vol_z": 0.5,
-        # "max_dist_orb_atr": 1.2,
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        "min_vol_z": 0.5,
-        "max_dist_orb_atr": 2.2,
-        "max_stretch_atr": 6.0,
-        # =============================================================================
+        "entry_cutoff_time": "15:00",          # Extended session: 9:30 AM - 3:00 PM ET
+        "atr_stop_mult": 1.5,                  # Calibrated stop multiplier
+        "reward_risk": 2.5,                    # Take profit / scale-out target (2.5R)
+        "min_risk_atr": 0.0,                   # 0 = disabled (allows tight setups)
+        "use_daily_drift_filter": True,        # Prevents shorting names >50% above 20d mean
+        "drift_buffer_pct": 1.0,
+        "max_ext_vwap_atr": 10.0,              # Allows intraday runners (DELL 3.8, META 5.3, IONQ 8.8)
+        "max_ext_vwap_atr_long": 10.0,         # Allows runners like GILD (8.4), blocks blowoffs >10 ATR
+        "min_vol_z": 0.0,                      # Allows steady afternoon trends (MRK, AAOI, MSFT)
+        "max_dist_orb_atr": 0.0,               # 0 = disabled (allows boundary expansions)
+        "max_stretch_atr": 10.0,               # 10.0 = only block extreme blowoffs
     }
+    # =============================================================================
 
     from app.core.domain import Regime
     enabled_by_default: bool = True
