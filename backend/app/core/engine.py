@@ -774,17 +774,17 @@ class TradingEngine:
                 # top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:50]
                 # -----------------------------------------------------------------------------
                 # =============================================================================
-                # [MODIFIED 2026-10-15]: Calibrate Dynamic Movers Cap to 22 (35 Total Watchlist Capacity)
-                # ORIGINAL INTENT: top_scan_movers was capped at [:15] for a 28-symbol total ceiling.
-                # REASON FOR CHANGE: Harmonize with scanner.py _TARGET_SYMBOLS = 22 so that
-                # 13 pinned core anchors + 22 dynamic movers reach the optimal 35-symbol capacity.
-                # SAFE ROLLBACK: Set slice back to [:15].
+                # [MODIFIED 2026-10-15]: Revert Dynamic Movers Cap from [:22] back to [:15]
+                # ORIGINAL INTENT: Slice was expanded to [:22] to test 35 total symbols.
+                # REASON FOR CHANGE: Reverting to [:15] cap to prevent watchlist dilution
+                # and avoid trading lower-conviction secondary movers during midday sessions.
+                # SAFE ROLLBACK: Previous code preserved below.
                 # -----------------------------------------------------------------------------
                 # [PREVIOUS CODE - PRESERVED]:
-                # top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:15]
+                # top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:22]
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:22]
+                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:15]
                 # =============================================================================
                 self._session_movers = set(top_scan_movers)
                 symbols = list(dict.fromkeys(sorted(self.pinned_symbols) + top_scan_movers + sorted(protected)))
