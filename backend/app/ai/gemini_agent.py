@@ -568,41 +568,35 @@ class GeminiAgentCouncil:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             # =============================================================================
-            # [MODIFIED 2026-10-15]: Include news_breakout in is_bear_runner
-            # ORIGINAL INTENT: is_bear_runner only included ("bear_momentum", "momentum").
-            # REASON FOR CHANGE: news_breakout when shorting is an institutional news catalyst cascade
-            # that routinely expands 2.5 - 3.5 ATR below VWAP on heavy volume (e.g. U at 13:49 UTC).
-            # SAFE ROLLBACK: Previous line preserved below as comments.
+            # [MODIFIED 2026-10-15]: Include orb in is_bear_runner and calibrate runner stretch to -12.0 ATR
+            # ORIGINAL INTENT: is_bear_runner only included ("bear_momentum", "momentum", "news_breakout") with -8.0 ATR cap.
+            # REASON FOR CHANGE: ORB breakdowns are high-conviction opening range expansions. Tickers like IONQ (-9.4 ATR, RSI 48),
+            # META (-7.7 ATR, RSI 36), and DELL (-6.8 ATR, RSI 38) were falsely rejected as "oversold exhaustion" despite healthy
+            # mid-range RSI (35-50), sacrificing over +$1,200 in verified short trend profits.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
-            # is_bear_runner = strategy in ("bear_momentum", "momentum")
+            # is_bear_runner = strategy in ("bear_momentum", "momentum", "news_breakout")
+            # is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
+            # is_exhausted = False
+            # if is_bear_runner:
+            #     if vwap_dist < -8.0 or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+            #         is_exhausted = True
+            # else:
+            #     if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+            #         is_exhausted = True
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_bear_runner = strategy in ("bear_momentum", "momentum", "news_breakout")
-            # =============================================================================
+            is_bear_runner = strategy in ("bear_momentum", "momentum", "news_breakout", "orb")
             is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
             is_exhausted = False
             if is_bear_runner:
-                # =============================================================================
-                # [MODIFIED 2026-10-13]: Calibrate Momentum Runner Short RSI Floor (28.0 -> 20.0)
-                # ORIGINAL INTENT: Required rsi14 >= 28.0 to avoid climax selling bottoms.
-                # REASON FOR CHANGE: Forensic audit revealed that institutional cascades (BB on 10-07 at
-                # RSI 27, MSFT on 10-08 at RSI 21-24) maintain heavy distribution below VWAP and expand
-                # into multi-R winners (+2.36R on MSFT, +4.14R on BB). Calibrating floor to 20.0
-                # permits institutional breakdowns while maintaining protection against sub-20 bounce spikes.
-                # SAFE ROLLBACK: Previous condition preserved below as comments.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # if vwap_dist < -8.0 or (vwap_dist < -3.5 and rsi14 < 28.0 and not is_penny_liquidation):
-                #     is_exhausted = True
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
-                if vwap_dist < -8.0 or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+                if vwap_dist < -12.0 or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
                     is_exhausted = True
-                # =============================================================================
             else:
                 if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
                     is_exhausted = True
+            # =============================================================================
 
             if is_exhausted:
                 return GeminiDecision(

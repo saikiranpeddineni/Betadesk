@@ -52,9 +52,22 @@ if (Test-Path $envFile) {
 
 # 4. Quantitative Runtime Defaults for Feature Flags (if missing from .env)
 $defaults = [ordered]@{
+    # =============================================================================
+    # [MODIFIED 2026-10-15]: Align Launcher Fallbacks with Two-Step Peak-R Ladder
+    # ORIGINAL INTENT: BOT_ALL_OR_NOTHING_EXIT=1, BOT_BANK_1R=0.
+    # REASON FOR CHANGE: Enforce P0-2 and P0-3 1R banking and green floor protection.
+    # SAFE ROLLBACK: Previous lines preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # "BOT_RUNNER_LADDER"       = "1"
+    # "BOT_ALL_OR_NOTHING_EXIT" = "1"
+    # "BOT_BANK_1R"             = "0"
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     "BOT_RUNNER_LADDER"       = "1"
-    "BOT_ALL_OR_NOTHING_EXIT" = "1"
-    "BOT_BANK_1R"             = "0"
+    "BOT_ALL_OR_NOTHING_EXIT" = "0"
+    "BOT_BANK_1R"             = "1"
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-06]: Calibrate runner ladder and breakeven arm thresholds
     # ORIGINAL INTENT: BOT_LADDER_ARM_R was 2.0, BUFFER_R was 1.0, BE_ARM_R was 1.00.

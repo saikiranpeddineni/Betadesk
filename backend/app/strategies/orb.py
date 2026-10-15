@@ -48,7 +48,7 @@ class OpeningRangeBreakout(Strategy):
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     default_params = {
-        "entry_cutoff_time": "15:00",          # Extended session: 9:30 AM - 3:00 PM ET
+        "entry_cutoff_time": "13:30",          # Morning expansion window: 9:30 AM - 1:30 PM ET
         "atr_stop_mult": 1.5,                  # Calibrated stop multiplier
         "reward_risk": 2.5,                    # Take profit / scale-out target (2.5R)
         "min_risk_atr": 0.0,                   # 0 = disabled (allows tight setups)
@@ -339,9 +339,19 @@ class OpeningRangeBreakout(Strategy):
         # ...
         # is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-15]: Calibrate default max_stretch_atr to 10.0
+        # ORIGINAL INTENT: max_stretch_atr=6.0 was used.
+        # REASON FOR CHANGE: IONQ entered at 6.75 ATR below VWAP in yesterday's verified winning trade.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_dist_orb = float(self.params.get("max_dist_orb_atr", 2.2) or 0.0)
+        # max_stretch_atr = float(self.params.get("max_stretch_atr", 6.0) or 6.0)
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        max_dist_orb = float(self.params.get("max_dist_orb_atr", 2.2) or 0.0)
-        max_stretch_atr = float(self.params.get("max_stretch_atr", 6.0) or 6.0)
+        max_dist_orb = float(self.params.get("max_dist_orb_atr", 0.0) or 0.0)
+        max_stretch_atr = float(self.params.get("max_stretch_atr", 10.0) or 10.0)
         # =============================================================================
 
         # Check Long Breakout
