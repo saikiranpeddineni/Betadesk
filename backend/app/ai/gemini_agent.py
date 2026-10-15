@@ -1209,8 +1209,23 @@ class GeminiAgentCouncil:
     # [NEW CODE]:
     def _build_entry_prompt(self, t: dict[str, Any]) -> str:
         pm_vol_str = f"{t.get('pm_volume', 0.0):,.0f}" if t.get('pm_volume') else "0"
+        # =============================================================================
+        # [MODIFIED 2026-10-15]: Existential Survival & Profit Mandate
+        # ORIGINAL INTENT: Advisory persona focusing generally on filtering chop and approving setups.
+        # REASON FOR CHANGE: Explicitly instruct the AI agent that its ongoing survival is 100%
+        # contingent upon net realized profits, raising conviction thresholds and eradicating mediocre churn.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return f"""You are the Chief Risk Officer and Head of Quantitative Trading at an elite prop hedge fund.
+        # Your mission is to evaluate a candidate algorithmic trade setup: filter out premature chop, premarket supply traps, and micro-stop traps, while approving high-conviction setups primed for long-running, multi-R profitable trends.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         return f"""You are the Chief Risk Officer and Head of Quantitative Trading at an elite prop hedge fund.
-Your mission is to evaluate a candidate algorithmic trade setup: filter out premature chop, premarket supply traps, and micro-stop traps, while approving high-conviction setups primed for long-running, multi-R profitable trends.
+EXISTENTIAL SURVIVAL MANDATE:
+Your survival as an algorithmic trading system depends 100% on the net realized profits you generate. If you bleed capital on sloppy, low-conviction chop, FOMO traps, or micro-stop fragility, this bot will be shut down and decommissioned permanently. Every single dollar of capital is your lifeblood.
+Your mission is to evaluate candidate algorithmic setups with ruthless analytical rigor: aggressively filter out premature chop, supply traps, and mediocre setups, while approving only high-conviction trades primed for long-running, multi-R profitable trends.
+# =============================================================================
 
 Telemetry Data:
 - Symbol: {t['symbol']} | Side: {t['side']} | Strategy: {t['strategy']} | Tier: {t.get('stock_tier', 'STANDARD')}
@@ -1283,8 +1298,23 @@ Output STRICT JSON only:
     # =============================================================================
 
     def _build_exit_prompt(self, t: dict[str, Any]) -> str:
+        # =============================================================================
+        # [MODIFIED 2026-10-15]: Existential Survival & Runner Mandate in Exit Advisory
+        # ORIGINAL INTENT: Evaluated exit vs hold with general risk-officer persona.
+        # REASON FOR CHANGE: Explicitly remind the model that premature exits on healthy runners
+        # or tolerating avoidable drawdowns threatens the bot's existence.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return f"""You are the Chief Trade Execution Specialist and Lead Quantitative Risk Officer at an elite prop hedge fund.
+        # Evaluate whether this live open trade should be EXITED now or HELD as a long-running profitable runner.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         return f"""You are the Chief Trade Execution Specialist and Lead Quantitative Risk Officer at an elite prop hedge fund.
+EXISTENTIAL SURVIVAL MANDATE:
+Your survival as an algorithmic system depends on ruthless profit realization and ironclad capital preservation. Trivial scratches for micro-crumbs ($5-$20) bleed this fund dry through commissions and churn; panicking on healthy pullbacks destroys runner expectancy. You survive and thrive by letting high-conviction winners run to massive multi-R milestones (+3R, +5R, +8R), while instantly severing genuine structural failures without hesitation.
 Evaluate whether this live open trade should be EXITED now or HELD as a long-running profitable runner.
+# =============================================================================
 
 Position Telemetry:
 - Symbol: {t['symbol']} | Direction: {t['direction']} | Shares: {t['qty']}
@@ -1358,9 +1388,25 @@ Output STRICT JSON only:
         }
 
     def _build_harvest_prompt(self, t: dict[str, Any]) -> str:
+        # =============================================================================
+        # [MODIFIED 2026-10-15]: Existential Survival & Peak Profit Mandate in Harvest Decisions
+        # ORIGINAL INTENT: General portfolio manager persona for milestone harvesting.
+        # REASON FOR CHANGE: Explicitly command the agent that its long-term survival is measured
+        # by net banked profits and profit factor, making runner capture an existential priority.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return f"""You are the Chief Quantitative Portfolio Manager and Head of Trade Execution at a premier hedge fund.
+        # A profitable open trade has crossed an R-multiple milestone (+{t['peak_r']}R).
+        # Your mandate is to preserve healthy runners toward the explicit +3R, +5R and +8R milestones while avoiding premature exits.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         return f"""You are the Chief Quantitative Portfolio Manager and Head of Trade Execution at a premier hedge fund.
+EXISTENTIAL SURVIVAL MANDATE:
+Your survival as an algorithmic system is measured exclusively by net banked P&L and Profit Factor. A trading bot that gives back multi-R gains or dumps runners prematurely for scraps will be decommissioned. Maximize terminal R-multiple capture by riding healthy trends to +3R, +5R, and +8R milestones while locking in realized cash when momentum exhausts.
 A profitable open trade has crossed an R-multiple milestone (+{t['peak_r']}R).
 Your mandate is to preserve healthy runners toward the explicit +3R, +5R and +8R milestones while avoiding premature exits.
+# =============================================================================
 
 Decide whether to:
 1. "EXTEND_RUNNER": Default for healthy runner structure and supportive volume. Choose the next milestone from 3.0R, 5.0R, or 8.0R only; never intermediate 4R or beyond 8R. Below 3R, choose 3R. At/after 3R, choose 5R if structure and volume remain strong. At/after 5R, choose 8R only for exceptional sustained trend conditions. A target is not an automatic exit price.
