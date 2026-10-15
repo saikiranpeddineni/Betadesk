@@ -165,9 +165,18 @@ class RiskConfig(BaseModel):
     # WHY: $15k/min dollar volume floor filters completely dead zero-bid traps with 5%+ spread slippage,
     # while fully accommodating active penny stocks and liquid momentum breakouts
     min_avg_dollar_volume: float = Field(15000.0, ge=0.0)
-    # WHY: Raw 1-min ATR stops under 0.50% (e.g. 0.11% on XLK, 0.28% on BA) get clipped by normal market noise,
-    # leaving massive +5R to +8R rallies on the table. A 0.60% minimum cushion gives runners breathing room.
-    min_stop_pct: float = Field(0.60, ge=0.0)
+    # =============================================================================
+    # [MODIFIED 2026-10-15]: Calibrate default min_stop_pct to 0.45 (align with large-cap ORB structural stops)
+    # ORIGINAL INTENT: 0.60% minimum cushion prevented crumb stops, but caused sub-floor rejection on mega-caps (MSFT, MRK, SPY).
+    # REASON FOR CHANGE: 0.45% allows valid mega-cap structural stops while still filtering sub-0.30% penny micro-stops.
+    # SAFE ROLLBACK: Restore min_stop_pct = Field(0.60, ge=0.0)
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # min_stop_pct: float = Field(0.60, ge=0.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    min_stop_pct: float = Field(0.45, ge=0.0)
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-14]: Default Sub-Floor Stop Rejection (P0-1)
     # ORIGINAL INTENT: Sub-floor stops were silently rewritten/widened by default.
@@ -414,7 +423,18 @@ class Settings(BaseSettings):
     # [NEW CODE]:
     entry_order_type: str = Field("marketable_limit", validation_alias="ENTRY_ORDER_TYPE")
     entry_block_windows: str = Field("09:30-09:45", validation_alias="ENTRY_BLOCK_WINDOWS")
-    min_stop_pct: float = Field(0.60, validation_alias="MIN_STOP_PCT")
+    # =============================================================================
+    # [MODIFIED 2026-10-15]: Calibrate Settings min_stop_pct default to 0.45
+    # ORIGINAL INTENT: 0.60 default caused rejection of valid large-cap ORB structural stops.
+    # REASON FOR CHANGE: 0.45 satisfies Gemini Council >= 0.45% rule while allowing mega-cap trades.
+    # SAFE ROLLBACK: Set Field(0.60, validation_alias="MIN_STOP_PCT")
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # min_stop_pct: float = Field(0.60, validation_alias="MIN_STOP_PCT")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    min_stop_pct: float = Field(0.45, validation_alias="MIN_STOP_PCT")
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-14]: Default Sub-Floor Stop Rejection in Settings (P0-1)
     # ORIGINAL INTENT: Settings lacked reject_sub_floor_stops, causing risk_config to use defaults.

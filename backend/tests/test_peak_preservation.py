@@ -350,6 +350,62 @@ def test_odd_lot_runner_records_rung_without_spinning(monkeypatch):
     assert asyncio.run(run())
 
 
+def test_odd_lot_runner_closes_fully_at_5r(monkeypatch):
+    """A 1-share runner (e.g. from a 2-share entry that banked 1 share at 1R)
+    must execute 100% full close when reaching +5.0R."""
+    monkeypatch.delenv("BOT_ALL_OR_NOTHING_EXIT", raising=False)
+    monkeypatch.delenv("BOT_BANK_1R", raising=False)
+
+    async def run():
+        b = PaperBroker(starting_cash=100_000, slippage_bps=0, fill_market_on="immediate")
+        eng = _mk_engine(b)
+        t0 = NOW
+        b.update_price("SYM", 100.0, t0)
+
+        # 2-share entry ($2 risk per share)
+        entry = await b.submit(OrderRequest(symbol="SYM", side=OrderSide.BUY, qty=2,
+                                            order_type=OrderType.MARKET, stop_loss=98.0,
+                                            strategy="momentum", reason="entry"))
+        eng.recent_orders.appendleft(entry)
+        await eng._drain_fills(t0)
+
+        # +1.2R: 1R bank sells 1 share, leaving a 1-share runner
+        b12 = _bar(101.5, 102.4, 101.0, 102.4)
+        b.process_bar("SYM", b12, t0 + timedelta(minutes=1))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b12])})
+        await eng._drain_fills(t0 + timedelta(minutes=1))
+        assert (await b.positions())[0].qty == pytest.approx(1.0)
+        assert 1.0 in eng._harvest_rungs_hit.get("SYM", set())
+
+        # +5.0R: 1-share runner must execute 100% full exit (not skipped by pos_qty < 2)
+        b50 = _bar(109.0, 110.0, 108.5, 110.0)
+        b.process_bar("SYM", b50, t0 + timedelta(minutes=2))
+        await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b50])})
+        # =============================================================================
+        # [MODIFIED 2026-10-15]: Lifecycle Purge Assertion Alignment
+        # ORIGINAL INTENT: Asserted 5.0 in _harvest_rungs_hit after _drain_fills.
+        # REASON FOR CHANGE: Commit 676db8a purges _harvest_rungs_hit upon position close in _drain_fills
+        # to prevent stale state inheritance. Assert rung mark before drain, and clean closure after drain.
+        # SAFE ROLLBACK: Previous assertions preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # await eng._drain_fills(t0 + timedelta(minutes=2))
+        # assert len(await b.positions()) == 0, "1-share runner must be 100% closed at +5.0R"
+        # assert 5.0 in eng._harvest_rungs_hit.get("SYM", set())
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        assert 5.0 in eng._harvest_rungs_hit.get("SYM", set()), "rung 5.0 must be recorded on harvest"
+        await eng._drain_fills(t0 + timedelta(minutes=2))
+        assert len(await b.positions()) == 0, "1-share runner must be 100% closed at +5.0R"
+        # Lifecycle purge confirms rungs cleared upon position close
+        assert "SYM" not in eng._harvest_rungs_hit
+        # =============================================================================
+        assert eng.portfolio.realized_pnl > 10.0
+        return True
+
+    assert asyncio.run(run())
+
+
 def test_all_or_nothing_peak_r_harvest_at_multi_r(monkeypatch):
     """Verify that All-or-Nothing mode executes 100% position exit at >= 2.0R when harvest is called."""
     monkeypatch.setenv("BOT_ALL_OR_NOTHING_EXIT", "1")

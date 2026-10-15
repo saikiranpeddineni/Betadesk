@@ -3174,10 +3174,33 @@ class TradingEngine:
                             break
 
                     if target_rung is not None:
-                        if pos_qty < 2:
-                            # (2026-10-15: odd-lot runner — 1 share cannot split. Record the
-                            # rung so has_unhit_rung stops re-firing Gemini every tick; the
-                            # floor ratchet below remains the sole protection.)
+                        # =============================================================================
+                        # [MODIFIED 2026-10-15]: Odd-Lot 1R Split vs. 5R Full Harvest Disentanglement
+                        # ORIGINAL INTENT: Guard `if pos_qty < 2:` prevented splitting 1-share positions at 1R,
+                        # but accidentally intercepted 5R full liquidations as well, leaving 1-share runners
+                        # unharvested at peak.
+                        # REASON FOR CHANGE: Restrict `pos_qty < 2` guard strictly to `target_rung == 1.0`
+                        # so that 1-share positions do not split or churn commissions at 1R, while allowing
+                        # 5.0R to execute 100% full liquidation on any size (including 1-share runners).
+                        # SAFE ROLLBACK: Previous guard preserved below as comments.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # if pos_qty < 2:
+                        #     # (2026-10-15: odd-lot runner — 1 share cannot split. Record the
+                        #     # rung so has_unhit_rung stops re-firing Gemini every tick; the
+                        #     # floor ratchet below remains the sole protection.)
+                        #     sym_rungs.add(target_rung)
+                        #     bank_qty = 0.0  # skip the sale block below
+                        #     self._persist_runtime_state()
+                        # elif target_rung == 1.0:
+                        #     bank_qty = float(int(pos_qty // 2))
+                        #     rung_desc = "1R Bank (50%)"
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        if target_rung == 1.0 and pos_qty < 2:
+                            # (2026-10-15: odd-lot runner — 1 share cannot split for a 50% bank.
+                            # Record the rung so has_unhit_rung stops re-firing Gemini every tick,
+                            # avoiding commission drag, while the floor ratchet protects the full share.)
                             sym_rungs.add(target_rung)
                             bank_qty = 0.0  # skip the sale block below
                             self._persist_runtime_state()

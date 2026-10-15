@@ -45,14 +45,20 @@ class OpeningRangeBreakout(Strategy):
         # a 2.0 cap was rejected -- it blocked that runner (-$328).
         "max_ext_vwap_atr_long": 3.0,
         # =============================================================================
-        # [MODIFIED 2026-10-14]: Default Active Volume Floor & Proximity Gate (P0-5)
-        # ORIGINAL INTENT: Volume floor was commented out and proximity had no default in default_params.
-        # REASON FOR CHANGE: Enforce P0-5: active 0.5 volume Z floor and 1.2 ATR boundary proximity gate.
-        # SAFE ROLLBACK: Set min_vol_z=0.0 and max_dist_orb_atr=0.0.
+        # [MODIFIED 2026-10-15]: Calibrate Active Volume Floor & Proximity Gate (P0-5)
+        # ORIGINAL INTENT: 1.2 ATR proximity gate choked legitimate breakouts developing at 1.2-1.8 ATR from OR boundary.
+        # REASON FOR CHANGE: Calibrate max_dist_orb_atr to 2.2 and add max_stretch_atr=6.0 to allow high-conviction
+        # morning momentum runners while continuing to filter blow-off chases (>2.2 ATR from OR / >6.0 ATR from VWAP).
+        # SAFE ROLLBACK: Set max_dist_orb_atr=1.2.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "min_vol_z": 0.5,
+        # "max_dist_orb_atr": 1.2,
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         "min_vol_z": 0.5,
-        "max_dist_orb_atr": 1.2,
+        "max_dist_orb_atr": 2.2,
+        "max_stretch_atr": 6.0,
         # =============================================================================
     }
 
@@ -322,17 +328,20 @@ class OpeningRangeBreakout(Strategy):
         pm_low = getattr(ctx, "pm_low", None) or getattr(ctx.facts, "pm_low", None)
 
         # =============================================================================
-        # [MODIFIED 2026-10-14]: Calibrate ORB Boundary Proximity Gate (P0-5)
-        # ORIGINAL INTENT: 1.5 ATR proximity threshold blocked legitimate breakout entries around 1.9 ATR.
-        # REASON FOR CHANGE: Calibrate to 2.2 ATR to filter extreme blowoff chases (>2.2 ATR) without
-        # over-restricting natural breakout development.
-        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # [MODIFIED 2026-10-15]: Calibrate ORB Boundary Proximity & Stretch Gate (P0-5, P1-16)
+        # ORIGINAL INTENT: 1.2 ATR boundary proximity and 3.5 ATR stretch from VWAP blocked valid momentum runners.
+        # REASON FOR CHANGE: Calibrate max_dist_orb to 2.2 ATR and max_stretch_atr to 6.0 to allow high-conviction
+        # morning momentum breakouts while continuing to reject severe blow-off chases.
+        # SAFE ROLLBACK: Set max_dist_orb_atr=1.2, max_stretch_atr=3.5.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # max_dist_orb = float(self.params.get("max_dist_orb_atr", 2.2) or 0.0)
+        # max_dist_orb = float(self.params.get("max_dist_orb_atr", 1.2) or 0.0)
+        # ...
+        # is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        max_dist_orb = float(self.params.get("max_dist_orb_atr", 1.2) or 0.0)
+        max_dist_orb = float(self.params.get("max_dist_orb_atr", 2.2) or 0.0)
+        max_stretch_atr = float(self.params.get("max_stretch_atr", 6.0) or 6.0)
         # =============================================================================
 
         # Check Long Breakout
@@ -341,21 +350,10 @@ class OpeningRangeBreakout(Strategy):
                 return None
             if max_ext_long > 0 and ext_atr > max_ext_long:
                 return None
-            # =============================================================================
-            # [MODIFIED 2026-10-14]: Unconditional Boundary Proximity & Location Assessment (P0-5, P1-16)
-            # ORIGINAL INTENT: Boundary proximity was conditioned on max_ext_long > 0.
-            # REASON FOR CHANGE: Enforce P0-5 strict 1.2 ATR proximity gate and P1-16 location assessment.
-            # SAFE ROLLBACK: Previous lines preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # if max_ext_long > 0 and max_dist_orb > 0 and atr > 0 and (close - or_high) > max_dist_orb * atr:
-            #     return None
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
             if max_ext_long > 0:
                 if max_dist_orb > 0 and atr > 0 and (close - or_high) > max_dist_orb * atr:
                     return None
-                is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
+                is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=max_stretch_atr)
                 if not is_sound:
                     return None
             # =============================================================================
@@ -418,7 +416,16 @@ class OpeningRangeBreakout(Strategy):
             if max_ext > 0:
                 if max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
                     return None
-                is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
+                # [MODIFIED 2026-10-15]: Calibrate short stretch to max_stretch_atr (6.0)
+                # ORIGINAL INTENT: max_stretch_atr=3.5 blocked large-cap short momentum runners (DELL, IONQ, META).
+                # SAFE ROLLBACK: Set max_stretch_atr=3.5
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=max_stretch_atr)
+                # =============================================================================
                 if not is_sound:
                     return None
             # =============================================================================
