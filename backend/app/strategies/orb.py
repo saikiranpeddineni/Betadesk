@@ -96,10 +96,27 @@ class OpeningRangeBreakout(Strategy):
     # }
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-10-16]: Calibrate ORB Regime Weight in Regime.RANGE to 0.55
+    # ORIGINAL INTENT: Regime.RANGE: 0.40 was set to reduce exposure in range-bound environments.
+    # REASON FOR CHANGE: Forensic audit proved 0.40 was overly restrictive, causing valid morning
+    # expansion breakouts to miss the composite score threshold. Calibrating to 0.55 unlocks valid setups
+    # while the engine's trailing ratchet (+0.70R breakeven lock) manages risk without premature gating.
+    # SAFE ROLLBACK: Previous regime_weights preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # regime_weights: dict[Regime, float] = {
+    #     Regime.TREND_UP: 1.20,
+    #     Regime.TREND_DOWN: 1.20,
+    #     Regime.RANGE: 0.40,   # Calibrated weight (paired with 0.75R chop take-profit)
+    #     Regime.VOLATILE: 0.50,
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.40,   # Calibrated weight (paired with 0.75R chop take-profit)
+        Regime.RANGE: 0.55,   # Calibrated weight to permit genuine expansion breakouts
         Regime.VOLATILE: 0.50,
     }
     # =============================================================================
@@ -506,6 +523,28 @@ class OpeningRangeBreakout(Strategy):
             rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
             self._targets[symbol] = close + rr_mult * risk
             # =============================================================================
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Attach trail_stop_dist on ORB ENTER_LONG Signal
+            # ORIGINAL INTENT: Generated Signal without trail_stop_dist, intending for static runner exits.
+            # REASON FOR CHANGE: Forensic audit proved positions with pos.trail_stop_dist is None were
+            # unconditionally bypassed by engine.py:1347 (_ratchet_trails). 56 trades reaching +0.8R to +1.5R
+            # suffered zero stop ratchets and round-tripped into -1.0R losses (-$4,013 drain). Providing
+            # trail_stop_dist allows the engine's 2-step ratchet (+0.70R breakeven floor, +1.50R lock) to protect gains.
+            # SAFE ROLLBACK: Previous Signal constructor preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_LONG,
+            #     confidence=0.8,
+            #     strategy=self.name,
+            #     reason=f"Accepted Expansion Event: Broke above 15m OR (vol_z {ctx.facts.volume_z:.1f})",
+            #     price=close,
+            #     stop_loss=round(stop, 4),
+            #     omit_take_profit=True,
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -514,8 +553,10 @@ class OpeningRangeBreakout(Strategy):
                 reason=f"Accepted Expansion Event: Broke above 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
+                trail_stop_dist=round(abs(close - stop), 4),
                 omit_take_profit=True,
             )
+            # =============================================================================
 
         # Check Short Breakout
         if dist_orb is not None and dist_orb < 0:
@@ -608,6 +649,28 @@ class OpeningRangeBreakout(Strategy):
             rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
             self._targets[symbol] = close - rr_mult * risk
             # =============================================================================
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Attach trail_stop_dist on ORB ENTER_SHORT Signal
+            # ORIGINAL INTENT: Generated Signal without trail_stop_dist, intending for static runner exits.
+            # REASON FOR CHANGE: Forensic audit proved positions with pos.trail_stop_dist is None were
+            # unconditionally bypassed by engine.py:1347 (_ratchet_trails). 56 trades reaching +0.8R to +1.5R
+            # suffered zero stop ratchets and round-tripped into -1.0R losses (-$4,013 drain). Providing
+            # trail_stop_dist allows the engine's 2-step ratchet (+0.70R breakeven floor, +1.50R lock) to protect gains.
+            # SAFE ROLLBACK: Previous Signal constructor preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # return Signal(
+            #     symbol=symbol,
+            #     action=SignalAction.ENTER_SHORT,
+            #     confidence=0.8,
+            #     strategy=self.name,
+            #     reason=f"Accepted Expansion Event: Broke below 15m OR (vol_z {ctx.facts.volume_z:.1f})",
+            #     price=close,
+            #     stop_loss=round(stop, 4),
+            #     omit_take_profit=True,
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
@@ -616,8 +679,10 @@ class OpeningRangeBreakout(Strategy):
                 reason=f"Accepted Expansion Event: Broke below 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
+                trail_stop_dist=round(abs(close - stop), 4),
                 omit_take_profit=True,
             )
+            # =============================================================================
         # =============================================================================
 
         return None

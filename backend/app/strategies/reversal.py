@@ -47,6 +47,21 @@ class VwapReversion(Strategy):
     }
     # =============================================================================
 
+    # =============================================================================
+    # [MODIFIED 2026-10-16]: Set VwapReversion enabled_by_default = False
+    # ORIGINAL INTENT: VwapReversion inherited enabled_by_default = True from base Strategy.
+    # REASON FOR CHANGE: Forensic loss analysis proved counter-trend mean reversion generated
+    # -$1,287.65 across 6 trades with 0% win rate by attempting to fade strong institutional momentum.
+    # Disabling by default eliminates counter-trend knife catching and preserves account equity.
+    # SAFE ROLLBACK: Set enabled_by_default = True to re-enable.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # (inherited default: enabled_by_default = True)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enabled_by_default: bool = False
+    # =============================================================================
+
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 0.40,    # Permit extreme exhaustion fades

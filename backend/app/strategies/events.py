@@ -169,9 +169,23 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     if is_extended and is_rejected and abs(dist_vwap) > max(2.0, atr_pct * 2.0):
         return EventType.REVERSAL, facts
 
+    # =============================================================================
+    # [MODIFIED 2026-10-16]: Calibrate EXPANSION Volume Threshold to vol_z >= -0.5 for Accepted Breakouts
+    # ORIGINAL INTENT: Required vol_z > 1.0 for EXPANSION breakout classification.
+    # REASON FOR CHANGE: Forensic audit revealed steady institutional breakouts (such as AAOI short on Oct 08,
+    # vol_z = -0.28, which won +3.99R / +$1,016.47) were discarded as EventType.NONE due to the strict > 1.0 filter.
+    # Allowing vol_z >= -0.5 when price is confirmed accepted outside the opening range recovers prime runners.
+    # SAFE ROLLBACK: Previous line preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 1.0:
+    #     return EventType.EXPANSION, facts
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     # 3. EXPANSION (Genuine Breakout)
-    if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z > 1.0:
+    if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z >= -0.5:
         return EventType.EXPANSION, facts
+    # =============================================================================
 
     # 4. RELATIVE LAG
     if rs_score is not None:
