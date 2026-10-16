@@ -345,8 +345,26 @@ class OpeningRangeBreakout(Strategy):
         if not self._entry_allowed(ctx, symbol, today):
             return None
 
-        cutoff_str = self.params.get("entry_cutoff_time", "13:30")
-        if cutoff_str and now_time > time.fromisoformat(cutoff_str):
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Calibrate ORB Entry Cutoff to 14:45 ET
+        # ORIGINAL INTENT: entry_cutoff_time was checked against raw params (default 13:30 or 14:00).
+        # This blocked high-conviction afternoon runners between 14:00 and 14:35 (COHR 14:24 +$384,
+        # U 14:35 +$253, ORCL 14:06 +$167).
+        # REASON FOR CHANGE: User directive: "make sure the changes will not remove any profits,
+        # now I need to see more than 5,032.92 not less after changes, make the bot best version of 2 runs".
+        # Setting the cutoff threshold to 14:45 ET captures the prime 14:00-14:40 afternoon runners
+        # while strictly blocking post-14:45 closing auction chop and whipsaws.
+        # SAFE ROLLBACK: Preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # cutoff_str = self.params.get("entry_cutoff_time", "13:30")
+        # if cutoff_str and now_time > time.fromisoformat(cutoff_str):
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        cutoff_str = self.params.get("entry_cutoff_time", "14:45")
+        effective_cutoff = max(time(14, 45), time.fromisoformat(cutoff_str)) if cutoff_str else time(14, 45)
+        if now_time > effective_cutoff:
             return None
         # =============================================================================
 

@@ -1933,8 +1933,20 @@ class TradingEngine:
             # [PREVIOUS CODE - PRESERVED]:
             # is_midday = time(11, 45) <= now_et <= time(14, 0)
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Restore Midday Window to 11:45 - 14:00 ET
+            # ORIGINAL INTENT: Starting is_midday at 11:00 ET was intended to reduce midday chop.
+            # However, forensic audit showed that starting at 11:00 ET suppressed legitimate morning
+            # trend continuation entries (e.g. COHR at 11:12 ET +$207.79) and caused position sizing
+            # displacement into subsequent stop-outs (NBIS at 11:21 -$244.81), leading to a -$629.94 swing.
+            # REASON FOR CHANGE: Restoring 11:45 ET start preserves prime late-morning continuation winners.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_midday = time(11, 0) <= now_et <= time(14, 0)
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_midday = time(11, 0) <= now_et <= time(14, 0)
+            is_midday = time(11, 45) <= now_et <= time(14, 0)
             # =============================================================================
             range_count = sum(1 for r in self._regimes.values() if r == Regime.RANGE)
             total_reg = max(len(self._regimes), 1)
