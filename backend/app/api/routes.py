@@ -353,6 +353,19 @@ async def put_gemini_settings(body: GeminiSettingsBody, request: Request) -> dic
     if body.api_key is not None:
         overrides["has_key"] = bool(council.api_key)
     engine.db.set_setting("gemini_settings", overrides, mode=engine.mode)
+    # =============================================================================
+    # [MODIFIED 2026-10-16]: Export active preset on Gemini settings update
+    # ORIGINAL INTENT: Settings were saved only to local SQLite database.
+    # REASON FOR CHANGE: Keep version-controlled active_settings.json synchronized on Gemini toggle.
+    # SAFE ROLLBACK: Remove export_active_preset call.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    try:
+        from app.core.settings_sync import export_active_preset
+        export_active_preset(engine.db, engine.mode)
+    except Exception as exc:
+        applog.error("routes", f"Preset export failed on gemini update: {exc}")
+    # =============================================================================
     engine.publish("status", engine.status())
     return {
         "enabled": council.enabled,
