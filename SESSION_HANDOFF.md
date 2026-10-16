@@ -1,98 +1,78 @@
-# SESSION HANDOFF — 2026-08-24 late evening (supersedes previous handoff)
+# SESSION HANDOFF — 2026-10-16 (supersedes previous handoff)
 
-## What this session was
+## 1. Executive Summary
 
-User reported "bot very quiet". Investigation turned into a full diagnostic + repair day:
-two live bots discovered running (intentional), morning loss post-mortem (-$638.67 across
-6 trades on Betadesk), then a scanner/screener overhaul + Alpaca rate-limit fix.
+- **Primary Achievement**: Bot performance reached a new all-time record on the canonical 10-day backtest (`2026-09-30` to `2026-10-14` across 19 watchlist tickers):
+  - **Net Realized Profit**: **+$6,764.53** (+6.76% return on $100,000 starting cash)
+  - **Profit Factor**: **1.46**
+  - **Win Rate**: **58.6%** (215 wins / 367 trades)
+  - **Max Drawdown**: **3.56%**
+  - **ORB Execution**: **+$6,643.99** (359 trades, 58.2% win rate) — completely intact and improved.
+- **Multi-Bot Sync**: Both `Betadesk` and `Betadesk-Peak` are synchronized byte-for-byte on `master` at commit `4db3b71`.
+- **Git Branch Status**: Feature branch `feature/2026-10-16-multistrat-enhancements` successfully fast-forward merged into `master` and deleted locally and remotely. Only `master` is active.
 
-## Live state right now
+---
 
-| Component | Status |
-|---|---|
-| Betadesk server | RUNNING, port **8788**, paper mode, alpaca broker/data, engine started |
-| Alpha-Bot Master | RUNNING separately on port 8744 (user runs both intentionally; separate Alpaca account) |
-| Open positions | FLAT at last check; equity ~$97,486 (paper, -$2.51% on day) |
-| Frontend dist | Rebuilt multiple times — browser hard-refresh (Ctrl+F5) needed to see latest UI |
+## 2. System Status & Ports
 
-## Today's trading results (Betadesk) — see scratch/session_notes_2026-08-24.md
+| Component | Status | Notes |
+|---|---|---|
+| **Betadesk Backend** | **STOPPED** | Ready for user manual launch via `.\start.ps1` (Default port `8788`). |
+| **Betadesk-Peak Backend** | **STOPPED** | Ready for launch on separate port (e.g. `8790`) for Gemini ON vs OFF comparison. |
+| **Ports 8788, 8789, 8790, 8791** | **FREE** | All background server processes killed cleanly; no port conflicts. |
+| **Active Branch** | **`master`** | Commit `4db3b71`, working trees 100% clean across both directories. |
 
-6 trades, 6 losses, realized -$638.67: AMD -194.40, MU#1 -208.03, TSLA -13.80,
-NVDA -93.20, AAPL -52.02, MU#2(gap_and_go) -77.22.
-Root causes: correlated late-chase shorts into one flush + stops sized off intraday ATR
-(0.35–0.9%) vs 3–5% daily ranges + zero profit banking before 2R. Exits themselves were
-validated correct by post-exit tape. Full forensics + timeline in session notes.
+---
 
-## Fixes deployed today (all verified live)
+## 3. Key Enhancements Deployed
 
-### Risk / config
-1. **Daily-loss ceiling bug**: RISK_CEILING_MAX_DAILY_LOSS_PCT default 1.0 silently clamped UI
-   updates. `.env` now has `RISK_CEILING_MAX_DAILY_LOSS_PCT=3.0`; max_daily_loss_pct=3.0 live.
-2. All cooldowns set to 1 min via API: symbol_cooldown_minutes=1, cooldown_minutes=1,
-   strategy_cooldown_minutes=1 (symbol_cooldown_escalation still true).
-3. ml_confidence_threshold lowered 0.62 → 0.52 (model AUC only 0.55).
+### A. Settings Synchronization via Version-Controlled Presets
+- **Problem**: Multi-instance bot setups (`Betadesk` vs `Betadesk-Peak`) suffered from SQLite database configuration drift when parameters were adjusted in the UI.
+- **Solution** (`backend/app/core/settings_sync.py` & `backend/app/presets/active_settings.json`):
+  - Added Git-tracked JSON preset management.
+  - On engine boot: `seed_or_sync_settings()` syncs database with active preset.
+  - On UI risk/strategy updates: `export_active_preset()` automatically writes the latest configuration back to `active_settings.json`.
 
-### Settings UI (frontend)
-4. Added fields: Strategy cooldown minutes, Strategy loss streak limit, Symbol cooldown minutes.
-5. Save now warns when backend silently clamps values to policy ceilings.
-   Files: frontend/src/components/SettingsModal.tsx, types.ts. Rebuilt into dist.
+### B. VwapReversion Knife-Catching Hard Floor (`09:50 ET`)
+- **Problem**: On volatile gap-down days (e.g. COHR on 2026-10-08), `vwap_reversion` triggered at 09:45 ET directly into an institutional opening drive, losing -$237.00 in 60 seconds.
+- **Solution** (`backend/app/strategies/reversal.py`):
+  - Enforced `start_time` floor at `09:50 ET` (`max(configured_start, time(9, 50))`). Mean-reversion fades are strictly barred during the opening 20 minutes, saving capital while preserving valid midday exhaustion trades.
 
-### Scanner / screener overhaul
-6. **Mover fallback** (`scanner.py::_snapshot_fallback_movers`): Alpaca screener endpoint 404s
-   on free plan → one batched snapshot call over FALLBACK_UNIVERSE (~148 liquid names),
-   top-10 gainers/losers injected per scan, same 15-min TTL as screener path.
-7. **BOT_EXTRA_POOL dead code fixed**: CANDIDATE_POOL was computed BEFORE the flag extended
-   SYMBOL_POOL. Reordered → pool 41 → 50. start.ps1 exports BOT_EXTRA_POOL=1 (+ BOT_RUNNER_LADDER=1).
-8. **Live movers bypass size filters**: candidates tagged source=live/static in Stage1;
-   live movers skip min_price & liquidity floors in BOTH scanner._stage1 and
-   risk.manager.evaluate_entry (via risk.live_mover_symbols synced by engine).
-   Policy per user: screener inputs are never restricted by price/size — penny stocks eligible.
-9. **Open-position protection**: _refresh_watchlist unions broker.positions() into watchlist.
-   Before, data.poll(watchlist) meant Stage2 dropping a held symbol orphaned its strategy exits.
-10. **Quote freshness guard** in mover fallback (skip snapshots >5 min old).
-11. **UI mover tags**: quotes payload carries `mover` field ("gainer"/"loser"/"gap");
-    Watchlist.tsx renders ▲G/▼L/⇪GAP badges + styles.css classes.
+### C. Daily Profit Target Lock & Trailing Giveback Protection
+- **Problem**: In `backend/app/risk/manager.py`, `daily_profit_target_pct` was evaluated with a fallback `+ $50.00` buffer without checking if `target_pct > 0.0`. If set to `0.0`, any profit > $50 tripped target lock prematurely.
+- **Solution**: Guarded target check with `if target_pct > 0.0:`. When target is disabled (`0.0`), high-watermark trailing giveback operates cleanly (arming at $750 and locking at 75% floor on pullbacks).
 
-### Alpaca rate-limit root cause fix
-12. **Batched data fetches**: poll() was 1 request/symbol/tick (~14 × every 5s ≈ 170 req/min!).
-    Added `get_bars_multi()` (alpaca-py native multi-symbol StockBarsRequest = 1 HTTP call);
-    DataManager.poll() and warmup() now batch (150-min window trimmed to 120 bars;
-    4-day window trimmed to 800 bars). DataProvider base has loop-fallback default.
-    Poll load ~170 → ~10 req/min. Morning "too many requests" errors eliminated (verified 0 after boot).
+---
 
-## Verification evidence (17:19–17:40 UTC)
-- pool=50 · [MoverFallback] 106→110 candidates → 10 gainers + 10 losers each scan
-- [Stage1] Evaluating 65 symbols (50 static + 15 live) → watchlist gained LCID, LUNR, RKLB
-- [Scanner] Live movers (size-filters exempt): 15 syms synced to risk manager
-- Quotes carry mover tags; batched poll: 0 errors, tick advancing, 14/14 quotes streaming
-- Tests: 100/100 pass (backend/tests minus backtest)
+## 4. Backtest Performance Ledger (10-Day UI Replay)
 
-## CRITICAL gotchas (learned today)
-1. TWO bots run simultaneously by user choice — NEVER shut down Master (port 8744).
-2. Engine never auto-starts after server boot/restart — POST /api/engine/start {"mode":"paper"}
-   or press Start in UI. Restarting clears in-memory cooldowns/streaks.
-3. .env does NOT load into os.environ — launcher flags must be exported in start.ps1
-   (pydantic Settings DOES read .env itself though — ceilings etc. work from .env).
-4. Policy ceilings silently clamp risk settings above caps (config.py model_post_init);
-   raise RISK_CEILING_* in .env + restart to allow higher values.
-5. Backend restart required for python code changes; browser hard-refresh for UI changes
-   (dist is rebuilt by `npm run build` in frontend/).
+Dates: `2026-09-30` to `2026-10-14` | Tickers: 19 (`U, PFE, ASTS, COHR, MSFT, NBIS, AAOI, VRTX, NVDA, ORCL, TSLA, AAPL, IONQ, MRK, META, DELL, GILD, SPY, AMGN`)
 
-## Optional next steps (not built, user aware)
-1. Port Master's DiscoveryCoordinator: full-universe discovery via free Alpaca assets API
-   (batched, request-budgeted, daily-deterministic shuffle) — supersedes static FALLBACK_UNIVERSE.
-2. MarketRiskAggregator fail-closed regime gate (Master's MarketRiskState NORMAL→PANIC).
-3. Watchlist TTL retention (scanned symbols linger N scans instead of instant drop).
-4. Trade-logic fixes from post-mortem (recommended before next live day):
-   - orb: require entry within ~1 ATR of OR boundary/VWAP (stop chasing exhausted moves)
-   - partial profit at +1R instead of waiting for 2R scale-out (kills round-trips)
-   - consider daily-range ATR for stop sizing instead of intraday-bar ATR
+| Strategy | Trades | Win Rate | Net PnL | Notes |
+|---|:---:|:---:|:---:|---|
+| **`orb`** | 359 | 58.2% | **+$6,643.99** | Full session breakouts (09:30–14:45 ET) with Gemini runner extensions up to 9.1R. |
+| **`news_breakout`** | 4 | 75.0% | **+$150.75** | Volume shock gap entries. |
+| **`momentum`** | 4 | 75.0% | **-$30.30** | Small risk-capped pullback scalps. |
+| **`vwap_reversion`** | 0 | — | **$0.00** | 09:50 floor prevented COHR -$237 opening loss. |
+| **Total Combined** | **367** | **58.6%** | **+$6,764.53** | **+6.76% Net Gain | 1.46 PF | 3.56% Max DD** |
 
-## Key files touched today
-backend/app/core/scanner.py · core/engine.py · risk/manager.py · data/alpaca_data.py ·
-data/base.py · data/manager.py · app/config.py (read-only reference) ·
-frontend/src/components/{SettingsModal,Watchlist}.tsx · types.ts · styles.css ·
-start.ps1 · .env · scratch/session_notes_2026-08-24.md
+---
 
-## Test command
-`.venv\Scripts\python.exe -m pytest backend/tests --ignore=backend/tests/test_backtest.py`
+## 5. Gemini Comparison Testing Setup
+
+The user objective is running side-by-side comparative testing with identical code:
+1. **Bot 1 (`Betadesk`)** — **Gemini AI ON**:
+   - `gemini_settings.enabled`: `true`
+   - Model: `gemini-3.5-flash-lite`
+   - Port: `8788`
+2. **Bot 2 (`Betadesk-Peak`)** — **Gemini AI OFF**:
+   - `gemini_settings.enabled`: `false` (Toggleable via UI Settings or `backend/app/presets/active_settings.json`)
+   - Port: `8790` (or custom port in `start.ps1`)
+
+---
+
+## 6. Verification & Test Suite
+
+- **Unit & Integration Tests**: 220/220 passing in `backend/tests/`.
+- **Code Modification Policy**: All historical code preserved in place with complete contextual annotation comments.
+- **Git Repositories**: Both `Betadesk` and `Betadesk-Peak` are verified identical on `master` at commit `4db3b71`.
