@@ -38,13 +38,33 @@ class VwapReversion(Strategy):
     # }
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-10-16]: Add start_time: 09:50 to prevent opening drive knife-catching
+    # ORIGINAL INTENT: default_params lacked start_time parameter.
+    # REASON FOR CHANGE: Fade entries during the opening momentum drive (09:30-09:45 ET) attempt
+    # to catch falling knives before the opening range settles (e.g. COHR -$237.00 stop-out).
+    # Enforcing start_time = 09:50 ET confines mean reversion to mature, stabilized sessions.
+    # SAFE ROLLBACK: Previous default_params preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # default_params = {
+    #     "atr_stop_mult": 1.0,
+    #     "min_target_atr": 1.5,
+    #     "skip_volatile_regime": True,   # knife-catch protection
+    #     "require_stabilization": True,  # higher-low (long) / lower-high (short)
+    #     "max_entry_vol_z": 6.0,         # volume climax = falling blade; stand aside
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     default_params = {
+        "start_time": "09:50",          # wait for opening range uncrossing to complete
         "atr_stop_mult": 1.0,
         "min_target_atr": 1.5,
         "skip_volatile_regime": True,   # knife-catch protection
         "require_stabilization": True,  # higher-low (long) / lower-high (short)
         "max_entry_vol_z": 6.0,         # volume climax = falling blade; stand aside
     }
+    # =============================================================================
     # =============================================================================
 
     # =============================================================================
@@ -157,6 +177,18 @@ class VwapReversion(Strategy):
         if ctx.event_type != EventType.REVERSAL:
             return None
         if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+            return None
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Enforce start_time (minimum 09:50 ET floor) in VwapReversion
+        # ORIGINAL INTENT: Entered reversals on EventType.REVERSAL regardless of time of day.
+        # REASON FOR CHANGE: Fading opening momentum drives before 09:50 ET attempts to catch falling knives
+        # (e.g. COHR -$237.00 loss at 09:45 ET). Enforcing max(start_t, 09:50) confines mean reversion to mature tapes.
+        # SAFE ROLLBACK: Remove start_t check.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        configured_start = time.fromisoformat(self.params.get("start_time", "09:50"))
+        start_t = max(configured_start, time(9, 50))
+        if now_time < start_t:
             return None
         # =============================================================================
 
