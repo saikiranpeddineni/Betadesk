@@ -105,6 +105,20 @@ class TradingEngine:
         # =============================================================================
         self._last_thesis_check: dict[str, datetime] = {}
 
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Seed or sync settings from version-controlled preset
+        # ORIGINAL INTENT: Database settings were loaded directly without version-controlled preset sync.
+        # REASON FOR CHANGE: Ensure all bot instances remain strictly synchronized via Git presets.
+        # SAFE ROLLBACK: Comment out seed_or_sync_settings call.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        from app.core.settings_sync import seed_or_sync_settings
+        try:
+            seed_or_sync_settings(db, settings.mode)
+        except Exception as exc:
+            applog.error("engine", f"Preset sync on startup encountered: {exc}")
+        # =============================================================================
+
         # Restore persisted Gemini council overrides if set
         stored_gemini = db.get_setting("gemini_settings", mode=settings.mode) or {}
         if "enabled" in stored_gemini:
@@ -4361,6 +4375,19 @@ class TradingEngine:
         merged = {**self.risk_config.model_dump(), **partial}
         self.risk_config = RiskConfig(**merged)  # validates bounds
         self.db.set_setting("risk_config", self.risk_config.model_dump(), mode=self.mode)
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Export active settings to version-controlled preset on risk update
+        # ORIGINAL INTENT: Settings were saved only to local SQLite database.
+        # REASON FOR CHANGE: Automatically keep Git-tracked active_settings.json up to date.
+        # SAFE ROLLBACK: Remove export_active_preset call.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        try:
+            from app.core.settings_sync import export_active_preset
+            export_active_preset(self.db, self.mode)
+        except Exception as exc:
+            applog.error("engine", f"Preset export failed on risk update: {exc}")
+        # =============================================================================
         if self.risk is not None:
             self.risk.config = self.risk_config
             self.risk._blocked_windows = None
@@ -4391,6 +4418,19 @@ class TradingEngine:
         overrides = self.db.get_setting("strategies", mode=self.mode) or {}
         overrides[name] = {"enabled": strat.enabled, "params": strat.params}
         self.db.set_setting("strategies", overrides, mode=self.mode)
+        # =============================================================================
+        # [MODIFIED 2026-10-16]: Export active settings to version-controlled preset on strategy update
+        # ORIGINAL INTENT: Settings were saved only to local SQLite database.
+        # REASON FOR CHANGE: Automatically keep Git-tracked active_settings.json up to date.
+        # SAFE ROLLBACK: Remove export_active_preset call.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        try:
+            from app.core.settings_sync import export_active_preset
+            export_active_preset(self.db, self.mode)
+        except Exception as exc:
+            applog.error("engine", f"Preset export failed on strategy update: {exc}")
+        # =============================================================================
         applog.info("engine", f"Strategy {name}: enabled={strat.enabled}")
         return strat.describe()
 

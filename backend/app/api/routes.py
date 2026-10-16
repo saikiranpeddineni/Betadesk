@@ -280,6 +280,40 @@ async def put_risk(request: Request, body: dict) -> dict:
     return cfg.model_dump()
 
 
+# =============================================================================
+# [MODIFIED 2026-10-16]: Add endpoints to sync and export presets
+# ORIGINAL INTENT: Settings were modified only via individual endpoints.
+# REASON FOR CHANGE: Enable 1-click preset sync and export between multiple bots.
+# SAFE ROLLBACK: Remove post_settings_sync and post_settings_export endpoints.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+@router.post("/settings/sync")
+async def post_settings_sync(request: Request) -> dict:
+    from app.core.settings_sync import import_active_preset
+    engine = _engine(request)
+    data = import_active_preset(engine.db, engine.mode)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Active preset file not found")
+    if "risk_config" in data and data["risk_config"]:
+        engine.update_risk_config(data["risk_config"])
+    if "strategies" in data and data["strategies"]:
+        for name, cfg in data["strategies"].items():
+            try:
+                engine.update_strategy(name, cfg.get("enabled"), cfg.get("params"))
+            except Exception:
+                pass
+    return {"ok": True, "message": "Settings synchronized from active preset"}
+
+
+@router.post("/settings/export")
+async def post_settings_export(request: Request) -> dict:
+    from app.core.settings_sync import export_active_preset
+    engine = _engine(request)
+    data = export_active_preset(engine.db, engine.mode)
+    return {"ok": True, "preset": data}
+# =============================================================================
+
+
 class GeminiSettingsBody(BaseModel):
     enabled: bool | None = None
     model: str | None = None
