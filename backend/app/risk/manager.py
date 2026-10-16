@@ -450,22 +450,49 @@ class RiskManager:
             #             )
             #             return "daily"
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-16]: Guard Daily Target Profit Lock with target_pct > 0.0 check
+            # ORIGINAL INTENT: Evaluated target_pnl with hardcoded fallback of 2.0 and added $50.00 buffer.
+            # REASON FOR CHANGE: If daily_profit_target_pct is configured as 0.0 (disabled), calculating
+            # target_pnl as $50.00 caused any positive PnL to prematurely trip daily target lock.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if getattr(self.config, "enable_daily_profit_lock", True):
+            #     # Daily Target Profit Lock:
+            #     target_pnl = ctx.session_start_equity * (getattr(self.config, "daily_profit_target_pct", 2.0) / 100.0) + 50.0
+            #     if ctx.day_pnl >= target_pnl:
+            #         self.daily_halted = True
+            #         self.daily_halt_date = self.clock.session_date(now)
+            #         self.daily_halt_reason = (
+            #             f"Min 2% Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
+            #         )
+            #         applog.warning(
+            #             "risk",
+            #             f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) "
+            #             "-- flattening and locking target for the session",
+            #         )
+            #         return "daily"
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             if getattr(self.config, "enable_daily_profit_lock", True):
                 # Daily Target Profit Lock:
-                target_pnl = ctx.session_start_equity * (getattr(self.config, "daily_profit_target_pct", 2.0) / 100.0) + 50.0
-                if ctx.day_pnl >= target_pnl:
-                    self.daily_halted = True
-                    self.daily_halt_date = self.clock.session_date(now)
-                    self.daily_halt_reason = (
-                        f"Min 2% Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
-                    )
-                    applog.warning(
-                        "risk",
-                        f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) "
-                        "-- flattening and locking target for the session",
-                    )
-                    return "daily"
+                target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
+                if target_pct > 0.0:
+                    target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
+                    if ctx.day_pnl >= target_pnl:
+                        self.daily_halted = True
+                        self.daily_halt_date = self.clock.session_date(now)
+                        self.daily_halt_reason = (
+                            f"Min 2% Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
+                        )
+                        applog.warning(
+                            "risk",
+                            f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) "
+                            "-- flattening and locking target for the session",
+                        )
+                        return "daily"
+            # =============================================================================
 
                 if ctx.day_pnl > self._session_peak_pnl:
                     self._session_peak_pnl = ctx.day_pnl

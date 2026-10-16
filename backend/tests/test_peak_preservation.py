@@ -134,12 +134,30 @@ def test_active_stops_protects_when_broker_lags():
 
 def test_daily_profit_lock_arms_and_protects_peak_day_pnl():
     """Verify that daily profit lock arms at +$750 (+2.5R) and halts at 75% floor ($900 on $1,200 peak)."""
+    # =============================================================================
+    # [MODIFIED 2026-10-16]: Explicitly disable fixed daily_profit_target_pct for trailing giveback test
+    # ORIGINAL INTENT: Tested trailing giveback floor when peak=$1,200 decays to $900.
+    # REASON FOR CHANGE: When daily_profit_target_pct is > 0, giveback is deferred until target is hit.
+    # Setting daily_profit_target_pct=0.0 ensures pure trailing giveback mechanism is validated.
+    # SAFE ROLLBACK: Previous instantiation preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # cfg = RiskConfig(
+    #     enable_daily_profit_lock=True,
+    #     daily_profit_lock_arm_pct=0.75,
+    #     daily_profit_lock_arm_dollars=750.0,
+    #     daily_profit_lock_giveback_pct=25.0,
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     cfg = RiskConfig(
         enable_daily_profit_lock=True,
         daily_profit_lock_arm_pct=0.75,
         daily_profit_lock_arm_dollars=750.0,
         daily_profit_lock_giveback_pct=25.0,
+        daily_profit_target_pct=0.0,
     )
+    # =============================================================================
     risk = RiskManager(cfg, MarketClock(always_open=True))
 
     ctx = AccountContext(
