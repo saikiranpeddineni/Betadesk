@@ -1,7 +1,7 @@
 {
   "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
   "version": "1.0",
-  "updated_at": "2026-10-16T11:37:06.744592+00:00",
+  "updated_at": "2026-10-17T10:34:54.150978+00:00",
   "mode": "paper",
   "risk_config": {
     "entry_order_type": "market",
@@ -9,7 +9,7 @@
     "max_dollar_risk": 300.0,
     "min_dollar_risk": 50.0,
     "max_position_pct": 25.0,
-    "max_open_positions": 10,
+    "max_open_positions": 20,
     "max_daily_loss_pct": 4.0,
     "max_drawdown_pct": 25.0,
     "consecutive_loss_limit": 3,
@@ -21,8 +21,8 @@
     "symbol_quarantine_minutes": 30,
     "strategy_consecutive_loss_limit": 4,
     "strategy_cooldown_minutes": 5,
-    "max_daily_trades": 50,
-    "midday_liquidity_gate": false,
+    "max_daily_trades": 100,
+    "midday_liquidity_gate": true,
     "midday_min_confidence": 0.5,
     "no_entry_minutes_before_close": 30,
     "flatten_minutes_before_close": 5,
@@ -87,7 +87,7 @@
     "orb": {
       "enabled": true,
       "params": {
-        "entry_cutoff_time": "14:00",
+        "entry_cutoff_time": "14:45",
         "atr_stop_mult": 1.5,
         "reward_risk": 2.5,
         "min_risk_atr": 0.0,
@@ -151,6 +151,7 @@
     "vwap_reversion": {
       "enabled": true,
       "params": {
+        "start_time": "09:30",
         "atr_stop_mult": 1.5,
         "min_target_atr": 0.5,
         "skip_volatile_regime": true,

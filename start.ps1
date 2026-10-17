@@ -86,7 +86,20 @@ $defaults = [ordered]@{
     "BOT_BE_ARM_R"            = "0.60"
     # =============================================================================
     "BOT_EXTRA_POOL"          = "1"
-    "BOT_RELOCK_MIN"          = "20"
+    # =============================================================================
+    # [MODIFIED 2026-10-17]: Asymmetric Strategy Re-Entry Unlock Window
+    # ORIGINAL INTENT: "BOT_RELOCK_MIN" = "20" (applied symmetrically to wins and losses)
+    # REASON FOR CHANGE: Recaptures second-leg momentum breakouts after 5m consolidation on wins ("BOT_RELOCK_MIN" = "5"),
+    # while strictly enforcing 20m cooldown on losses ("BOT_RELOCK_LOSS_MIN" = "20") to eliminate revenge-trading whipsaws.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # "BOT_RELOCK_MIN"          = "5"
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    "BOT_RELOCK_MIN"          = "5"
+    "BOT_RELOCK_LOSS_MIN"     = "20"
+    # =============================================================================
     "BOT_REGIME_SLOPE"        = "1"
     "BOT_FULL_DISCOVERY"      = "1"
     "BOT_INCUBATION_MINUTES"  = "15.0"

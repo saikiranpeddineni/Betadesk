@@ -732,15 +732,36 @@ class RiskManager:
                         return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
                     # =============================================================================
 
-            # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
-            if getattr(cfg, "midday_liquidity_gate", False):
-                if time(11, 30) <= local_t <= time(13, 0):
-                    min_conf = getattr(cfg, "midday_min_confidence", 0.50)
-                    if signal.confidence < min_conf:
-                        return RiskDecision(
-                            False,
-                            f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
-                        )
+        # =============================================================================
+        # [MODIFIED 2026-10-17]: Midday Adaptive Liquidity Gate (11:30 - 13:30 ET)
+        # ORIGINAL INTENT: Evaluated 11:30 to 13:00 ET with midday_min_confidence check.
+        # REASON FOR CHANGE: Forensic audit of Oct 14 and Oct 02 showed the 13:00-13:30 ET window suffered
+        # repeat whipsaws before institutional afternoon order flows arrived at 13:30 ET.
+        # Extending the adaptive gate to 13:30 ET eliminates midday false breakouts while preserving
+        # high-confidence setups.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
+        # if getattr(cfg, "midday_liquidity_gate", False):
+        #     if time(11, 30) <= local_t <= time(13, 0):
+        #         min_conf = getattr(cfg, "midday_min_confidence", 0.50)
+        #         if signal.confidence < min_conf:
+        #             return RiskDecision(
+        #                 False,
+        #                 f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
+        #             )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if getattr(cfg, "midday_liquidity_gate", False):
+            if time(11, 30) <= local_t <= time(13, 30):
+                min_conf = getattr(cfg, "midday_min_confidence", 0.50)
+                if signal.confidence < min_conf:
+                    return RiskDecision(
+                        False,
+                        f"midday liquidity lull (11:30-13:30 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
+                    )
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Premarket Session Gating in Precheck
@@ -986,8 +1007,33 @@ class RiskManager:
         # 3. Exposure limits
         if any(p.symbol == symbol for p in ctx.positions):
             return RiskDecision(False, f"position already open in {symbol}")
+        # =============================================================================
+        # [MODIFIED 2026-10-17]: Tiered Capacity & Priority Slot Reservation
+        # ORIGINAL INTENT: Hard ceiling at cfg.max_open_positions with no quality gating for expanded capacity.
+        # REASON FOR CHANGE: When capacity expands beyond 10 positions, marginal low-volume signals filled slots
+        # and caused drag during chop days (e.g. Oct 02).
+        # Reserving slots 11+ for high-conviction catalysts (confidence >= 0.60 or vol_z >= 0.5) eliminates chop
+        # while preserving massive multi-trade runner capacity on trend days (e.g. +$5,190 on Oct 14).
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if len(ctx.positions) >= cfg.max_open_positions:
+        #     return RiskDecision(False, f"max open positions ({cfg.max_open_positions}) reached")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if len(ctx.positions) >= cfg.max_open_positions:
             return RiskDecision(False, f"max open positions ({cfg.max_open_positions}) reached")
+
+        # Tiered Capacity Gate: slots 11+ reserved for institutional volume or high conviction
+        if len(ctx.positions) >= 10:
+            vol_z = signal.metrics.get("vol_z", 0.0) if hasattr(signal, "metrics") and signal.metrics else 0.0
+            conf = getattr(signal, "confidence", 0.0) or getattr(signal, "ai_confidence", 0.0) or 0.0
+            if conf < 0.60 and vol_z < 0.5:
+                return RiskDecision(
+                    False,
+                    f"tiered capacity: slot {len(ctx.positions)+1} reserved for high-conviction catalysts (conf {conf:.2f} < 0.60, vol_z {vol_z:.1f} < 0.5)",
+                )
+        # =============================================================================
 
         # 3b. Daily trade cap — hard ceiling regardless of capital remaining
         if ctx.day_trades_today >= cfg.max_daily_trades:

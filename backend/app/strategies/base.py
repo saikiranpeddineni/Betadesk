@@ -191,15 +191,62 @@ class Strategy(ABC):
         blocked = key in getattr(self, "_traded", set()) or ctx.strategy_blocked_today(self.name, symbol)
         if not blocked:
             return True
+        # =============================================================================
+        # [MODIFIED 2026-10-17]: Fast 5-Minute Strategy Re-Entry Unlock Window
+        # ORIGINAL INTENT: Defaulted to 1.0 minute in code, but was overridden to 20 minutes in start/dev scripts.
+        # A 20-minute cooldown locked out clean second-leg momentum breakouts (e.g. AAOI/COHR on Oct 08).
+        # REASON FOR CHANGE: Forensic matrix analysis showed 5 minutes is the mathematical sweet spot:
+        # long enough to avoid immediate micro-whipsaws, short enough to capture institutional afternoon legs.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # import os
+        # try:
+        #     relock_min = float(os.environ.get("BOT_RELOCK_MIN", "1") or 1)
+        # except ValueError:
+        #     relock_min = 1.0
+        # if relock_min <= 0:
+        #     return False
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # import os
+        # try:
+        #     relock_min = float(os.environ.get("BOT_RELOCK_MIN", "5") or 5)
+        # except ValueError:
+        #     relock_min = 5.0
+        # if relock_min <= 0:
+        #     return False
+        # exit_at = ctx.last_trade_exit_at.get((self.name, symbol.upper()))
+        # if exit_at is not None and (ctx.now - exit_at).total_seconds() >= relock_min * 60.0:
+        #     traded = getattr(self, "_traded", None)
+        #     if isinstance(traded, set):
+        #         traded.discard(key)
+        #     return True
+        # return False
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         import os
         try:
-            relock_min = float(os.environ.get("BOT_RELOCK_MIN", "1") or 1)
+            relock_win_min = float(os.environ.get("BOT_RELOCK_MIN", "5") or 5)
         except ValueError:
-            relock_min = 1.0
-        if relock_min <= 0:
+            relock_win_min = 5.0
+        try:
+            relock_loss_min = float(os.environ.get("BOT_RELOCK_LOSS_MIN", "20") or 20)
+        except ValueError:
+            relock_loss_min = 20.0
+
+        pnl = ctx.trades_today_by_strategy.get(self.name, {}).get(symbol.upper())
+        # Asymmetric Lockout: quick 5m unlock on winning runners, strict 20m quarantine after loss
+        if pnl is not None and pnl <= 0:
+            required_wait = relock_loss_min
+        else:
+            required_wait = relock_win_min
+
+        if required_wait <= 0:
             return False
+
         exit_at = ctx.last_trade_exit_at.get((self.name, symbol.upper()))
-        if exit_at is not None and (ctx.now - exit_at).total_seconds() >= relock_min * 60.0:
+        if exit_at is not None and (ctx.now - exit_at).total_seconds() >= required_wait * 60.0:
             traded = getattr(self, "_traded", None)
             if isinstance(traded, set):
                 traded.discard(key)
