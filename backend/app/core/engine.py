@@ -1540,8 +1540,23 @@ class TradingEngine:
             regime=regime,
             now=now,
             daily_sma20=sma20[1] if sma20 else None,
-            spy_regime=spy_reg if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
-            spy_vwap_bias=spy_vwap_bias if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
+            # =============================================================================
+            # [MODIFIED 2026-10-17]: Wire StrategyContext SPY Gate to RiskConfig & Settings
+            # ORIGINAL INTENT: Checked self.settings.enable_macro_spy_gate, but in backtesting
+            # and preset loading, risk_config holds enable_macro_spy_gate, leaving spy_regime
+            # and spy_vwap_bias as None.
+            # REASON FOR CHANGE: Enable macro regime awareness during backtesting and live execution
+            # when configured in risk_config or settings.
+            # SAFE ROLLBACK: Previous checks preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # spy_regime=spy_reg if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
+            # spy_vwap_bias=spy_vwap_bias if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            spy_regime=spy_reg if (getattr(self.risk_config, "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            spy_vwap_bias=spy_vwap_bias if (getattr(self.risk_config, "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            # =============================================================================
             trades_today_by_strategy=self._session_trade_map(session),
             last_trade_exit_at=self._last_exits,
             mover_change_pct=change_pct,
