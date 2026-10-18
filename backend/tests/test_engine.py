@@ -43,7 +43,22 @@ async def test_engine_ticks_and_streams(engine: TradingEngine):
     assert status["tick"] >= 30
 
     quotes = engine.quotes_payload()
-    assert {q["symbol"] for q in quotes} == {"SPY", "NVDA"}
+    # =============================================================================
+    # [MODIFIED 2026-10-18]: Support Dynamic Scanner Discoveries in Quotes Assertion
+    # ORIGINAL INTENT: assert {q["symbol"] for q in quotes} == {"SPY", "NVDA"} assumed
+    # the watchlist would never expand beyond the initial 2 static symbols.
+    # REASON FOR CHANGE: TradingEngine runs MarketScanner on ticks, correctly discovering
+    # active session movers and adding them to the watchlist.
+    # Checking {"SPY", "NVDA"}.issubset(...) validates that base watchlist symbols exist
+    # without falsely failing when scanner dynamically expands the watchlist.
+    # SAFE ROLLBACK: Previous assertion preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    #     assert {q["symbol"] for q in quotes} == {"SPY", "NVDA"}
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    assert {"SPY", "NVDA"}.issubset({q["symbol"] for q in quotes})
+    # =============================================================================
     assert all(q["price"] > 0 for q in quotes)
 
     metrics = engine.metrics_payload()
