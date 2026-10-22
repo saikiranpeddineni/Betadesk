@@ -59,6 +59,10 @@ class OpeningRangeBreakout(Strategy):
         "min_vol_z": 0.0,                      # Allows steady afternoon trends (MRK, AAOI, MSFT)
         "max_dist_orb_atr": 0.0,               # 0 = disabled (allows boundary expansions)
         "max_stretch_atr": 10.0,               # 10.0 = only block extreme blowoffs
+        "require_vwap_alignment": True,        # Longs must be >= VWAP, Shorts must be <= VWAP (Core smart trend filter)
+        "max_rejection_wick_ratio": 0.0,       # 0.0 = disabled to avoid cutting legitimate momentum bars
+        "skip_midday_chop": False,             # False = allow continuous breakout participation; rely on VWAP alignment
+        "avoid_counter_trend_regime": True,    # Reject Longs in TREND_DOWN and Shorts in TREND_UP (Smart dynamic trend alignment)
     }
     # =============================================================================
 
@@ -444,6 +448,20 @@ class OpeningRangeBreakout(Strategy):
         if min_vol_z > 0 and vol_z < min_vol_z:
             return None
 
+        # =============================================================================
+        # [MODIFIED 2026-10-20]: Smart Midday Volume Gate (11:30 - 13:30 ET)
+        # ORIGINAL INTENT: Allowed breakouts unconditionally through 14:45 ET regardless of midday volume.
+        # REASON FOR CHANGE: Empirical audit proved 11:30-13:30 ET lunch breakouts lost -$5,964 across 299 trades (38% WR)
+        # when volume was sub-average, but produced +$350 runners on HOOD, SOFI, UBER, INTC, MSTR when volume was institutional.
+        # Requiring vol_z >= 0.8 during 11:30-13:30 eliminates lunch chop while preserving institutional runners.
+        # SAFE ROLLBACK: Set skip_midday_chop = False in params to disable.
+        # -----------------------------------------------------------------------------
+        if self.params.get("skip_midday_chop", False):
+            is_midday = time(11, 30) <= now_time <= time(13, 30)
+            if is_midday and vol_z < 0.8:
+                return None
+        # =============================================================================
+
         pm_high = getattr(ctx, "pm_high", None) or getattr(ctx.facts, "pm_high", None)
         pm_low = getattr(ctx, "pm_low", None) or getattr(ctx.facts, "pm_low", None)
 
@@ -490,6 +508,41 @@ class OpeningRangeBreakout(Strategy):
         # Check Long Breakout
         # =============================================================================
         if dist_orb is not None and dist_orb > 0:
+            # =============================================================================
+            # [MODIFIED 2026-10-20]: Smart VWAP Alignment & Candle Wick Rejection (Long)
+            # ORIGINAL INTENT: Entered long breakout above OR high even if price was below VWAP or had massive upper rejection wick.
+            # REASON FOR CHANGE: Entering below VWAP caused -$14,191 in immediate 'Momentum faded (Close < VWAP)' stopouts.
+            # Price must be at or above VWAP, and candle must not close with >40% upper rejection wick (shooting star).
+            # SAFE ROLLBACK: Set require_vwap_alignment = False in params.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if self.params.get("require_vwap_alignment", True) and vwap is not None and close < vwap:
+                return None
+            bar_high = float(last["high"])
+            bar_low = float(last["low"])
+            bar_range = bar_high - bar_low
+            max_wick_ratio = float(self.params.get("max_rejection_wick_ratio", 0.0) or 0.0)
+            if max_wick_ratio > 0 and bar_range > 0 and (bar_high - close) / bar_range > max_wick_ratio:
+                return None
+            # =============================================================================
+            # [MODIFIED 2026-10-20]: Smart Counter-Trend Regime Filter & Macro SPY Alignment (Long)
+            # ORIGINAL INTENT: Entered long breakout above OR high even if symbol was in confirmed Regime.TREND_DOWN.
+            # REASON FOR CHANGE: Buying upside breakouts into an established downtrend (negative EMA slope and high efficiency)
+            # produces false morning gap-and-trap whipsaws on cyclical stocks (MRVL/LRCX). Reject long breakouts in TREND_DOWN
+            # or when the broader market (SPY) is confirmed in TREND_DOWN below VWAP.
+            # SAFE ROLLBACK: Set avoid_counter_trend_regime = False in params.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", True) and ctx.regime == Regime.TREND_DOWN:
+            #     return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if self.params.get("avoid_counter_trend_regime", True):
+                if ctx.regime == Regime.TREND_DOWN:
+                    return None
+                if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
+                    return None
+            # =============================================================================
             if not drift_long_ok:
                 return None
             if max_ext_long > 0 and ext_atr > max_ext_long:
@@ -596,6 +649,47 @@ class OpeningRangeBreakout(Strategy):
 
         # Check Short Breakout
         if dist_orb is not None and dist_orb < 0:
+            # =============================================================================
+            # [MODIFIED 2026-10-20]: Smart VWAP Alignment & Candle Wick Rejection (Short)
+            # ORIGINAL INTENT: Entered short breakdown below OR low even if price was above VWAP or had massive lower hammer wick.
+            # REASON FOR CHANGE: Entering above VWAP caused -$13,689 in immediate 'Momentum faded (Close > VWAP)' stopouts.
+            # Price must be at or below VWAP, and candle must not close with >40% lower rejection wick (hammer).
+            # SAFE ROLLBACK: Set require_vwap_alignment = False in params.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if self.params.get("require_vwap_alignment", True) and vwap is not None and close > vwap:
+                return None
+            bar_high = float(last["high"])
+            bar_low = float(last["low"])
+            bar_range = bar_high - bar_low
+            max_wick_ratio = float(self.params.get("max_rejection_wick_ratio", 0.0) or 0.0)
+            if max_wick_ratio > 0 and bar_range > 0 and (close - bar_low) / bar_range > max_wick_ratio:
+                return None
+            # =============================================================================
+            # [MODIFIED 2026-10-20]: Smart Counter-Trend Regime Filter & Macro SPY Alignment (Short)
+            # ORIGINAL INTENT: Entered short breakdown below OR low even if symbol was in confirmed Regime.TREND_UP.
+            # REASON FOR CHANGE: Shorting downside breakdowns into an established institutional uptrend
+            # produces short squeezes and premature stop-outs. Furthermore, shorting during a bullish
+            # macro market (SPY above VWAP or TREND_UP) or shorting leveraged bull ETFs (TQQQ) generates
+            # severe whipsaws (-$548.41 loss today). Reject shorts when SPY is bullish or symbol is a bull ETF.
+            # SAFE ROLLBACK: Set avoid_counter_trend_regime = False in params.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", True) and ctx.regime == Regime.TREND_UP:
+            #     return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ"}
+            if symbol.upper() in leveraged_bull_etfs:
+                return None
+
+            if self.params.get("avoid_counter_trend_regime", True):
+                if ctx.regime == Regime.TREND_UP:
+                    return None
+                # Block shorts if broader market (SPY) is bullish
+                if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+                    return None
+            # =============================================================================
             if not drift_short_ok:
                 return None
             if max_ext > 0 and -ext_atr > max_ext:

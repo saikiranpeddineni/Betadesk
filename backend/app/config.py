@@ -162,6 +162,26 @@ class RiskConfig(BaseModel):
     # --- Instrument Quality ---
     # WHY: Set to 0.01 to fully support penny stocks, sub-$1, and low-float momentum runners
     min_price: float = Field(0.01, ge=0.0)
+    # =============================================================================
+    # [MODIFIED 2026-10-20]: Add max_price ceiling to guard against ultra-high priced stocks (> $600)
+    # ORIGINAL INTENT: Only min_price floor existed to filter penny stocks. No upper ceiling existed.
+    # REASON FOR CHANGE: Tickers priced > $600 (e.g. SNDK at $1,100-$1,600) force tiny order sizes (2-5 sh)
+    # under the $300 risk ceiling, where normal bid-ask spread and 1-tick slippage cause instant stopouts (-$1,076 lost).
+    # Setting max_price to 600.0 accommodates all standard large caps (NVDA, META, SPY, QQQ, AAPL, MSFT)
+    # while safely excluding ultra-high-dollar spread traps.
+    # SAFE ROLLBACK: Set max_price: float = Field(0.0, ge=0.0) to disable ceiling.
+    # [MODIFIED 2026-10-20]: Disable max_price ceiling to prevent choking large caps like META ($700+)
+    # ORIGINAL INTENT: max_price was set to 600.0 to exclude >$1,000 spread traps.
+    # REASON FOR CHANGE: META traded at $650-$767 in Sep/Oct 2026; capping at 600 blocked valid winning trades.
+    # Disabling the ceiling (0.0) ensures no legitimate high-growth mega-cap is choked.
+    # SAFE ROLLBACK: Set max_price = Field(600.0, ge=0.0)
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_price: float = Field(600.0, ge=0.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_price: float = Field(0.0, ge=0.0)
+    # =============================================================================
     # WHY: $15k/min dollar volume floor filters completely dead zero-bid traps with 5%+ spread slippage,
     # while fully accommodating active penny stocks and liquid momentum breakouts
     min_avg_dollar_volume: float = Field(15000.0, ge=0.0)
@@ -284,7 +304,40 @@ class RiskConfig(BaseModel):
     enable_premarket_trading: bool = Field(False, description="Enable active trade execution during premarket hours (04:00-09:30 ET)")
     premarket_min_volume: float = Field(25000.0, ge=0.0, description="Minimum premarket cumulative volume required before entering premarket trades")
     premarket_max_spread_pct: float = Field(0.75, ge=0.0, description="Maximum bid-ask / bar volatility spread permitted in premarket")
+    # =============================================================================
+    # [MODIFIED 2026-10-20]: Add max_unresolved_directional_losses to RiskConfig
+    # ORIGINAL INTENT: Only max_correlated_entries_per_window existed for rate limiting.
+    # REASON FOR CHANGE: Add max_unresolved_directional_losses (default 2) to prevent opening
+    # new directional positions when already holding >= 2 losing positions in that direction.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Max entries in the same direction per 5m rolling window")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Max entries in the same direction per 5m rolling window")
+    max_unresolved_directional_losses: int = Field(2, ge=1, le=20, description="Max open positions in same direction in drawdown before new entries in that direction are blocked")
+    # =============================================================================
+    # =============================================================================
+    # [MODIFIED 2026-10-20]: Strategy Specialization: ORB Breakout Excluded Symbols
+    # ORIGINAL INTENT: Hardcoded ["AAPL", "MSFT", "GOOGL", "NVDA"] into RiskConfig.
+    # REASON FOR CHANGE: User directive: "instead of blindly hardcoding the excluded symols can we do
+    # in some smart way making the orb smarter and make sure no good trades are lost from orb".
+    # Defaulting to empty list [] leaves all symbols active and delegates trade filtering to smart dynamic
+    # criteria inside ORB (volume z-score, VWAP alignment, and rejection wick filters).
+    # SAFE ROLLBACK: Set orb_excluded_symbols = ["AAPL", "MSFT", "GOOGL", "NVDA"]
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # orb_excluded_symbols: list[str] = Field(
+    #     default_factory=lambda: ["AAPL", "MSFT", "GOOGL", "NVDA"],
+    #     description="Symbols excluded from ORB breakout entries due to heavy options-pinning and negative breakout expectancy",
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    orb_excluded_symbols: list[str] = Field(
+        default_factory=list,
+        description="Optional symbols excluded from ORB breakout entries (empty by default; dynamic smart ORB rules govern all symbols)",
+    )
     # =============================================================================
 
     model_config = {"validate_assignment": True}
@@ -472,6 +525,14 @@ class Settings(BaseSettings):
     midday_liquidity_gate: bool = Field(False, validation_alias="MIDDAY_LIQUIDITY_GATE")
     midday_min_confidence: float = Field(0.0, validation_alias="MIDDAY_MIN_CONFIDENCE")
     min_price: float = Field(0.01, validation_alias="MIN_PRICE")
+    # =============================================================================
+    # [MODIFIED 2026-10-20]: Settings Max Stock Price Ceiling Parity
+    # ORIGINAL INTENT: No upper price ceiling in Settings.
+    # REASON FOR CHANGE: Exclude ultra-high priced stocks (> $600) like SNDK with wide spreads.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_price: float = Field(600.0, validation_alias="MAX_PRICE")
+    # =============================================================================
     min_avg_dollar_volume: float = Field(15000.0, validation_alias="MIN_AVG_DOLLAR_VOLUME")
     # =============================================================================
     min_stop_range_pct: float = Field(0.0, validation_alias="MIN_STOP_RANGE_PCT")
@@ -562,6 +623,7 @@ class Settings(BaseSettings):
     # [NEW CODE]:
     bot_be_cushion_r: float = Field(0.0, validation_alias="BOT_BE_CUSHION_R")
     bot_tight_ladder: bool = Field(False, validation_alias="BOT_TIGHT_LADDER")
+    min_bank_profit_usd: float = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")
@@ -632,7 +694,7 @@ class Settings(BaseSettings):
     ml_horizon_bars: int = Field(15, validation_alias="ML_HORIZON_BARS")
     anthropic_api_key: str = Field("", validation_alias="ANTHROPIC_API_KEY")
     gemini_api_key: str = Field("", validation_alias="GEMINI_API_KEY")
-    gemini_model: str = Field("gemini-3.5-flash-lite", validation_alias="GEMINI_MODEL")
+    gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
     enable_ai_agent_gate: bool = Field(True, validation_alias="ENABLE_AI_AGENT_GATE")
     # =============================================================================
     # [MODIFIED 2026-10-07]: Enable short trades in Settings per explicit user directive
@@ -653,7 +715,19 @@ class Settings(BaseSettings):
     enable_premarket_trading: bool = Field(False, validation_alias=AliasChoices("ENABLE_PREMARKET_TRADING", "BOT_PREMARKET_TRADING"))
     premarket_min_volume: float = Field(25000.0, validation_alias=AliasChoices("PREMARKET_MIN_VOLUME", "BOT_PREMARKET_MIN_VOLUME"))
     premarket_max_spread_pct: float = Field(0.75, validation_alias=AliasChoices("PREMARKET_MAX_SPREAD_PCT", "BOT_PREMARKET_MAX_SPREAD_PCT"))
+    # =============================================================================
+    # [MODIFIED 2026-10-20]: Add max_unresolved_directional_losses to Settings
+    # ORIGINAL INTENT: Settings only exposed max_correlated_entries_per_window.
+    # REASON FOR CHANGE: Expose max_unresolved_directional_losses via Settings and environment aliases.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_correlated_entries_per_window: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_CORRELATED_ENTRIES_PER_WINDOW", "BOT_MAX_CORRELATED_ENTRIES"))
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     max_correlated_entries_per_window: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_CORRELATED_ENTRIES_PER_WINDOW", "BOT_MAX_CORRELATED_ENTRIES"))
+    max_unresolved_directional_losses: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_UNRESOLVED_DIRECTIONAL_LOSSES", "BOT_MAX_UNRESOLVED_LOSSES"))
+    # =============================================================================
 
     # Storage
     db_path: str = Field("", validation_alias="ALPHADESK_DB_PATH")
@@ -776,9 +850,11 @@ class Settings(BaseSettings):
             midday_liquidity_gate=self.midday_liquidity_gate,
             midday_min_confidence=self.midday_min_confidence,
             min_price=self.min_price,
+            max_price=getattr(self, "max_price", 600.0),
             min_avg_dollar_volume=self.min_avg_dollar_volume,
             bot_incubation_minutes=self.bot_incubation_minutes,
             max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
+            max_unresolved_directional_losses=getattr(self, "max_unresolved_directional_losses", 2),
             reject_sub_floor_stops=self.reject_sub_floor_stops,
             # =============================================================================
         )

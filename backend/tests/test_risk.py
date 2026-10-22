@@ -177,3 +177,43 @@ def test_max_stop_pct_clamping(bars, open_clock):
     # Clamped to 1.8% floor: 100.0 * (1 - 0.018) = 98.20
     assert decision.order.stop_loss == pytest.approx(98.20, abs=0.01)
 
+
+def test_rejects_ultra_high_priced_stocks(bars, open_clock):
+    from app.config import RiskConfig
+    cfg = RiskConfig(max_price=600.0)
+    rm = RiskManager(cfg, open_clock)
+    # SNDK priced at $1,400 should be rejected by max_price ceiling
+    decision = rm.evaluate_entry(long_signal(symbol="SNDK", price=1400.0, stop=1350.0), ctx(), bars, now=MID_SESSION)
+    assert not decision.approved
+    assert "exceeds max stock price ceiling" in decision.reason
+    # Normal stock like NVDA at $220 should be accepted
+    decision_ok = rm.evaluate_entry(long_signal(symbol="NVDA", price=220.0, stop=215.0), ctx(), bars, now=MID_SESSION)
+    assert decision_ok.approved
+
+
+def test_orb_excluded_symbols_gate(bars, open_clock):
+    from app.config import RiskConfig
+    cfg = RiskConfig(orb_excluded_symbols=["NVDA", "AAPL", "MSFT", "GOOGL"])
+    rm = RiskManager(cfg, open_clock)
+
+    # 1. ORB on NVDA should be rejected
+    sig_orb_nvda = long_signal(symbol="NVDA", price=120.0, stop=118.0)
+    sig_orb_nvda.strategy = "orb"
+    decision = rm.evaluate_entry(sig_orb_nvda, ctx(), bars, now=MID_SESSION)
+    assert not decision.approved
+    assert "strategy specialization gate: NVDA is excluded from opening range breakouts (ORB)" in decision.reason
+
+    # 2. Trend Pullback on NVDA should be approved!
+    sig_pullback_nvda = long_signal(symbol="NVDA", price=120.0, stop=118.0)
+    sig_pullback_nvda.strategy = "trend_pullback"
+    decision_pullback = rm.evaluate_entry(sig_pullback_nvda, ctx(), bars, now=MID_SESSION)
+    assert decision_pullback.approved
+
+    # 3. ORB on TSLA (not excluded) should be approved!
+    sig_orb_tsla = long_signal(symbol="TSLA", price=250.0, stop=245.0)
+    sig_orb_tsla.strategy = "orb"
+    decision_tsla = rm.evaluate_entry(sig_orb_tsla, ctx(), bars, now=MID_SESSION)
+    assert decision_tsla.approved
+
+
+

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -81,16 +82,34 @@ class GeminiAgentCouncil:
         enabled: bool = True,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
-        self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+        # =============================================================================
+        # [MODIFIED 2026-10-22]: Map to Live Verified Gemini Models (Anti-404 / Anti-503 Capacity Resilience)
+        # ORIGINAL INTENT: Used gemini-1.5-pro / gemini-3.8-flash which suffered 404 deprecation and 503 capacity spikes.
+        # REASON FOR CHANGE: Live API probe verified gemini-3.5-flash (200 OK), gemini-3.1-flash-lite (200 OK),
+        # and gemini-3-flash-preview (200 OK) are active and responsive on user API key.
+        # SAFE ROLLBACK: Preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+        # self._fallback_models: list[str] = [
+        #     "gemini-3.1-flash-lite",
+        # ]
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
         self.timeout_sec = timeout_sec
         self.enabled = enabled
         self._client: httpx.AsyncClient | None = None
         # Ordered waterfall of models to try when the primary returns 503/429.
-        # Only models confirmed accessible on this API key tier are listed.
-        # gemini-3.1-flash-lite: verified 200 OK — separate capacity pool from 3.5-flash-lite
+        # Only models confirmed 200 OK on this API key tier are listed.
         self._fallback_models: list[str] = [
             "gemini-3.1-flash-lite",
+            "gemini-3-flash-preview",
         ]
+        # In-memory circuit breaker: model -> cooldown expiration timestamp (time.time())
+        self._model_cooldown: dict[str, float] = {}
+        self._last_circuit_log_ts: float = 0.0
+        # =============================================================================
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -113,55 +132,100 @@ class GeminiAgentCouncil:
             The first response with status_code 200, or the last response received
             if all models are exhausted (caller must handle non-200 gracefully).
         """
-        client = await self._get_client()
-        models_to_try = [self.model] + self._fallback_models
-        resp: httpx.Response | None = None
-        last_exc: Exception | None = None
-
         # =============================================================================
-        # [MODIFIED 2026-10-07]: Smooth Resilience Logging & Graceful Quant Failover
-        # ORIGINAL INTENT: Logged connection error warnings on every transient timeout and raised
-        # last_exc when models exhausted, triggering noisy logs and unhandled exceptions.
-        # REASON FOR CHANGE: Informatively log cascading failovers and seamlessly return None
-        # so calling methods smoothly execute their local deterministic quant algorithms.
-        # SAFE ROLLBACK: Original loop preserved below.
+        # [MODIFIED 2026-10-22]: Instant 429/503 Circuit Breaker (Zero Latency Penalty)
+        # ORIGINAL INTENT: Repeatedly hit 429/503 endpoints on every bar across all models,
+        # incurring 12-16 seconds of network latency and timeouts per trade before quant fallback.
+        # REASON FOR CHANGE: When free tier quota is exhausted (429) or servers are overloaded (503),
+        # placing models on temporary cooldown (15m for 429, 1m for 503/timeout) allows the agent to
+        # bypass remote network calls in 0.00s and instantly execute the local deterministic quant council.
+        # SAFE ROLLBACK: Previous waterfall loop preserved below as comments.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
+        # client = await self._get_client()
+        # models_to_try = [self.model] + self._fallback_models
+        # resp: httpx.Response | None = None
+        # last_exc: Exception | None = None
         # for i, model in enumerate(models_to_try):
         #     url = f"{GEMINI_API_URL.format(model=model)}?key={self.api_key}"
         #     try:
         #         resp = await client.post(url, json=payload)
+        #     except (httpx.TimeoutException, httpx.ReadTimeout, asyncio.TimeoutError) as exc:
+        #         last_exc = exc
+        #         next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+        #         if next_model:
+        #             applog.info("gemini_agent", f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s -- cascading to {next_model}")
+        #         else:
+        #             applog.info("gemini_agent", f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s -- engaging deterministic quant council")
+        #         continue
         #     except Exception as exc:  # noqa: BLE001
         #         last_exc = exc
-        #         applog.warning("gemini_agent", f"[{label}] {model} connection error ({type(exc).__name__}): {exc}")
+        #         next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+        #         if next_model:
+        #             applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- cascading to {next_model}")
+        #         else:
+        #             applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- engaging deterministic quant council")
         #         continue
-        #     ...
+        #     if resp.status_code == 200:
+        #         if i > 0:
+        #             applog.info("gemini_agent", f"[{label}] {model} succeeded after {i} failover(s)")
+        #         return resp
+        #     if resp.status_code in (503, 429):
+        #         next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+        #         if next_model:
+        #             applog.info("gemini_agent", f"[{label}] {model} capacity spike ({resp.status_code}) -- cascading to {next_model}")
+        #             continue
+        #         applog.info("gemini_agent", f"[{label}] All Gemini models at capacity ({resp.status_code}) -- engaging deterministic quant council")
+        #         return resp
+        #     applog.warning("gemini_agent", f"[{label}] {model} returned {resp.status_code}: {resp.text[:120]}")
+        #     return resp
         # if resp is None and last_exc is not None:
-        #     raise last_exc
+        #     if isinstance(last_exc, asyncio.TimeoutError):
+        #         raise last_exc
+        #     return None
         # return resp
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        for i, model in enumerate(models_to_try):
+        now = time.time()
+        models_to_try = [self.model] + self._fallback_models
+        available_models = [m for m in models_to_try if now >= self._model_cooldown.get(m, 0.0)]
+
+        if not available_models:
+            if now - self._last_circuit_log_ts >= 60.0:
+                self._last_circuit_log_ts = now
+                applog.info(
+                    "gemini_agent",
+                    f"[{label}] Gemini circuit breaker ACTIVE (all models on quota/load cooldown) -- instantly engaging deterministic quant council (0.00s)",
+                )
+            return None
+
+        client = await self._get_client()
+        resp: httpx.Response | None = None
+        last_exc: Exception | None = None
+
+        for i, model in enumerate(available_models):
             url = f"{GEMINI_API_URL.format(model=model)}?key={self.api_key}"
             try:
                 resp = await client.post(url, json=payload)
             except (httpx.TimeoutException, httpx.ReadTimeout, asyncio.TimeoutError) as exc:
                 last_exc = exc
-                next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+                self._model_cooldown[model] = time.time() + 60.0  # 1-minute cooldown on timeout
+                next_model = available_models[i + 1] if i + 1 < len(available_models) else None
                 if next_model:
                     applog.info(
                         "gemini_agent",
-                        f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s -- cascading to {next_model}",
+                        f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s (cooling down 60s) -- cascading to {next_model}",
                     )
                 else:
                     applog.info(
                         "gemini_agent",
-                        f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s -- engaging deterministic quant council",
+                        f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s (cooling down 60s) -- engaging deterministic quant council",
                     )
                 continue
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
-                next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+                self._model_cooldown[model] = time.time() + 60.0
+                next_model = available_models[i + 1] if i + 1 < len(available_models) else None
                 if next_model:
                     applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- cascading to {next_model}")
                 else:
@@ -169,22 +233,40 @@ class GeminiAgentCouncil:
                 continue
 
             if resp.status_code == 200:
-                if i > 0:
-                    applog.info("gemini_agent", f"[{label}] {model} succeeded after {i} failover(s)")
+                self._model_cooldown.pop(model, None)
+                if i > 0 or model != self.model:
+                    applog.info("gemini_agent", f"[{label}] {model} succeeded after failover")
                 return resp
 
-            if resp.status_code in (503, 429):
-                next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
+            if resp.status_code == 429:
+                # Quota exceeded on free tier -- place model on 15-minute cooldown
+                self._model_cooldown[model] = time.time() + 900.0
+                next_model = available_models[i + 1] if i + 1 < len(available_models) else None
                 if next_model:
                     applog.info(
                         "gemini_agent",
-                        f"[{label}] {model} capacity spike ({resp.status_code}) -- cascading to {next_model}",
+                        f"[{label}] {model} quota exhausted (429, cooling down 15m) -- cascading to {next_model}",
                     )
                     continue
-                # All models exhausted
                 applog.info(
                     "gemini_agent",
-                    f"[{label}] All Gemini models at capacity ({resp.status_code}) -- engaging deterministic quant council",
+                    f"[{label}] All Gemini models at capacity (429) -- engaging deterministic quant council",
+                )
+                return resp
+
+            if resp.status_code == 503:
+                # Capacity spike / temporary load -- place model on 1-minute cooldown
+                self._model_cooldown[model] = time.time() + 60.0
+                next_model = available_models[i + 1] if i + 1 < len(available_models) else None
+                if next_model:
+                    applog.info(
+                        "gemini_agent",
+                        f"[{label}] {model} capacity spike (503, cooling down 60s) -- cascading to {next_model}",
+                    )
+                    continue
+                applog.info(
+                    "gemini_agent",
+                    f"[{label}] All Gemini models at capacity (503) -- engaging deterministic quant council",
                 )
                 return resp
 

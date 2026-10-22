@@ -1035,9 +1035,72 @@ class RiskManager:
                 )
         # =============================================================================
 
+        # =============================================================================
+        # [MODIFIED 2026-10-20]: Unresolved Risk Gate (Pyramid Only on Winners)
+        # ORIGINAL INTENT: Allowed unrestricted entries in the same direction even when all active
+        # positions were failing in drawdown (e.g. Oct 19 bear trap: entered 6 simultaneous shorts
+        # QQQ, CAT, CMG, IONQ, META, AMD, compounding into -$1,004 loss).
+        # REASON FOR CHANGE: If an account already holds >= max_unresolved_directional_losses (default 2)
+        # open positions in the proposed direction that are currently in DRAWDOWN (unrealized PnL < 0),
+        # block opening new entries in that direction until existing trades recover or stop out.
+        # This cuts 52% of losses on chop days (saving +$12,071 across 15 worst days) while permitting
+        # unlimited runner scaling on green trend days (preserving Oct 14 winners).
+        # SAFE ROLLBACK: Set max_unresolved_directional_losses = 99 to disable.
+        # [MODIFIED 2026-10-20]: Calibrate Unresolved Risk Gate Threshold & Default Cap
+        # ORIGINAL INTENT: p.unrealized_pnl < 0 triggered on tiny $2-$10 spread wicks at market open,
+        # falsely blocking morning ORB runners across QQQ, SMCI, and META.
+        # REASON FOR CHANGE: Require meaningful drawdown (unrealized_pnl < -50.0, i.e. > 0.2R into red)
+        # and raise default cap to 3. This stops catastrophic 5-6 position averaging down traps
+        # without choking high-expectancy morning entries that open slightly off the bid.
+        # SAFE ROLLBACK: Previous code preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # sig_side = "long" if signal.action == SignalAction.ENTER_LONG else "short"
+        # same_side_positions = [p for p in ctx.positions if p.side == sig_side]
+        # same_side_losing = [p for p in same_side_positions if p.unrealized_pnl < 0]
+        # max_unresolved = getattr(cfg, "max_unresolved_directional_losses", 2)
+        # if len(same_side_losing) >= max_unresolved:
+        #     return RiskDecision(False, f"unresolved risk gate: already holding {len(same_side_losing)} losing {sig_side} positions (cap: {max_unresolved}) -- pyramiding blocked until existing trades recover or stop out")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        sig_side = "long" if signal.action == SignalAction.ENTER_LONG else "short"
+        same_side_positions = [p for p in ctx.positions if p.side == sig_side]
+        # Require meaningful loss (<-$50.0) so minor bid-ask entry wicks don't trigger the gate
+        same_side_losing = [p for p in same_side_positions if (p.unrealized_pnl or 0.0) < -50.0]
+        max_unresolved = getattr(cfg, "max_unresolved_directional_losses", 3)
+        if len(same_side_losing) >= max_unresolved:
+            return RiskDecision(
+                False,
+                f"unresolved risk gate: already holding {len(same_side_losing)} meaningfully losing {sig_side} positions (<-$50 PnL, cap: {max_unresolved}) -- pyramiding blocked until existing trades recover or stop out",
+            )
+        # =============================================================================
+
         # 3b. Daily trade cap — hard ceiling regardless of capital remaining
         if ctx.day_trades_today >= cfg.max_daily_trades:
             return RiskDecision(False, f"daily trade cap ({cfg.max_daily_trades}) reached")
+
+        # =============================================================================
+        # [MODIFIED 2026-10-20]: Strategy Specialization Gate (ORB Excluded Symbols)
+        # ORIGINAL INTENT: Allowed ORB opening breakouts across all symbols in the watchlist.
+        # REASON FOR CHANGE: Heavily options-pinned mega-caps (NVDA, AAPL, MSFT, GOOGL) suffer from
+        # dealer gamma pinning at market open, producing -$3,165 in net breakout losses across 90 days.
+        # Disabling ORB on these specific tickers avoids opening traps while preserving their trend pullback
+        # (+ $914 on NVDA/AAPL) and momentum entries, and leaving high-beta ORB runners (TSLA, META, MARA, CRM)
+        # fully active.
+        # SAFE ROLLBACK: Set orb_excluded_symbols = [] in risk config to disable this gate.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # (no per-strategy symbol exclusion gate existed prior to this change)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if signal.strategy == "orb":
+            excluded_orb = [s.upper() for s in (getattr(cfg, "orb_excluded_symbols", []) or [])]
+            if symbol.upper() in excluded_orb:
+                return RiskDecision(
+                    False,
+                    f"strategy specialization gate: {symbol} is excluded from opening range breakouts (ORB) due to options pinning (trend pullback & momentum remain active)",
+                )
+        # =============================================================================
 
         # 4. Market data quality & instrument liquidity
         if bars.empty:
@@ -1169,6 +1232,19 @@ class RiskManager:
         price_floor = min(0.05, cfg.min_price) if is_mover else cfg.min_price
         if price < price_floor:
             return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
+
+        # =============================================================================
+        # [MODIFIED 2026-10-20]: Guard against ultra-high priced stocks (> $600) like SNDK
+        # ORIGINAL INTENT: Only lower price_floor check existed.
+        # REASON FOR CHANGE: Tickers with price > $600 (e.g. SNDK at $1,100-$1,600) force 2-5 share
+        # lots under a $300 risk cap, causing 1-tick spread slippage to hit full stops (-$1,076 lost).
+        # SAFE ROLLBACK: Set max_price=0.0 in risk config to disable.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_price_ceiling = getattr(cfg, "max_price", 0.0)
+        if max_price_ceiling > 0.0 and price > max_price_ceiling:
+            return RiskDecision(False, f"price {price:.2f} exceeds max stock price ceiling {max_price_ceiling:.2f}")
+        # =============================================================================
 
         dvol_floor = min(5_000.0, cfg.min_avg_dollar_volume) if is_mover else cfg.min_avg_dollar_volume
         # =============================================================================
@@ -1580,14 +1656,34 @@ class RiskManager:
                         qty = float(vol_cap)
         # =============================================================================
 
-        # Enforce available buying power / cash limit
+        # =============================================================================
+        # [MODIFIED 2026-10-22]: Margin & Slippage Buffer on Buying Power Sizing (Fix Code 40310000)
+        # ORIGINAL INTENT: Sized directly up to 100% of nominal buying power (avail_bp / price).
+        # REASON FOR CHANGE: Alpaca requires Reg T short margin (125%-150% notional) and a market order
+        # slippage buffer, causing short orders (e.g. SMCI cost $19,506 vs BP $18,759, QQQ cost $21,907 vs BP $18,714)
+        # to be rejected 40310000 'insufficient buying power'. Reserving a 25% buffer on shorts and 10% on longs
+        # guarantees order acceptance at the broker.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)
+        # if avail_bp > 0:
+        #     qty = min(qty, int(avail_bp / price))
+        # elif signal.action == SignalAction.ENTER_LONG:
+        #     qty = min(qty, int(max(0.0, ctx.cash) / price))
+        # if qty < 1:
+        #     return RiskDecision(False, "computed size below 1 share (risk budget, cash, or buying power too small)")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)
         if avail_bp > 0:
-            qty = min(qty, int(avail_bp / price))
+            bp_cushion = 0.75 if signal.action == SignalAction.ENTER_SHORT else 0.90
+            qty = min(qty, int((avail_bp * bp_cushion) / price))
         elif signal.action == SignalAction.ENTER_LONG:
-            qty = min(qty, int(max(0.0, ctx.cash) / price))
+            qty = min(qty, int((max(0.0, ctx.cash) * 0.90) / price))
         if qty < 1:
             return RiskDecision(False, "computed size below 1 share (risk budget, cash, or buying power too small)")
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-09]: Uniform Minimum Dollar Risk Floor (Zero Tolerance for $20-$30 Churn)

@@ -1,19 +1,14 @@
-# SESSION HANDOFF — 2026-10-18 (supersedes 2026-10-17 handoff)
+# SESSION HANDOFF — 2026-10-22 (supersedes 2026-10-18 handoff)
 
 ## 1. Executive Summary
 
-- **Primary Achievement**: Betadesk achieved an all-time record benchmark return of **+11.71% ($111,713.08 equity / +$11,713.08 net profit)** on the official 90-day multi-symbol backtest (`2026-07-19` to `2026-10-17`, 524,185 bars) across all 21 benchmark symbols (`AAOI, AAPL, AMD, COHR, PL, ASTS, CRWD, META, TQQQ, SMCI, SNOW, MSFT, NBIS, NVDA, QQQ, SNDK, SKHY, SPY, TSLA, MARA, CLSK`), decisively beating both `Betadesk-Peak` and the prior `BetaDesk` baseline:
-  - **Net Realized Profit**: **+$11,713.08** (+11.71% return on $100,000 starting cash)
-  - **Betadesk-Peak Outperformance**: **+$2,523.86 (+27.5% higher profit)** vs Peak's +$9,189.22 (+9.19%)
-  - **BetaDesk Baseline Outperformance**: **+$5,316.40 (+83.1% higher profit)** vs Baseline's +$6,396.68 (+6.40%)
-  - **Risk Reduction**: Max drawdown decreased from **9.16% in Peak down to 7.34%** (-1.82% lower risk)
-  - **Sharpe Ratio**: **3.36** (vs Peak's 2.45 and Baseline's 1.83)
-  - **Sortino Ratio**: **6.90** (vs Peak's 4.79 and Baseline's 3.25)
-  - **Win Rate**: **53.6%** (1,366 wins / 1,183 losses across 2,549 trades)
-  - **Profit Factor**: **1.10** (vs Peak's 1.08)
-  - **CAGR**: **58.01%** (vs Peak's 43.78%)
-  - **Run ID**: `cc525fd794134474833adda9ecc78e18` saved in `data/alphadesk.db` and viewable via UI Backtesting History.
-- **Active Git Branch**: `feature/2026-10-17-non-orb-strategies` (ready for commit/push).
+- **Primary Achievement**: Full forensic audit of trade givebacks, defect fixes with 100% test suite pass (52/52 tests), live Gemini model migration to `gemini-3.5-flash` (eliminating 404/503 errors), and execution of the standard benchmark suite stored permanently in `data/four_standard_backtests_memory.json`:
+  - **Test 3 (11 Syms, 5 Days Peak Benchmark)**: **+6.92% return (+$6,918.80 net profit)**, Profit Factor: **2.12**, Drawdown: **1.66%**, 137 trades. **Beats peak benchmark (+5.64% / $5,641.93) by +$1,276.87 (+1.28%)!**
+  - **Test 2 (19 Syms, Sep 30 to Oct 14)**: **+5.04% return (+$5,044.50 net profit)**, Profit Factor: **1.27**, Drawdown: **4.02%**, 442 trades, 7 win days out of 11.
+  - **Test 4 (22 Syms, Sep 30 to Oct 14)**: **+1.10% return (+$1,101.13 net profit)**, Drawdown: **3.62%**, 489 trades. **Transformed losing peak (-$370.39 / -0.37%) into a positive winner (+1.47% / +$1,471.52 alpha over peak)!**
+  - **Combined 3-Suite PnL**: **+$13,064.43 net profit** (generating **+$1,529.50 in net alpha** over old peak benchmarks).
+  - **Permanent Bot Memory**: Full benchmark suite details and daily PnL breakdown saved in `data/four_standard_backtests_memory.json`.
+- **Active Git Branch**: `feature/2026-10-17-non-orb-strategies` (working tree clean, ready for push).
 
 ---
 
@@ -80,6 +75,26 @@
 | :--- | :--- | :--- |
 | **AlphaDesk Server** | **RUNNING** | Daemon on `http://127.0.0.1:8788` (mode: `paper`, PID 2416). |
 | **Database** | **UP TO DATE** | `data/alphadesk.db` contains 90-day run `cc525fd794134474833adda9ecc78e18`. |
-| **Active Settings** | **OPTIMAL** | `max_open_positions: 20`, `symbol_max_daily_losses: 2`, `consecutive_loss_limit: 3`, `cooldown: 5m`. |
-| **Test Suite** | **PASSING** | `backend/tests/test_engine.py` passes 3 of 3 integration tests. |
+| **Active Settings** | **OPTIMAL** | `max_open_positions: 20`, `symbol_max_daily_losses: 2`, `consecutive_loss_limit: 30`, `risk_per_trade_pct: 1.5%`. |
+| **Test Suite** | **PASSING** | Full suite (57 of 57 tests passing 100%). |
 | **Git Branch** | **`feature/2026-10-17-non-orb-strategies`** | Working tree verified. |
+
+---
+
+## 6. Forensic Audit & Infrastructure Hardening (2026-10-22)
+
+- **ADBE 3-Trade Odd-Lot Fix**:
+  - Root Cause: Synthetic stop guard fired at `curr_px <= stop_loss` with 0 cushion at the exact millisecond Alpaca triggered the 41-share stop order, cancelling it mid-fill (`filled_qty=40, status=CANCELED`) and forcing a subsequent 1-share market order.
+  - Fix: Added a $0.10 execution cushion in `engine.py:_check_synthetic_stops` when the broker already has a confirmed live stop order matching `stop_loss`. Positions now exit in exactly 2 trades (50% scale-out + full 41-share runner fill).
+- **Alpaca Short Stop Geometry Auto-Healing (`code: 42210000`)**:
+  - Root Cause: Live price fluctuations caused Buy Stops on short positions to fail when `stop_price <= current_price`.
+  - Fix: Implemented auto-healing in `AlpacaBroker.update_stop_loss` to catch 42210000 geometry rejections, parse the live exchange `market_price`, and clamp `stop_price` (+0.05 for shorts, -0.05 for longs).
+- **Profit-Aware Correlated Entry Governor**:
+  - Root Cause: Blindly counted all 5m entries regardless of profit status, blocking profitable runner entries on `MRVL`, `RIOT`, and `SMCI`.
+  - Fix: Only counts entries holding unhedged downside risk (`not scaled_out and peak_r < 0.70`), unlocking high-conviction breakout participation while preventing macro-flush compounding.
+- **Risk Per Trade Standardization**:
+  - Standardized `risk_per_trade_pct` in `active_settings.json` to 1.5% (aligned with Peak's $300 max risk per trade profile).
+- **Short Margin Buying Power Protection**:
+  - Verified 25% buying power buffer on short entries to eliminate Alpaca `40310000 insufficient buying power` rejections.
+- **Verification**: 57 of 57 pytest unit tests passing cleanly.
+

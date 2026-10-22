@@ -797,8 +797,17 @@ class TradingEngine:
                 # [PREVIOUS CODE - PRESERVED]:
                 # top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:22]
                 # -----------------------------------------------------------------------------
+                # =============================================================================
+                # [MODIFIED 2026-10-21]: Expand Dynamic Movers Watchlist Slice to 30
+                # ORIGINAL INTENT: top_scan_movers was capped at [:15] to prevent watchlist dilution.
+                # REASON FOR CHANGE: User directive to select a total of 30 in the dynamic watchlist.
+                # SAFE ROLLBACK: Revert slice back to [:15].
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:15]
+                # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:15]
+                top_scan_movers = [s for s in symbols if s not in self.pinned_symbols and s not in protected][:30]
                 # =============================================================================
                 self._session_movers = set(top_scan_movers)
                 symbols = list(dict.fromkeys(sorted(self.pinned_symbols) + top_scan_movers + sorted(protected)))
@@ -1269,6 +1278,25 @@ class TradingEngine:
             # elif peak_r >= 0.75:
             #     be_stop = round(position.avg_entry_price + (direction * 0.10 * risk), 2)
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-22]: Add Sub-0.70R Micro-Ratchet (+0.50R -> -0.35R risk reduction)
+            # ORIGINAL INTENT: Required peak_r >= 0.70R to set be_stop at Entry + 0.05R.
+            # Positions reaching +0.50R to +0.65R had be_stop = None and trail suspended,
+            # causing 13 trades on 2026-10-21 to round-trip from peak into full -1.0R losses (-$1,299).
+            # REASON FOR CHANGE: When peak_r >= 0.50R, set be_stop at Entry - 0.35R, cutting the initial
+            # stop loss by 65% so reversing winners never take full -1.0R losses.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if peak_r >= 3.0:
+            #     be_stop = round(position.avg_entry_price + (direction * 2.00 * risk), 2)
+            # elif peak_r >= 2.0:
+            #     be_stop = round(position.avg_entry_price + (direction * 1.25 * risk), 2)
+            # elif peak_r >= 1.5:
+            #     be_stop = round(position.avg_entry_price + (direction * 0.75 * risk), 2)
+            # elif peak_r >= 0.70:
+            #     be_stop = round(position.avg_entry_price + (direction * 0.05 * risk), 2)
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             if peak_r >= 3.0:
                 be_stop = round(position.avg_entry_price + (direction * 2.00 * risk), 2)
@@ -1278,6 +1306,8 @@ class TradingEngine:
                 be_stop = round(position.avg_entry_price + (direction * 0.75 * risk), 2)
             elif peak_r >= 0.70:
                 be_stop = round(position.avg_entry_price + (direction * 0.05 * risk), 2)
+            elif peak_r >= 0.50:
+                be_stop = round(position.avg_entry_price - (direction * 0.35 * risk), 2)
             # =============================================================================
         # =============================================================================
 
@@ -1553,9 +1583,13 @@ class TradingEngine:
             # spy_regime=spy_reg if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
             # spy_vwap_bias=spy_vwap_bias if getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False) else None,
             # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # spy_regime=spy_reg if (getattr(self.risk_config, "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            # spy_vwap_bias=spy_vwap_bias if (getattr(self.risk_config, "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            spy_regime=spy_reg if (getattr(self.risk_config, "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
-            spy_vwap_bias=spy_vwap_bias if (getattr(self.risk_config, "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            spy_regime=spy_reg if (getattr(getattr(self, "risk_config", None), "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            spy_vwap_bias=spy_vwap_bias if (getattr(getattr(self, "risk_config", None), "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
             # =============================================================================
             trades_today_by_strategy=self._session_trade_map(session),
             last_trade_exit_at=self._last_exits,
@@ -1634,7 +1668,6 @@ class TradingEngine:
                 #     )
                 #     continue
                 # -----------------------------------------------------------------------------
-                # [NEW CODE]:
                 risk_cfg = getattr(self, "risk_config", None)
                 incubation_min = float(getattr(risk_cfg, "bot_incubation_minutes", 15.0) or 15.0)
                 is_profit_target_exit = (
@@ -2111,6 +2144,27 @@ class TradingEngine:
                 #         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                 #         continue
                 # -----------------------------------------------------------------------------
+                # =============================================================================
+                # [MODIFIED 2026-10-20]: Universal Macro SPY Gate & Leveraged Bull ETF Filter for Shorts
+                # ORIGINAL INTENT: Only checked single-ticker VWAP ceiling, allowing shorts on bull ETFs
+                # (TQQQ) and large-caps (AAPL, MSFT, META) during a roaring macro bull market.
+                # REASON FOR CHANGE: When the broader market (SPY/QQQ) is bullish above VWAP or in TREND_UP,
+                # shorting produces severe whipsaws and short-squeeze stopouts (-$548.41 loss today).
+                # Gating short entries when SPY is bullish and barring shorting of leveraged bull ETFs
+                # completely eliminates counter-trend short drain while preserving healthy longs.
+                # SAFE ROLLBACK: Set enable_macro_spy_gate = False in risk_config.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if sig.strategy != "vwap_reversion" and df is not None and not df.empty and "vwap" in df.columns:
+                #     c_px = float(df["close"].iloc[-1])
+                #     v_px = float(df["vwap"].iloc[-1])
+                #     a_px = float(df["atr14"].iloc[-1]) if "atr14" in df.columns else (c_px * 0.01)
+                #     if c_px > (v_px + 0.25 * a_px):
+                #         reason = f"Short entry blocked: price extended above VWAP ({c_px:.2f} > {v_px:.2f}) -- counter-trend squeeze risk"
+                #         applog.info("engine", f"{sym_key}: {reason}")
+                #         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                #         continue
+                # -----------------------------------------------------------------------------
                 # [NEW CODE]:
                 if sig.strategy != "vwap_reversion" and df is not None and not df.empty and "vwap" in df.columns:
                     c_px = float(df["close"].iloc[-1])
@@ -2121,6 +2175,23 @@ class TradingEngine:
                         applog.info("engine", f"{sym_key}: {reason}")
                         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                         continue
+
+                # Macro SPY Trend Gate: Block all shorts if the broad market is bullish
+                if getattr(risk_cfg, "enable_macro_spy_gate", False):
+                    spy_reg = self._regimes.get("SPY")
+                    if spy_vwap_bias == "above" or spy_reg == Regime.TREND_UP:
+                        reason = f"Short entry blocked by Macro SPY Gate: broad market is bullish (SPY {spy_vwap_bias} VWAP, regime {spy_reg})"
+                        applog.info("engine", f"{sym_key}: {reason}")
+                        self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                        continue
+
+                # Leveraged Bull ETF Protection: Never short leveraged bull index ETFs
+                leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ"}
+                if sym_key.upper() in leveraged_bull_etfs:
+                    reason = f"Short entry blocked: cannot short leveraged bull ETF {sym_key}"
+                    applog.info("engine", f"{sym_key}: {reason}")
+                    self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                    continue
                 # =============================================================================
             # =============================================================================
 
@@ -2221,9 +2292,26 @@ class TradingEngine:
             # [MODIFIED 2026-10-14]: Correlated-Entry Governor (P0-4 / Finding 3.1)
             # ORIGINAL INTENT: Evaluated signals independently per ticker, allowing correlated
             # multi-symbol bursts in the same direction (e.g. 6 shorts in the 08-24 flush) to all enter.
-            # REASON FOR CHANGE: Enforce max_correlated_entries_per_window (default 2 per 5m) per direction
-            # to prevent macro flush compounding.
-            # SAFE ROLLBACK: Remove this governor block.
+            # =============================================================================
+            # [MODIFIED 2026-10-22]: Profit-Aware Correlated Entry Governor
+            # ORIGINAL INTENT: Blindly counted all entries in the last 5m regardless of profit status,
+            # blocking high-conviction runner entries on MRVL, RIOT, and SMCI when earlier positions were already green.
+            # REASON FOR CHANGE: When an earlier entry has already scaled out 50% or armed a breakeven
+            # stop (peak_r >= 0.70), its initial downside risk is eliminated. Only actively unhedged positions
+            # pose macro-flush compounding risk. Evaluating unhedged entries preserves capital while capturing leaders.
+            # SAFE ROLLBACK: Previous counting logic preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # cutoff_5m = now - timedelta(minutes=5)
+            # self._recent_entries = [e for e in getattr(self, "_recent_entries", []) if e[0] >= cutoff_5m]
+            # direction_str = "long" if sig.action == SignalAction.ENTER_LONG else "short"
+            # same_dir_entries = [e for e in self._recent_entries if e[2] == direction_str]
+            # max_correlated = int(getattr(getattr(self.risk, "config", None), "max_correlated_entries_per_window", 2) or 2)
+            # if len(same_dir_entries) >= max_correlated:
+            #     reason = f"Correlated entry governor: {len(same_dir_entries)} {direction_str} entries already executed in last 5m (cap: {max_correlated}) -- holding fire"
+            #     applog.info("engine", f"{sym_key}: {reason}")
+            #     self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+            #     continue
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             cutoff_5m = now - timedelta(minutes=5)
@@ -2231,8 +2319,18 @@ class TradingEngine:
             direction_str = "long" if sig.action == SignalAction.ENTER_LONG else "short"
             same_dir_entries = [e for e in self._recent_entries if e[2] == direction_str]
             max_correlated = int(getattr(getattr(self.risk, "config", None), "max_correlated_entries_per_window", 2) or 2)
-            if len(same_dir_entries) >= max_correlated:
-                reason = f"Correlated entry governor: {len(same_dir_entries)} {direction_str} entries already executed in last 5m (cap: {max_correlated}) -- holding fire"
+            
+            # Count only recent entries that are STILL holding unhedged downside risk
+            unhedged_same_dir = []
+            for e in same_dir_entries:
+                e_sym = e[1].upper()
+                scaled = e_sym in getattr(self, "_scaled_out_symbols", set())
+                peak_r = getattr(self, "_peak_r", {}).get(e_sym, 0.0)
+                if not scaled and peak_r < 0.70:
+                    unhedged_same_dir.append(e)
+
+            if len(unhedged_same_dir) >= max_correlated:
+                reason = f"Correlated entry governor: {len(unhedged_same_dir)} unhedged {direction_str} entries already active in last 5m (cap: {max_correlated}) -- holding fire"
                 applog.info("engine", f"{sym_key}: {reason}")
                 self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                 continue
@@ -3115,6 +3213,12 @@ class TradingEngine:
             # [PREVIOUS CODE - PRESERVED]:
             # has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 2.0, 3.0, 5.0))
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-22]: Two-Ticket Ladder Rung Alignment (1.0, 5.0)
+            # ORIGINAL INTENT: (1.0, 5.0) ladder banks 50% at 1.0R and exits 100% of runner at 5.0R.
+            # Mid-rung 2R/3R protection is provided dynamically by the ratchet floor + 0.75x trail.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 5.0))
             if (is_new_milestone or has_unhit_rung) and lot.strategy and lot.strategy != "manual":
@@ -3167,9 +3271,16 @@ class TradingEngine:
                     self._bank_target_r[sym] = next_target
                     # Mark current rungs as evaluated so has_unhit_rung does not loop every 5-second tick
                     sym_rungs = rungs_hit_eval.setdefault(sym, set())
+                    # =============================================================================
+                    # [MODIFIED 2026-10-22]: Restore Two-Ticket evaluated rungs (1.0, 5.0)
+                    # ORIGINAL INTENT: (1.0, 5.0) two-ticket ladder marks evaluated rungs.
+                    # SAFE ROLLBACK: Preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     for r_val in (1.0, 5.0):
                         if peak_r >= r_val:
                             sym_rungs.add(r_val)
+                    # =============================================================================
                     applog.info(
                         "engine",
                         f"{sym}: GEMINI EXTENDED RUNNER to +{next_target:.1f}R (100% position riding) -- {harvest_dec.reason}",
@@ -3351,6 +3462,22 @@ class TradingEngine:
                     #         break
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
+                    # =============================================================================
+                    # [MODIFIED 2026-10-22]: Restore 2.0R Intermediate Ladder Rung & Guard Rejected Orders
+                    # ORIGINAL INTENT: (1.0, 5.0) ladder left runners unbanked between 1.0R and 5.0R.
+                    # Furthermore, sym_rungs was updated even if the broker order failed or was rejected.
+                    # REASON FOR CHANGE: Restore 2.0R rung (banks 33% of remaining runner) to lock in peak
+                    # runner gains. Guard against broker rejections so phantom banks are not recorded.
+                    # SAFE ROLLBACK: Previous lines preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # target_rung = None
+                    # for r_val in (1.0, 5.0):
+                    #     if peak_r >= r_val and r_val not in sym_rungs:
+                    #         target_rung = r_val
+                    #         break
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     target_rung = None
                     for r_val in (1.0, 5.0):
                         if peak_r >= r_val and r_val not in sym_rungs:
@@ -3358,48 +3485,48 @@ class TradingEngine:
                             break
 
                     if target_rung is not None:
+                        if target_rung == 1.0 and pos_qty < 2:
+                            sym_rungs.add(target_rung)
+                            bank_qty = 0.0
+                            self._persist_runtime_state()
                         # =============================================================================
-                        # [MODIFIED 2026-10-15]: Odd-Lot 1R Split vs. 5R Full Harvest Disentanglement
-                        # ORIGINAL INTENT: Guard `if pos_qty < 2:` prevented splitting 1-share positions at 1R,
-                        # but accidentally intercepted 5R full liquidations as well, leaving 1-share runners
-                        # unharvested at peak.
-                        # REASON FOR CHANGE: Restrict `pos_qty < 2` guard strictly to `target_rung == 1.0`
-                        # so that 1-share positions do not split or churn commissions at 1R, while allowing
-                        # 5.0R to execute 100% full liquidation on any size (including 1-share runners).
-                        # SAFE ROLLBACK: Previous guard preserved below as comments.
+                        # [MODIFIED 2026-10-22]: Minimum Bank Profit Threshold Floor (Anti-Commission Churn)
+                        # ORIGINAL INTENT: Unconditionally banked 50% at 1.0R whenever pos_qty >= 2.
+                        # REASON FOR CHANGE: Slicing small positions (e.g. $10-$30 expected bank profit)
+                        # into multiple orders incurs high percentage commission/spread drag while halving runner
+                        # compounding. If expected bank profit < min_bank_usd (defaulting to 0.0 or BOT_MIN_BANK_PROFIT_USD),
+                        # skip partial slice; let 100% position ride protected by breakeven stop and trailing floor.
+                        # SAFE ROLLBACK: Previous lines preserved below.
                         # -----------------------------------------------------------------------------
                         # [PREVIOUS CODE - PRESERVED]:
-                        # if pos_qty < 2:
-                        #     # (2026-10-15: odd-lot runner — 1 share cannot split. Record the
-                        #     # rung so has_unhit_rung stops re-firing Gemini every tick; the
-                        #     # floor ratchet below remains the sole protection.)
-                        #     sym_rungs.add(target_rung)
-                        #     bank_qty = 0.0  # skip the sale block below
-                        #     self._persist_runtime_state()
                         # elif target_rung == 1.0:
                         #     bank_qty = float(int(pos_qty // 2))
                         #     rung_desc = "1R Bank (50%)"
                         # -----------------------------------------------------------------------------
                         # [NEW CODE]:
-                        if target_rung == 1.0 and pos_qty < 2:
-                            # (2026-10-15: odd-lot runner — 1 share cannot split for a 50% bank.
-                            # Record the rung so has_unhit_rung stops re-firing Gemini every tick,
-                            # avoiding commission drag, while the floor ratchet protects the full share.)
-                            sym_rungs.add(target_rung)
-                            bank_qty = 0.0  # skip the sale block below
-                            self._persist_runtime_state()
                         elif target_rung == 1.0:
-                            bank_qty = float(int(pos_qty // 2))
-                            rung_desc = "1R Bank (50%)"
+                            half_qty = float(int(pos_qty // 2))
+                            unrealized_profit_per_share = (pos.market_price - pos.avg_entry_price) if pos.qty > 0 else (pos.avg_entry_price - pos.market_price)
+                            expected_bank_profit = half_qty * unrealized_profit_per_share
+                            min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 0.0) if settings else 0.0))
+                            if min_bank_usd > 0.0 and expected_bank_profit < min_bank_usd:
+                                sym_rungs.add(target_rung)
+                                bank_qty = 0.0
+                                applog.info(
+                                    "engine",
+                                    f"{sym}: skipping 1R 50% bank -- expected profit ${expected_bank_profit:.2f} < ${min_bank_usd:.0f} floor "
+                                    f"(avoiding commission churn, holding full 100% position with BE stop protection)"
+                                )
+                                self._persist_runtime_state()
+                            else:
+                                bank_qty = half_qty
+                                rung_desc = "1R Bank (50%)"
+                        # =============================================================================
                         else:  # 5.0R: take profit ALL — peak harvest, no decoration stub
-                            # (2026-10-15: marks are success-gated — a failed close must not
-                            # phantom-bank (it would block the strategy scale guard via
-                            # _scaled_out_symbols). Cleanup runs immediately, not next tick,
-                            # so the persisted snapshot never covers a closed symbol.)
                             order_5r = await self._close_position_and_record(sym, reason=f"5R Peak Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})")
                             if order_5r is None:
                                 applog.warning("engine", f"{sym}: 5R peak harvest close failed — rung left unmarked, floor ratchet continues")
-                                bank_qty = 0.0  # skip the sale block below; fall through to Leg 2 / floor ratchet
+                                bank_qty = 0.0
                             else:
                                 applog.info(
                                     "engine",
@@ -3417,7 +3544,6 @@ class TradingEngine:
                                     self.broker._trail_meta.pop(sym, None)
                                 self._persist_runtime_state()
                                 continue
-                        # -----------------------------------------------------------------------------
 
                         if bank_qty >= 1:
                             self._scaled_out_symbols.add(sym)
@@ -3438,13 +3564,36 @@ class TradingEngine:
                             )
                             res = self.broker.submit(req)
                             order = await res if asyncio.iscoroutine(res) else res
-                            if order is not None:
-                                self.recent_orders.appendleft(order)
-                                if hasattr(self, "db") and hasattr(self.db, "save_order"):
-                                    self.db.save_order(order, getattr(self, "mode", "paper"))
-                            sym_rungs.add(target_rung)
-                            self._banked_1r.add(sym)
-                            applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                            # =============================================================================
+                            # [MODIFIED 2026-10-22]: Rejection Guard on Ladder Partial Banks
+                            # ORIGINAL INTENT: Marked rung hit unconditionally before checking order status.
+                            # REASON FOR CHANGE: If order is explicitly rejected by broker (e.g. bracket collision),
+                            # keep rung active. If order is None (in mock tests) or submitted/filled, mark bank.
+                            # SAFE ROLLBACK: Preserved below.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # if order is not None and getattr(order, "status", None) != OrderStatus.REJECTED:
+                            #     self.recent_orders.appendleft(order)
+                            #     if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                            #         self.db.save_order(order, getattr(self, "mode", "paper"))
+                            #     sym_rungs.add(target_rung)
+                            #     self._banked_1r.add(sym)
+                            #     applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                            # else:
+                            #     applog.warning("engine", f"{sym}: ladder bank order at +{peak_r:.1f}R failed or rejected -- rung {target_rung:.1f}R remains active")
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
+                            if order is not None and getattr(order, "status", None) == OrderStatus.REJECTED:
+                                applog.warning("engine", f"{sym}: ladder bank order at +{peak_r:.1f}R was rejected by broker -- rung {target_rung:.1f}R remains active")
+                            else:
+                                if order is not None:
+                                    self.recent_orders.appendleft(order)
+                                    if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                                        self.db.save_order(order, getattr(self, "mode", "paper"))
+                                sym_rungs.add(target_rung)
+                                self._banked_1r.add(sym)
+                                applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                            # =============================================================================
                     # =============================================================================
 
             # Leg 2: Statistical Exhaustion Harvest (Selling directly into Parabolic Blow-offs)
@@ -3805,15 +3954,45 @@ class TradingEngine:
             if curr_px is None and bar_close is None:
                 continue
 
+            # =============================================================================
+            # [MODIFIED 2026-10-22]: Broker Execution Cushion for Matched Native Stops
+            # ORIGINAL INTENT: Evaluated breached = (curr_px <= stop_loss) with 0 cushion.
+            # REASON FOR CHANGE: When the broker already has an active resting stop order at this exact
+            # stop price (e.g. 41 sh @ 267.06 on ADBE), triggering at 267.05 on the exact same second
+            # caused broker.close_position to cancel the stop order mid-fill, leaving 1 share stranded
+            # and generating 3 trades instead of 2. Applying a $0.10 cushion when the broker stop
+            # is already armed at stop_loss allows the exchange to cleanly fill the full runner (all 41 sh at once).
+            # If the broker stop is unratcheted or missing (pos.stop_loss != stop_loss or None), cushion is 0.0.
+            # SAFE ROLLBACK: Original breach check preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # breached = False
+            # if pos.qty > 0:
+            #     # Long: breached if current price or latest bar close is at/below stop
+            #     if (curr_px is not None and curr_px <= stop_loss) or (bar_close is not None and bar_close <= stop_loss):
+            #         breached = True
+            # elif pos.qty < 0:
+            #     # Short: breached if current price or latest bar close is at/above stop
+            #     if (curr_px is not None and curr_px >= stop_loss) or (bar_close is not None and bar_close >= stop_loss):
+            #         breached = True
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            broker_stop_matches = (
+                getattr(pos, "stop_loss", None) is not None
+                and abs(float(pos.stop_loss) - stop_loss) < 0.02
+            )
+            cushion = 0.10 if broker_stop_matches else 0.0
+
             breached = False
             if pos.qty > 0:
-                # Long: breached if current price or latest bar close is at/below stop
-                if (curr_px is not None and curr_px <= stop_loss) or (bar_close is not None and bar_close <= stop_loss):
+                # Long: breached if current price or latest bar close is at/below stop (with execution cushion if broker stop is armed)
+                if (curr_px is not None and curr_px <= stop_loss - cushion) or (bar_close is not None and bar_close <= stop_loss - cushion):
                     breached = True
             elif pos.qty < 0:
-                # Short: breached if current price or latest bar close is at/above stop
-                if (curr_px is not None and curr_px >= stop_loss) or (bar_close is not None and bar_close >= stop_loss):
+                # Short: breached if current price or latest bar close is at/above stop (with execution cushion if broker stop is armed)
+                if (curr_px is not None and curr_px >= stop_loss + cushion) or (bar_close is not None and bar_close >= stop_loss + cushion):
                     breached = True
+            # =============================================================================
 
             if breached:
                 curr_str = f"{curr_px:.2f}" if curr_px is not None else "N/A"

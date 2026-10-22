@@ -777,8 +777,31 @@ class AlpacaBroker(Broker):
                         return True
             # =============================================================================
 
-            # Case 2: Try replacing existing stop order directly
-            needs_bracket_unlock = False
+            # =============================================================================
+            # [MODIFIED 2026-10-22]: Auto-Heal 42210000 Stop Price Geometry Rejections on Replacement
+            # ORIGINAL INTENT: Caught all exceptions from replace_order_by_id, logged a warning,
+            # and broke out to bracket unlock with the same invalid stop price.
+            # REASON FOR CHANGE: When fast-moving short trades (e.g. UAL / DELL) had stops ratcheted,
+            # live market price fluctuated above stop_price, triggering Alpaca 42210000:
+            # "stop price must be greater than current price".
+            # Parsing the live market_price returned in Alpaca's error JSON, clamping stop_price (+0.05 for short,
+            # -0.05 for long), and retrying immediately auto-heals the stop order.
+            # SAFE ROLLBACK: Original try-except block preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # for o in stop_orders:
+            #     try:
+            #         req = ReplaceOrderRequest(stop_price=round(stop_price, 2))
+            #         res = await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
+            #         if res and hasattr(res, "id"):
+            #             self._meta[str(res.id)] = ("alpaca", "stop_loss")
+            #         return True
+            #     except Exception as e:  # noqa: BLE001
+            #         applog.warning("broker.alpaca", f"replace_order_by_id for {symbol} ({o.id}) failed: {e}")
+            #         needs_bracket_unlock = True
+            #         break
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             for o in stop_orders:
                 try:
                     req = ReplaceOrderRequest(stop_price=round(stop_price, 2))
@@ -787,9 +810,26 @@ class AlpacaBroker(Broker):
                         self._meta[str(res.id)] = ("alpaca", "stop_loss")
                     return True
                 except Exception as e:  # noqa: BLE001
+                    err_s = str(e)
+                    if "42210000" in err_s and ("greater than current price" in err_s or "less than current price" in err_s):
+                        import re
+                        m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', err_s)
+                        if m_px:
+                            live_mkt = float(m_px.group(1))
+                            healed_stop = round(live_mkt + 0.05 if not is_long else live_mkt - 0.05, 2)
+                            try:
+                                req2 = ReplaceOrderRequest(stop_price=healed_stop)
+                                res2 = await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req2)
+                                if res2 and hasattr(res2, "id"):
+                                    self._meta[str(res2.id)] = ("alpaca", "stop_loss")
+                                applog.info("broker.alpaca", f"Auto-healed stop price geometry for {symbol} ({o.id}) to {healed_stop:.2f} (market: {live_mkt:.2f})")
+                                return True
+                            except Exception:
+                                stop_price = healed_stop
                     applog.warning("broker.alpaca", f"replace_order_by_id for {symbol} ({o.id}) failed: {e}")
                     needs_bracket_unlock = True
                     break
+            # =============================================================================
 
             # Case 3: Advanced bracket, already replaced, or missing stop -> verify or cancel all protective legs to unlock held shares
             if needs_bracket_unlock or not stop_orders:
@@ -878,6 +918,31 @@ class AlpacaBroker(Broker):
                             return True
                         except Exception as oco_exc:
                             applog.debug("broker.alpaca", f"OCO replacement fallback to stop: {oco_exc}")
+                    # =============================================================================
+                    # [MODIFIED 2026-10-22]: Auto-Heal 42210000 Stop Price Geometry Rejections on Placement
+                    # ORIGINAL INTENT: Submitted StopOrderRequest directly without auto-healing live price clashes.
+                    # REASON FOR CHANGE: If price moved while cancelling old bracket legs, StopOrderRequest
+                    # failed with 42210000. Catching and re-adjusting against live market_price ensures stop placement.
+                    # SAFE ROLLBACK: Original new_order submission preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if not placed:
+                    #     new_req = StopOrderRequest(
+                    #         symbol=symbol.upper(),
+                    #         qty=qty,
+                    #         side=exit_side,
+                    #         time_in_force=TimeInForce.DAY,
+                    #         stop_price=round(stop_price, 2),
+                    #     )
+                    #     new_order = await asyncio.to_thread(self._client.submit_order, new_req)
+                    #     self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
+                    #     applog.info(
+                    #         "broker.alpaca",
+                    #         f"Set clean protective stop for {symbol}: {qty} shares @ {stop_price:.2f}",
+                    #     )
+                    #     return True
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     if not placed:
                         new_req = StopOrderRequest(
                             symbol=symbol.upper(),
@@ -886,13 +951,30 @@ class AlpacaBroker(Broker):
                             time_in_force=TimeInForce.DAY,
                             stop_price=round(stop_price, 2),
                         )
-                        new_order = await asyncio.to_thread(self._client.submit_order, new_req)
+                        try:
+                            new_order = await asyncio.to_thread(self._client.submit_order, new_req)
+                        except Exception as sub_err:
+                            sub_s = str(sub_err)
+                            if "42210000" in sub_s and ("greater than current price" in sub_s or "less than current price" in sub_s):
+                                import re
+                                m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', sub_s)
+                                if m_px:
+                                    live_mkt = float(m_px.group(1))
+                                    healed_stop = round(live_mkt + 0.05 if not is_long else live_mkt - 0.05, 2)
+                                    new_req.stop_price = healed_stop
+                                    new_order = await asyncio.to_thread(self._client.submit_order, new_req)
+                                    applog.info("broker.alpaca", f"Auto-healed submitted stop price for {symbol} to {healed_stop:.2f} (market: {live_mkt:.2f})")
+                                else:
+                                    raise
+                            else:
+                                raise
                         self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
                         applog.info(
                             "broker.alpaca",
-                            f"Set clean protective stop for {symbol}: {qty} shares @ {stop_price:.2f}",
+                            f"Set clean protective stop for {symbol}: {qty} shares @ {new_req.stop_price:.2f}",
                         )
                         return True
+                    # =============================================================================
             return False
         except Exception as exc:  # noqa: BLE001
             applog.error("broker.alpaca", f"update_stop_loss {symbol} -> {stop_price:.2f} failed: {exc}")

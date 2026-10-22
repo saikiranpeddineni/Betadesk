@@ -177,9 +177,19 @@ _SECTOR: dict[str, str] = {
 # _TARGET_SYMBOLS     = 22    # dynamic mover selection target (yields 35 total with core anchors)
 # _MAX_PER_SECTOR     = 5     # diversity cap per sector
 # -----------------------------------------------------------------------------
+# =============================================================================
+# [MODIFIED 2026-10-21]: Expand Dynamic Watchlist Target Capacity to 30 Symbols
+# ORIGINAL INTENT: _TARGET_SYMBOLS was set to 12 and _MAX_PER_SECTOR to 3 to focus capital on 12 institutional leaders.
+# REASON FOR CHANGE: User directive to select a total of 30 symbols in the dynamic watchlist when starting with a blank watchlist.
+# SAFE ROLLBACK: Set _TARGET_SYMBOLS = 12 and _MAX_PER_SECTOR = 3.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# _TARGET_SYMBOLS     = 12    # final watchlist size (focus capital on top 12 institutional leaders)
+# _MAX_PER_SECTOR     = 3     # diversity cap per sector
+# -----------------------------------------------------------------------------
 # [NEW CODE]:
-_TARGET_SYMBOLS     = 12    # final watchlist size (focus capital on top 12 institutional leaders)
-_MAX_PER_SECTOR     = 3     # diversity cap per sector
+_TARGET_SYMBOLS     = 30    # final watchlist size (accommodate top 30 market movers & leaders)
+_MAX_PER_SECTOR     = 6     # diversity cap per sector across expanded universe
 # =============================================================================
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
@@ -913,8 +923,18 @@ class MarketScanner:
         # [PREVIOUS CODE - PRESERVED]:
         # max_live = min(15, _TARGET_SYMBOLS)
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-21]: Expand Live Mover Intake to 15 for 30-Symbol Watchlist
+        # ORIGINAL INTENT: max_live = min(8, _TARGET_SYMBOLS) capped live movers to 8.
+        # REASON FOR CHANGE: With _TARGET_SYMBOLS = 30, expanding live mover cap to 15 balances
+        # premarket/intraday momentum movers with liquid candidate leaders.
+        # SAFE ROLLBACK: Set max_live = min(8, _TARGET_SYMBOLS).
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_live = min(8, _TARGET_SYMBOLS)
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        max_live = min(8, _TARGET_SYMBOLS)
+        max_live = min(15, _TARGET_SYMBOLS)
         # =============================================================================
         for c in ranked:
             if c.get("source") != "live":
