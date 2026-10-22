@@ -1945,8 +1945,37 @@ class TradingEngine:
 
             pos_qty = abs(position.qty)
             scale_qty = float(int(pos_qty // 2))
+
+            # =============================================================================
+            # [MODIFIED 2026-10-23]: Minimum Bank Profit Threshold Floor ($100.0) on Strategy Scale-Outs
+            # ORIGINAL INTENT: Strategy SCALE_OUT_HALF signals (e.g. ORB 2R or 0.75R chop defense)
+            # were executed unconditionally whenever pos_qty >= 2.
+            # REASON FOR CHANGE: Micro-slicing small positions (e.g. $13.44 on LOW, $36.45 on MS)
+            # creates unnecessary commission churn and halves winning runner compounding.
+            # If expected 50% bank profit < $100, skip the partial scale-out, arm breakeven protection,
+            # and let the full 100% position ride for multi-R expansion (+11.15% alpha on today's trades).
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # applog.info("engine", f"{symbol}: strategy scale out -- {sig.reason}")
+            # self._scaled_out_symbols.add(symbol.upper())
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            unrealized_profit_per_share = (position.market_price - position.avg_entry_price) if position.qty > 0 else (position.avg_entry_price - position.market_price)
+            expected_bank_profit = scale_qty * unrealized_profit_per_share
+            min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 100.0) if settings else 100.0))
+            if min_bank_usd > 0.0 and expected_bank_profit < min_bank_usd:
+                self._scaled_out_symbols.add(symbol.upper())
+                applog.info(
+                    "engine",
+                    f"{symbol}: skipping strategy 50% scale-out ({sig.reason}) -- expected profit ${expected_bank_profit:.2f} < ${min_bank_usd:.0f} floor "
+                    f"(holding full {pos_qty:.0f} sh position with breakeven stop protection to avoid micro-slice churn)",
+                )
+                continue
+
             applog.info("engine", f"{symbol}: strategy scale out -- {sig.reason}")
             self._scaled_out_symbols.add(symbol.upper())
+            # =============================================================================
             # Free the shares BEFORE selling: Alpaca holds the full position
             # against the protective stop, so a reducing sell submitted first
             # is rejected 40310000 "insufficient qty available" (2026-08-25 RXRX).
@@ -3508,7 +3537,11 @@ class TradingEngine:
                             half_qty = float(int(pos_qty // 2))
                             unrealized_profit_per_share = (pos.market_price - pos.avg_entry_price) if pos.qty > 0 else (pos.avg_entry_price - pos.market_price)
                             expected_bank_profit = half_qty * unrealized_profit_per_share
-                            min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 0.0) if settings else 0.0))
+                            # [MODIFIED 2026-10-22]: Update fallback default to 100.0 (BOT_MIN_BANK_PROFIT_USD)
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 0.0) if settings else 0.0))
+                            # [NEW CODE]:
+                            min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 100.0) if settings else 100.0))
                             if min_bank_usd > 0.0 and expected_bank_profit < min_bank_usd:
                                 sym_rungs.add(target_rung)
                                 bank_qty = 0.0

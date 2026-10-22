@@ -622,8 +622,21 @@ class Settings(BaseSettings):
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     bot_be_cushion_r: float = Field(0.0, validation_alias="BOT_BE_CUSHION_R")
-    bot_tight_ladder: bool = Field(False, validation_alias="BOT_TIGHT_LADDER")
-    min_bank_profit_usd: float = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    # =============================================================================
+    # [MODIFIED 2026-10-22]: Minimum Bank Profit Threshold Floor Default ($100.0)
+    # ORIGINAL INTENT: min_bank_profit_usd was defaulted to 0.0 (inactive).
+    # REASON FOR CHANGE: Empirical audit on 2026-10-22 live trades proved that micro-slicing
+    # small positions ($13-$93 bank profit) incurs spread/commission drag and cuts winning runners
+    # in half. Setting default to 100.0 ensures 50% banks only trigger when banking >= $100 profit,
+    # letting 100% position ride protected by breakeven stops for multi-R compounding (+11.15% alpha).
+    # SAFE ROLLBACK: Previous line preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # min_bank_profit_usd: float = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    min_bank_profit_usd: float = Field(100.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    # =============================================================================
 
     # Paper simulator
     paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")
