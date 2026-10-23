@@ -261,9 +261,29 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     out["ema50"] = ema(close, 50)
     out["rsi14"] = rsi(close, 14)
     out["rsi2"] = rsi(close, 2)
-    out = out.join(macd(close))
+    # =============================================================================
+    # [MODIFIED 2026-10-21]: Idempotent Column Assignment for MACD and Bollinger
+    # ORIGINAL INTENT: Used out.join(macd(close)) and out.join(bollinger(close, 20, 2.0)).
+    # REASON FOR CHANGE: If is_enriched(df) returned False on an already partially-enriched
+    # frame (e.g., when the latest tick had a NaN EMA), .join() threw ValueError:
+    # "columns overlap but no suffix specified: Index(['macd', 'macd_signal', 'macd_hist'])".
+    # Direct column assignment makes re-enriching completely idempotent and crash-proof.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # out = out.join(macd(close))
+    # out["atr14"] = atr(out, 14)
+    # out = out.join(bollinger(close, 20, 2.0))
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    macd_df = macd(close)
+    for col in macd_df.columns:
+        out[col] = macd_df[col]
     out["atr14"] = atr(out, 14)
-    out = out.join(bollinger(close, 20, 2.0))
+    bb_df = bollinger(close, 20, 2.0)
+    for col in bb_df.columns:
+        out[col] = bb_df[col]
+    # =============================================================================
     vwap_bands = session_vwap_bands(out)
     out["vwap"] = vwap_bands["vwap"]
     out["vwap_std"] = vwap_bands["vwap_std"]

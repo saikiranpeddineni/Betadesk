@@ -177,3 +177,109 @@ def test_max_stop_pct_clamping(bars, open_clock):
     # Clamped to 1.8% floor: 100.0 * (1 - 0.018) = 98.20
     assert decision.order.stop_loss == pytest.approx(98.20, abs=0.01)
 
+
+def test_rejects_ultra_high_priced_stocks(bars, open_clock):
+    from app.config import RiskConfig
+    cfg = RiskConfig(max_price=600.0)
+    rm = RiskManager(cfg, open_clock)
+    # SNDK priced at $1,400 should be rejected by max_price ceiling
+    decision = rm.evaluate_entry(long_signal(symbol="SNDK", price=1400.0, stop=1350.0), ctx(), bars, now=MID_SESSION)
+    assert not decision.approved
+    assert "exceeds max stock price ceiling" in decision.reason
+    # Normal stock like NVDA at $220 should be accepted
+    decision_ok = rm.evaluate_entry(long_signal(symbol="NVDA", price=220.0, stop=215.0), ctx(), bars, now=MID_SESSION)
+    assert decision_ok.approved
+
+
+def test_orb_excluded_symbols_gate(bars, open_clock):
+    from app.config import RiskConfig
+    cfg = RiskConfig(orb_excluded_symbols=["NVDA", "AAPL", "MSFT", "GOOGL"])
+    rm = RiskManager(cfg, open_clock)
+
+    # 1. ORB on NVDA should be rejected
+    sig_orb_nvda = long_signal(symbol="NVDA", price=120.0, stop=118.0)
+    sig_orb_nvda.strategy = "orb"
+    decision = rm.evaluate_entry(sig_orb_nvda, ctx(), bars, now=MID_SESSION)
+    assert not decision.approved
+    assert "strategy specialization gate: NVDA is excluded from opening range breakouts (ORB)" in decision.reason
+
+    # 2. Trend Pullback on NVDA should be approved!
+    sig_pullback_nvda = long_signal(symbol="NVDA", price=120.0, stop=118.0)
+    sig_pullback_nvda.strategy = "trend_pullback"
+    decision_pullback = rm.evaluate_entry(sig_pullback_nvda, ctx(), bars, now=MID_SESSION)
+    assert decision_pullback.approved
+
+    # 3. ORB on TSLA (not excluded) should be approved!
+    sig_orb_tsla = long_signal(symbol="TSLA", price=250.0, stop=245.0)
+    sig_orb_tsla.strategy = "orb"
+    decision_tsla = rm.evaluate_entry(sig_orb_tsla, ctx(), bars, now=MID_SESSION)
+    assert decision_tsla.approved
+
+
+
+
+
+# =============================================================================
+# [ADDED 2026-10-23]: Regression Tests for Session-Isolated Risk State Persistence
+# ORIGINAL INTENT: Verify that risk state checkpoints survive intraday restarts but
+# do NOT leak multi-day loss streaks (e.g. F, INTC, SMCI) across session boundaries.
+# =============================================================================
+
+def test_risk_state_session_isolation(open_clock):
+    """Verify that restore_risk_state isolates session-scoped streaks across session dates."""
+    from app.config import RiskConfig
+    cfg = RiskConfig()
+    rm = RiskManager(cfg, open_clock)
+
+    today = open_clock.session_date()
+    yesterday = today - timedelta(days=1)
+
+    # 1. State saved yesterday with a 2-loss streak on F
+    stale_state = {
+        "session_date": yesterday.isoformat(),
+        "consecutive_losses": 2,
+        "strategy_consecutive_losses": {"orb": 2},
+        "symbol_loss_streaks": {"F": 2, "INTC": 2},
+        "live_mover_symbols": ["F", "INTC"],
+        "session_peak_pnl": -300.0,
+        "symbol_cooldowns": {"F": (datetime.now(UTC) - timedelta(hours=5)).isoformat()},
+        "hard_halted": False,
+        "pdt_warned": True,
+    }
+
+    # Restoring stale state with current session = today
+    rm.restore_risk_state(stale_state, current_session_date=today)
+
+    # Session-scoped streaks and loss counters must NOT be restored
+    assert rm.symbol_loss_streaks.get("F", 0) == 0
+    assert rm.symbol_loss_streaks.get("INTC", 0) == 0
+    assert rm.consecutive_losses == 0
+    assert rm.strategy_consecutive_losses == {}
+    assert rm.live_mover_symbols == set()
+    assert rm.symbol_cooldowns == {}  # Expired cooldown dropped
+    # Persistent flags survive
+    assert rm._pdt_warned is True
+
+    # 2. State saved today (same session)
+    fresh_state = {
+        "session_date": today.isoformat(),
+        "consecutive_losses": 1,
+        "strategy_consecutive_losses": {"orb": 1},
+        "symbol_loss_streaks": {"TSLA": 1},
+        "live_mover_symbols": ["TSLA"],
+        "session_peak_pnl": 150.0,
+        "symbol_cooldowns": {"TSLA": (datetime.now(UTC) + timedelta(minutes=30)).isoformat()},
+        "hard_halted": False,
+        "pdt_warned": False,
+    }
+
+    rm.restore_risk_state(fresh_state, current_session_date=today)
+    assert rm.symbol_loss_streaks.get("TSLA") == 1
+    assert rm.consecutive_losses == 1
+    assert rm.strategy_consecutive_losses == {"orb": 1}
+    assert "TSLA" in rm.live_mover_symbols
+    assert "TSLA" in rm.symbol_cooldowns
+
+    # 3. get_risk_state includes session_date
+    snap = rm.get_risk_state()
+    assert snap.get("session_date") == today.isoformat()

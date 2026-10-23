@@ -38,12 +38,29 @@ class BollingerBandSqueeze(Strategy):
     ml_threshold = 0.48
     # =============================================================================
     evaluation_horizons = ["60m", "close"]
+    # =============================================================================
+    # [MODIFIED 2026-10-17]: Calibrate BB Squeeze Regime Weight for Range Regimes
+    # ORIGINAL INTENT: Regime.RANGE: 0.40 was set under the assumption that range-bound setups fail.
+    # REASON FOR CHANGE: Squeezes inherently develop during low-volatility ranges. An artificial 0.40 weight
+    # suppressed composite scores below MIN_COMPOSITE_SCORE (0.20), filtering out all valid squeeze breakouts.
+    # SAFE ROLLBACK: Previous dictionary preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # regime_weights = {
+    #     Regime.TREND_UP: 1.20,
+    #     Regime.TREND_DOWN: 1.20,
+    #     Regime.RANGE: 0.40,
+    #     Regime.VOLATILE: 0.80,
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     regime_weights = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
-        Regime.RANGE: 0.40,
-        Regime.VOLATILE: 0.80,
+        Regime.RANGE: 0.90,
+        Regime.VOLATILE: 0.70,
     }
+    # =============================================================================
     default_params = {
         "width_percentile_lookback": 100,
         "width_percentile_threshold": 0.35,

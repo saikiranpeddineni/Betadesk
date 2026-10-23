@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.backtest.engine import BacktestParams, BacktestResult, run_backtest
 from app.core.domain import OrderRequest, OrderSide, OrderType, utcnow
 from app.core.logging import applog
+from app.risk.manager import RiskConfig
 
 router = APIRouter(prefix="/api")
 
@@ -419,15 +420,37 @@ async def train_model(body: TrainBody, request: Request) -> dict:
 
 # -------------------------------------------------------------- backtest --
 
+# =============================================================================
+# [MODIFIED 2026-10-20]: Support ISO timestamps with 'Z', 'start'/'end' aliases, and risk override in BacktestBody
+# ORIGINAL INTENT: BacktestBody only accepted start_date/end_date without 'Z' handling, and forced engine.risk_config.
+# REASON FOR CHANGE: Enable exact benchmark replay payloads containing start, end, and custom risk overrides.
+# SAFE ROLLBACK: Previous BacktestBody and post_backtest logic preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# class BacktestBody(BaseModel):
+#     symbols: list[str]
+#     days: int | None = Field(default=None, ge=1, le=90)
+#     start_date: str | None = None
+#     end_date: str | None = None
+#     starting_cash: float = Field(default=100_000.0, gt=0)
+#     use_ml_gate: bool = True
+#     disable_scanner: bool = False
+#     strategies: dict[str, dict] | None = None
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 class BacktestBody(BaseModel):
     symbols: list[str]
     days: int | None = Field(default=None, ge=1, le=90)
     start_date: str | None = None
     end_date: str | None = None
+    start: str | None = None
+    end: str | None = None
     starting_cash: float = Field(default=100_000.0, gt=0)
     use_ml_gate: bool = True
     disable_scanner: bool = False
     strategies: dict[str, dict] | None = None
+    risk: dict | None = None
+# =============================================================================
 
 
 @router.post("/backtest")
@@ -440,19 +463,21 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
     async with lock:
         data = await engine.ensure_data()
 
-        if body.start_date and body.end_date:
+        start_raw = body.start_date or body.start
+        end_raw = body.end_date or body.end
+        if start_raw and end_raw:
             from zoneinfo import ZoneInfo
             ET = ZoneInfo("America/New_York")
             try:
-                start = datetime.fromisoformat(body.start_date)
-                end = datetime.fromisoformat(body.end_date)
+                start = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+                end = datetime.fromisoformat(end_raw.replace("Z", "+00:00"))
                 if start.tzinfo is None:
                     start = start.replace(tzinfo=ET)
                 if end.tzinfo is None:
                     end = end.replace(tzinfo=ET)
-                if "T" not in body.start_date:
+                if "T" not in start_raw:
                     start = start.replace(hour=9, minute=30, second=0, microsecond=0)
-                if "T" not in body.end_date:
+                if "T" not in end_raw:
                     end = end.replace(hour=16, minute=0, second=0, microsecond=0)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Invalid date format") from exc
@@ -465,6 +490,12 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
         if strat_overrides is None and hasattr(engine, "strategies"):
             strat_overrides = {s.name: {"enabled": s.enabled, "params": s.params} for s in engine.strategies}
 
+        # Apply risk configuration overrides if provided in backtest payload
+        risk_cfg = engine.risk_config
+        if body.risk:
+            risk_dict = {**engine.risk_config.model_dump(), **body.risk}
+            risk_cfg = RiskConfig(**risk_dict)
+
         params = BacktestParams(
             symbols=[s.upper() for s in body.symbols],
             start=start,
@@ -473,7 +504,7 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
             use_ml_gate=body.use_ml_gate,
             disable_scanner=body.disable_scanner,
             strategies=strat_overrides,
-            risk=engine.risk_config,
+            risk=risk_cfg,
         )
         try:
             result: BacktestResult = await run_backtest(

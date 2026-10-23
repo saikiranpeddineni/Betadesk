@@ -241,11 +241,29 @@ class TradeRecord(BaseModel):
     # =============================================================================
 
 
+# =============================================================================
+# [MODIFIED 2026-10-23]: Add last_equity to AccountSnapshot for precise session baseline
+# ORIGINAL INTENT: AccountSnapshot only held equity, cash, buying_power, and ts.
+# REASON FOR CHANGE: Engine had to estimate session start equity from midnight DB snapshots,
+# causing overnight fee/financing divergence against broker settlement. Persisting last_equity
+# aligns AlphaDesk day P&L with broker statements to the exact penny.
+# SAFE ROLLBACK: Original AccountSnapshot definition preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# class AccountSnapshot(BaseModel):
+#     equity: float
+#     cash: float
+#     buying_power: float
+#     ts: datetime = Field(default_factory=utcnow)
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 class AccountSnapshot(BaseModel):
     equity: float
     cash: float
     buying_power: float
+    last_equity: float | None = None
     ts: datetime = Field(default_factory=utcnow)
+# =============================================================================
 
 
 class Quote(BaseModel):

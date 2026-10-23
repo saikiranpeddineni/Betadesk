@@ -87,6 +87,25 @@ def import_active_preset(db: Database, mode: str, path: Path | None = None) -> d
 
 def seed_or_sync_settings(db: Database, mode: str) -> None:
     """On engine startup, ensure database is initialized and synchronized from preset."""
+    # =============================================================================
+    # [MODIFIED 2026-10-22]: Bypass Preset Sync in Demo Mode (Unit Test Isolation)
+    # ORIGINAL INTENT: Unconditionally synced active_settings.json into all modes including demo.
+    # REASON FOR CHANGE: Demo mode is strictly for offline unit tests and deterministic simulation.
+    # Overwriting test databases with paper preset configurations broke unit test isolation.
+    # SAFE ROLLBACK: Remove mode == 'demo' guard below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # preset_file = get_preset_path()
+    # existing_risk = db.get_setting("risk_config", mode=mode)
+    # auto_sync = os.environ.get("AUTO_SYNC_SETTINGS_FROM_PRESET", "true").lower() in ("true", "1", "yes")
+    # if preset_file.exists():
+    #     if not existing_risk or auto_sync:
+    #         import_active_preset(db, mode, preset_file)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    if mode == "demo":
+        return
+
     preset_file = get_preset_path()
     # Check if DB already has stored risk config
     existing_risk = db.get_setting("risk_config", mode=mode)
@@ -97,6 +116,7 @@ def seed_or_sync_settings(db: Database, mode: str) -> None:
         if not existing_risk or auto_sync:
             # Sync settings from git-tracked preset into database
             import_active_preset(db, mode, preset_file)
+    # =============================================================================
     else:
         # First time: export whatever is in DB to create the active preset file
         if existing_risk:

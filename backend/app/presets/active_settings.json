@@ -1,7 +1,7 @@
 {
   "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
   "version": "1.0",
-  "updated_at": "2026-10-16T11:37:06.744592+00:00",
+  "updated_at": "2026-10-22T13:31:24.190413+00:00",
   "mode": "paper",
   "risk_config": {
     "entry_order_type": "market",
@@ -9,25 +9,26 @@
     "max_dollar_risk": 300.0,
     "min_dollar_risk": 50.0,
     "max_position_pct": 25.0,
-    "max_open_positions": 10,
+    "max_open_positions": 20,
     "max_daily_loss_pct": 4.0,
     "max_drawdown_pct": 25.0,
-    "consecutive_loss_limit": 3,
-    "cooldown_minutes": 5,
+    "consecutive_loss_limit": 30,
+    "cooldown_minutes": 0,
     "symbol_cooldown_minutes": 30,
     "symbol_win_cooldown_minutes": 0,
     "symbol_cooldown_escalation": false,
     "symbol_max_daily_losses": 2,
-    "symbol_quarantine_minutes": 30,
+    "symbol_quarantine_minutes": 60,
     "strategy_consecutive_loss_limit": 4,
     "strategy_cooldown_minutes": 5,
-    "max_daily_trades": 50,
+    "max_daily_trades": 100,
     "midday_liquidity_gate": false,
     "midday_min_confidence": 0.5,
     "no_entry_minutes_before_close": 30,
     "flatten_minutes_before_close": 5,
     "entry_block_windows": "",
     "min_price": 0.1,
+    "max_price": 0.0,
     "min_avg_dollar_volume": 15000.0,
     "min_stop_pct": 0.3,
     "reject_sub_floor_stops": false,
@@ -44,7 +45,7 @@
     "daily_profit_lock_arm_dollars": 1500.0,
     "daily_profit_lock_giveback_pct": 40.0,
     "daily_profit_target_pct": 2.0,
-    "ml_confidence_threshold": 0.62,
+    "ml_confidence_threshold": 0.0,
     "enable_ai_agent_gate": true,
     "allow_short_trades": true,
     "bot_incubation_minutes": 15.0,
@@ -52,7 +53,9 @@
     "enable_premarket_trading": false,
     "premarket_min_volume": 25000.0,
     "premarket_max_spread_pct": 0.75,
-    "max_correlated_entries_per_window": 2
+    "max_correlated_entries_per_window": 2,
+    "max_unresolved_directional_losses": 3,
+    "orb_excluded_symbols": []
   },
   "strategies": {
     "bb_squeeze": {
@@ -97,7 +100,11 @@
         "max_ext_vwap_atr_long": 10.0,
         "min_vol_z": 0.0,
         "max_dist_orb_atr": 0.0,
-        "max_stretch_atr": 10.0
+        "max_stretch_atr": 10.0,
+        "require_vwap_alignment": true,
+        "max_rejection_wick_ratio": 0.0,
+        "skip_midday_chop": false,
+        "avoid_counter_trend_regime": true
       }
     },
     "news_breakout": {
@@ -129,7 +136,9 @@
         "max_vol_z": 1.5,
         "min_wick_ratio": 0.25,
         "reward_risk": 3.0,
-        "stop_atr_buffer": 0.75
+        "stop_atr_buffer": 0.75,
+        "start_time": "09:30",
+        "end_time": "15:58"
       }
     },
     "rsi2_reversion": {
@@ -151,6 +160,7 @@
     "vwap_reversion": {
       "enabled": true,
       "params": {
+        "start_time": "09:30",
         "atr_stop_mult": 1.5,
         "min_target_atr": 0.5,
         "skip_volatile_regime": true,
@@ -179,22 +189,11 @@
     }
   },
   "pinned_symbols": [
-    "AAOI",
-    "AAPL",
-    "AMD",
-    "COHR",
-    "META",
-    "MSFT",
-    "NBIS",
-    "NVDA",
     "QQQ",
-    "SKHY",
-    "SNDK",
-    "SPY",
-    "TSLA"
+    "SPY"
   ],
   "gemini_settings": {
     "enabled": true,
-    "model": "gemini-3.5-flash-lite"
+    "model": "gemini-3.5-flash"
   }
 }

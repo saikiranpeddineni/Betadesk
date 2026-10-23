@@ -94,6 +94,36 @@ async def test_alpaca_update_stop_loss_heals_order_already_replaced():
     broker._client.submit_order.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_alpaca_update_stop_loss_heals_market_price_clash():
+    """Ensure update_stop_loss auto-heals when Alpaca returns 42210000 stop price geometry violations."""
+    from alpaca.trading.requests import ReplaceOrderRequest
+
+    broker = object.__new__(AlpacaBroker)
+    broker._client = MagicMock()
+    broker._own_working_entries = lambda raw: set()
+    broker._meta = {}
+
+    # Short position on UAL: qty -10, live price was thought to be 103.20, requesting stop 103.26
+    short_pos = SimpleNamespace(qty="-10", current_price="103.20")
+    broker._client.get_open_position = MagicMock(return_value=short_pos)
+
+    stale_order = SimpleNamespace(id="ual-stop-1", type="stop", side="buy", qty="10", stop_price="104.00")
+    broker._client.get_orders = MagicMock(return_value=[stale_order])
+
+    # 1st call fails with Alpaca's live market_price = 103.32
+    err_422 = Exception('{"code":42210000,"market_price":"103.32","message":"stop price must be greater than current price","stop_price":"103.26"}')
+    mock_res = SimpleNamespace(id="ual-stop-healed")
+    broker._client.replace_order_by_id = MagicMock(side_effect=[err_422, mock_res])
+
+    res = await broker.update_stop_loss("UAL", 103.26)
+    assert res is True
+    assert broker._client.replace_order_by_id.call_count == 2
+    retry_req = broker._client.replace_order_by_id.call_args_list[1][0][1]
+    assert retry_req.stop_price >= 103.37  # live 103.32 + 0.05
+
+
+
 
 def test_engine_trail_candidate_market_price_guard():
     """Ensure _trail_candidate never emits stop prices that penetrate the live market."""

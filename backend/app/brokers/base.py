@@ -65,6 +65,19 @@ class Broker(ABC):
     @abstractmethod
     async def resize_protective_orders(self, symbol: str, new_qty: float) -> None: ...
 
+    # =============================================================================
+    # [MODIFIED 2026-10-23]: Add get_session_closed_orders hook for offline reconciliation
+    # ORIGINAL INTENT: Broker base class did not define order history query interface.
+    # REASON FOR CHANGE: When the engine restarts or reconnects, it needs to query closed orders
+    # executed during the trading day to reconcile fills that happened during process downtime.
+    # SAFE ROLLBACK: Remove the get_session_closed_orders method below.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    async def get_session_closed_orders(self, session_date) -> list:  # noqa: ANN001
+        """Query closed orders filled during session_date for reconciliation. Default empty."""
+        return []
+    # =============================================================================
+
     async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
         """Ratchet an open position's stop to a better price (trailing).
 
