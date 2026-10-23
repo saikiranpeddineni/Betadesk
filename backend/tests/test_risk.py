@@ -217,3 +217,69 @@ def test_orb_excluded_symbols_gate(bars, open_clock):
 
 
 
+
+
+# =============================================================================
+# [ADDED 2026-10-23]: Regression Tests for Session-Isolated Risk State Persistence
+# ORIGINAL INTENT: Verify that risk state checkpoints survive intraday restarts but
+# do NOT leak multi-day loss streaks (e.g. F, INTC, SMCI) across session boundaries.
+# =============================================================================
+
+def test_risk_state_session_isolation(open_clock):
+    """Verify that restore_risk_state isolates session-scoped streaks across session dates."""
+    from app.config import RiskConfig
+    cfg = RiskConfig()
+    rm = RiskManager(cfg, open_clock)
+
+    today = open_clock.session_date()
+    yesterday = today - timedelta(days=1)
+
+    # 1. State saved yesterday with a 2-loss streak on F
+    stale_state = {
+        "session_date": yesterday.isoformat(),
+        "consecutive_losses": 2,
+        "strategy_consecutive_losses": {"orb": 2},
+        "symbol_loss_streaks": {"F": 2, "INTC": 2},
+        "live_mover_symbols": ["F", "INTC"],
+        "session_peak_pnl": -300.0,
+        "symbol_cooldowns": {"F": (datetime.now(UTC) - timedelta(hours=5)).isoformat()},
+        "hard_halted": False,
+        "pdt_warned": True,
+    }
+
+    # Restoring stale state with current session = today
+    rm.restore_risk_state(stale_state, current_session_date=today)
+
+    # Session-scoped streaks and loss counters must NOT be restored
+    assert rm.symbol_loss_streaks.get("F", 0) == 0
+    assert rm.symbol_loss_streaks.get("INTC", 0) == 0
+    assert rm.consecutive_losses == 0
+    assert rm.strategy_consecutive_losses == {}
+    assert rm.live_mover_symbols == set()
+    assert rm.symbol_cooldowns == {}  # Expired cooldown dropped
+    # Persistent flags survive
+    assert rm._pdt_warned is True
+
+    # 2. State saved today (same session)
+    fresh_state = {
+        "session_date": today.isoformat(),
+        "consecutive_losses": 1,
+        "strategy_consecutive_losses": {"orb": 1},
+        "symbol_loss_streaks": {"TSLA": 1},
+        "live_mover_symbols": ["TSLA"],
+        "session_peak_pnl": 150.0,
+        "symbol_cooldowns": {"TSLA": (datetime.now(UTC) + timedelta(minutes=30)).isoformat()},
+        "hard_halted": False,
+        "pdt_warned": False,
+    }
+
+    rm.restore_risk_state(fresh_state, current_session_date=today)
+    assert rm.symbol_loss_streaks.get("TSLA") == 1
+    assert rm.consecutive_losses == 1
+    assert rm.strategy_consecutive_losses == {"orb": 1}
+    assert "TSLA" in rm.live_mover_symbols
+    assert "TSLA" in rm.symbol_cooldowns
+
+    # 3. get_risk_state includes session_date
+    snap = rm.get_risk_state()
+    assert snap.get("session_date") == today.isoformat()

@@ -411,7 +411,22 @@ class TradingEngine:
         today = self.clock.session_date()
         today_points = [eq for ts, eq in history if ts.astimezone(ET).date() == today]
         start_equity = today_points[0] if today_points else account.equity
+        # =============================================================================
+        # [MODIFIED 2026-10-23]: Roll Risk Session Alongside Portfolio Session on Startup
+        # ORIGINAL INTENT: Only rolled portfolio session_date; self.risk.roll_session was
+        # only called during subsequent _tick transitions when date changed.
+        # REASON FOR CHANGE: If the engine started on a new day, self.risk never rolled,
+        # allowing old loss streaks to remain active. Explicitly roll risk session on startup.
+        # SAFE ROLLBACK: Remove the self.risk.roll_session call below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.portfolio.roll_session(today, start_equity)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         self.portfolio.roll_session(today, start_equity)
+        if hasattr(self, "risk") and self.risk is not None:
+            self.risk.roll_session(today)
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Rebuild Session Ticker Losses, Loss Streaks, and Peak R across Restarts
@@ -605,10 +620,25 @@ class TradingEngine:
                     continue
             # =============================================================================
 
+        # =============================================================================
+        # [MODIFIED 2026-10-23]: Pass current_session_date to Risk State Restoration
+        # ORIGINAL INTENT (2026-10-14): Restored saved_risk_state without session validation.
+        # REASON FOR CHANGE: Ensure restore_risk_state only restores daily loss streaks if the
+        # saved checkpoint actually belongs to today's date.
+        # SAFE ROLLBACK: Restore previous call without current_session_date keyword arg.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if getattr(self, "risk", None) is not None:
+        #     saved_risk_state = self.db.get_setting("risk_state", mode=self.mode)
+        #     if saved_risk_state and isinstance(saved_risk_state, dict):
+        #         self.risk.restore_risk_state(saved_risk_state)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if getattr(self, "risk", None) is not None:
             saved_risk_state = self.db.get_setting("risk_state", mode=self.mode)
             if saved_risk_state and isinstance(saved_risk_state, dict):
-                self.risk.restore_risk_state(saved_risk_state)
+                self.risk.restore_risk_state(saved_risk_state, current_session_date=today)
+        # =============================================================================
         # =============================================================================
 
         self.portfolio.peak_equity = max(self.portfolio.peak_equity, account.equity)

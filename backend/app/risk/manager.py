@@ -169,8 +169,43 @@ class RiskManager:
         #     "session_peak_pnl": self._session_peak_pnl,
         # }
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-23]: Session-Scoped Risk State Snapshot Preservation
+        # ORIGINAL INTENT (2026-10-14): Preserved symbol_loss_streaks, live_mover_symbols,
+        # and pdt_warned across restarts.
+        # REASON FOR CHANGE: Because the snapshot lacked a session_date tag, restoring risk state
+        # on subsequent days permanently loaded 7-day-old loss streaks (e.g., F, INTC, SMCI),
+        # causing false daily loss limit lockouts on symbols that were never traded today.
+        # Tag state with session_date and only restore session-scoped loss metrics for the same date.
+        # SAFE ROLLBACK: Previous dictionary preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # return {
+        #     "consecutive_losses": self.consecutive_losses,
+        #     "strategy_consecutive_losses": dict(self.strategy_consecutive_losses),
+        #     "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
+        #     "symbol_cooldowns": {sym: ts.isoformat() for sym, ts in self.symbol_cooldowns.items()},
+        #     "strategy_cooldowns": {s: ts.isoformat() for s, ts in self.strategy_cooldowns.items()},
+        #     "hard_halted": self.hard_halted,
+        #     "hard_halt_reason": self.hard_halt_reason,
+        #     "daily_halted": self.daily_halted,
+        #     "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
+        #     "session_peak_pnl": self._session_peak_pnl,
+        #     "symbol_loss_streaks": dict(self.symbol_loss_streaks),
+        #     "live_mover_symbols": list(self.live_mover_symbols),
+        #     "pdt_warned": self._pdt_warned,
+        # }
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        session_str = None
+        if hasattr(self, "clock") and self.clock is not None:
+            try:
+                session_str = self.clock.session_date().isoformat()
+            except Exception:
+                session_str = None
+
         return {
+            "session_date": session_str,
             "consecutive_losses": self.consecutive_losses,
             "strategy_consecutive_losses": dict(self.strategy_consecutive_losses),
             "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
@@ -187,51 +222,110 @@ class RiskManager:
         }
         # =============================================================================
 
-    def restore_risk_state(self, data: dict) -> None:
-        """Restore safety-critical risk state from a durable checkpoint."""
+    def restore_risk_state(self, data: dict, current_session_date: date | None = None) -> None:
+        """Restore safety-critical risk state from a durable checkpoint with session isolation."""
         if not isinstance(data, dict):
             return
-        self.consecutive_losses = data.get("consecutive_losses", 0)
-        self.strategy_consecutive_losses = data.get("strategy_consecutive_losses", {})
-        if data.get("cooldown_until"):
+
+        if current_session_date is None and hasattr(self, "clock") and self.clock is not None:
             try:
-                self.cooldown_until = datetime.fromisoformat(data["cooldown_until"])
-            except Exception:  # noqa: BLE001
-                pass
-        if data.get("symbol_cooldowns"):
-            for sym, ts_str in data["symbol_cooldowns"].items():
-                try:
-                    self.symbol_cooldowns[sym] = datetime.fromisoformat(ts_str)
-                except Exception:  # noqa: BLE001
-                    pass
-        if data.get("strategy_cooldowns"):
-            for strat, ts_str in data["strategy_cooldowns"].items():
-                try:
-                    self.strategy_cooldowns[strat] = datetime.fromisoformat(ts_str)
-                except Exception:  # noqa: BLE001
-                    pass
+                current_session_date = self.clock.session_date()
+            except Exception:
+                current_session_date = None
+
+        saved_session_str = data.get("session_date")
+        saved_session_date = None
+        if saved_session_str:
+            try:
+                saved_session_date = date.fromisoformat(str(saved_session_str))
+            except Exception:
+                saved_session_date = None
+
+        is_same_session = (
+            saved_session_date is not None
+            and current_session_date is not None
+            and saved_session_date == current_session_date
+        )
+
+        now_dt = None
+        if hasattr(self, "clock") and self.clock is not None and hasattr(self.clock, "now"):
+            now_dt = self.clock.now
+        if now_dt is None:
+            now_dt = datetime.now(UTC)
+
+        # Persistent safety halts survive across sessions until manually reset
         self.hard_halted = bool(data.get("hard_halted", False))
         self.hard_halt_reason = data.get("hard_halt_reason", "")
         self.daily_halted = data.get("daily_halted", False)
         if data.get("daily_halt_date"):
             try:
                 self.daily_halt_date = date.fromisoformat(data["daily_halt_date"])
+                if current_session_date and self.daily_halt_date < current_session_date:
+                    self.daily_halted = False
+                    self.daily_halt_date = None
             except Exception:  # noqa: BLE001
                 pass
-        self._session_peak_pnl = float(data.get("session_peak_pnl", 0.0))
+
+        # Cooldowns: only restore active, unexpired windows
+        if data.get("cooldown_until"):
+            try:
+                cd_ts = datetime.fromisoformat(data["cooldown_until"])
+                if cd_ts > now_dt:
+                    self.cooldown_until = cd_ts
+            except Exception:  # noqa: BLE001
+                pass
+        if data.get("symbol_cooldowns"):
+            for sym, ts_str in data["symbol_cooldowns"].items():
+                try:
+                    cd_ts = datetime.fromisoformat(ts_str)
+                    if cd_ts > now_dt:
+                        self.symbol_cooldowns[sym] = cd_ts
+                except Exception:  # noqa: BLE001
+                    pass
+        if data.get("strategy_cooldowns"):
+            for strat, ts_str in data["strategy_cooldowns"].items():
+                try:
+                    cd_ts = datetime.fromisoformat(ts_str)
+                    if cd_ts > now_dt:
+                        self.strategy_cooldowns[strat] = cd_ts
+                except Exception:  # noqa: BLE001
+                    pass
+
         # =============================================================================
-        # [MODIFIED 2026-10-14]: Restore Extended Risk State (Audit Findings 2.3, 5.8)
-        # ORIGINAL INTENT: Did not restore symbol loss streaks, live movers, or PDT warnings.
-        # REASON FOR CHANGE: Restore quarantined tickers and session memory across restarts.
-        # SAFE ROLLBACK: Additive restore; removing lines restores previous behavior.
+        # [MODIFIED 2026-10-23]: Session-Boundary Gating for Daily Loss Streaks
+        # ORIGINAL INTENT (2026-10-14): Restored symbol_loss_streaks unconditionally.
+        # REASON FOR CHANGE: Caused multi-day loss streaks to persist indefinitely, locking out
+        # fresh symbols across subsequent days. Only restore loss streaks and peak pnl if the
+        # saved checkpoint belongs to today's active trading session.
+        # SAFE ROLLBACK: Original unconditional assignment preserved below.
         # -----------------------------------------------------------------------------
-        if data.get("symbol_loss_streaks"):
-            self.symbol_loss_streaks.update(data["symbol_loss_streaks"])
-        if data.get("live_mover_symbols"):
-            self.live_mover_symbols.update(data["live_mover_symbols"])
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.consecutive_losses = data.get("consecutive_losses", 0)
+        # self.strategy_consecutive_losses = data.get("strategy_consecutive_losses", {})
+        # self._session_peak_pnl = float(data.get("session_peak_pnl", 0.0))
+        # if data.get("symbol_loss_streaks"):
+        #     self.symbol_loss_streaks.update(data["symbol_loss_streaks"])
+        # if data.get("live_mover_symbols"):
+        #     self.live_mover_symbols.update(data["live_mover_symbols"])
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if is_same_session:
+            self.consecutive_losses = data.get("consecutive_losses", 0)
+            self.strategy_consecutive_losses = data.get("strategy_consecutive_losses", {})
+            self._session_peak_pnl = float(data.get("session_peak_pnl", 0.0))
+            if data.get("symbol_loss_streaks"):
+                self.symbol_loss_streaks.update(data["symbol_loss_streaks"])
+            if data.get("live_mover_symbols"):
+                self.live_mover_symbols.update(data["live_mover_symbols"])
+        else:
+            self.consecutive_losses = 0
+            self.strategy_consecutive_losses.clear()
+            self._session_peak_pnl = 0.0
+            # On fresh session, symbol_loss_streaks is empty or reconstructed exclusively from today's ground truth trades
+        # =============================================================================
+
         if "pdt_warned" in data:
             self._pdt_warned = bool(data["pdt_warned"])
-        # =============================================================================
 
     # ---- lifecycle hooks ----
 
