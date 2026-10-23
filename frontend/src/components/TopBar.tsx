@@ -7,6 +7,8 @@ import { Modal } from "./Modal";
 export function TopBar(props: { onBacktest: () => void; onSettings: () => void }) {
   const status = useStore((s) => s.status);
   const account = useStore((s) => s.account);
+  const metrics = useStore((s) => s.metrics);
+  const stats = metrics?.stats as Record<string, number | null> | undefined;
   const connected = useStore((s) => s.connected);
   const showToast = useStore((s) => s.showToast);
   const [mode, setMode] = useState<string | null>(null);
@@ -104,6 +106,15 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
           <span className="label">Equity</span>
           <span className="value num">{fmtMoney0(account?.equity)}</span>
         </div>
+        {/* =============================================================================
+        [MODIFIED 2026-10-23]: Add Realized / Unrealized breakdown tooltip to TopBar Day P&L
+        ORIGINAL INTENT: TopBar showed Day P&L without explaining that it reflects total net equity
+        change (including open position unrealized P&L).
+        REASON FOR CHANGE: Prevent confusion when open positions cause Day P&L to differ from
+        the sum of closed trades in the bottom tab.
+        SAFE ROLLBACK: Original stat block preserved below.
+        -----------------------------------------------------------------------------
+        [PREVIOUS CODE - PRESERVED]:
         <div className="stat">
           <span className="label">Day P&L</span>
           <span className={`value num ${pnlClass(account?.day_pnl)}`}>
@@ -111,6 +122,23 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
             <span style={{ fontSize: 11 }}>({fmtPct(account?.day_pnl_pct)})</span>
           </span>
         </div>
+        -----------------------------------------------------------------------------
+        [NEW CODE]: */}
+        <div
+          className="stat"
+          title={
+            stats?.day_realized_pnl != null && account?.day_pnl != null
+              ? `Day P&L (Net Equity Gain)\n• Realized: ${fmtSigned(stats.day_realized_pnl)}\n• Unrealized: ${fmtSigned(account.day_pnl - stats.day_realized_pnl)}`
+              : "Day P&L (Total Net Equity Gain)"
+          }
+        >
+          <span className="label">Day P&L</span>
+          <span className={`value num ${pnlClass(account?.day_pnl)}`}>
+            {fmtSigned(account?.day_pnl)}{" "}
+            <span style={{ fontSize: 11 }}>({fmtPct(account?.day_pnl_pct)})</span>
+          </span>
+        </div>
+        {/* ============================================================================= */}
         <div className="stat">
           <span className="label">Drawdown</span>
           <span className="value num">{account ? `${account.drawdown_pct.toFixed(1)}%` : "—"}</span>

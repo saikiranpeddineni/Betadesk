@@ -119,13 +119,59 @@ class AlpacaBroker(Broker):
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"Initial fill reconciliation failed -- refusing to start: {exc}") from exc
 
+    # =============================================================================
+    # [MODIFIED 2026-10-23]: Include last_equity in AccountSnapshot and add get_session_closed_orders
+    # ORIGINAL INTENT: account() only returned equity, cash, and buying_power without prior settlement baseline.
+    # REASON FOR CHANGE: AlphaDesk needs last_equity to calculate official daily P&L against broker settlement,
+    # and get_session_closed_orders to reconcile fills that executed while AlphaDesk was restarting or offline.
+    # SAFE ROLLBACK: Original account() implementation preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # async def account(self) -> AccountSnapshot:
+    #     acct = await asyncio.to_thread(self._client.get_account)
+    #     return AccountSnapshot(
+    #         equity=float(acct.equity),
+    #         cash=float(acct.cash),
+    #         buying_power=float(acct.buying_power),
+    #     )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     async def account(self) -> AccountSnapshot:
         acct = await asyncio.to_thread(self._client.get_account)
+        last_eq = float(acct.last_equity) if hasattr(acct, "last_equity") and acct.last_equity else None
         return AccountSnapshot(
             equity=float(acct.equity),
             cash=float(acct.cash),
             buying_power=float(acct.buying_power),
+            last_equity=last_eq,
+            ts=utcnow(),
         )
+
+    async def get_session_closed_orders(self, session_date) -> list:  # noqa: ANN001
+        """Query orders filled during session_date for startup reconciliation."""
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        after = datetime.now(UTC) - timedelta(hours=24)
+        try:
+            raw = await asyncio.to_thread(
+                self._client.get_orders,
+                GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=after, limit=500),
+            )
+            out = []
+            for o in raw:
+                if o.filled_at and float(o.filled_qty or 0) > 0:
+                    o_date = o.filled_at.astimezone(et).date()
+                    if o_date == session_date:
+                        out.append(o)
+            # Sort chronologically by fill time
+            out.sort(key=lambda o: o.filled_at or datetime.min.replace(tzinfo=UTC))
+            return out
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("broker.alpaca", f"get_session_closed_orders failed: {exc}")
+            return []
+    # =============================================================================
 
     async def positions(self) -> list[Position]:
         raw = await asyncio.to_thread(self._client.get_all_positions)

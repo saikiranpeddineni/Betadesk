@@ -408,9 +408,27 @@ class TradingEngine:
         if history:
             self.portfolio.peak_equity = max(eq for _, eq in history)
 
+        # =============================================================================
+        # [MODIFIED 2026-10-23]: Prioritize Broker last_equity over Midnight DB Snapshot for Session Baseline
+        # ORIGINAL INTENT: start_equity = today_points[0] if today_points else account.equity
+        # REASON FOR CHANGE: If the engine ran overnight, today_points[0] captured the 00:00:25 ET
+        # mark instead of the broker's official prior-day settlement (last_equity), causing a $21.99
+        # drift against the broker's daily statement. Prioritizing last_equity aligns Day P&L to the exact cent.
+        # SAFE ROLLBACK: Original start_equity line preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # today = self.clock.session_date()
+        # today_points = [eq for ts, eq in history if ts.astimezone(ET).date() == today]
+        # start_equity = today_points[0] if today_points else account.equity
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         today = self.clock.session_date()
         today_points = [eq for ts, eq in history if ts.astimezone(ET).date() == today]
-        start_equity = today_points[0] if today_points else account.equity
+        if mode in ("paper", "live") and getattr(account, "last_equity", None) and account.last_equity > 0:
+            start_equity = float(account.last_equity)
+        else:
+            start_equity = today_points[0] if today_points else account.equity
+        # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-23]: Roll Risk Session Alongside Portfolio Session on Startup
         # ORIGINAL INTENT: Only rolled portfolio session_date; self.risk.roll_session was
@@ -473,6 +491,18 @@ class TradingEngine:
         db_orders = self.db.recent_orders(mode, limit=200)
         for o_dict in reversed(db_orders):
             self.recent_orders.appendleft(Order(**o_dict))
+
+        # =============================================================================
+        # [MODIFIED 2026-10-23]: Reconcile Offline / Downtime Executions from Broker on Startup
+        # ORIGINAL INTENT: _restore_state only loaded past trades from SQLite; fills executed
+        # while the engine process was stopped or restarting were silently dropped.
+        # REASON FOR CHANGE: Forensic audit revealed stop-loss exits filling during engine restarts
+        # were swallowed by startup fill de-duplication, leaving them omitted from the OMS ledger.
+        # SAFE ROLLBACK: Remove the call to self._reconcile_offline_trades below.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        await self._reconcile_offline_trades(today, mode)
+        # =============================================================================
 
         # 4. Reconstruct Open Lots with risk metadata and Peak R Preservation
         for pos in await self.broker.positions():
@@ -643,6 +673,136 @@ class TradingEngine:
 
         self.portfolio.peak_equity = max(self.portfolio.peak_equity, account.equity)
         self.portfolio.mark_equity(account.equity, utcnow())
+
+    # =============================================================================
+    # [MODIFIED 2026-10-23]: Implement _reconcile_offline_trades for Broker Fill Gap Recovery
+    # ORIGINAL INTENT: No mechanism existed to reconcile fills that occurred during bot restarts or downtime.
+    # REASON FOR CHANGE: Server-side stop orders that filled during restarts were swallowed by startup fill
+    # suppression, leading to missing trade records in SQLite and risk management blind spots.
+    # SAFE ROLLBACK: Remove this method and its call in _restore_state.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    async def _reconcile_offline_trades(self, today: date, mode: str) -> None:
+        """Reconcile orders filled on broker during process downtime/restart that are missing from DB."""
+        if not hasattr(self.broker, "get_session_closed_orders"):
+            return
+        try:
+            closed_orders = await self.broker.get_session_closed_orders(today)
+            if not closed_orders:
+                return
+
+            # Fetch current broker positions to avoid confusing open position entries with completed exits
+            try:
+                cur_positions = {p.symbol.upper(): p for p in await self.broker.positions()}
+            except Exception:  # noqa: BLE001
+                cur_positions = {}
+
+            # Set of already recorded trades today: (symbol, round(qty, 2), round(exit_price, 2))
+            recorded_exits = set()
+            for t in self.portfolio.trades:
+                try:
+                    if t.exit_at.astimezone(ET).date() == today:
+                        recorded_exits.add((t.symbol.upper(), round(float(t.qty), 2), round(float(t.exit_price), 2)))
+                except Exception:  # noqa: BLE001
+                    continue
+
+            for o in closed_orders:
+                qty = float(getattr(o, "filled_qty", 0) or 0)
+                px = float(getattr(o, "filled_avg_price", 0) or 0)
+                if qty <= 1e-9 or px <= 1e-9:
+                    continue
+
+                sym = str(o.symbol).upper()
+                sig = (sym, round(qty, 2), round(px, 2))
+                if sig in recorded_exits:
+                    continue
+
+                # Check if this order is an open position's entry
+                order_side = str(getattr(o, "side", "")).split(".")[-1].lower()
+                open_pos = cur_positions.get(sym)
+                if open_pos:
+                    is_open_entry = (order_side == "buy" and open_pos.qty > 0) or (order_side == "sell" and open_pos.qty < 0)
+                    if is_open_entry:
+                        continue
+
+                # Find opposite side entry candidate filled before this exit
+                entry_candidates = [
+                    eo for eo in closed_orders
+                    if str(eo.symbol).upper() == sym
+                    and str(getattr(eo, "side", "")).split(".")[-1].lower() != order_side
+                    and (getattr(eo, "filled_at", None) or datetime.min.replace(tzinfo=UTC)) < (getattr(o, "filled_at", None) or datetime.max.replace(tzinfo=UTC))
+                ]
+                if not entry_candidates:
+                    continue
+
+                entry_order = entry_candidates[0]
+                entry_px = float(getattr(entry_order, "filled_avg_price", 0) or 0)
+                if entry_px <= 1e-9:
+                    continue
+
+                direction = 1.0 if order_side == "sell" else -1.0
+                pnl = round((px - entry_px) * qty * direction, 2)
+                basis = entry_px * qty
+                pnl_pct = round(pnl / basis * 100.0, 3) if basis else 0.0
+
+                # Recover strategy and initial risk per share
+                strat = self.db.get_last_strategy(sym, mode) if hasattr(self, "db") else "orb"
+                initial_risk = None
+                for dbo in self.recent_orders:
+                    if dbo.symbol.upper() == sym:
+                        strat = dbo.strategy or strat
+                        if dbo.stop_loss and dbo.stop_loss > 0:
+                            initial_risk = max(1e-4, abs(entry_px - dbo.stop_loss))
+                            break
+
+                r_mult = round(pnl / (initial_risk * qty), 2) if initial_risk and initial_risk > 0 else None
+                otype = str(getattr(o, "type", "") or getattr(o, "order_type", "")).lower()
+                exit_reason = "stop_loss" if "stop" in otype else "exit"
+
+                rec_trade = TradeRecord(
+                    symbol=sym,
+                    side="long" if direction > 0 else "short",
+                    qty=qty,
+                    entry_price=round(entry_px, 4),
+                    exit_price=round(px, 4),
+                    entry_at=getattr(entry_order, "filled_at", None) or (o.filled_at or utcnow()),
+                    exit_at=o.filled_at or utcnow(),
+                    pnl=pnl,
+                    pnl_pct=pnl_pct,
+                    r_multiple=r_mult,
+                    initial_risk_per_share=round(initial_risk, 4) if initial_risk else None,
+                    strategy=strat,
+                    exit_reason=exit_reason,
+                )
+
+                # Persist and integrate
+                if hasattr(self, "db") and hasattr(self.db, "save_trade"):
+                    self.db.save_trade(rec_trade, mode)
+                self.portfolio.trades.append(rec_trade)
+                self.portfolio.realized_pnl += rec_trade.pnl
+                self.portfolio.day_realized_pnl += rec_trade.pnl
+                self.portfolio.day_trades_today += 1
+                recorded_exits.add(sig)
+
+                # Reconstruct loss memory if loss
+                if rec_trade.pnl < 0:
+                    sym_upper = sym.upper()
+                    loss_info = self._session_ticker_losses.get(sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at})
+                    loss_info["loss_count"] += 1
+                    loss_info["total_loss"] += rec_trade.pnl
+                    if rec_trade.exit_at > loss_info["last_loss_at"]:
+                        loss_info["last_loss_at"] = rec_trade.exit_at
+                    self._session_ticker_losses[sym_upper] = loss_info
+                    if hasattr(self, "risk") and self.risk is not None:
+                        self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]
+
+                applog.info(
+                    "engine.reconcile",
+                    f"Reconciled offline execution: {rec_trade.symbol} {rec_trade.qty} sh @ {rec_trade.exit_price} -> P&L {rec_trade.pnl:+,.2f} ({rec_trade.exit_reason})",
+                )
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("engine.reconcile", f"offline trade reconciliation encountered non-fatal error: {exc}")
+    # =============================================================================
 
     def _persist_runtime_state(self) -> None:
         """Persist safety-critical runtime harvest and risk state to database (P0-10)."""
