@@ -83,7 +83,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    # =============================================================================
+    # [MODIFIED 2026-10-24]: Mount Secure Native Mobile UI Widget Router
+    # ORIGINAL INTENT: Only included primary REST API router.
+    # REASON FOR CHANGE: User directive ("make sure it starts and stops with server, and properly secured") -
+    # mounts native /widget and /api/widget endpoints directly inside Betadesk without separate processes or Win32 hooks.
+    # SAFE ROLLBACK: Remove widget_router line below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # app.include_router(router)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     app.include_router(router)
+    from app.api.widget import widget_router
+    app.include_router(widget_router)
+    # =============================================================================
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
