@@ -746,15 +746,51 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Volume starvation",
                 )
+            # =============================================================================
+            # [MODIFIED 2026-10-26]: REJECT short breakouts with sub-average volume
+            # ORIGINAL INTENT: Any breakout strategy with -0.8 < vol_z < 0.0 gets DERISK (0.5x size).
+            # This allows under-volume breakouts with reduced risk.
+            # REASON FOR CHANGE: A 0.5x-sized SHORT in a sub-volume environment is still a losing
+            # counter-trend trade when the macro market is bullish. Today's COIN, CRWD, NET, RIOT
+            # all had sub-average vol_z and were shorted at 0.5x via DERISK fallback — all lost.
+            # Fix: SHORT breakout strategies with vol_z < 0.0 are REJECTED outright.
+            # LONG breakout strategies with vol_z < 0.0 retain DERISK (0.5x) as before.
+            # SAFE ROLLBACK: Remove the if/else split below and restore the original DERISK block.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if vol_z < 0.0:
+            #     return GeminiDecision(
+            #         verdict="DERISK",
+            #         confidence=0.75,
+            #         trap_risk="LOW",
+            #         reason=f"Sub-average volume on breakout (vol_z={vol_z:.2f}): scaling position to 0.5x",
+            #         recommended_size_multiplier=0.5,
+            #         key_observation="Sub-par volume",
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if vol_z < 0.0:
-                return GeminiDecision(
-                    verdict="DERISK",
-                    confidence=0.75,
-                    trap_risk="LOW",
-                    reason=f"Sub-average volume on breakout (vol_z={vol_z:.2f}): scaling position to 0.5x",
-                    recommended_size_multiplier=0.5,
-                    key_observation="Sub-par volume",
-                )
+                if side == "SHORT":
+                    # Reject counter-trend shorts with sub-average volume — 0.5x sized shorts still lose
+                    return GeminiDecision(
+                        verdict="REJECTED",
+                        confidence=0.80,
+                        trap_risk="MEDIUM",
+                        reason=f"Sub-average volume short rejected (vol_z={vol_z:.2f}): insufficient conviction for counter-trend short entry",
+                        recommended_size_multiplier=0.0,
+                        key_observation="Low-volume short trap risk",
+                    )
+                else:
+                    # Longs: retain DERISK at 0.5x — under-volume longs can still work
+                    return GeminiDecision(
+                        verdict="DERISK",
+                        confidence=0.75,
+                        trap_risk="LOW",
+                        reason=f"Sub-average volume on breakout (vol_z={vol_z:.2f}): scaling long position to 0.5x",
+                        recommended_size_multiplier=0.5,
+                        key_observation="Sub-par volume",
+                    )
+            # =============================================================================
 
         # 5. PRIOR SESSION TICKER LOSS DE-RISKING
         if prior_ticker_loss >= 150.0:

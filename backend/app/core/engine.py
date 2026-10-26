@@ -2018,12 +2018,27 @@ class TradingEngine:
                                               (dir_mult < 0 and market_px < position.stop_loss)
 
                             if vwap_val > 0 and holding_support and stop_intact:
+                                # =============================================================================
+                                # [MODIFIED 2026-10-26]: Guard position.stop_loss None formatting crash
+                                # ORIGINAL INTENT: Log the stop_loss level to confirm structural support.
+                                # REASON FOR CHANGE: Alpaca positions do not always carry stop_loss on the
+                                # Position object (None for broker-managed stops). Formatting None with :.2f
+                                # raises: "unsupported format string passed to NoneType.__format__"
+                                # This caused recurring tick failures today (1/30 retry storms).
+                                # SAFE ROLLBACK: Restore original f"({position.stop_loss:.2f})" in f-string.
+                                # -----------------------------------------------------------------------------
+                                # [PREVIOUS CODE - PRESERVED]:
+                                # f"({cur_r:.2f}R), structural stop intact ({position.stop_loss:.2f}), supported above VWAP "
+                                # -----------------------------------------------------------------------------
+                                # [NEW CODE]:
+                                _sl_str = f"{position.stop_loss:.2f}" if position.stop_loss is not None else "N/A"
                                 applog.info(
                                     "engine",
                                     f"{symbol}: suppressing premature panic exit ('{sig.reason}') -- trade in consolidation "
-                                    f"({cur_r:.2f}R), structural stop intact ({position.stop_loss:.2f}), supported above VWAP "
+                                    f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported above VWAP "
                                     f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
                                 )
+                                # =============================================================================
                                 continue
                 # =============================================================================
 
@@ -2434,14 +2449,46 @@ class TradingEngine:
                         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                         continue
 
+                # =============================================================================
+                # [MODIFIED 2026-10-26]: Resolve NameError: spy_vwap_bias in _handle_entries
+                # ORIGINAL INTENT: Block short entries when SPY is above VWAP or in TREND_UP.
+                # REASON FOR CHANGE: spy_vwap_bias was not defined in _handle_entries scope
+                # (it was only a local variable in _evaluate_symbol), causing a NameError crash
+                # as soon as enable_macro_spy_gate was set to True. Now cleanly extracts SPY
+                # VWAP bias directly from latest SPY bars via self.data.frame.
+                # SAFE ROLLBACK: Previous check preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # # Macro SPY Trend Gate: Block all shorts if the broad market is bullish
+                # if getattr(risk_cfg, "enable_macro_spy_gate", False):
+                #     spy_reg = self._regimes.get("SPY")
+                #     if spy_vwap_bias == "above" or spy_reg == Regime.TREND_UP:
+                #         reason = f"Short entry blocked by Macro SPY Gate: broad market is bullish (SPY {spy_vwap_bias} VWAP, regime {spy_reg})"
+                #         applog.info("engine", f"{sym_key}: {reason}")
+                #         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                #         continue
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 # Macro SPY Trend Gate: Block all shorts if the broad market is bullish
                 if getattr(risk_cfg, "enable_macro_spy_gate", False):
                     spy_reg = self._regimes.get("SPY")
+                    spy_vwap_bias = None
+                    try:
+                        spy_df = self.data.frame("SPY", "1Min", limit=10)
+                        if not spy_df.empty:
+                            last_spy = spy_df.iloc[-1]
+                            spy_close = float(last_spy["close"])
+                            spy_vwap = float(last_spy.get("vwap", spy_close))
+                            if spy_vwap > 0:
+                                spy_vwap_bias = "above" if spy_close >= spy_vwap else "below"
+                    except Exception:
+                        pass
                     if spy_vwap_bias == "above" or spy_reg == Regime.TREND_UP:
                         reason = f"Short entry blocked by Macro SPY Gate: broad market is bullish (SPY {spy_vwap_bias} VWAP, regime {spy_reg})"
                         applog.info("engine", f"{sym_key}: {reason}")
                         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                         continue
+                # =============================================================================
 
                 # Leveraged Bull ETF Protection: Never short leveraged bull index ETFs
                 leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ"}
