@@ -45,6 +45,7 @@ from app.core.domain import (
     utcnow,
 )
 from app.core.logging import applog
+from app.core.premarket import PremarketEngine
 from app.core.scanner import CANDIDATE_POOL, MarketScanner, ScannerOutcome
 from app.data.manager import DataManager, make_provider
 from app.db.database import Database
@@ -201,8 +202,10 @@ class TradingEngine:
             if "block_lunch" in s.params:
                 s.params["block_lunch"] = False
 
-        # Dynamic market scanner — disabled in demo mode
+        # Dynamic market scanner & Premarket Decision Engine — disabled in demo mode
         self.scanner: MarketScanner | None = None
+        self.premarket_engine: PremarketEngine | None = None
+        self._last_premarket_briefing_date: str | None = None
         self._last_scan_time: datetime | None = None
         # Refresh interval in seconds (default 5 min, overridable via settings)
         self._scanner_refresh_sec: float = getattr(settings, "scanner_refresh_minutes", 5) * 60.0
@@ -385,6 +388,7 @@ class TradingEngine:
                 risk_config=self.risk_config,
                 use_screener=self.settings.enable_mover_screener,
             )
+            self.premarket_engine = PremarketEngine(self.data, self.risk_config)
             applog.info("engine", f"MarketScanner ready — pool={len(CANDIDATE_POOL)} symbols, refresh every {int(self._scanner_refresh_sec // 60)} min")
         else:
             self.scanner = None

@@ -1118,6 +1118,23 @@ class RiskManager:
         if len(ctx.positions) >= cfg.max_open_positions:
             return RiskDecision(False, f"max open positions ({cfg.max_open_positions}) reached")
 
+        # =============================================================================
+        # [MODIFIED 2026-10-26]: SEC EDGAR 8-K Regulatory Hazard Guard (Dilution/Bankruptcy)
+        # ORIGINAL INTENT: Sized and evaluated all technical signals without regulatory awareness.
+        # REASON FOR CHANGE: Dilution offerings (Item 3.02) and bankruptcy (Item 1.03) are lethal
+        # institutional traps. Rejecting them prevents capital destruction.
+        # SAFE ROLLBACK: Remove this block; fails open if SEC module unavailable.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        try:
+            from app.data.sec_edgar import SecEdgarShield
+            is_sec_hazard, sec_msg = SecEdgarShield.check_dilution_sync(symbol)
+            if is_sec_hazard:
+                return RiskDecision(False, f"sec edgar dilution guard: {sec_msg}")
+        except Exception:
+            pass
+        # =============================================================================
+
         # Tiered Capacity Gate: slots 11+ reserved for institutional volume or high conviction
         if len(ctx.positions) >= 10:
             vol_z = signal.metrics.get("vol_z", 0.0) if hasattr(signal, "metrics") and signal.metrics else 0.0
@@ -1459,7 +1476,24 @@ class RiskManager:
             return RiskDecision(False, getattr(self, "_last_stop_reject_reason", None) or "invalid stop geometry")
             # =============================================================================
 
-        stop_distance = abs(price - stop_loss)
+        # =============================================================================
+        # [MODIFIED 2026-10-26]: Ask-Drift & Price Slippage Risk Defense (From trader-budget)
+        # ORIGINAL INTENT: stop_distance = abs(price - stop_loss) sized purely off current bar close.
+        # If the ask drifted upward after signal creation, the larger fill distance caused realized
+        # losses to exceed max_dollar_risk ($300 cap breaching to -$323).
+        # REASON FOR CHANGE: Measure risk against max(price, signal.price) on longs and min(price, signal.price)
+        # on shorts. A price that ran up since the signal formed means a wider loss at the same stop,
+        # so fewer shares are sized. A lower price never shrinks the risk.
+        # SAFE ROLLBACK: Restore stop_distance = abs(price - stop_loss).
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # stop_distance = abs(price - stop_loss)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        sig_price = getattr(signal, "price", price) or price
+        effective_entry = max(price, sig_price) if signal.action == SignalAction.ENTER_LONG else min(price, sig_price)
+        stop_distance = abs(effective_entry - stop_loss)
+        # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-12]: Structural Volatility Noise Buffer on Initial Stop-Loss
         # ORIGINAL INTENT: Used min_distance = max(price * 0.0005, 0.01) which allowed razor-thin

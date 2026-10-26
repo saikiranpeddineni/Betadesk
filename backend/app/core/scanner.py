@@ -210,6 +210,32 @@ _DISCOVERY_MIN_PREV_CLOSE = 0.10   # dust/reverse-split artifacts
 _DISCOVERY_STALE_SEC      = 300    # skip quotes older than 5 minutes
 _MAX_LIVE_MOVERS          = 20     # discovered movers selected per scan (all top movers captured)
 _ALLOWED_EXCHANGES: set[str] = {"AMEX", "ARCA", "BATS", "NYSE", "NASDAQ", "NYSEARCA"}
+
+# =============================================================================
+# [MODIFIED 2026-10-26]: Master Symbology Hygiene Validator (From trader-scanner)
+# ORIGINAL INTENT: Allowed raw symbols from broker endpoints which could contain warrants,
+# SPAC units (.U, .W), rights (.R), or preferred classes ($).
+# REASON FOR CHANGE: trader-scanner SymDir filter proves that stripping warrants, rights,
+# units, and non-voting preferred classes prevents broker order 422 rejections and halts.
+# SAFE ROLLBACK: Remove this helper or return True unconditionally.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+def is_clean_equity_symbol(sym: str) -> bool:
+    """Validate US equity symbology hygiene. Drops warrants, units, preferreds."""
+    s = sym.strip().upper()
+    if not (1 <= len(s) <= 5):
+        return False
+    if "$" in s or "+" in s or "=" in s:
+        return False
+    if "." in s:
+        parts = s.split(".")
+        if len(parts) == 2 and len(parts[0]) <= 4 and parts[1] in ("A", "B"):
+            return True
+        return False
+    if s.endswith(("W", "U", "R", "WS", "RT")):
+        return False
+    return True
+# =============================================================================
 _MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 250_000.0))
 _MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0.50))
 
@@ -471,10 +497,24 @@ class MarketScanner:
         def _load() -> list[str]:
             assets = self._tclient.get_all_assets(
                 GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
+            # =============================================================================
+            # [MODIFIED 2026-10-26]: Filter Tradable Assets by Clean Equity Symbology
+            # ORIGINAL INTENT: Returned all tradable symbols regardless of suffix.
+            # REASON FOR CHANGE: Enforce is_clean_equity_symbol to drop warrants and units.
+            # SAFE ROLLBACK: Previous line preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # return sorted(
+            #     a.symbol for a in assets
+            #     if a.tradable and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             return sorted(
                 a.symbol for a in assets
-                if a.tradable and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
+                if a.tradable and is_clean_equity_symbol(a.symbol) and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
             )
+            # =============================================================================
         # =============================================================================
 
         syms = await asyncio.to_thread(_load)

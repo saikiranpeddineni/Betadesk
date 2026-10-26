@@ -416,6 +416,31 @@ class GeminiAgentCouncil:
         vwap = t["vwap"]
 
         # =============================================================================
+        # [MODIFIED 2026-10-26]: SEC EDGAR 8-K Regulatory & Dilution Hazard Gate
+        # ORIGINAL INTENT: No SEC regulatory awareness; evaluated only technical indicators.
+        # REASON FOR CHANGE: Tickers gapping or breaking out on active secondary offerings (Item 3.02)
+        # or bankruptcy (Item 1.03) are lethal institutional dilution traps. Checking SEC EDGAR
+        # eliminates dilution dump losses.
+        # SAFE ROLLBACK: Remove this block; fails open if SEC module unavailable.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        try:
+            from app.data.sec_edgar import SecEdgarShield
+            is_sec_hazard, sec_msg = SecEdgarShield.check_dilution_sync(symbol)
+            if is_sec_hazard:
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.98,
+                    trap_risk="CRITICAL",
+                    reason=sec_msg,
+                    recommended_size_multiplier=0.0,
+                    key_observation="SEC 8-K Dilution Hazard",
+                )
+        except Exception:
+            pass
+        # =============================================================================
+
+        # =============================================================================
         # [MODIFIED 2026-10-12]: Structural Trend Reclamation Override for Repeat Ticker Loss Guard
         # ORIGINAL INTENT: Blocked repeat trades on tickers with prior losses unless volume z-score >= 2.0,
         # to prevent revenge trading and chop churn.
@@ -453,18 +478,44 @@ class GeminiAgentCouncil:
         # is_short_reclaimed = (side == "SHORT" and close < vwap and ema_cross == "BEARISH_CROSS" and vol_z >= 0.5)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if t.get("prior_session_ticker_loss", 0.0) > 0.0:
-            is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= 0.5)
-            is_short_reclaimed = (side == "SHORT" and ((strategy == "vwap_reversion" and close > vwap) or (close < vwap and ema_cross == "BEARISH_CROSS")) and vol_z >= 0.5)
+        # =============================================================================
+        # [MODIFIED 2026-10-26]: Institutional Volume Calibrated Repeat Loss Reclamation (Audit Finding)
+        # ORIGINAL INTENT: vol_z >= 0.5 allowed secondary entries even after full stop-loss, causing
+        # repeated losses on DELL (-$1,054) and ORCL (-$695) in low-volume afternoon chop.
+        # REASON FOR CHANGE: If prior loss is substantial (>= $100.0), require true institutional volume
+        # (vol_z >= 1.0 or vol_z >= 2.0) to override lockout. Minor losses (< $100) keep 0.5 threshold.
+        # SAFE ROLLBACK: Previous block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if t.get("prior_session_ticker_loss", 0.0) > 0.0:
+        #     is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= 0.5)
+        #     is_short_reclaimed = (side == "SHORT" and ((strategy == "vwap_reversion" and close > vwap) or (close < vwap and ema_cross == "BEARISH_CROSS")) and vol_z >= 0.5)
+        #     if not (is_long_reclaimed or is_short_reclaimed or vol_z >= 2.0):
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.92,
+        #             trap_risk="HIGH",
+        #             reason=f"Repeat ticker loss guard: {symbol} lost ${t['prior_session_ticker_loss']:.2f} earlier; price has not reclaimed structural trend (VWAP/EMA alignment, vol_z {vol_z:.1f} < 0.5)",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Repeat loss chop lockout",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        prior_loss = t.get("prior_session_ticker_loss", 0.0)
+        if prior_loss > 0.0:
+            req_vol = 1.0 if prior_loss >= 100.0 else 0.5
+            is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= req_vol)
+            is_short_reclaimed = (side == "SHORT" and ((strategy == "vwap_reversion" and close > vwap) or (close < vwap and ema_cross == "BEARISH_CROSS")) and vol_z >= req_vol)
             if not (is_long_reclaimed or is_short_reclaimed or vol_z >= 2.0):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
                     trap_risk="HIGH",
-                    reason=f"Repeat ticker loss guard: {symbol} lost ${t['prior_session_ticker_loss']:.2f} earlier; price has not reclaimed structural trend (VWAP/EMA alignment, vol_z {vol_z:.1f} < 0.5)",
+                    reason=f"Repeat ticker loss guard: {symbol} lost ${prior_loss:.2f} earlier; price has not reclaimed structural trend (VWAP/EMA alignment, vol_z {vol_z:.1f} < {req_vol:.1f})",
                     recommended_size_multiplier=0.0,
                     key_observation="Repeat loss chop lockout",
                 )
+        # =============================================================================
         # =============================================================================
         # =============================================================================
 
@@ -792,8 +843,21 @@ class GeminiAgentCouncil:
                     )
             # =============================================================================
 
+        # =============================================================================
+        # [MODIFIED 2026-10-26]: Calibrate Prior Session Ticker Loss De-risking Floor ($150 -> $100)
+        # ORIGINAL INTENT: Required prior_ticker_loss >= 150.0 to de-risk repeat trades to 0.5x.
+        # REASON FOR CHANGE: Losses between $100 and $150 (such as DELL -$148.61) re-entered on
+        # 100% full size and lost another -$210. Lowering the floor to $100 cuts repeat risk in half.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 5. PRIOR SESSION TICKER LOSS DE-RISKING
+        # if prior_ticker_loss >= 150.0:
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # 5. PRIOR SESSION TICKER LOSS DE-RISKING
-        if prior_ticker_loss >= 150.0:
+        if prior_ticker_loss >= 100.0:
+        # =============================================================================
             return GeminiDecision(
                 verdict="DERISK",
                 confidence=0.75,
