@@ -157,5 +157,15 @@ Start-Job -ScriptBlock {
     }
 } -ArgumentList $targetUrl, $port | Out-Null
 
-# 8. Start Uvicorn Server
-& $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port
+# =============================================================================
+# [MODIFIED 2026-10-24]: Enable auto-reloading for backend router updates
+# ORIGINAL INTENT: Ran static uvicorn worker process.
+# REASON FOR CHANGE: Enabled hot-reload on backend module edits so mobile/widget updates take effect immediately.
+# SAFE ROLLBACK: The original command is preserved below as comment.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# & $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+& $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port --reload
+# =============================================================================

@@ -21,6 +21,25 @@ import re
 from datetime import UTC, datetime, time, timedelta
 
 from app.brokers.base import Broker, Fill
+# =============================================================================
+# [MODIFIED 2026-10-24]: Import utcnow for AccountSnapshot generation
+# ORIGINAL INTENT: Imported domain models without utcnow.
+# REASON FOR CHANGE: account() instantiates AccountSnapshot(ts=utcnow()), which crashed with NameError: name 'utcnow' is not defined on engine startup.
+# SAFE ROLLBACK: Remove utcnow from the import list below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# from app.core.domain import (
+#     AccountSnapshot,
+#     Order,
+#     OrderRequest,
+#     OrderSide,
+#     OrderStatus,
+#     OrderType,
+#     Position,
+#     new_id,
+# )
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 from app.core.domain import (
     AccountSnapshot,
     Order,
@@ -30,7 +49,9 @@ from app.core.domain import (
     OrderType,
     Position,
     new_id,
+    utcnow,
 )
+# =============================================================================
 from app.core.logging import applog
 
 _STATUS_MAP = {

@@ -1,0 +1,12 @@
+{
+  "betadesk_url": "http://127.0.0.1:8788",
+  "betadesk_peak_url": "http://127.0.0.1:8789",
+  "host": "0.0.0.0",
+  "port": 8800,
+  "market_start": "09:00",
+  "market_end": "16:30",
+  "poll_interval_open_sec": 15,
+  "poll_interval_closed_sec": 60,
+  "ntfy_server": "https://ntfy.sh",
+  "ntfy_topic": "pnl-hub-820109221f82"
+}

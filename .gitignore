@@ -28,3 +28,7 @@ backend/scratch/
 Thumbs.db
 .vscode/
 .idea/
+
+# Binaries & Ephemeral Tunnel State
+*.exe
+current_tunnel_url.txt
