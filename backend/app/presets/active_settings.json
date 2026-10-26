@@ -38,7 +38,7 @@
     "max_order_shares": 20000,
     "max_volume_participation_pct": 50.0,
     "min_atr_pct": 0.0,
-    "enable_macro_spy_gate": true,
+    "enable_macro_spy_gate": false,
     "enable_ticker_derisking": false,
     "enable_daily_profit_lock": false,
     "daily_profit_lock_arm_pct": 1.5,
