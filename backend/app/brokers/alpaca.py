@@ -868,8 +868,19 @@ class AlpacaBroker(Broker):
             #         needs_bracket_unlock = True
             #         break
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-27]: Pre-initialize needs_bracket_unlock in update_stop_loss
+            # ORIGINAL INTENT: needs_bracket_unlock was only assigned inside the for o in stop_orders loop.
+            # REASON FOR CHANGE: If stop_orders was empty, line 902 threw UnboundLocalError, failing broker stop updates.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # for o in stop_orders:
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            needs_bracket_unlock = False
             for o in stop_orders:
+            # =============================================================================
                 try:
                     req = ReplaceOrderRequest(stop_price=round(stop_price, 2))
                     res = await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)

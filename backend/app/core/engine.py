@@ -965,6 +965,42 @@ class TradingEngine:
             # =============================================================================
             self.publish("status", self.status())
 
+    # =============================================================================
+    # [MODIFIED 2026-10-27]: Scheduled Premarket Briefing & Trade Card Generation
+    # ORIGINAL INTENT: PremarketEngine was instantiated but never called during tick loops.
+    # REASON FOR CHANGE: trader-scanner, trader-news, trader-exit, trader-budget integration:
+    # automatically generate Tier-1 focus card, pre-warm SEC filings, and broadcast to UI at 09:15 ET.
+    # SAFE ROLLBACK: Remove method caller in _tick.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    async def _run_premarket_briefing(self, now: datetime) -> None:
+        """Run institutional pre-market briefing across watchlist symbols and broadcast to UI."""
+        if self.premarket_engine is None or self.data is None:
+            return
+        try:
+            from app.data.sec_edgar import SecEdgarShield
+            equity = 100_000.0
+            if self.broker is not None:
+                try:
+                    account = await self.broker.account()
+                    equity = account.equity or 100_000.0
+                except Exception:
+                    pass
+            # Pre-warm SEC filings for all watchlist symbols
+            for s in self.watchlist:
+                asyncio.create_task(SecEdgarShield.get_recent_filings(s))
+
+            briefing = await self.premarket_engine.analyze_candidates(
+                symbols=self.watchlist,
+                account_equity=equity,
+                as_of=now,
+            )
+            if briefing and self.publish:
+                self.publish("premarket_briefing", briefing.model_dump(mode="json"))
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("engine", f"Premarket briefing execution failed (fail-open): {exc}")
+    # =============================================================================
+
     async def _refresh_watchlist(self, now: datetime) -> None:
         """Run the dynamic scanner and update the active watchlist.
 
@@ -1050,6 +1086,17 @@ class TradingEngine:
                 if new_syms:
                     applog.info("engine", f"[Scanner] Watchlist updated — {len(symbols)} symbols. New: {new_syms}")
                     await self.data.warmup(new_syms)
+                    # =============================================================================
+                    # [MODIFIED 2026-10-27]: Pre-warm SEC EDGAR dilution shield for new scanner movers
+                    # ORIGINAL INTENT: Only data.warmup was called, leaving SEC EDGAR cache cold.
+                    # REASON FOR CHANGE: trader-news & trader-analyst integration: pre-warm 8-K filings in background.
+                    # SAFE ROLLBACK: Preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    from app.data.sec_edgar import SecEdgarShield
+                    for s in new_syms:
+                        asyncio.create_task(SecEdgarShield.get_recent_filings(s))
+                    # =============================================================================
                 # Sync screener-discovered live movers into the risk manager so
                 # they bypass the min_price / min_avg_dollar_volume entry floors.
                 if self.risk is not None:
@@ -1183,6 +1230,25 @@ class TradingEngine:
             ):
                 self._last_scan_time = now.timestamp()
                 await self._refresh_watchlist(now)
+
+        # =============================================================================
+        # [MODIFIED 2026-10-27]: Daily Premarket Trade Card Trigger (08:30-09:30 ET / session start)
+        # ORIGINAL INTENT: self._last_premarket_briefing_date was set on engine init but never evaluated.
+        # REASON FOR CHANGE: Automatically run briefing between 08:30 and 09:30 ET (or upon start).
+        # SAFE ROLLBACK: Remove block below.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if self.premarket_engine is not None and not self.silent and self.mode != "demo":
+            from zoneinfo import ZoneInfo
+            ET_ZONE = ZoneInfo("America/New_York")
+            now_et = now.astimezone(ET_ZONE) if now.tzinfo else now
+            today_str = now_et.strftime("%Y-%m-%d")
+            if self._last_premarket_briefing_date != today_str:
+                from datetime import time as dt_time
+                if (dt_time(8, 30) <= now_et.time() < dt_time(9, 30)) or self.clock.is_open(now):
+                    self._last_premarket_briefing_date = today_str
+                    asyncio.create_task(self._run_premarket_briefing(now))
+        # =============================================================================
 
         new_closed = await self.data.poll(self.watchlist)
 
@@ -4891,6 +4957,7 @@ class TradingEngine:
             "broker": self.broker.name if self.broker else None,
             "market": self.clock.status(),
             "watchlist": self.watchlist,
+            "premarket_briefing": self.premarket_engine.last_briefing.model_dump(mode="json") if getattr(self, "premarket_engine", None) and self.premarket_engine.last_briefing else None,
             "pinned_symbols": sorted(self.pinned_symbols),
             "risk": self.risk.status() if self.risk else {"config": self.risk_config.model_dump()},
             "model": self.model.info(),

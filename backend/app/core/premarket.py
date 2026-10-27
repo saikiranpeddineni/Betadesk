@@ -89,7 +89,18 @@ class PremarketEngine:
 
         # Check macro SPY gap
         spy_gap = 0.0
-        spy_df = bars_dict.get("SPY") if bars_dict else None
+        # =============================================================================
+        # [MODIFIED 2026-10-27]: Fall back to DataManager.frame when bars_dict is None
+        # ORIGINAL INTENT: Required explicit bars_dict mapping; if omitted, skipped SPY and all candidates.
+        # REASON FOR CHANGE: Allow PremarketEngine to run autonomously from DataManager in live engine.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # spy_df = bars_dict.get("SPY") if bars_dict else None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        spy_df = (bars_dict.get("SPY") if bars_dict else None) or (self.data.frame("SPY", "1Min") if hasattr(self, "data") and self.data is not None else None)
+        # =============================================================================
         if spy_df is not None and not spy_df.empty:
             pm_spy = extract_premarket_levels(spy_df, now_et.date())
             prev_close = float(spy_df["close"].iloc[0])
@@ -111,7 +122,18 @@ class PremarketEngine:
                 continue
 
             # 2. Extract Pre-market auction levels
-            df = bars_dict.get(sym_clean) if bars_dict else None
+            # =============================================================================
+            # [MODIFIED 2026-10-27]: Fall back to DataManager.frame for candidate analysis
+            # ORIGINAL INTENT: Skipped candidate if bars_dict was None.
+            # REASON FOR CHANGE: Enable direct evaluation from live DataManager cache.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # df = bars_dict.get(sym_clean) if bars_dict else None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            df = (bars_dict.get(sym_clean) if bars_dict else None) or (self.data.frame(sym_clean, "1Min") if hasattr(self, "data") and self.data is not None else None)
+            # =============================================================================
             if df is None or df.empty:
                 continue
 
