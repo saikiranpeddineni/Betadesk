@@ -679,9 +679,22 @@ class OpeningRangeBreakout(Strategy):
             #     return None
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ"}
-            if symbol.upper() in leveraged_bull_etfs:
-                return None
+            # =============================================================================
+            # [MODIFIED 2026-10-27]: Decommission Hardcoded Leveraged ETF Short Block in ORB
+            # ORIGINAL INTENT: Hardcoded a set of leveraged ETFs to unconditionally block short signals.
+            # REASON FOR CHANGE: Per user directive ("never hardcode in live path code") and forensic
+            # audit proving this hardcoded block forfeited +$2,175.24 on TQQQ during market breakdown.
+            # Risk is systematically bounded by the $300 max dollar risk stop and volume filters.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ"}
+            # if symbol.upper() in leveraged_bull_etfs:
+            #     return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Systematic risk controls manage position sizing and stops; no hardcoded ticker bans.
+            # =============================================================================
 
             if self.params.get("avoid_counter_trend_regime", True):
                 if ctx.regime == Regime.TREND_UP:

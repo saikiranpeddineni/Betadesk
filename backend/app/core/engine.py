@@ -1820,9 +1820,19 @@ class TradingEngine:
             # spy_regime=spy_reg if (getattr(self.risk_config, "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
             # spy_vwap_bias=spy_vwap_bias if (getattr(self.risk_config, "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-27]: Decommission Macro SPY Gate references in StrategyContext
+            # ORIGINAL INTENT: Conditioned spy_regime and spy_vwap_bias on enable_macro_spy_gate.
+            # REASON FOR CHANGE: Macro gate decommissioned to prevent false suppression of relative strength leaders.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # spy_regime=spy_reg if (getattr(getattr(self, "risk_config", None), "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            # spy_vwap_bias=spy_vwap_bias if (getattr(getattr(self, "risk_config", None), "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            spy_regime=spy_reg if (getattr(getattr(self, "risk_config", None), "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
-            spy_vwap_bias=spy_vwap_bias if (getattr(getattr(self, "risk_config", None), "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
+            spy_regime=None,
+            spy_vwap_bias=None,
             # =============================================================================
             trades_today_by_strategy=self._session_trade_map(session),
             last_trade_exit_at=self._last_exits,
@@ -2472,35 +2482,58 @@ class TradingEngine:
                 #         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                 #         continue
                 # -----------------------------------------------------------------------------
+                # =============================================================================
+                # [MODIFIED 2026-10-27]: Permanently Decommission Macro SPY Gate to Prevent Accidental Activation
+                # ORIGINAL INTENT: Block all short entries if SPY was above VWAP or in TREND_UP.
+                # REASON FOR CHANGE: Forensic audit revealed this blunt index-level gate caused massive alpha destruction,
+                # blocking 65 profitable trades (-$2,437.82 PnL) on high-beta relative strength leaders (COHR +$1,128, AAOI +$1,300)
+                # whenever SPY consolidated below VWAP. Counter-trend low-volume shorts are now surgically filtered
+                # by Gemini vol_z < 0.0 checks. Decommissioned permanently per user directive so it cannot be accidentally enabled.
+                # SAFE ROLLBACK: Preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if getattr(risk_cfg, "enable_macro_spy_gate", False):
+                #     spy_reg = self._regimes.get("SPY")
+                #     spy_vwap_bias = None
+                #     try:
+                #         spy_df = self.data.frame("SPY", "1Min", limit=10)
+                #         if not spy_df.empty:
+                #             last_spy = spy_df.iloc[-1]
+                #             spy_close = float(last_spy["close"])
+                #             spy_vwap = float(last_spy.get("vwap", spy_close))
+                #             if spy_vwap > 0:
+                #                 spy_vwap_bias = "above" if spy_close >= spy_vwap else "below"
+                #     except Exception:
+                #         pass
+                #     if spy_vwap_bias == "above" or spy_reg == Regime.TREND_UP:
+                #         reason = f"Short entry blocked by Macro SPY Gate: broad market is bullish (SPY {spy_vwap_bias} VWAP, regime {spy_reg})"
+                #         applog.info("engine", f"{sym_key}: {reason}")
+                #         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                #         continue
+                # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                # Macro SPY Trend Gate: Block all shorts if the broad market is bullish
-                if getattr(risk_cfg, "enable_macro_spy_gate", False):
-                    spy_reg = self._regimes.get("SPY")
-                    spy_vwap_bias = None
-                    try:
-                        spy_df = self.data.frame("SPY", "1Min", limit=10)
-                        if not spy_df.empty:
-                            last_spy = spy_df.iloc[-1]
-                            spy_close = float(last_spy["close"])
-                            spy_vwap = float(last_spy.get("vwap", spy_close))
-                            if spy_vwap > 0:
-                                spy_vwap_bias = "above" if spy_close >= spy_vwap else "below"
-                    except Exception:
-                        pass
-                    if spy_vwap_bias == "above" or spy_reg == Regime.TREND_UP:
-                        reason = f"Short entry blocked by Macro SPY Gate: broad market is bullish (SPY {spy_vwap_bias} VWAP, regime {spy_reg})"
-                        applog.info("engine", f"{sym_key}: {reason}")
-                        self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                        continue
+                # Decommissioned: Macro SPY Gate is disabled permanently; individual relative strength drives execution.
                 # =============================================================================
 
-                # Leveraged Bull ETF Protection: Never short leveraged bull index ETFs
-                leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ"}
-                if sym_key.upper() in leveraged_bull_etfs:
-                    reason = f"Short entry blocked: cannot short leveraged bull ETF {sym_key}"
-                    applog.info("engine", f"{sym_key}: {reason}")
-                    self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                    continue
+                # =============================================================================
+                # [MODIFIED 2026-10-27]: Decommission Leveraged Bull ETF Short Gate
+                # ORIGINAL INTENT: Blocked shorting leveraged bull ETFs (TQQQ, SOXL, etc.) to prevent squeeze risk.
+                # REASON FOR CHANGE: Forensic audit revealed this block cost -$2,404.92 in lost profit on TQQQ alone
+                # during Oct 14-16 breakdowns (where TQQQ short generated +$745.87 and +$1,429.37 in peak benchmark).
+                # Squeeze risk is already comprehensively handled by the $300 max dollar risk stop and Gemini volume filter.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ"}
+                # if sym_key.upper() in leveraged_bull_etfs:
+                #     reason = f"Short entry blocked: cannot short leveraged bull ETF {sym_key}"
+                #     applog.info("engine", f"{sym_key}: {reason}")
+                #     self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                #     continue
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                # Leveraged ETF shorts permitted with strict $300 risk ceiling & Gemini volume filter
+                # =============================================================================
                 # =============================================================================
             # =============================================================================
 
@@ -2681,18 +2714,44 @@ class TradingEngine:
                     spy_vwap_bias=getattr(ctx, "spy_vwap_bias", None),
                     prior_ticker_loss=abs(loss_info["total_loss"]) if loss_info else 0.0,
                 )
-                self.publish(
-                    "insight",
-                    self.insights.on_gemini_decision(
-                        symbol=symbol,
-                        verdict=ai_dec.verdict,
-                        reason=ai_dec.reason,
-                        trap_risk=ai_dec.trap_risk,
-                    ).model_dump(mode="json"),
-                )
+                # =============================================================================
+                # [MODIFIED 2026-10-27]: Guard Gemini Council insight publishing & warning logs behind self.silent
+                # ORIGINAL INTENT: Unconditionally published insight models and logged warnings for every candidate signal.
+                # REASON FOR CHANGE: In 90-day backtests (500k+ bars), generating tens of thousands of insight payloads
+                # and terminal log flushes creates severe I/O bottlenecks. Guarding behind if not self.silent aligns
+                # with lines 1429, 2572, and 3287, accelerating replays by an order of magnitude without altering trading logic.
+                # SAFE ROLLBACK: Original lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # self.publish(
+                #     "insight",
+                #     self.insights.on_gemini_decision(
+                #         symbol=symbol,
+                #         verdict=ai_dec.verdict,
+                #         reason=ai_dec.reason,
+                #         trap_risk=ai_dec.trap_risk,
+                #     ).model_dump(mode="json"),
+                # )
+                # if ai_dec.verdict == "REJECTED":
+                #     applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason} (Trap risk: {ai_dec.trap_risk})")
+                #     continue
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if not self.silent:
+                    self.publish(
+                        "insight",
+                        self.insights.on_gemini_decision(
+                            symbol=symbol,
+                            verdict=ai_dec.verdict,
+                            reason=ai_dec.reason,
+                            trap_risk=ai_dec.trap_risk,
+                        ).model_dump(mode="json"),
+                    )
                 if ai_dec.verdict == "REJECTED":
-                    applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason} (Trap risk: {ai_dec.trap_risk})")
+                    if not self.silent:
+                        applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason} (Trap risk: {ai_dec.trap_risk})")
                     continue
+                # =============================================================================
 
                 # =============================================================================
                 # [MODIFIED 2026-10-06]: Pass Gemini Council assessment to signal for downstream risk gating

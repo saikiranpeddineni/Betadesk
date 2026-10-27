@@ -158,14 +158,26 @@ Start-Job -ScriptBlock {
 } -ArgumentList $targetUrl, $port | Out-Null
 
 # =============================================================================
-# [MODIFIED 2026-10-24]: Enable auto-reloading for backend router updates
-# ORIGINAL INTENT: Ran static uvicorn worker process.
-# REASON FOR CHANGE: Enabled hot-reload on backend module edits so mobile/widget updates take effect immediately.
-# SAFE ROLLBACK: The original command is preserved below as comment.
+# [MODIFIED 2026-10-27]: Disable auto-reloading to protect live trading engine during backtests
+# ORIGINAL INTENT: Auto-reloading (--reload) was added on 2026-10-24 for mobile router updates,
+# but Uvicorn's root directory watcher restarted the server on every scratch/*.py write,
+# stopping the live trading engine during backtest runs.
+# REASON FOR CHANGE: Remove --reload to ensure the trading engine stays permanently running
+# without interruption when backtests are launched or scratch files are modified.
+# SAFE ROLLBACK: The previous reload invocation is preserved below as comments.
 # -----------------------------------------------------------------------------
 # [PREVIOUS CODE - PRESERVED]:
-# & $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port
+# # [MODIFIED 2026-10-24]: Enable auto-reloading for backend router updates
+# # ORIGINAL INTENT: Ran static uvicorn worker process.
+# # REASON FOR CHANGE: Enabled hot-reload on backend module edits so mobile/widget updates take effect immediately.
+# # SAFE ROLLBACK: The original command is preserved below as comment.
+# # -----------------------------------------------------------------------------
+# # [PREVIOUS CODE - PRESERVED]:
+# # & $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port
+# # -----------------------------------------------------------------------------
+# # [NEW CODE]:
+# & $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port --reload
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
-& $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port --reload
+& $venvPy -m uvicorn app.main:app --app-dir backend --host $bind --port $port
 # =============================================================================

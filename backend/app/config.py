@@ -228,7 +228,18 @@ class RiskConfig(BaseModel):
     min_atr_pct: float = Field(0.0, ge=0.0, description="0 = disabled (allows normal large-cap and mid-cap stocks to trade)")
 
     # --- Macro & Adaptive Ticker Gates ---
-    enable_macro_spy_gate: bool = Field(False)
+    # =============================================================================
+    # [MODIFIED 2026-10-27]: Decommission enable_macro_spy_gate
+    # ORIGINAL INTENT: Boolean flag to enable macro SPY gate.
+    # REASON FOR CHANGE: Decommissioned permanently per user directive to prevent accidental activation.
+    # SAFE ROLLBACK: Previous definition preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enable_macro_spy_gate: bool = Field(False)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enable_macro_spy_gate: bool = Field(False, description="DEPRECATED: Macro SPY Gate permanently decommissioned")
+    # =============================================================================
     enable_ticker_derisking: bool = Field(False)
 
     # --- Profit Lock ---
