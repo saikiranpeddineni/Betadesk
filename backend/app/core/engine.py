@@ -17,7 +17,7 @@ import asyncio
 import os
 from collections import deque
 from collections.abc import Callable
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -484,8 +484,66 @@ class TradingEngine:
         #         self.portfolio.day_trades_today += 1
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        # 2. Restore Past Trades and Reconstruct Session Ticker Loss Memory
+        # =============================================================================
+        # [MODIFIED 2026-10-27]: Crash-Proof Ticker Loss & Cooldown Restoration (Recommendation #2)
+        # ORIGINAL INTENT: Reconstructed _session_ticker_losses and symbol_loss_streaks without is_scratch
+        # filtering and without re-arming symbol_cooldowns in RiskManager.
+        # REASON FOR CHANGE: Forensic audit revealed mid-session restarts wiped symbol_cooldowns (causing
+        # repeat trades on META) and classified tiny breakeven scratches as full losses. Restoring
+        # durable session_ticker_losses checkpoint and re-arming symbol_cooldowns from ground-truth
+        # trades ensures complete immunity against restart churn.
+        # SAFE ROLLBACK: Previous reconstruction block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 2. Restore Past Trades and Reconstruct Session Ticker Loss Memory
+        # recent = self.db.recent_trades(mode, limit=500)
+        # for t_dict in reversed(recent):
+        #     t = TradeRecord(**t_dict)
+        #     self.portfolio.trades.append(t)
+        #     self.portfolio.realized_pnl += t.pnl
+        #     if t.exit_at.astimezone(ET).date() == today:
+        #         self.portfolio.day_realized_pnl += t.pnl
+        #         self.portfolio.day_trades_today += 1
+        #         if t.pnl < 0:
+        #             sym_upper = t.symbol.upper()
+        #             loss_info = self._session_ticker_losses.get(sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": t.exit_at})
+        #             loss_info["loss_count"] += 1
+        #             loss_info["total_loss"] += t.pnl
+        #             if t.exit_at > loss_info["last_loss_at"]:
+        #                 loss_info["last_loss_at"] = t.exit_at
+        #             self._session_ticker_losses[sym_upper] = loss_info
+        #             if hasattr(self, "risk") and self.risk is not None:
+        #                 self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # 2. Restore Past Trades and Reconstruct Session Ticker Loss Memory & Cooldowns
+        # 2a. Pre-load durable session_ticker_losses checkpoint if from today's session
+        saved_ticker_losses = self.db.get_setting("session_ticker_losses", mode=mode)
+        if (
+            isinstance(saved_ticker_losses, dict)
+            and saved_ticker_losses.get("session_date") == today.isoformat()
+            and isinstance(saved_ticker_losses.get("losses"), dict)
+        ):
+            for sym, info in saved_ticker_losses["losses"].items():
+                sym_upper = sym.upper()
+                last_loss_dt = None
+                if info.get("last_loss_at"):
+                    try:
+                        last_loss_dt = datetime.fromisoformat(str(info["last_loss_at"]))
+                        if last_loss_dt.tzinfo is None:
+                            last_loss_dt = last_loss_dt.replace(tzinfo=UTC)
+                    except Exception:  # noqa: BLE001
+                        last_loss_dt = None
+                self._session_ticker_losses[sym_upper] = {
+                    "loss_count": int(info.get("loss_count", 0)),
+                    "total_loss": float(info.get("total_loss", 0.0)),
+                    "last_loss_at": last_loss_dt,
+                }
+
+        # 2b. Reconstruct from ground-truth database trades and merge cleanly
         recent = self.db.recent_trades(mode, limit=500)
+        now_utc = datetime.now(UTC)
+        ground_truth_losses: dict[str, dict] = {}
         for t_dict in reversed(recent):
             t = TradeRecord(**t_dict)
             self.portfolio.trades.append(t)
@@ -493,16 +551,59 @@ class TradingEngine:
             if t.exit_at.astimezone(ET).date() == today:
                 self.portfolio.day_realized_pnl += t.pnl
                 self.portfolio.day_trades_today += 1
-                if t.pnl < 0:
+                r = t.r_multiple
+                is_scratch = t.pnl == 0.0 or (
+                    t.pnl_pct is not None
+                    and abs(t.pnl_pct) <= 0.08
+                    and (r is not None and abs(float(r)) <= 0.15)
+                )
+                if t.pnl < 0 and not is_scratch:
                     sym_upper = t.symbol.upper()
-                    loss_info = self._session_ticker_losses.get(sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": t.exit_at})
-                    loss_info["loss_count"] += 1
-                    loss_info["total_loss"] += t.pnl
-                    if t.exit_at > loss_info["last_loss_at"]:
-                        loss_info["last_loss_at"] = t.exit_at
-                    self._session_ticker_losses[sym_upper] = loss_info
-                    if hasattr(self, "risk") and self.risk is not None:
-                        self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]
+                    gt_info = ground_truth_losses.setdefault(
+                        sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": None}
+                    )
+                    gt_info["loss_count"] += 1
+                    gt_info["total_loss"] += t.pnl
+                    t_exit_aware = t.exit_at if t.exit_at.tzinfo is not None else t.exit_at.replace(tzinfo=UTC)
+                    if gt_info["last_loss_at"] is None or t_exit_aware > gt_info["last_loss_at"]:
+                        gt_info["last_loss_at"] = t_exit_aware
+
+        # Merge ground truth trades with saved checkpoint (deduping to prevent double-counting)
+        all_loss_symbols = set(self._session_ticker_losses.keys()) | set(ground_truth_losses.keys())
+        for sym_upper in all_loss_symbols:
+            saved_info = self._session_ticker_losses.get(sym_upper, {})
+            gt_info = ground_truth_losses.get(sym_upper, {})
+            merged_count = max(gt_info.get("loss_count", 0), saved_info.get("loss_count", 0))
+            merged_total = min(gt_info.get("total_loss", 0.0), saved_info.get("total_loss", 0.0))
+            gt_loss_at = gt_info.get("last_loss_at")
+            saved_loss_at = saved_info.get("last_loss_at")
+            if gt_loss_at and saved_loss_at:
+                merged_loss_at = max(gt_loss_at, saved_loss_at)
+            else:
+                merged_loss_at = gt_loss_at or saved_loss_at
+
+            loss_info = {
+                "loss_count": merged_count,
+                "total_loss": merged_total,
+                "last_loss_at": merged_loss_at,
+            }
+            self._session_ticker_losses[sym_upper] = loss_info
+            if hasattr(self, "risk") and self.risk is not None and merged_count > 0:
+                self.risk.symbol_loss_streaks[sym_upper] = merged_count
+                # Actively re-arm symbol cooldown in RiskManager if within cooldown window
+                cfg_risk = getattr(self.risk, "config", None)
+                if cfg_risk is not None and getattr(cfg_risk, "symbol_cooldown_minutes", 0) > 0 and merged_loss_at:
+                    streak = merged_count
+                    factor = 2 ** min(streak - 1, 3) if getattr(cfg_risk, "symbol_cooldown_escalation", False) else 1
+                    escalated_mins = min(getattr(cfg_risk, "symbol_cooldown_minutes", 30) * factor, 390)
+                    max_sym_losses = getattr(cfg_risk, "symbol_max_daily_losses", 2)
+                    quarantine_mins = getattr(cfg_risk, "symbol_quarantine_minutes", 60)
+                    mins = max(quarantine_mins, escalated_mins) if streak >= max_sym_losses else escalated_mins
+                    cd_until = merged_loss_at + timedelta(minutes=mins)
+                    if cd_until > now_utc:
+                        curr_cd = self.risk.symbol_cooldowns.get(sym_upper)
+                        self.risk.symbol_cooldowns[sym_upper] = max(curr_cd, cd_until) if curr_cd else cd_until
+        # =============================================================================
 
         # 3. Restore Past Orders
         db_orders = self.db.recent_orders(mode, limit=200)
@@ -815,22 +916,54 @@ class TradingEngine:
                 self.portfolio.day_trades_today += 1
                 recorded_exits.add(sig)
 
-                # Reconstruct loss memory if loss
-                if rec_trade.pnl < 0:
+                # =============================================================================
+                # [MODIFIED 2026-10-27]: Offline Reconciliation Loss Memory & Risk Hook (Recommendation #2)
+                # ORIGINAL INTENT: Updated loss_count without is_scratch check and omitted risk.on_trade_closed.
+                # REASON FOR CHANGE: Ensure offline stop fills immediately trigger RiskManager cooldowns and
+                # persist state to DB.
+                # SAFE ROLLBACK: Previous block preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # # Reconstruct loss memory if loss
+                # if rec_trade.pnl < 0:
+                #     sym_upper = sym.upper()
+                #     loss_info = self._session_ticker_losses.get(sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at})
+                #     loss_info["loss_count"] += 1
+                #     loss_info["total_loss"] += rec_trade.pnl
+                #     if rec_trade.exit_at > loss_info["last_loss_at"]:
+                #         loss_info["last_loss_at"] = rec_trade.exit_at
+                #     self._session_ticker_losses[sym_upper] = loss_info
+                #     if hasattr(self, "risk") and self.risk is not None:
+                #         self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                r_mult_rec = rec_trade.r_multiple
+                is_rec_scratch = rec_trade.pnl == 0.0 or (
+                    rec_trade.pnl_pct is not None
+                    and abs(rec_trade.pnl_pct) <= 0.08
+                    and (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.15)
+                )
+                if rec_trade.pnl < 0 and not is_rec_scratch:
                     sym_upper = sym.upper()
-                    loss_info = self._session_ticker_losses.get(sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at})
+                    loss_info = self._session_ticker_losses.get(
+                        sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at}
+                    )
                     loss_info["loss_count"] += 1
                     loss_info["total_loss"] += rec_trade.pnl
-                    if rec_trade.exit_at > loss_info["last_loss_at"]:
-                        loss_info["last_loss_at"] = rec_trade.exit_at
+                    rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)
+                    if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:
+                        loss_info["last_loss_at"] = rec_exit_aware
                     self._session_ticker_losses[sym_upper] = loss_info
                     if hasattr(self, "risk") and self.risk is not None:
-                        self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]
+                        self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
+                # =============================================================================
 
                 applog.info(
                     "engine.reconcile",
                     f"Reconciled offline execution: {rec_trade.symbol} {rec_trade.qty} sh @ {rec_trade.exit_price} -> P&L {rec_trade.pnl:+,.2f} ({rec_trade.exit_reason})",
                 )
+            if offline_executed_orders:
+                self._persist_runtime_state()
         except Exception as exc:  # noqa: BLE001
             applog.warning("engine.reconcile", f"offline trade reconciliation encountered non-fatal error: {exc}")
     # =============================================================================
@@ -872,6 +1005,36 @@ class TradingEngine:
                 self.db.set_setting("harvest_state", harvest_payload, mode=self.mode)
                 if getattr(self, "risk", None) is not None and hasattr(self.risk, "get_risk_state"):
                     self.db.set_setting("risk_state", self.risk.get_risk_state(), mode=self.mode)
+                # =============================================================================
+                # [MODIFIED 2026-10-27]: Persist Session Ticker Losses to Database (Recommendation #2)
+                # ORIGINAL INTENT: _session_ticker_losses was held exclusively in-memory.
+                # REASON FOR CHANGE: Forensic audit proved restarts wiped cross-strategy ticker loss memory,
+                # permitting repeat entries on failed symbols. Persisting to SQLite survives crashes.
+                # SAFE ROLLBACK: Remove or comment out session_ticker_losses set_setting call.
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                today_str = (
+                    self.clock.session_date().isoformat()
+                    if hasattr(self, "clock") and self.clock is not None
+                    else datetime.now(UTC).date().isoformat()
+                )
+                losses_payload = {
+                    "session_date": today_str,
+                    "losses": {
+                        sym: {
+                            "loss_count": info.get("loss_count", 0),
+                            "total_loss": float(info.get("total_loss", 0.0)),
+                            "last_loss_at": (
+                                info["last_loss_at"].isoformat()
+                                if isinstance(info.get("last_loss_at"), datetime)
+                                else str(info.get("last_loss_at") or "")
+                            ),
+                        }
+                        for sym, info in getattr(self, "_session_ticker_losses", {}).items()
+                    },
+                }
+                self.db.set_setting("session_ticker_losses", losses_payload, mode=self.mode)
+                # =============================================================================
         except Exception as exc:  # noqa: BLE001
             applog.debug("engine", f"Failed to persist runtime state: {exc}")
 
@@ -1315,6 +1478,7 @@ class TradingEngine:
         if self.portfolio.roll_session(session, account.equity):
             self.risk.roll_session(session)
             self._session_ticker_losses.clear()
+            self._persist_runtime_state()
             if hasattr(self, "_last_thesis_check"):
                 self._last_thesis_check.clear()
             self.insights.on_performance(self.portfolio.stats(), 0.0)
@@ -3109,12 +3273,30 @@ class TradingEngine:
                     and abs(trade.pnl_pct) <= 0.08
                     and (r is not None and abs(float(r)) <= 0.15)
                 )
+                # =============================================================================
+                # [MODIFIED 2026-10-27]: Atomic State Persistence on Trade Exit (Recommendation #2)
+                # ORIGINAL INTENT: _persist_runtime_state was deferred until end of fill drain.
+                # REASON FOR CHANGE: If process restarts mid-fill or right after trade close, immediate
+                # persistence guarantees loss memory and risk cooldowns are never lost.
+                # SAFE ROLLBACK: Remove _persist_runtime_state() call below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if trade.pnl < 0 and not is_scratch:
+                #     info = self._session_ticker_losses.get(sym, {"loss_count": 0, "total_loss": 0.0})
+                #     info["last_loss_at"] = now
+                #     info["loss_count"] = info.get("loss_count", 0) + 1
+                #     info["total_loss"] = info.get("total_loss", 0.0) + trade.pnl
+                #     self._session_ticker_losses[sym] = info
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 if trade.pnl < 0 and not is_scratch:
                     info = self._session_ticker_losses.get(sym, {"loss_count": 0, "total_loss": 0.0})
                     info["last_loss_at"] = now
                     info["loss_count"] = info.get("loss_count", 0) + 1
                     info["total_loss"] = info.get("total_loss", 0.0) + trade.pnl
                     self._session_ticker_losses[sym] = info
+                self._persist_runtime_state()
+                # =============================================================================
 
                 # =============================================================================
                 # [MODIFIED 2026-10-14]: Arm Runner Protection on All Partial Fills (Audit Finding 4.3)

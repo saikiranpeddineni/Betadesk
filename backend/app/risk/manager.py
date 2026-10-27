@@ -266,10 +266,47 @@ class RiskManager:
             except Exception:  # noqa: BLE001
                 pass
 
-        # Cooldowns: only restore active, unexpired windows
+        # =============================================================================
+        # [MODIFIED 2026-10-27]: Timezone-Normalized Cooldown Restoration & Merge (Recommendation #2)
+        # ORIGINAL INTENT: Restored active cooldowns by comparing cd_ts > now_dt without timezone normalization.
+        # REASON FOR CHANGE: If ISO strings lack explicit UTC offset or now_dt is tz-aware, comparing naive vs
+        # aware datetimes raises TypeError. Ensure tzinfo is UTC and merge symbol cooldowns using max()
+        # so restarts never drop active quarantines.
+        # SAFE ROLLBACK: Original restoration block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Cooldowns: only restore active, unexpired windows
+        # if data.get("cooldown_until"):
+        #     try:
+        #         cd_ts = datetime.fromisoformat(data["cooldown_until"])
+        #         if cd_ts > now_dt:
+        #             self.cooldown_until = cd_ts
+        #     except Exception:  # noqa: BLE001
+        #         pass
+        # if data.get("symbol_cooldowns"):
+        #     for sym, ts_str in data["symbol_cooldowns"].items():
+        #         try:
+        #             cd_ts = datetime.fromisoformat(ts_str)
+        #             if cd_ts > now_dt:
+        #                 self.symbol_cooldowns[sym] = cd_ts
+        #         except Exception:  # noqa: BLE001
+        #             pass
+        # if data.get("strategy_cooldowns"):
+        #     for strat, ts_str in data["strategy_cooldowns"].items():
+        #         try:
+        #             cd_ts = datetime.fromisoformat(ts_str)
+        #             if cd_ts > now_dt:
+        #                 self.strategy_cooldowns[strat] = cd_ts
+        #         except Exception:  # noqa: BLE001
+        #             pass
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # Cooldowns: only restore active, unexpired windows with UTC timezone normalization
         if data.get("cooldown_until"):
             try:
-                cd_ts = datetime.fromisoformat(data["cooldown_until"])
+                cd_ts = datetime.fromisoformat(str(data["cooldown_until"]))
+                if cd_ts.tzinfo is None:
+                    cd_ts = cd_ts.replace(tzinfo=UTC)
                 if cd_ts > now_dt:
                     self.cooldown_until = cd_ts
             except Exception:  # noqa: BLE001
@@ -277,19 +314,26 @@ class RiskManager:
         if data.get("symbol_cooldowns"):
             for sym, ts_str in data["symbol_cooldowns"].items():
                 try:
-                    cd_ts = datetime.fromisoformat(ts_str)
+                    cd_ts = datetime.fromisoformat(str(ts_str))
+                    if cd_ts.tzinfo is None:
+                        cd_ts = cd_ts.replace(tzinfo=UTC)
                     if cd_ts > now_dt:
-                        self.symbol_cooldowns[sym] = cd_ts
+                        sym_u = sym.upper()
+                        existing_cd = self.symbol_cooldowns.get(sym_u)
+                        self.symbol_cooldowns[sym_u] = max(existing_cd, cd_ts) if existing_cd else cd_ts
                 except Exception:  # noqa: BLE001
                     pass
         if data.get("strategy_cooldowns"):
             for strat, ts_str in data["strategy_cooldowns"].items():
                 try:
-                    cd_ts = datetime.fromisoformat(ts_str)
+                    cd_ts = datetime.fromisoformat(str(ts_str))
+                    if cd_ts.tzinfo is None:
+                        cd_ts = cd_ts.replace(tzinfo=UTC)
                     if cd_ts > now_dt:
                         self.strategy_cooldowns[strat] = cd_ts
                 except Exception:  # noqa: BLE001
                     pass
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-23]: Session-Boundary Gating for Daily Loss Streaks
