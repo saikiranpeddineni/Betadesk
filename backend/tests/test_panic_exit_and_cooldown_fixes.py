@@ -428,7 +428,7 @@ def test_repeat_ticker_loss_structural_reentry_unlock():
         "vwap": [100.2] * 50,
         "ema9": [100.8] * 50,
         "ema20": [100.4] * 50,
-        "vol_z": [0.8] * 50,
+        "vol_z": [1.2] * 50,
         "atr14": [0.6] * 50,
         "rsi14": [55.0] * 50,
     }, index=idx)

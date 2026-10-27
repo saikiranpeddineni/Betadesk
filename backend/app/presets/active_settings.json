@@ -102,7 +102,7 @@
         "max_stretch_atr": 10.0,
         "require_vwap_alignment": true,
         "max_rejection_wick_ratio": 0.0,
-        "skip_midday_chop": false,
+        "skip_midday_chop": true,
         "avoid_counter_trend_regime": true
       }
     },

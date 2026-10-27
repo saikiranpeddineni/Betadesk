@@ -496,7 +496,7 @@ async def test_scanner_blocks_otc_assets_in_discovery():
         DummyAsset("AAPL", "NASDAQ"),
         DummyAsset("GME", "NYSE"),
         DummyAsset("SPY", "ARCA"),
-        DummyAsset("BATS_SYM", "BATS"),
+        DummyAsset("BATS", "BATS"),
         DummyAsset("OTC_TRASH", "OTC"),
         DummyAsset("CRYPTO_DOGE", "CRYPTO"),
         DummyAsset("PINK_SHEET", ""),
@@ -506,7 +506,7 @@ async def test_scanner_blocks_otc_assets_in_discovery():
     assert "AAPL" in symbols
     assert "GME" in symbols
     assert "SPY" in symbols
-    assert "BATS_SYM" in symbols
+    assert "BATS" in symbols
     assert "OTC_TRASH" not in symbols
     assert "CRYPTO_DOGE" not in symbols
     assert "PINK_SHEET" not in symbols

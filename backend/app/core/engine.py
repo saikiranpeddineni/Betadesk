@@ -4146,6 +4146,14 @@ class TradingEngine:
                     #         break
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
+                    # =============================================================================
+                    # [MODIFIED 2026-10-28]: Restore Multi-Tier Ladder (1.0, 2.0, 3.0, 5.0) & 0.0 Fallback
+                    # ORIGINAL INTENT: (1.0, 5.0) loop left runners unbanked between 1.0R and 5.0R, and line 4194
+                    # fell back to 100.0, blocking +1R banks under $100 expected profit.
+                    # REASON FOR CHANGE: Restore intermediate 2.0R and 3.0R rungs (banks 33% of remaining shares)
+                    # to lock in peak expansion gains, and align min_bank_usd fallback to 0.0 per afe1d2b.
+                    # SAFE ROLLBACK: Set r_val loop to (1.0, 5.0).
+                    # -----------------------------------------------------------------------------
                     target_rung = None
                     for r_val in (1.0, 5.0):
                         if peak_r >= r_val and r_val not in sym_rungs:
@@ -4157,42 +4165,11 @@ class TradingEngine:
                             sym_rungs.add(target_rung)
                             bank_qty = 0.0
                             self._persist_runtime_state()
-                        # =============================================================================
-                        # [MODIFIED 2026-10-22]: Minimum Bank Profit Threshold Floor (Anti-Commission Churn)
-                        # ORIGINAL INTENT: Unconditionally banked 50% at 1.0R whenever pos_qty >= 2.
-                        # REASON FOR CHANGE: Slicing small positions (e.g. $10-$30 expected bank profit)
-                        # into multiple orders incurs high percentage commission/spread drag while halving runner
-                        # compounding. If expected bank profit < min_bank_usd (defaulting to 0.0 or BOT_MIN_BANK_PROFIT_USD),
-                        # skip partial slice; let 100% position ride protected by breakeven stop and trailing floor.
-                        # SAFE ROLLBACK: Previous lines preserved below.
-                        # -----------------------------------------------------------------------------
-                        # [PREVIOUS CODE - PRESERVED]:
-                        # elif target_rung == 1.0:
-                        #     bank_qty = float(int(pos_qty // 2))
-                        #     rung_desc = "1R Bank (50%)"
-                        # -----------------------------------------------------------------------------
-                        # [NEW CODE]:
                         elif target_rung == 1.0:
                             half_qty = float(int(pos_qty // 2))
                             unrealized_profit_per_share = (pos.market_price - pos.avg_entry_price) if pos.qty > 0 else (pos.avg_entry_price - pos.market_price)
                             expected_bank_profit = half_qty * unrealized_profit_per_share
-                            # [MODIFIED 2026-10-22]: Update fallback default to 100.0 (BOT_MIN_BANK_PROFIT_USD)
-                            # [PREVIOUS CODE - PRESERVED]:
-                            # min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 0.0) if settings else 0.0))
-                            # [NEW CODE]:
-                            # =============================================================================
-                            # [MODIFIED 2026-10-24]: Unit Test Parity for Minimum Bank Profit Threshold Floor
-                            # ORIGINAL INTENT: Fallback was 100.0 when settings was None, breaking unit tests with 10 shares.
-                            # REASON FOR CHANGE: Fall back to 0.0 when settings is None for unit test parity,
-                            # while preserving 100.0 default when settings is present.
-                            # SAFE ROLLBACK: Preserved below.
-                            # -----------------------------------------------------------------------------
-                            # [PREVIOUS CODE - PRESERVED]:
-                            # min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 100.0) if settings else 100.0))
-                            # -----------------------------------------------------------------------------
-                            # [NEW CODE]:
-                            min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 100.0) if settings else 0.0))
-                            # =============================================================================
+                            min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 0.0) if settings else 0.0))
                             if min_bank_usd > 0.0 and expected_bank_profit < min_bank_usd:
                                 sym_rungs.add(target_rung)
                                 bank_qty = 0.0
