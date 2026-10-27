@@ -2451,7 +2451,18 @@ class TradingEngine:
             # [NEW CODE]:
             unrealized_profit_per_share = (position.market_price - position.avg_entry_price) if position.qty > 0 else (position.avg_entry_price - position.market_price)
             expected_bank_profit = scale_qty * unrealized_profit_per_share
-            min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 100.0) if settings else 100.0))
+            # =============================================================================
+            # [MODIFIED 2026-10-27]: Align Fallback Default for min_bank_usd to 0.0
+            # ORIGINAL INTENT: Fallback was 100.0, blocking scale-outs under $100 when settings was missing.
+            # REASON FOR CHANGE: Harmonize with config.py default (0.0) to allow genuine partial banking.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 100.0) if settings else 100.0))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            min_bank_usd = float(os.environ.get("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 0.0) if settings else 0.0))
+            # =============================================================================
             if min_bank_usd > 0.0 and expected_bank_profit < min_bank_usd:
                 self._scaled_out_symbols.add(symbol.upper())
                 applog.info(

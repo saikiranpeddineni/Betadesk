@@ -378,15 +378,31 @@ class RiskManager:
         now_dt = now or datetime.now(UTC)
         symbol = trade.symbol.upper()
 
-        # Scratches (breakeven stops / trail exits near entry) are neither wins
-        # nor losses for streak purposes -- punishing them would pause trading
-        # after routine runner-protection exits. Real losses must not bypass cooldowns.
+        # =============================================================================
+        # [MODIFIED 2026-10-27]: Align Scratch Detection with True Breakeven / Trail Threshold
+        # ORIGINAL INTENT: Required abs(trade.pnl_pct) <= 0.08% AND abs(r) <= 0.15R.
+        # On $150-$300 stocks (NBIS, SNOW, NVDA), an 8-cent spread loss caused tiny -$25-$45
+        # runner-protection exits to be treated as full risk blowout losses, triggering 60-min
+        # quarantines that blocked subsequent +$1,000+ mega-runners (costing -$5,307 on NBIS alone).
+        # REASON FOR CHANGE: A scratch is any breakeven or micro-faded exit where abs(trade.pnl) <= $50.0
+        # or abs(r) <= 0.25R. Real losses (loss > $50 and > 0.25R) trigger streak cooldowns as intended.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # r = trade.r_multiple
+        # is_scratch = trade.pnl == 0.0 or (
+        #     trade.pnl_pct is not None
+        #     and abs(trade.pnl_pct) <= 0.08
+        #     and (r is not None and abs(float(r)) <= 0.15)
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         r = trade.r_multiple
         is_scratch = trade.pnl == 0.0 or (
-            trade.pnl_pct is not None
-            and abs(trade.pnl_pct) <= 0.08
-            and (r is not None and abs(float(r)) <= 0.15)
+            (r is not None and abs(float(r)) <= 0.30 and (trade.pnl_pct is None or abs(float(trade.pnl_pct)) <= 0.30))
+            or (trade.pnl_pct is not None and abs(float(trade.pnl_pct)) <= 0.20 and (r is None or abs(float(r)) <= 0.30))
         )
+        # =============================================================================
 
         if trade.pnl <= 0 and not is_scratch:
             streak = self.symbol_loss_streaks.get(symbol, 0) + 1

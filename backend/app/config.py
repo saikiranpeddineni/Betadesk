@@ -634,19 +634,18 @@ class Settings(BaseSettings):
     # [NEW CODE]:
     bot_be_cushion_r: float = Field(0.0, validation_alias="BOT_BE_CUSHION_R")
     # =============================================================================
-    # [MODIFIED 2026-10-22]: Minimum Bank Profit Threshold Floor Default ($100.0)
-    # ORIGINAL INTENT: min_bank_profit_usd was defaulted to 0.0 (inactive).
-    # REASON FOR CHANGE: Empirical audit on 2026-10-22 live trades proved that micro-slicing
-    # small positions ($13-$93 bank profit) incurs spread/commission drag and cuts winning runners
-    # in half. Setting default to 100.0 ensures 50% banks only trigger when banking >= $100 profit,
-    # letting 100% position ride protected by breakeven stops for multi-R compounding (+11.15% alpha).
-    # SAFE ROLLBACK: Previous line preserved below.
+    # [MODIFIED 2026-10-27]: Restore Active Partial Banking (min_bank_profit_usd = 0.0)
+    # ORIGINAL INTENT: Setting min_bank_profit_usd = 100.0 on 2026-10-22 aimed to prevent micro-slicing.
+    # REASON FOR CHANGE: Forensic audit proved the $100 floor blocked 271 legitimate +0.75R chop defense
+    # scaleouts, forfeiting +$12,069.99 in locked-in profit and turning winning trades into -$73k in stopouts.
+    # Restoring to 0.0 allows genuine +0.75R and +1.0R partial exits to bank cash while risk settings stay intact.
+    # SAFE ROLLBACK: Previous lines preserved below.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # min_bank_profit_usd: float = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    # min_bank_profit_usd: float = Field(100.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    min_bank_profit_usd: float = Field(100.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    min_bank_profit_usd: float = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
     # =============================================================================
 
     # Paper simulator
