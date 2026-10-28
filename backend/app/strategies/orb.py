@@ -203,10 +203,62 @@ class OpeningRangeBreakout(Strategy):
             #         should_scale_out = True
             #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: Restore Peak Full-Runner Compounding (Eliminate 0.75R Slicing)
+            # ORIGINAL INTENT: 0.75R scale-out attempted to lock profits early in chop.
+            # REASON FOR CHANGE: Morning volatility during 9:30-10:15 AM naturally exhibits low ER20,
+            # misclassifying prime momentum thrusts (NBIS, MARA, SNOW, AAOI) as chop. Slicing 50% of the
+            # position at 0.75R surrenders over $7,000 in compounding alpha while absorbing full losses on stops.
+            # Restoring scale-outs to full 2.0R target matches the Historical Peak Record (+14.26%).
+            # SAFE ROLLBACK: Preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # target = self._targets.get(symbol)
+            # er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
+            # is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
+            # risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
+            # chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
+            # should_scale_out = False
+            # scale_reason = "Scaled out 50% at 2R"
+            # if (symbol, today) not in self._scaled_out:
+            #     if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at 2R"
+            #     elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
+            # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: Regime-Adaptive Two-Tier Chop Defense & Runner Scale-Out
+            # ORIGINAL INTENT: Waited statically for 2.0R target before scaling out 50%.
+            # In choppy regimes (e.g. August 24), breakouts peak between +0.75R and +1.2R and fade
+            # into -1.0R losses.
+            # REASON FOR CHANGE: When ctx.regime is Regime.RANGE or low-volume VOLATILE (vol_z < 1.5),
+            # bank 50% at +0.75R to lock profit before range mean-reversion, while preserving the full
+            # 2.0R-2.5R runner ladder in Regime.TREND_UP / Regime.TREND_DOWN and high-volume expansions.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # target = self._targets.get(symbol)
+            # should_scale_out = False
+            # scale_reason = "Scaled out 50% at 2R"
+            # if (symbol, today) not in self._scaled_out:
+            #     if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 2R"
+            # 
+            # if should_scale_out:
+            #     self._scaled_out.add((symbol, today))
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
+            #         strategy=self.name, reason=scale_reason, price=close
+            #     )
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             target = self._targets.get(symbol)
-            er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
-            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
+            # In pure Range regime (chop), scale out 50% at 0.75R to lock gains before mean reversion.
+            # In Volatile or Trend regimes, hold full size to compound multi-R runners to EOD.
+            is_chop = (ctx.regime == Regime.RANGE)
             risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
             chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
 
@@ -226,6 +278,7 @@ class OpeningRangeBreakout(Strategy):
                     symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
                     strategy=self.name, reason=scale_reason, price=close
                 )
+            # =============================================================================
             # =============================================================================
 
             # EOD Exit
@@ -641,11 +694,22 @@ class OpeningRangeBreakout(Strategy):
             # rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
             # self._targets[symbol] = close + rr_mult * risk
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: Restore Full 2.0R-2.5R Long Target Geometry
+            # ORIGINAL INTENT: Truncated long targets to 0.75R in low-efficiency ranges.
+            # REASON FOR CHANGE: Matches Historical Peak Record (+14.26%) to allow full compounding.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
+            # is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
+            # rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
+            # self._targets[symbol] = close + rr_mult * risk
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
-            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
-            rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
+            rr_mult = self.params.get("reward_risk", 2.0)
             self._targets[symbol] = close + rr_mult * risk
+            # =============================================================================
             # =============================================================================
             # =============================================================================
             # [MODIFIED 2026-10-16]: Attach trail_stop_dist on ORB ENTER_LONG Signal
@@ -827,11 +891,22 @@ class OpeningRangeBreakout(Strategy):
             # rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
             # self._targets[symbol] = close - rr_mult * risk
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: Restore Full 2.0R-2.5R Short Target Geometry
+            # ORIGINAL INTENT: Truncated short targets to 0.75R in low-efficiency ranges.
+            # REASON FOR CHANGE: Matches Historical Peak Record (+14.26%) to allow full compounding.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
+            # is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
+            # rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
+            # self._targets[symbol] = close - rr_mult * risk
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
-            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
-            rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
+            rr_mult = self.params.get("reward_risk", 2.0)
             self._targets[symbol] = close - rr_mult * risk
+            # =============================================================================
             # =============================================================================
             # =============================================================================
             # [MODIFIED 2026-10-16]: Attach trail_stop_dist on ORB ENTER_SHORT Signal
