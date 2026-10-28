@@ -12,8 +12,8 @@
     "max_open_positions": 20,
     "max_daily_loss_pct": 4.0,
     "max_drawdown_pct": 25.0,
-    "consecutive_loss_limit": 30,
-    "cooldown_minutes": 0,
+    "consecutive_loss_limit": 5,
+    "cooldown_minutes": 5,
     "symbol_cooldown_minutes": 30,
     "symbol_win_cooldown_minutes": 0,
     "symbol_cooldown_escalation": false,
@@ -54,7 +54,8 @@
     "premarket_max_spread_pct": 0.75,
     "max_correlated_entries_per_window": 2,
     "max_unresolved_directional_losses": 3,
-    "orb_excluded_symbols": []
+    "orb_excluded_symbols": [],
+    "symbol_max_daily_trades": 6
   },
   "strategies": {
     "bb_squeeze": {

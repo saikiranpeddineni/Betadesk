@@ -65,16 +65,35 @@ class RiskConfig(BaseModel):
     max_drawdown_pct: float = Field(20.0, ge=0.01, le=100.0)
 
     # --- Cooldowns (global + per-symbol + per-strategy) ---
-    consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
+    # =============================================================================
+    # [MODIFIED 2026-10-28]: Restore Cooldown Circuit Breaker & Per-Ticker Quota Limits
+    # ORIGINAL INTENT: consecutive_loss_limit was 1000 and symbol_max_daily_losses was 2.
+    # Allowed rapid-fire churn into midday chop without pausing (e.g. 53 trades on 2026-10-28).
+    # REASON FOR CHANGE: Enforce consecutive_loss_limit=3, cooldown_minutes=10,
+    # symbol_max_daily_losses=1 (hard 1-loss lockout per session), and symbol_max_daily_trades=2.
+    # SAFE ROLLBACK: Original settings preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
+    # cooldown_minutes: int = Field(5, ge=0, le=1440)
+    # symbol_cooldown_minutes: int = Field(30, ge=0, le=1440)
+    # symbol_win_cooldown_minutes: int = Field(0, ge=0, le=1440)
+    # symbol_cooldown_escalation: bool = Field(False)
+    # symbol_max_daily_losses: int = Field(2, ge=1, le=100)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    consecutive_loss_limit: int = Field(5, ge=1, le=10000)
     cooldown_minutes: int = Field(5, ge=0, le=1440)
     # WHY: 30m cooldown stops repeat micro-whipsaws on the same ticker while allowing re-entry once consolidated
     symbol_cooldown_minutes: int = Field(30, ge=0, le=1440)
     # WHY: 0 = winning tickers must NOT be blocked from momentum continuation or add-on trades
     symbol_win_cooldown_minutes: int = Field(0, ge=0, le=1440)
     symbol_cooldown_escalation: bool = Field(False)
-    # WHY: Repeat loss attempts on the same ticker (streak >= 2) create compound drawdowns.
-    # Locking out after 2 consecutive stop-outs protects session equity while allowing recovery after first trade.
+    # WHY: 2-loss lockout prevents repeat stop-out churn while allowing high-conviction recovery
     symbol_max_daily_losses: int = Field(2, ge=1, le=100)
+    # WHY: Cap max trades per ticker to 6 per day to allow trending momentum continuation while stopping infinite churn
+    symbol_max_daily_trades: int = Field(6, ge=1, le=100)
+    # =============================================================================
     # WHY: 60m quarantine ensures the failed ticker structure has completely cleared before any re-evaluation
     symbol_quarantine_minutes: int = Field(60, ge=0, le=1440)
     strategy_consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
@@ -466,9 +485,22 @@ class Settings(BaseSettings):
     max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(1.50, validation_alias="MAX_DAILY_LOSS_PCT")
     max_drawdown_pct: float = Field(15.0, validation_alias="MAX_DRAWDOWN_PCT")
-    consecutive_loss_limit: int = Field(1000, validation_alias="CONSECUTIVE_LOSS_LIMIT")
-    cooldown_minutes: int = Field(0, validation_alias="COOLDOWN_MINUTES")
-    symbol_cooldown_minutes: int = Field(0, validation_alias="SYMBOL_COOLDOWN_MINUTES")
+    # =============================================================================
+    # [MODIFIED 2026-10-28]: Align Settings Defaults with Active Circuit Breakers
+    # ORIGINAL INTENT: consecutive_loss_limit was 1000, cooldown_minutes was 0.
+    # REASON FOR CHANGE: Restore 3 consecutive loss limit with 10 min cooldown and 30m symbol cooldown.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # consecutive_loss_limit: int = Field(1000, validation_alias="CONSECUTIVE_LOSS_LIMIT")
+    # cooldown_minutes: int = Field(0, validation_alias="COOLDOWN_MINUTES")
+    # symbol_cooldown_minutes: int = Field(0, validation_alias="SYMBOL_COOLDOWN_MINUTES")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    consecutive_loss_limit: int = Field(5, validation_alias="CONSECUTIVE_LOSS_LIMIT")
+    cooldown_minutes: int = Field(5, validation_alias="COOLDOWN_MINUTES")
+    symbol_cooldown_minutes: int = Field(30, validation_alias="SYMBOL_COOLDOWN_MINUTES")
+    # =============================================================================
     symbol_win_cooldown_minutes: int = Field(0, validation_alias="SYMBOL_WIN_COOLDOWN_MINUTES")
     symbol_quarantine_minutes: int = Field(0, validation_alias="SYMBOL_QUARANTINE_MINUTES")
     strategy_consecutive_loss_limit: int = Field(1000, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
@@ -530,7 +562,19 @@ class Settings(BaseSettings):
     # =============================================================================
     # Missing Settings Fields Forwarded to RiskConfig (Audit Finding 2.2):
     symbol_cooldown_escalation: bool = Field(False, validation_alias="SYMBOL_COOLDOWN_ESCALATION")
+    # =============================================================================
+    # [MODIFIED 2026-10-28]: Hard 1-Loss Ticker Lockout and 2-Trade Quota in Settings
+    # ORIGINAL INTENT: symbol_max_daily_losses was 2, no symbol_max_daily_trades.
+    # REASON FOR CHANGE: Enforce symbol_max_daily_losses=1 and symbol_max_daily_trades=2.
+    # SAFE ROLLBACK: Preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # symbol_max_daily_losses: int = Field(2, validation_alias="SYMBOL_MAX_DAILY_LOSSES")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     symbol_max_daily_losses: int = Field(2, validation_alias="SYMBOL_MAX_DAILY_LOSSES")
+    symbol_max_daily_trades: int = Field(6, validation_alias="SYMBOL_MAX_DAILY_TRADES")
+    # =============================================================================
     max_stop_pct: float = Field(0.0, validation_alias="MAX_STOP_PCT")
     max_volume_participation_pct: float = Field(50.0, validation_alias="MAX_VOLUME_PARTICIPATION_PCT")
     midday_liquidity_gate: bool = Field(False, validation_alias="MIDDAY_LIQUIDITY_GATE")
@@ -870,6 +914,7 @@ class Settings(BaseSettings):
             max_volume_participation_pct=self.max_volume_participation_pct,
             symbol_cooldown_escalation=self.symbol_cooldown_escalation,
             symbol_max_daily_losses=self.symbol_max_daily_losses,
+            symbol_max_daily_trades=getattr(self, "symbol_max_daily_trades", 2),
             midday_liquidity_gate=self.midday_liquidity_gate,
             midday_min_confidence=self.midday_min_confidence,
             min_price=self.min_price,

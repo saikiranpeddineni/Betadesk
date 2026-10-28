@@ -1153,8 +1153,23 @@ class GeminiAgentCouncil:
         current_target_r: float = 1.0,
     ) -> GeminiHarvestDecision:
         """Deterministic institutional profit harvest arbiter."""
+        # =============================================================================
+        # [MODIFIED 2026-10-28]: Eliminate False Empty-DF Premature Scale-Out Bug
+        # ORIGINAL INTENT: When df was empty, returned BANK_50 to provide a conservative
+        # exit fallback. However, transient 1-second websocket buffering or empty df caused
+        # immediate 50% liquidations for tiny $40-$80 crumbs, cutting winners in half.
+        # REASON FOR CHANGE: When bar telemetry is momentarily buffering or empty, retain
+        # the full position (EXTEND_RUNNER) rather than prematurely selling 50%.
+        # SAFE ROLLBACK: Original BANK_50 fallback preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if df.empty:
+        #     return GeminiHarvestDecision("BANK_50", current_target_r + 1.0, 0.6, "No bar data, banking standard 50%")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if df.empty:
-            return GeminiHarvestDecision("BANK_50", current_target_r + 1.0, 0.6, "No bar data, banking standard 50%")
+            return GeminiHarvestDecision("EXTEND_RUNNER", current_target_r, 0.5, "No bar data available; holding position awaiting telemetry")
+        # =============================================================================
 
         last = df.iloc[-1]
         close = float(last.get("close", position.market_price))

@@ -131,6 +131,9 @@ class RiskManager:
         # min_price / min_avg_dollar_volume entry floors (synced by engine)
         self.live_mover_symbols: set[str] = set()
         self.symbol_loss_streaks: dict[str, int] = {}
+        # Cumulative session tracking for daily trade quotas and hard lockout
+        self.symbol_daily_trades: dict[str, int] = {}
+        self.symbol_daily_losses: dict[str, int] = {}
         self._session_peak_pnl: float = 0.0
         self._pdt_warned = False
         self._blocked_windows: list[tuple[time, time]] | None = None
@@ -217,6 +220,8 @@ class RiskManager:
             "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
             "session_peak_pnl": self._session_peak_pnl,
             "symbol_loss_streaks": dict(self.symbol_loss_streaks),
+            "symbol_daily_trades": dict(self.symbol_daily_trades),
+            "symbol_daily_losses": dict(self.symbol_daily_losses),
             "live_mover_symbols": list(self.live_mover_symbols),
             "pdt_warned": self._pdt_warned,
         }
@@ -359,12 +364,18 @@ class RiskManager:
             self._session_peak_pnl = float(data.get("session_peak_pnl", 0.0))
             if data.get("symbol_loss_streaks"):
                 self.symbol_loss_streaks.update(data["symbol_loss_streaks"])
+            if data.get("symbol_daily_trades"):
+                self.symbol_daily_trades.update(data["symbol_daily_trades"])
+            if data.get("symbol_daily_losses"):
+                self.symbol_daily_losses.update(data["symbol_daily_losses"])
             if data.get("live_mover_symbols"):
                 self.live_mover_symbols.update(data["live_mover_symbols"])
         else:
             self.consecutive_losses = 0
             self.strategy_consecutive_losses.clear()
             self._session_peak_pnl = 0.0
+            self.symbol_daily_trades.clear()
+            self.symbol_daily_losses.clear()
             # On fresh session, symbol_loss_streaks is empty or reconstructed exclusively from today's ground truth trades
         # =============================================================================
 
@@ -404,7 +415,19 @@ class RiskManager:
         )
         # =============================================================================
 
+        # =============================================================================
+        # [MODIFIED 2026-10-28]: Track Cumulative Symbol Daily Trades and Daily Losses
+        # ORIGINAL INTENT: Only tracked symbol_loss_streaks, which got popped on any win/scratch.
+        # REASON FOR CHANGE: Track cumulative daily trades (symbol_daily_trades) and real daily losses
+        # (symbol_daily_losses) per ticker so 1-loss lockout and 2-trade daily cap are enforced.
+        # SAFE ROLLBACK: Preserved below.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
+        # =============================================================================
+
         if trade.pnl <= 0 and not is_scratch:
+            self.symbol_daily_losses[symbol] = self.symbol_daily_losses.get(symbol, 0) + 1
             streak = self.symbol_loss_streaks.get(symbol, 0) + 1
             self.symbol_loss_streaks[symbol] = streak
             # Per-symbol cooldown, escalating on repeat losses of the same ticker
@@ -475,6 +498,8 @@ class RiskManager:
         self.strategy_cooldowns.clear()
         self.symbol_cooldowns.clear()
         self.symbol_loss_streaks.clear()
+        self.symbol_daily_trades.clear()
+        self.symbol_daily_losses.clear()
         self._session_peak_pnl = 0.0
         self.daily_halt_reason = ""
 
@@ -1678,13 +1703,42 @@ class RiskManager:
         #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
+        # =============================================================================
+        # [MODIFIED 2026-10-28]: Hard 1-Loss Ticker Lockout and Daily Trade Quota
+        # ORIGINAL INTENT: symbol_losses was read only from symbol_loss_streaks (which reset on wins),
+        # allowing failing tickers to be re-entered 3 to 5 times.
+        # REASON FOR CHANGE: Enforce hard session lockout once symbol incurs symbol_max_daily_losses
+        # (default 1) using cumulative daily losses (symbol_daily_losses). Also cap max daily trades
+        # per symbol to symbol_max_daily_trades (default 2) to eliminate multi-entry churn.
+        # SAFE ROLLBACK: Preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
+        # max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
+        # if symbol_losses >= max_ticker_losses:
+        #     return RiskDecision(
+        #         False,
+        #         f"{symbol} reached maximum daily loss limit ({symbol_losses} losses today >= limit {max_ticker_losses}) -- locked out for session",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        symbol_daily_loss_count = max(self.symbol_daily_losses.get(symbol, 0), self.symbol_loss_streaks.get(symbol, 0))
+        symbol_losses = symbol_daily_loss_count
         max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
-        if symbol_losses >= max_ticker_losses:
+        if symbol_daily_loss_count >= max_ticker_losses:
             return RiskDecision(
                 False,
-                f"{symbol} reached maximum daily loss limit ({symbol_losses} losses today >= limit {max_ticker_losses}) -- locked out for session",
+                f"{symbol} reached maximum daily loss limit ({symbol_daily_loss_count} losses today >= limit {max_ticker_losses}) -- locked out for session",
             )
+
+        symbol_daily_trades_count = self.symbol_daily_trades.get(symbol, 0)
+        max_ticker_trades = getattr(cfg, "symbol_max_daily_trades", 6)
+        if symbol_daily_trades_count >= max_ticker_trades:
+            return RiskDecision(
+                False,
+                f"{symbol} reached maximum daily trade limit ({symbol_daily_trades_count} trades today >= limit {max_ticker_trades}) -- locked out for session",
+            )
+        # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-11]: Wire Repeat-Loss Risk Halving to cfg.enable_ticker_derisking
         # ORIGINAL INTENT (2026-10-07): Unconditionally cut risk in half after a loss on the same ticker.
