@@ -175,9 +175,38 @@ class OpeningRangeBreakout(Strategy):
             #             strategy=self.name, reason="Scaled out 50% at 2R", price=close
             #         )
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: True Chop Defense Isolation (Preserve Volatile Runners)
+            # ORIGINAL INTENT: Treated both Regime.RANGE and Regime.VOLATILE as chop to scale out 50%
+            # at +0.75R before range mean-reversion.
+            # REASON FOR CHANGE: Forensic audit proved that Regime.VOLATILE represents high-ATR expansion
+            # where prime runners (NBIS +$1.7k, SNOW +$1.0k) are born. Misclassifying volatility as chop
+            # cut runners in half at +0.75R (NBIS $62 profit), surrendering thousands in runner alpha.
+            # Confining Chop Defense to genuine Regime.RANGE with low trend efficiency (er20 < 0.30)
+            # allows high-conviction momentum runners to compound to full 2R targets while preserving
+            # essential chop defense during directionless summer range conditions.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # target = self._targets.get(symbol)
+            # is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            # risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
+            # chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
+            #
+            # should_scale_out = False
+            # scale_reason = "Scaled out 50% at 2R"
+            # if (symbol, today) not in self._scaled_out:
+            #     if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at 2R"
+            #     elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             target = self._targets.get(symbol)
-            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
+            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
             risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
             chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
 
@@ -607,8 +636,14 @@ class OpeningRangeBreakout(Strategy):
             # [PREVIOUS CODE - PRESERVED]:
             # self._targets[symbol] = close + self.params["reward_risk"] * risk
             # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            # rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
+            # self._targets[symbol] = close + rr_mult * risk
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
+            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
             rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
             self._targets[symbol] = close + rr_mult * risk
             # =============================================================================
@@ -787,8 +822,14 @@ class OpeningRangeBreakout(Strategy):
             # [PREVIOUS CODE - PRESERVED]:
             # self._targets[symbol] = close - self.params["reward_risk"] * risk
             # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            # rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
+            # self._targets[symbol] = close - rr_mult * risk
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.0
+            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.30)
             rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
             self._targets[symbol] = close - rr_mult * risk
             # =============================================================================

@@ -107,7 +107,7 @@
       }
     },
     "news_breakout": {
-      "enabled": true,
+      "enabled": false,
       "params": {
         "atr_stop_mult": 1.25,
         "reward_risk": 2.0,
@@ -129,7 +129,7 @@
       }
     },
     "trend_pullback": {
-      "enabled": true,
+      "enabled": false,
       "params": {
         "min_er20": 0.35,
         "max_vol_z": 1.5,
@@ -157,7 +157,7 @@
       }
     },
     "vwap_reversion": {
-      "enabled": true,
+      "enabled": false,
       "params": {
         "start_time": "09:30",
         "atr_stop_mult": 1.5,

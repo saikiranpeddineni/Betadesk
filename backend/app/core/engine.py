@@ -3611,11 +3611,33 @@ class TradingEngine:
         # [PREVIOUS CODE - PRESERVED]:
         # ladder_on = (ladder_env == "1") if ladder_env is not None else (getattr(settings, "bot_runner_ladder", True) if settings else True)
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-28]: Activate Decoupled Runner Ladder Ratchet in Backtests
+        # ORIGINAL INTENT: ladder_on was forced to False when is_silent_replay was True because
+        # early static ratchets choked runners with a 0.40R buffer.
+        # REASON FOR CHANGE: On 2026-10-24, commit 777df38 deployed decoupled runner breathing room
+        # (1.50R / 1.5x ATR buffer) with locked baseline gains. However, because ladder_on remained
+        # hardcoded to False in silent replay, backtest runners (e.g. MARA on Aug 24 reaching +4.75R)
+        # had zero ladder protection and retraced all the way to scratch (+0.23R), surrendering $1,200+.
+        # Allowing BOT_RUNNER_LADDER env var or settings (defaulting to True) activates the decoupled
+        # ratchet while preserving breathing room for runners.
+        # SAFE ROLLBACK: Set BOT_RUNNER_LADDER=0 in environment or restore previous code below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # is_silent_replay = getattr(self, "silent", False)
+        # default_ladder = False if is_silent_replay else True
+        # ladder_env = os.environ.get("BOT_RUNNER_LADDER")
+        # ladder_on = False if is_silent_replay else ((ladder_env == "1") if ladder_env is not None else (getattr(settings, "bot_runner_ladder", default_ladder) if settings else default_ladder))
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         is_silent_replay = getattr(self, "silent", False)
-        default_ladder = False if is_silent_replay else True
         ladder_env = os.environ.get("BOT_RUNNER_LADDER")
-        ladder_on = False if is_silent_replay else ((ladder_env == "1") if ladder_env is not None else (getattr(settings, "bot_runner_ladder", default_ladder) if settings else default_ladder))
+        if ladder_env is not None:
+            ladder_on = (ladder_env == "1")
+        elif settings and hasattr(settings, "bot_runner_ladder"):
+            ladder_on = bool(settings.bot_runner_ladder)
+        else:
+            ladder_on = True
         # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-06]: Calibrate fallback ladder arm and buffer defaults
