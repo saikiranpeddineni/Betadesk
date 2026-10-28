@@ -929,13 +929,32 @@ class MarketScanner:
             ranks[order] = np.arange(len(arr)) / max(len(arr) - 1, 1)
             return ranks.tolist()
 
-        rvol_r = _rank([c["rvol"]    for c in candidates])
-        gap_r  = _rank([c["gap_pct"] for c in candidates])
-        atr_r  = _rank([c["atr_pct"] for c in candidates])
-        mom_r  = _rank([c["mom3"]    for c in candidates])
+        # =============================================================================
+        # [MODIFIED 2026-10-28]: High-Margin Dollar ATR & Expansion Potential Scoring
+        # ORIGINAL INTENT: Scored candidates using 0.35*rvol + 0.30*mom3 + 0.20*gap_pct + 0.15*atr_pct.
+        # REASON FOR CHANGE: Diluted watchlist with slow, low-dollar stocks (moving $0.40/day) while
+        # crowding out explosive high-margin leaders (NVDA, TSLA, NBIS, COHR moving $8-$15/day).
+        # Adding Dollar ATR rank prioritizes high-margin movers to fill watchlist with high-return vehicles.
+        # SAFE ROLLBACK: Preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # rvol_r = _rank([c["rvol"]    for c in candidates])
+        # gap_r  = _rank([c["gap_pct"] for c in candidates])
+        # atr_r  = _rank([c["atr_pct"] for c in candidates])
+        # mom_r  = _rank([c["mom3"]    for c in candidates])
+        # for i, c in enumerate(candidates):
+        #     score = 0.35 * rvol_r[i] + 0.30 * mom_r[i] + 0.20 * gap_r[i] + 0.15 * atr_r[i]
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        rvol_r       = _rank([c["rvol"]    for c in candidates])
+        gap_r        = _rank([c["gap_pct"] for c in candidates])
+        atr_r        = _rank([c["atr_pct"] for c in candidates])
+        mom_r        = _rank([c["mom3"]    for c in candidates])
+        dollar_atr_r = _rank([float(c.get("price", 10.0)) * (float(c.get("atr_pct", 2.0)) / 100.0) for c in candidates])
 
         for i, c in enumerate(candidates):
-            score = 0.35 * rvol_r[i] + 0.30 * mom_r[i] + 0.20 * gap_r[i] + 0.15 * atr_r[i]
+            score = 0.30 * dollar_atr_r[i] + 0.25 * rvol_r[i] + 0.25 * mom_r[i] + 0.20 * gap_r[i]
+        # =============================================================================
 
             # Boost symbols that are actually moving today — they deserve priority
             if c["is_gap_mover"]:

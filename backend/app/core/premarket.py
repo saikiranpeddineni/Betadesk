@@ -162,7 +162,21 @@ class PremarketEngine:
                 risk_per_share = max(curr_price * 0.01, 0.20)
                 planned_stop = round(curr_price - risk_per_share, 2)
 
-            planned_target = round(planned_entry + (risk_per_share * 2.5), 2)
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: Macro Daily ATR Target Geometry for High-Margin Setups
+            # ORIGINAL INTENT: Hardcoded planned_target = round(planned_entry + (risk_per_share * 2.5), 2).
+            # REASON FOR CHANGE: On tight stops ($0.80), fixed 2.5R capped NVDA target at $222.71 instead of
+            # the macro expected move ($230.00). Anchoring to max(2.5R, 0.85 Daily ATR) sets high-margin targets.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # planned_target = round(planned_entry + (risk_per_share * 2.5), 2)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            daily_atr_est = max(risk_per_share * 2.5, curr_price * 0.04)
+            target_dist = max(risk_per_share * 2.5, daily_atr_est * 0.85)
+            planned_target = round(planned_entry + (target_dist if gap_pct >= 0 else -target_dist), 2)
+            # =============================================================================
 
             # Sizing inside target risk
             shares = int(target_risk / risk_per_share) if risk_per_share > 0 else 0

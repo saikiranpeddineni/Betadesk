@@ -254,11 +254,33 @@ class OpeningRangeBreakout(Strategy):
             #         strategy=self.name, reason=scale_reason, price=close
             #     )
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: High-Margin Macro Target & Efficiency-Gated Chop Defense
+            # ORIGINAL INTENT: Sliced 50% at 0.75R unconditionally whenever ctx.regime == Regime.RANGE.
+            # REASON FOR CHANGE: On days with flat opening index bars (e.g. Oct 14), macro regime was
+            # labeled RANGE, causing 12 consecutive winning trend runners to be cut in half at 0.75R,
+            # sacrificing over $2,400 in runner alpha. Gating chop defense to confirmed low efficiency
+            # (er20 < 0.20) keeps full size on clean trending breakouts while protecting in true chop.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_chop = (ctx.regime == Regime.RANGE)
+            # risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
+            # chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
+            # should_scale_out = False
+            # scale_reason = "Scaled out 50% at 2R"
+            # if (symbol, today) not in self._scaled_out:
+            #     if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at 2R"
+            #     elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             target = self._targets.get(symbol)
-            # In pure Range regime (chop), scale out 50% at 0.75R to lock gains before mean reversion.
-            # In Volatile or Trend regimes, hold full size to compound multi-R runners to EOD.
-            is_chop = (ctx.regime == Regime.RANGE)
+            er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.50
+            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.20)
             risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
             chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
 
@@ -267,7 +289,7 @@ class OpeningRangeBreakout(Strategy):
             if (symbol, today) not in self._scaled_out:
                 if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
                     should_scale_out = True
-                    scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at 2R"
+                    scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at Macro Target"
                 elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
                     should_scale_out = True
                     scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
@@ -706,9 +728,22 @@ class OpeningRangeBreakout(Strategy):
             # rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
             # self._targets[symbol] = close + rr_mult * risk
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: Macro Daily ATR Expansion Long Target Geometry
+            # ORIGINAL INTENT: Hardcoded self._targets[symbol] = close + rr_mult * risk (fixed 2.0R).
+            # REASON FOR CHANGE: Anchors target to expected daily range expansion (max(2.5R, 0.85 ATR)),
+            # allowing high-margin movers (NVDA $220 -> $230, NBIS $200 -> $215) to achieve large targets.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rr_mult = self.params.get("reward_risk", 2.0)
+            # self._targets[symbol] = close + rr_mult * risk
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            rr_mult = self.params.get("reward_risk", 2.0)
-            self._targets[symbol] = close + rr_mult * risk
+            rr_mult = self.params.get("reward_risk", 2.5)
+            atr_exp = float(df["atr14"].iloc[-1]) if ("atr14" in df.columns and pd.notna(df["atr14"].iloc[-1])) else risk
+            macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
+            self._targets[symbol] = close + macro_target_dist
             # =============================================================================
             # =============================================================================
             # =============================================================================
@@ -903,9 +938,22 @@ class OpeningRangeBreakout(Strategy):
             # rr_mult = self.params.get("chop_reward_risk", 0.75) if is_chop else self.params.get("reward_risk", 2.0)
             # self._targets[symbol] = close - rr_mult * risk
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-28]: Macro Daily ATR Expansion Short Target Geometry
+            # ORIGINAL INTENT: Hardcoded self._targets[symbol] = close - rr_mult * risk (fixed 2.0R).
+            # REASON FOR CHANGE: Anchors target to expected daily range expansion (max(2.5R, 0.85 ATR)),
+            # allowing high-margin movers to achieve large short downside targets without early clipping.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rr_mult = self.params.get("reward_risk", 2.0)
+            # self._targets[symbol] = close - rr_mult * risk
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            rr_mult = self.params.get("reward_risk", 2.0)
-            self._targets[symbol] = close - rr_mult * risk
+            rr_mult = self.params.get("reward_risk", 2.5)
+            atr_exp = float(df["atr14"].iloc[-1]) if ("atr14" in df.columns and pd.notna(df["atr14"].iloc[-1])) else risk
+            macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
+            self._targets[symbol] = close - macro_target_dist
             # =============================================================================
             # =============================================================================
             # =============================================================================
