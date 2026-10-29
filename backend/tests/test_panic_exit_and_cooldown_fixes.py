@@ -478,3 +478,127 @@ def test_strategy_blocked_today_cooling_window():
 
 
 
+
+
+def test_orb_sofi_shakeout_prevention():
+    """Verify that ORB does not dump a trade on minor VWAP dip when structural stop is intact."""
+    from app.strategies.orb import OpeningRangeBreakout
+    from app.strategies.base import StrategyContext
+    from app.strategies.events import detect_event_and_facts
+    from app.core.domain import Position, SignalAction
+    import pandas as pd
+    from datetime import datetime, timedelta, UTC
+
+    strat = OpeningRangeBreakout()
+    now = datetime(2026, 10, 29, 15, 0, tzinfo=UTC)
+    pos = Position(
+        symbol="SOFI",
+        qty=1232,
+        avg_entry_price=17.47,
+        market_price=17.38,
+        stop_loss=17.27,
+        strategy="orb",
+        initial_qty=1232,
+        opened_at=now - timedelta(minutes=10),
+    )
+
+    # 1. Price is at 17.38 (dipped below VWAP 17.41, but above VWAP - 0.85*ATR = 17.3675)
+    df_minor_dip = pd.DataFrame(
+        {
+            "open": [17.40] * 50,
+            "high": [17.42] * 50,
+            "low": [17.37] * 50,
+            "close": [17.38] * 50,
+            "vwap": [17.41] * 50,
+            "atr14": [0.05] * 50,
+            "volume": [50000.0] * 50,
+        },
+        index=pd.date_range("2026-10-29 14:00", periods=50, freq="1min", tz="UTC"),
+    )
+    event, facts = detect_event_and_facts("SOFI", df_minor_dip)
+    ctx = StrategyContext(
+        position=pos,
+        equity=100000.0,
+        regime=None,
+        now=now,
+        event_type=event,
+        facts=facts,
+    )
+
+    sig1 = strat.on_bar(ctx, "SOFI", df_minor_dip)
+    assert sig1 is None, "Minor VWAP dip must NOT trigger exit when structural support holds"
+
+    # 2. Confirmed breakdown: close drops below (VWAP - 0.85 ATR) = 17.28
+    df_breakdown = pd.DataFrame(
+        {
+            "open": [17.35] * 50,
+            "high": [17.35] * 50,
+            "low": [17.25] * 50,
+            "close": [17.28] * 50,
+            "vwap": [17.41] * 50,
+            "atr14": [0.05] * 50,
+            "volume": [50000.0] * 50,
+        },
+        index=pd.date_range("2026-10-29 14:00", periods=50, freq="1min", tz="UTC"),
+    )
+    event2, facts2 = detect_event_and_facts("SOFI", df_breakdown)
+    ctx2 = StrategyContext(
+        position=pos,
+        equity=100000.0,
+        regime=None,
+        now=now,
+        event_type=event2,
+        facts=facts2,
+    )
+
+    # Bar 1: buffers
+    sig_b1 = strat.on_bar(ctx2, "SOFI", df_breakdown)
+    assert sig_b1 is None
+    # Bar 2: confirms
+    sig_b2 = strat.on_bar(ctx2, "SOFI", df_breakdown)
+    assert sig_b2 is not None and sig_b2.action == SignalAction.EXIT
+    assert "Confirmed breakdown" in sig_b2.reason
+
+
+def test_gemini_rejects_sub_zero_volume_breakout():
+    """Verify that Gemini deterministic entry rejects breakouts with negative volume z-scores."""
+    from app.ai.gemini_agent import GeminiAgentCouncil
+    from app.core.domain import Signal, SignalAction
+    import pandas as pd
+
+    council = GeminiAgentCouncil(enabled=True, api_key=None)
+    sig = Signal(symbol="MRNA", action=SignalAction.ENTER_LONG, confidence=0.85, strategy="orb", price=100.0)
+
+    # df with vol_z = -0.25 (negative volume breakout)
+    df_trap = pd.DataFrame(
+        {
+            "open": [99.0, 100.0],
+            "high": [100.2, 100.5],
+            "low": [98.5, 99.8],
+            "close": [99.5, 100.0],
+            "volume": [1000.0, 1000.0],
+            "vwap": [99.2, 99.4],
+            "vol_z": [-0.5, -0.25],
+            "rsi14": [55.0, 56.0],
+            "atr14": [1.0, 1.0],
+            "ema9": [99.5, 99.8],
+            "ema20": [99.0, 99.2],
+        }
+    )
+
+    dec_trap = council._deterministic_evaluate_entry(
+        signal=sig, symbol="MRNA", df=df_trap, account_equity=100000.0,
+        spy_regime=None, spy_vwap_bias=None, prior_ticker_loss=0.0
+    )
+    assert dec_trap.verdict == "REJECTED"
+    assert dec_trap.trap_risk == "HIGH"
+    assert "Sub-average volume" in dec_trap.reason
+
+    # df with vol_z = +1.50 (institutional expansion)
+    df_valid = df_trap.copy()
+    df_valid["vol_z"] = [0.5, 1.50]
+    dec_valid = council._deterministic_evaluate_entry(
+        signal=sig, symbol="MRNA", df=df_valid, account_equity=100000.0,
+        spy_regime=None, spy_vwap_bias=None, prior_ticker_loss=0.0
+    )
+    assert dec_valid.verdict == "APPROVED"

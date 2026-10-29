@@ -832,15 +832,43 @@ class GeminiAgentCouncil:
                         key_observation="Low-volume short trap risk",
                     )
                 else:
-                    # Longs: retain DERISK at 0.5x — under-volume longs can still work
+                    # =============================================================================
+                    # [MODIFIED 2026-10-29]: Reject Sub-Average Volume Breakouts (Anti-Trap)
+                    # ORIGINAL INTENT: Allowed sub-average volume longs (vol_z < 0) with DERISK 0.5x.
+                    # REASON FOR CHANGE: Forensic audit proved sub-zero volume breakouts (MRNA, VRTX, SPOT, SOFI)
+                    # failed 100% of the time, causing -$600 in losses and occupying slots. Breakouts without
+                    # positive institutional volume confirmation must be REJECTED immediately.
+                    # SAFE ROLLBACK: Previous lines preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # return GeminiDecision(
+                    #     verdict="DERISK",
+                    #     confidence=0.75,
+                    #     trap_risk="LOW",
+                    #     reason=f"Sub-average volume on breakout (vol_z={vol_z:.2f}): scaling long position to 0.5x",
+                    #     recommended_size_multiplier=0.5,
+                    #     key_observation="Sub-par volume",
+                    # )
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    if strategy in ("orb", "momentum", "gap_and_go", "news_breakout"):
+                        return GeminiDecision(
+                            verdict="REJECTED",
+                            confidence=0.85,
+                            trap_risk="HIGH",
+                            reason=f"Sub-average volume on breakout (vol_z={vol_z:.2f}): insufficient institutional conviction for breakout entry",
+                            recommended_size_multiplier=0.0,
+                            key_observation="Sub-zero volume breakout trap",
+                        )
                     return GeminiDecision(
                         verdict="DERISK",
                         confidence=0.75,
                         trap_risk="LOW",
-                        reason=f"Sub-average volume on breakout (vol_z={vol_z:.2f}): scaling long position to 0.5x",
+                        reason=f"Sub-average volume on entry (vol_z={vol_z:.2f}): scaling position to 0.5x",
                         recommended_size_multiplier=0.5,
                         key_observation="Sub-par volume",
                     )
+                    # =============================================================================
             # =============================================================================
 
         # =============================================================================
@@ -1033,8 +1061,40 @@ class GeminiAgentCouncil:
         vwap = t["vwap"]
         vol_z = t["volume_z_score"]
 
+        # =============================================================================
+        # [MODIFIED 2026-10-29]: Structural Support Veto on Premature Indicator Exits
+        # ORIGINAL INTENT: Confirmed strategy exits if price touched below VWAP.
+        # REASON FOR CHANGE: When ORB produced an indicator exit on a 1-minute close dip below VWAP,
+        # Gemini confirmed the exit even though the structural stop was intact and price was holding support.
+        # If price is within 1.0 ATR of VWAP and structural stop is intact, Gemini vetoes the panic exit.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Strategy exit verification:
+        # if strategy_reason:
+        #     # If price is still healthy above VWAP with normal volume, veto premature exits
+        #     if direction == "LONG" and close >= vwap and vol_z >= -1.0:
+        #         return GeminiExitDecision(
+        #             should_exit=False,
+        #             urgency="HOLD",
+        #             confidence=0.85,
+        #             reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+        #         )
+        #     # If broken below VWAP, confirm strategy exit
+        #     return GeminiExitDecision(
+        #         should_exit=True,
+        #         urgency="EXIT_CONFIRMED",
+        #         confidence=0.85,
+        #         reason=f"Confirmed exit: broken below VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # Strategy exit verification:
         if strategy_reason:
+            atr_val = float(df.iloc[-1].get("atr14", close * 0.01)) if (not df.empty and "atr14" in df.iloc[-1] and pd.notna(df.iloc[-1]["atr14"])) else (close * 0.01)
+            stop_px = position.stop_loss
+            stop_intact = stop_px is None or (close > stop_px if direction == "LONG" else close < stop_px)
+
             # If price is still healthy above VWAP with normal volume, veto premature exits
             if direction == "LONG" and close >= vwap and vol_z >= -1.0:
                 return GeminiExitDecision(
@@ -1043,13 +1103,29 @@ class GeminiAgentCouncil:
                     confidence=0.85,
                     reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
                 )
-            # If broken below VWAP, confirm strategy exit
+            # If price is holding within 1.0 ATR of VWAP with structural stop intact, veto premature panic dumps
+            if direction == "LONG" and (close >= (vwap - 1.0 * atr_val)) and stop_intact:
+                return GeminiExitDecision(
+                    should_exit=False,
+                    urgency="HOLD",
+                    confidence=0.85,
+                    reason=f"Structural support intact within 1.0 ATR of VWAP (${vwap - 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason}) to let trade develop",
+                )
+            if direction == "SHORT" and (close <= (vwap + 1.0 * atr_val)) and stop_intact:
+                return GeminiExitDecision(
+                    should_exit=False,
+                    urgency="HOLD",
+                    confidence=0.85,
+                    reason=f"Structural resistance intact within 1.0 ATR of VWAP (${vwap + 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason})",
+                )
+            # If confirmed structural breakdown beyond 1.0 ATR from VWAP, confirm strategy exit
             return GeminiExitDecision(
                 should_exit=True,
                 urgency="EXIT_CONFIRMED",
                 confidence=0.85,
-                reason=f"Confirmed exit: broken below VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
+                reason=f"Confirmed exit: broken below VWAP structural support (${vwap - 1.0 * atr_val:.2f}) with strategy thesis exhausted ({strategy_reason})",
             )
+        # =============================================================================
 
         # Stalled thesis failure cut: stalled momentum trade that broke across VWAP with collapsed volume
         if age_minutes >= 8.0 and peak_r < 0.20:

@@ -56,7 +56,8 @@ class OpeningRangeBreakout(Strategy):
         "drift_buffer_pct": 1.0,
         "max_ext_vwap_atr": 10.0,              # Allows intraday runners (DELL 3.8, META 5.3, IONQ 8.8)
         "max_ext_vwap_atr_long": 10.0,         # Allows runners like GILD (8.4), blocks blowoffs >10 ATR
-        "min_vol_z": 0.0,                      # Allows steady afternoon trends (MRK, AAOI, MSFT)
+        "min_vol_z": 0.0,                      # Minimum volume z-score required for breakout entries (vol_z >= min_vol_z)
+        "vwap_fade_atr_mult": 0.85,            # Structural breakdown threshold: close must breach VWAP by this ATR multiple
         "max_dist_orb_atr": 0.0,               # 0 = disabled (allows boundary expansions)
         "max_stretch_atr": 10.0,               # 10.0 = only block extreme blowoffs
         "require_vwap_alignment": True,        # Longs must be >= VWAP, Shorts must be <= VWAP (Core smart trend filter)
@@ -362,25 +363,68 @@ class OpeningRangeBreakout(Strategy):
             #         strategy=self.name, reason="Momentum faded (Close > VWAP)", price=close
             #     )
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-29]: Confirmed Structural Breakdown Thesis Exit (Anti-Whipsaw)
+            # ORIGINAL INTENT: 2-bar close < VWAP exited non-runners to prevent decayed stop-outs.
+            # REASON FOR CHANGE: Forensic audit of Oct 29 showed minor 1-min VWAP dips dumped winning
+            # positions (e.g. SOFI -$147.84 @ $17.35 before surging to $17.61 for +3.36R) while structural
+            # stops ($17.27) were completely intact. Now require a confirmed structural breakdown:
+            # close < (vwap - fade_atr_mult * atr) or close < or_low confirmed over fade_bars.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if is_runner:
+            #     return None
+            #
+            # vwap = float(last.get("vwap", close))
+            # if ctx.position.qty > 0 and close < vwap:
+            #     self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            # elif ctx.position.qty < 0 and close > vwap:
+            #     self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            # else:
+            #     self._vwap_fade_count[symbol] = 0
+            #
+            # fade_bars = int(self.params.get("vwap_fade_bars", 2))
+            # if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
+            #     reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason=reason, price=close
+            #     )
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             if is_runner:
                 return None
 
             vwap = float(last.get("vwap", close))
-            if ctx.position.qty > 0 and close < vwap:
-                self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
-            elif ctx.position.qty < 0 and close > vwap:
+            fade_atr_mult = float(self.params.get("vwap_fade_atr_mult", 0.85) or 0.85)
+            or_low = getattr(ctx.facts, "or_low", None)
+            or_high = getattr(ctx.facts, "or_high", None)
+
+            # Confirmed structural breakdown: price must breach VWAP by fade_atr_mult * ATR or break OR boundaries
+            is_breakdown = False
+            if ctx.position.qty > 0:
+                is_breakdown = (close < (vwap - fade_atr_mult * atr_val)) or (or_low is not None and close < or_low)
+            elif ctx.position.qty < 0:
+                is_breakdown = (close > (vwap + fade_atr_mult * atr_val)) or (or_high is not None and close > or_high)
+
+            if is_breakdown:
                 self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
             else:
                 self._vwap_fade_count[symbol] = 0
 
             fade_bars = int(self.params.get("vwap_fade_bars", 2))
             if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
-                reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
+                reason = (
+                    f"Momentum faded (Confirmed breakdown beyond VWAP - {fade_atr_mult:.2f} ATR)"
+                    if ctx.position.qty > 0
+                    else f"Momentum faded (Confirmed breakdown beyond VWAP + {fade_atr_mult:.2f} ATR)"
+                )
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason=reason, price=close
                 )
+            # =============================================================================
             # =============================================================================
             return None
 
@@ -548,9 +592,23 @@ class OpeningRangeBreakout(Strategy):
         # if atr > 0 and (close - or_high) > 1.2 * atr:
         #     return None
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-10-29]: Enforce Non-Negative Breakout Volume Filter (Anti-Trap)
+        # ORIGINAL INTENT: Gated volume only if min_vol_z > 0.
+        # REASON FOR CHANGE: Allowed negative-volume drift traps (MRNA vol_z=-0.09, VRTX vol_z=-0.48,
+        # SPOT vol_z=-0.45) to enter and lose -$600 while blocking true volume leaders (ASTS vol_z=+1.48,
+        # FTNT vol_z=+2.10, GE vol_z=+3.10). Gating breakouts to vol_z >= min_vol_z (where min_vol_z >= 0.0)
+        # eliminates sub-zero volume fakeouts.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if min_vol_z > 0 and vol_z < min_vol_z:
+        #     return None
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if min_vol_z > 0 and vol_z < min_vol_z:
+        if vol_z < min_vol_z:
             return None
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-20]: Smart Midday Volume Gate (11:30 - 13:30 ET)

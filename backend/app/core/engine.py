@@ -2260,45 +2260,66 @@ class TradingEngine:
                         continue
 
                     # Case 2: Pre-profit consolidation guard
-                    if cur_r < 0.20:
+                    # =============================================================================
+                    # [MODIFIED 2026-10-29]: Calibrate VWAP Consolidation Cushion (0.35 -> 1.0 ATR)
+                    # ORIGINAL INTENT: Guarded pre-profit positions (cur_r < 0.20) from panic exits
+                    # with a 0.35 ATR cushion around VWAP.
+                    # REASON FOR CHANGE: 0.35 ATR was only 1.4 cents on SOFI ($17.35 vs VWAP $17.41),
+                    # triggering an indicator dump right before a +3.36R surge. Expanding cushion to
+                    # 1.0 ATR (or 0.8% of price) and extending coverage to cur_r < 0.50 ensures positions
+                    # with intact structural stops are given breathing room during opening consolidation.
+                    # SAFE ROLLBACK: Previous lines preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if cur_r < 0.20:
+                    #     last_row = df.iloc[-1] if df is not None and not df.empty else None
+                    #     if last_row is not None:
+                    #         vwap_val = float(last_row.get("vwap", 0.0))
+                    #         atr_val = float(last_row.get("atr14", 0.0))
+                    #         market_px = position.market_price or float(last_row.get("close", 0.0))
+                    #         dir_mult = 1.0 if position.qty > 0 else -1.0
+                    #         cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
+                    #
+                    #         holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                     #                           (dir_mult < 0 and market_px <= (vwap_val + cushion))
+                    #         stop_intact = True
+                    #         if position.stop_loss is not None:
+                    #             stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or                     #                           (dir_mult < 0 and market_px < position.stop_loss)
+                    #
+                    #         if vwap_val > 0 and holding_support and stop_intact:
+                    #             _sl_str = f"{position.stop_loss:.2f}" if position.stop_loss is not None else "N/A"
+                    #             applog.info(
+                    #                 "engine",
+                    #                 f"{symbol}: suppressing premature panic exit ('{sig.reason}') -- trade in consolidation "
+                    #                 f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported above VWAP "
+                    #                 f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
+                    #             )
+                    #             continue
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    if cur_r < 0.50:
                         last_row = df.iloc[-1] if df is not None and not df.empty else None
                         if last_row is not None:
                             vwap_val = float(last_row.get("vwap", 0.0))
                             atr_val = float(last_row.get("atr14", 0.0))
                             market_px = position.market_price or float(last_row.get("close", 0.0))
                             dir_mult = 1.0 if position.qty > 0 else -1.0
-                            cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
+                            cushion = max(1.0 * atr_val if atr_val > 0 else 0.0, market_px * 0.008)
 
-                            holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or \
-                                              (dir_mult < 0 and market_px <= (vwap_val + cushion))
+                            holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                                               (dir_mult < 0 and market_px <= (vwap_val + cushion))
                             stop_intact = True
                             if position.stop_loss is not None:
-                                stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or \
-                                              (dir_mult < 0 and market_px < position.stop_loss)
+                                stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or                                               (dir_mult < 0 and market_px < position.stop_loss)
 
                             if vwap_val > 0 and holding_support and stop_intact:
-                                # =============================================================================
-                                # [MODIFIED 2026-10-26]: Guard position.stop_loss None formatting crash
-                                # ORIGINAL INTENT: Log the stop_loss level to confirm structural support.
-                                # REASON FOR CHANGE: Alpaca positions do not always carry stop_loss on the
-                                # Position object (None for broker-managed stops). Formatting None with :.2f
-                                # raises: "unsupported format string passed to NoneType.__format__"
-                                # This caused recurring tick failures today (1/30 retry storms).
-                                # SAFE ROLLBACK: Restore original f"({position.stop_loss:.2f})" in f-string.
-                                # -----------------------------------------------------------------------------
-                                # [PREVIOUS CODE - PRESERVED]:
-                                # f"({cur_r:.2f}R), structural stop intact ({position.stop_loss:.2f}), supported above VWAP "
-                                # -----------------------------------------------------------------------------
-                                # [NEW CODE]:
                                 _sl_str = f"{position.stop_loss:.2f}" if position.stop_loss is not None else "N/A"
                                 applog.info(
                                     "engine",
                                     f"{symbol}: suppressing premature panic exit ('{sig.reason}') -- trade in consolidation "
-                                    f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported above VWAP "
+                                    f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported within 1.0 ATR of VWAP "
                                     f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
                                 )
-                                # =============================================================================
                                 continue
+                    # =============================================================================
                 # =============================================================================
 
                 # --- Gemini AI Exit Arbiter ---
@@ -2933,15 +2954,36 @@ class TradingEngine:
             #     self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
             #     continue
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-29]: Institutional Volume Leader Exemption for Entry Governor
+            # ORIGINAL INTENT: Capped same-direction entries at 2 in a rolling 5m window.
+            # REASON FOR CHANGE: When low-volume fakeouts took slots at 9:48-9:55 AM, massive institutional
+            # breakouts (ASTS vol_z=+1.48 running +5.06%, FTNT vol_z=+2.10 running +3.37%, GE vol_z=+3.10)
+            # were blocked by the 2-entry cap. Allowing high relative volume leaders (vol_z >= 1.20) an
+            # expanded cap of 4 ensures true institutional market leaders are never locked out.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # cutoff_5m = now - timedelta(minutes=5)
+            # self._recent_entries = [e for e in getattr(self, "_recent_entries", []) if e[0] >= cutoff_5m]
+            # direction_str = "long" if sig.action == SignalAction.ENTER_LONG else "short"
+            # same_dir_entries = [e for e in self._recent_entries if e[2] == direction_str]
+            # max_correlated = int(getattr(getattr(self.risk, "config", None), "max_correlated_entries_per_window", 2) or 2)
+            # # In confirmed trend regimes, allow market-wide momentum breadth to compound across leaders
+            # if (direction_str == "long" and regime == Regime.TREND_UP) or (direction_str == "short" and regime == Regime.TREND_DOWN):
+            #     max_correlated = max(max_correlated, 4)
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             cutoff_5m = now - timedelta(minutes=5)
             self._recent_entries = [e for e in getattr(self, "_recent_entries", []) if e[0] >= cutoff_5m]
             direction_str = "long" if sig.action == SignalAction.ENTER_LONG else "short"
             same_dir_entries = [e for e in self._recent_entries if e[2] == direction_str]
             max_correlated = int(getattr(getattr(self.risk, "config", None), "max_correlated_entries_per_window", 2) or 2)
-            # In confirmed trend regimes, allow market-wide momentum breadth to compound across leaders
-            if (direction_str == "long" and regime == Regime.TREND_UP) or (direction_str == "short" and regime == Regime.TREND_DOWN):
+            # In confirmed trend regimes or for high-volume institutional breakout leaders (vol_z >= 1.20), expand cap to 4
+            sig_vol_z = float(df["vol_z"].iloc[-1]) if (df is not None and not df.empty and "vol_z" in df.columns and pd.notna(df["vol_z"].iloc[-1])) else 0.0
+            if (direction_str == "long" and regime == Regime.TREND_UP) or (direction_str == "short" and regime == Regime.TREND_DOWN) or sig_vol_z >= 1.20:
                 max_correlated = max(max_correlated, 4)
+            # =============================================================================
 
             # Count only recent entries that are ACTUALLY STILL OPEN with unhedged downside risk
             unhedged_same_dir = []
