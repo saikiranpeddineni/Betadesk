@@ -831,6 +831,7 @@ class TradingEngine:
 
             # Set of already recorded trades today: (symbol, round(qty, 2), round(exit_price, 2))
             recorded_exits = set()
+            offline_reconciled_count = 0
             for t in self.portfolio.trades:
                 try:
                     if t.exit_at.astimezone(ET).date() == today:
@@ -915,6 +916,7 @@ class TradingEngine:
                 self.portfolio.day_realized_pnl += rec_trade.pnl
                 self.portfolio.day_trades_today += 1
                 recorded_exits.add(sig)
+                offline_reconciled_count += 1
 
                 # =============================================================================
                 # [MODIFIED 2026-10-27]: Offline Reconciliation Loss Memory & Risk Hook (Recommendation #2)
@@ -962,8 +964,19 @@ class TradingEngine:
                     "engine.reconcile",
                     f"Reconciled offline execution: {rec_trade.symbol} {rec_trade.qty} sh @ {rec_trade.exit_price} -> P&L {rec_trade.pnl:+,.2f} ({rec_trade.exit_reason})",
                 )
-            if offline_executed_orders:
+            # =============================================================================
+            # [MODIFIED 2026-10-30]: Fix NameError: offline_executed_orders in offline trade reconciliation
+            # ORIGINAL INTENT: Persist runtime state if any offline trade was reconciled.
+            # REASON FOR CHANGE: offline_executed_orders was not defined, causing NameError crash on engine startup.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if offline_executed_orders:
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if offline_reconciled_count > 0:
                 self._persist_runtime_state()
+            # =============================================================================
         except Exception as exc:  # noqa: BLE001
             applog.warning("engine.reconcile", f"offline trade reconciliation encountered non-fatal error: {exc}")
     # =============================================================================

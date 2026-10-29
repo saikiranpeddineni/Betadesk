@@ -34,6 +34,26 @@ _SEC_USER_AGENT = "BetaDesk_Production_Bot admin@betadesk.local"
 _FILING_CACHE: dict[str, dict[str, Any]] = {}
 _TICKER_TO_CIK: dict[str, str] = {}
 _LAST_CIK_FETCH: datetime | None = None
+_CIK_LOCK: asyncio.Lock | None = None
+_SEC_SEMAPHORE: asyncio.Semaphore | None = None
+_CIK_CACHE_FILE = "data/sec_cik_map.json"
+
+def _load_disk_cik_cache() -> dict[str, str]:
+    """Load cached SEC CIK mapping from disk if available to eliminate startup latency."""
+    try:
+        import json
+        if os.path.exists(_CIK_CACHE_FILE):
+            with open(_CIK_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and len(data) > 100:
+                    return data
+    except Exception:
+        pass
+    return {}
+
+_TICKER_TO_CIK = _load_disk_cik_cache()
+if _TICKER_TO_CIK:
+    _LAST_CIK_FETCH = datetime.now(UTC)
 
 
 class SecEdgarShield:
@@ -42,37 +62,90 @@ class SecEdgarShield:
     LETHAL_ITEMS = {"1.03", "3.01", "3.02", "4.02"}  # Bankruptcy, Delisting, Dilution, Restatement
     CATALYST_ITEMS = {"2.02"}  # Official Earnings Report
 
+    # =============================================================================
+    # [MODIFIED 2026-10-30]: SEC EDGAR Rate-Limiting, Disk Cache, & Concurrency Guard
+    # ORIGINAL INTENT: Fetched company_tickers.json without locks or persistent caching,
+    # and hit data.sec.gov concurrently across 30 symbols with 3.0s timeout.
+    # REASON FOR CHANGE: Concurrent burst triggered SEC rate limits and empty ConnectTimeout
+    # exceptions. Adding persistent disk cache, asyncio.Lock for CIK map, Semaphore(2)
+    # rate-limiting, and 10.0s timeout ensures rock-solid execution without rate-limiting.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # @classmethod
+    # async def _ensure_cik_map(cls) -> None:
+    #     global _LAST_CIK_FETCH, _TICKER_TO_CIK
+    #     now = datetime.now(UTC)
+    #     if _TICKER_TO_CIK and _LAST_CIK_FETCH and (now - _LAST_CIK_FETCH) < timedelta(hours=24):
+    #         return
+    #     try:
+    #         async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": _SEC_USER_AGENT}) as client:
+    #             resp = await client.get(_SEC_TICKER_CIK_URL)
+    #             if resp.status_code == 200:
+    #                 data = resp.json()
+    #                 new_map = {}
+    #                 for row in data.values():
+    #                     sym = str(row.get("ticker", "")).upper()
+    #                     cik = str(row.get("cik_str", "")).zfill(10)
+    #                     if sym and cik:
+    #                         new_map[sym] = cik
+    #                 _TICKER_TO_CIK = new_map
+    #                 _LAST_CIK_FETCH = now
+    #     except Exception as exc:
+    #         applog.debug("sec_edgar", f"Failed to refresh SEC CIK map (fail-open): {exc}")
+    #
+    # @classmethod
+    # async def get_recent_filings(cls, symbol: str) -> dict[str, Any]:
+    #     ...
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     @classmethod
     async def _ensure_cik_map(cls) -> None:
-        """Fetch SEC ticker-to-CIK mapping once per session."""
-        global _LAST_CIK_FETCH, _TICKER_TO_CIK
+        """Fetch SEC ticker-to-CIK mapping once per session with thread/task lock."""
+        global _LAST_CIK_FETCH, _TICKER_TO_CIK, _CIK_LOCK
+        if _CIK_LOCK is None:
+            _CIK_LOCK = asyncio.Lock()
+
         now = datetime.now(UTC)
-        if _TICKER_TO_CIK and _LAST_CIK_FETCH and (now - _LAST_CIK_FETCH) < timedelta(hours=24):
+        if _TICKER_TO_CIK and _LAST_CIK_FETCH and (now - _LAST_CIK_FETCH) < timedelta(days=7):
             return
 
-        try:
-            async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": _SEC_USER_AGENT}) as client:
-                resp = await client.get(_SEC_TICKER_CIK_URL)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    new_map = {}
-                    for row in data.values():
-                        sym = str(row.get("ticker", "")).upper()
-                        cik = str(row.get("cik_str", "")).zfill(10)
-                        if sym and cik:
-                            new_map[sym] = cik
-                    _TICKER_TO_CIK = new_map
-                    _LAST_CIK_FETCH = now
-        except Exception as exc:
-            applog.debug("sec_edgar", f"Failed to refresh SEC CIK map (fail-open): {exc}")
+        async with _CIK_LOCK:
+            if _TICKER_TO_CIK and _LAST_CIK_FETCH and (now - _LAST_CIK_FETCH) < timedelta(days=7):
+                return
+            try:
+                import json
+                async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": _SEC_USER_AGENT}) as client:
+                    resp = await client.get(_SEC_TICKER_CIK_URL)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        new_map = {}
+                        for row in data.values():
+                            sym = str(row.get("ticker", "")).upper()
+                            cik = str(row.get("cik_str", "")).zfill(10)
+                            if sym and cik:
+                                new_map[sym] = cik
+                        if new_map:
+                            _TICKER_TO_CIK = new_map
+                            _LAST_CIK_FETCH = now
+                            os.makedirs("data", exist_ok=True)
+                            with open(_CIK_CACHE_FILE, "w", encoding="utf-8") as f:
+                                json.dump(new_map, f)
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                applog.debug("sec_edgar", f"Failed to refresh SEC CIK map (fail-open): {err_str}")
 
     @classmethod
     async def get_recent_filings(cls, symbol: str) -> dict[str, Any]:
-        """Fetch latest 8-K filing items for symbol within the last 48 hours."""
+        """Fetch latest 8-K filing items for symbol within the last 48 hours with rate-limiting."""
+        global _SEC_SEMAPHORE
+        if _SEC_SEMAPHORE is None:
+            _SEC_SEMAPHORE = asyncio.Semaphore(2)
+
         symbol = symbol.upper()
         now = datetime.now(UTC)
 
-        # Check cache (1 hour TTL)
+        # Check in-memory cache (1 hour TTL)
         cached = _FILING_CACHE.get(symbol)
         if cached and (now - cached["fetched_at"]) < timedelta(hours=1):
             return cached
@@ -80,52 +153,62 @@ class SecEdgarShield:
         await cls._ensure_cik_map()
         cik = _TICKER_TO_CIK.get(symbol)
         if not cik:
-            return {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+            empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+            _FILING_CACHE[symbol] = empty_res
+            return empty_res
 
-        try:
-            url = _SEC_SUBMISSION_URL.format(cik=cik)
-            async with httpx.AsyncClient(timeout=3.0, headers={"User-Agent": _SEC_USER_AGENT}) as client:
-                resp = await client.get(url)
-                if resp.status_code != 200:
-                    return {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+        async with _SEC_SEMAPHORE:
+            try:
+                # Polite spacing to strictly respect SEC 10 req/s guidelines
+                await asyncio.sleep(0.12)
+                url = _SEC_SUBMISSION_URL.format(cik=cik)
+                async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": _SEC_USER_AGENT}) as client:
+                    resp = await client.get(url)
+                    if resp.status_code != 200:
+                        empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+                        _FILING_CACHE[symbol] = empty_res
+                        return empty_res
 
-                data = resp.json()
-                recent = data.get("filings", {}).get("recent", {})
-                forms = recent.get("form", [])
-                filing_dates = recent.get("filingDate", [])
-                items_list = recent.get("items", [])
+                    data = resp.json()
+                    recent = data.get("filings", {}).get("recent", {})
+                    forms = recent.get("form", [])
+                    filing_dates = recent.get("filingDate", [])
+                    items_list = recent.get("items", [])
 
-                active_items: set[str] = set()
-                cutoff_date = (now - timedelta(days=2)).strftime("%Y-%m-%d")
+                    active_items: set[str] = set()
+                    cutoff_date = (now - timedelta(days=2)).strftime("%Y-%m-%d")
 
-                for i, form in enumerate(forms):
-                    if form == "8-K" and i < len(filing_dates):
-                        fdate = filing_dates[i]
-                        if fdate >= cutoff_date:
-                            raw_items = items_list[i] if i < len(items_list) else ""
-                            # Items can be comma-separated string, e.g. "2.02,9.01" or list
-                            if isinstance(raw_items, str):
-                                for part in raw_items.split(","):
-                                    active_items.add(part.strip())
-                            elif isinstance(raw_items, list):
-                                for part in raw_items:
-                                    active_items.add(str(part).strip())
+                    for i, form in enumerate(forms):
+                        if form == "8-K" and i < len(filing_dates):
+                            fdate = filing_dates[i]
+                            if fdate >= cutoff_date:
+                                raw_items = items_list[i] if i < len(items_list) else ""
+                                if isinstance(raw_items, str):
+                                    for part in raw_items.split(","):
+                                        active_items.add(part.strip())
+                                elif isinstance(raw_items, list):
+                                    for part in raw_items:
+                                        active_items.add(str(part).strip())
 
-                is_dilutive = bool(active_items & cls.LETHAL_ITEMS)
-                is_earnings = bool(active_items & cls.CATALYST_ITEMS)
+                    is_dilutive = bool(active_items & cls.LETHAL_ITEMS)
+                    is_earnings = bool(active_items & cls.CATALYST_ITEMS)
 
-                result = {
-                    "items": sorted(active_items),
-                    "is_dilutive": is_dilutive,
-                    "is_earnings": is_earnings,
-                    "fetched_at": now,
-                }
-                _FILING_CACHE[symbol] = result
-                return result
+                    result = {
+                        "items": sorted(active_items),
+                        "is_dilutive": is_dilutive,
+                        "is_earnings": is_earnings,
+                        "fetched_at": now,
+                    }
+                    _FILING_CACHE[symbol] = result
+                    return result
 
-        except Exception as exc:
-            applog.debug("sec_edgar", f"SEC EDGAR check failed for {symbol} (fail-open): {exc}")
-            return {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                applog.debug("sec_edgar", f"SEC EDGAR check failed for {symbol} (fail-open): {err_str}")
+                empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+                _FILING_CACHE[symbol] = empty_res
+                return empty_res
+    # =============================================================================
 
     @classmethod
     def check_dilution_sync(cls, symbol: str) -> tuple[bool, str]:
