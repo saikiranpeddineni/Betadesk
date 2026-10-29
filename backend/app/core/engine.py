@@ -2060,9 +2060,24 @@ class TradingEngine:
             # spy_regime=spy_reg if (getattr(getattr(self, "risk_config", None), "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
             # spy_vwap_bias=spy_vwap_bias if (getattr(getattr(self, "risk_config", None), "enable_macro_spy_gate", False) or getattr(getattr(self, "settings", None), "enable_macro_spy_gate", False)) else None,
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-10-29]: Restore Macro Tape Telemetry to StrategyContext
+            # ORIGINAL INTENT (2026-10-27): Set spy_regime=None and spy_vwap_bias=None
+            # to decommission hard macro gate.
+            # REASON FOR CHANGE: Completely zeroing these fields blinded strategies (like ORB)
+            # from observing broader index bias, causing the bot to take counter-trend short
+            # breakdowns into surging bull expansion days (e.g. missing +,527 on NBIS & NVDA
+            # on August 3). Restoring actual computed SPY regime and VWAP bias gives strategies
+            # the necessary market tape context.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # spy_regime=None,
+            # spy_vwap_bias=None,
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            spy_regime=None,
-            spy_vwap_bias=None,
+            spy_regime=spy_reg,
+            spy_vwap_bias=spy_vwap_bias,
             # =============================================================================
             trades_today_by_strategy=self._session_trade_map(session),
             last_trade_exit_at=self._last_exits,
@@ -2896,17 +2911,44 @@ class TradingEngine:
             #     self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
             #     continue
             # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # cutoff_5m = now - timedelta(minutes=5)
+            # self._recent_entries = [e for e in getattr(self, "_recent_entries", []) if e[0] >= cutoff_5m]
+            # direction_str = "long" if sig.action == SignalAction.ENTER_LONG else "short"
+            # same_dir_entries = [e for e in self._recent_entries if e[2] == direction_str]
+            # max_correlated = int(getattr(getattr(self.risk, "config", None), "max_correlated_entries_per_window", 2) or 2)
+            # 
+            # # Count only recent entries that are STILL holding unhedged downside risk
+            # unhedged_same_dir = []
+            # for e in same_dir_entries:
+            #     e_sym = e[1].upper()
+            #     scaled = e_sym in getattr(self, "_scaled_out_symbols", set())
+            #     peak_r = getattr(self, "_peak_r", {}).get(e_sym, 0.0)
+            #     if not scaled and peak_r < 0.70:
+            #         unhedged_same_dir.append(e)
+            # 
+            # if len(unhedged_same_dir) >= max_correlated:
+            #     reason = f"Correlated entry governor: {len(unhedged_same_dir)} unhedged {direction_str} entries already active in last 5m (cap: {max_correlated}) -- holding fire"
+            #     applog.info("engine", f"{sym_key}: {reason}")
+            #     self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+            #     continue
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             cutoff_5m = now - timedelta(minutes=5)
             self._recent_entries = [e for e in getattr(self, "_recent_entries", []) if e[0] >= cutoff_5m]
             direction_str = "long" if sig.action == SignalAction.ENTER_LONG else "short"
             same_dir_entries = [e for e in self._recent_entries if e[2] == direction_str]
             max_correlated = int(getattr(getattr(self.risk, "config", None), "max_correlated_entries_per_window", 2) or 2)
-            
-            # Count only recent entries that are STILL holding unhedged downside risk
+            # In confirmed trend regimes, allow market-wide momentum breadth to compound across leaders
+            if (direction_str == "long" and regime == Regime.TREND_UP) or (direction_str == "short" and regime == Regime.TREND_DOWN):
+                max_correlated = max(max_correlated, 4)
+
+            # Count only recent entries that are ACTUALLY STILL OPEN with unhedged downside risk
             unhedged_same_dir = []
             for e in same_dir_entries:
                 e_sym = e[1].upper()
+                if not getattr(self.portfolio, "has_lot", lambda s: True)(e_sym):
+                    continue  # Position is closed/flat; holds 0 open downside exposure!
                 scaled = e_sym in getattr(self, "_scaled_out_symbols", set())
                 peak_r = getattr(self, "_peak_r", {}).get(e_sym, 0.0)
                 if not scaled and peak_r < 0.70:

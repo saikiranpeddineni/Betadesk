@@ -252,6 +252,24 @@ class MomentumCross(Strategy):
 
         minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
 
+        # =============================================================================
+        # [MODIFIED 2026-10-29]: Enforce 15-Minute Opening Incubation Window
+        # ORIGINAL INTENT: incubation_minutes: 15.0 was defined in default_params, but was not
+        # actively enforced in on_bar.
+        # REASON FOR CHANGE: During the first 15 minutes of regular market trading (09:30-09:45 ET),
+        # 1-minute EMA9/EMA20 crosses are volatile noise unanchored from session VWAP, firing false
+        # counter-trend shorts into strong opening drives (e.g. NBIS short at 09:31 ET on August 3rd).
+        # Enforcing incubation_minutes allows initial price discovery to complete before taking EMA crosses.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # No incubation check was enforced here
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        incubation_min = float(p.get("incubation_minutes", 15.0) or 15.0)
+        if minutes_from_open < incubation_min:
+            return None
+        # =============================================================================
 
         if minutes_from_open > 30:
             structural_uptrend = ema20_now > vwap_now
