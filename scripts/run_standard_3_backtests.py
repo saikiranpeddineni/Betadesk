@@ -1,0 +1,201 @@
+"""Standard 3 Backtest Benchmark Suite (Excluding 90-Day Run 2).
+
+Executes the 3 official benchmark backtests with exact historical dates, symbols,
+and risk parameters from the Peak Benchmark records in data/alphadesk.db:
+  - Run 4: 11 Symbols, 5 Days (2026-10-12 to 2026-10-17) | Benchmark: +6.46% ($6,001.09)
+  - Run 3: 19 Symbols, 14 Days (2026-09-30 to 2026-10-14) | Benchmark: +7.82% ($5,689.73)
+  - Run 1: 22 Symbols, 14 Days (2026-09-30 to 2026-10-14) | Benchmark: -0.37% (-$22.03)
+
+Usage:
+    .venv\\Scripts\\python scripts/run_standard_3_backtests.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+# Add backend to path
+sys.path.insert(0, "backend")
+
+from app.ai.model import SignalModel
+from app.backtest.engine import BacktestParams, run_backtest
+from app.config import RiskConfig, get_settings
+from app.data.manager import DataManager, make_provider
+from app.db.database import Database
+
+BENCHMARK_RUNS = {
+    "Run 4 (11 Syms, 5 Days)": {
+        "id": "f414fcce3009424cae00336c6b0453e7",
+        "benchmark_profit": 6001.09,
+        "benchmark_return": 6.46,
+        "benchmark_wr": 57.1,
+        "benchmark_trades": 112,
+        "benchmark_max_dd": 2.08,
+    },
+    "Run 3 (19 Syms, 14 Days)": {
+        "id": "e94779b5c99c4e32bc3184ef2d7f40ae",
+        "benchmark_profit": 5689.73,
+        "benchmark_return": 7.82,
+        "benchmark_wr": 57.6,
+        "benchmark_trades": 361,
+        "benchmark_max_dd": 2.69,
+    },
+    "Run 1 (22 Syms, 14 Days)": {
+        "id": "d82107a29cd641bf8954498923165598",
+        "benchmark_profit": -22.03,
+        "benchmark_return": -0.37,
+        "benchmark_wr": 54.5,
+        "benchmark_trades": 435,
+        "benchmark_max_dd": 3.86,
+    },
+}
+
+
+def load_exact_benchmark_payload(bench_id: str) -> dict:
+    conn = sqlite3.connect("file:data/alphadesk.db?mode=ro", uri=True)
+    c = conn.cursor()
+    c.execute("SELECT payload FROM backtest_runs WHERE id = ?", (bench_id,))
+    row = c.fetchone()
+    conn.close()
+    if not row or not row[0]:
+        raise ValueError(f"Could not find payload for benchmark {bench_id}")
+    data = json.loads(row[0])
+    return data.get("params", {})
+
+
+async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: SignalModel, db: Database) -> dict:
+    print("\n" + "=" * 80)
+    print(f"EXECUTING: {name}")
+    payload = load_exact_benchmark_payload(info["id"])
+
+    symbols = payload["symbols"]
+    start_dt = datetime.fromisoformat(payload["start"].replace("Z", "+00:00"))
+    end_dt = datetime.fromisoformat(payload["end"].replace("Z", "+00:00"))
+
+    print(f"Symbols ({len(symbols)}): {symbols}")
+    print(f"Window: {payload['start']} to {payload['end']}")
+    print(
+        f"Benchmark Target: Return={info['benchmark_return']}% | Trades={info['benchmark_trades']} | WR={info['benchmark_wr']}% | MaxDD={info['benchmark_max_dd']}%"
+    )
+    print("=" * 80)
+
+    # Use exact risk config from benchmark payload, ensuring orb_excluded_symbols is empty
+    risk_dict = payload.get("risk", {})
+    risk_dict["orb_excluded_symbols"] = []
+    risk_config = RiskConfig(**risk_dict)
+
+    # Use exact strategy dictionary from benchmark payload
+    strategies_dict = payload.get("strategies", {})
+
+    params = BacktestParams(
+        symbols=symbols,
+        start=start_dt,
+        end=end_dt,
+        starting_cash=payload.get("starting_cash", 100_000.0),
+        risk=risk_config,
+        strategies=strategies_dict,
+        disable_scanner=payload.get("disable_scanner", True),
+        use_ml_gate=payload.get("use_ml_gate", True),
+    )
+
+    t0 = time.time()
+    res = await run_backtest(dm, model, params)
+    elapsed = time.time() - t0
+
+    m = res.metrics
+    pnl = m["final_equity"] - m["starting_equity"]
+
+    # Save to database
+    payload_dump = res.model_dump(mode="json")
+    summary = {
+        "name": name,
+        "symbols": params.symbols,
+        "days": (end_dt - start_dt).days,
+        "total_return_pct": m.get("total_return_pct"),
+        "max_drawdown_pct": m.get("max_drawdown_pct"),
+        "total_trades": m.get("total_trades"),
+        "win_rate": m.get("win_rate"),
+        "profit_factor": m.get("profit_factor"),
+    }
+    db.save_backtest(res.id, res.created_at, summary, payload_dump)
+
+    print(f"\n--> {name} FINISHED in {elapsed:.1f}s | Run ID: {res.id}")
+    print(f"    Return %:       {m.get('total_return_pct'):+.2f}% (Profit: ${pnl:+,.2f})")
+    print(f"    Trades:         {m.get('total_trades')} (Win Rate: {m.get('win_rate')}%)")
+    print(f"    Profit Factor:  {m.get('profit_factor')}")
+    print(f"    Max Drawdown:   {m.get('max_drawdown_pct')}%")
+
+    delta_p = pnl - info["benchmark_profit"]
+    delta_r = m.get("total_return_pct", 0.0) - info["benchmark_return"]
+    print(f"    Delta vs Bench: Profit: ${delta_p:+,.2f} | Return: {delta_r:+.2f}%")
+
+    return {
+        "name": name,
+        "id": res.id,
+        "return_pct": m.get("total_return_pct"),
+        "profit": pnl,
+        "trades": m.get("total_trades"),
+        "win_rate": m.get("win_rate"),
+        "profit_factor": m.get("profit_factor"),
+        "max_drawdown": m.get("max_drawdown_pct"),
+        "benchmark": info,
+        "elapsed_seconds": elapsed,
+    }
+
+
+async def main() -> None:
+    s = get_settings()
+    provider = make_provider(s.resolve_data_provider("paper"), s)
+    dm = DataManager(provider, Path("data/bars_cache.db"))
+    dm.offline = True
+    model = SignalModel(Path("data/models"))
+    db = Database(Path("data/alphadesk.db"))
+
+    # The 3 standard backtests (skipping 90-day per instructions)
+    order = [
+        "Run 4 (11 Syms, 5 Days)",
+        "Run 3 (19 Syms, 14 Days)",
+        "Run 1 (22 Syms, 14 Days)",
+    ]
+
+    results = []
+    total_t0 = time.time()
+    for run_name in order:
+        info = BENCHMARK_RUNS[run_name]
+        res = await execute_benchmark_run(run_name, info, dm, model, db)
+        results.append(res)
+    total_elapsed = time.time() - total_t0
+
+    print("\n" + "=" * 105)
+    print(
+        f"STANDARD 3 BACKTESTS COMPLETE (90-day excluded) -- Total Time: {total_elapsed/60:.1f} mins ({total_elapsed:.1f}s)"
+    )
+    print("=" * 105)
+    print(
+        f"{'Run Name':<28} | {'Trades':<7} | {'Win Rate':<8} | {'Return %':<9} | {'Net Profit':<12} | {'PF':<5} | {'MaxDD':<7} | {'Bench Delta'}"
+    )
+    print("-" * 105)
+    for r in results:
+        b = r["benchmark"]
+        delta_p = r["profit"] - b["benchmark_profit"]
+        delta_r = r["return_pct"] - b["benchmark_return"]
+        print(
+            f"{r['name']:<28} | {r['trades']:<7} | {r['win_rate']:<7.1f}% | {r['return_pct']:<+8.2f}% | ${r['profit']:<+11.2f} | {r['profit_factor']:<5.2f} | {r['max_drawdown']:<6.2f}% | ${delta_p:+,.2f} ({delta_r:+.2f}%)"
+        )
+    print("=" * 105)
+
+    output_summary_path = "scratch/standard_3_backtests_results.json"
+    with open(output_summary_path, "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"\nDetailed results saved to {output_summary_path}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
