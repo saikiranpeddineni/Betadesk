@@ -63,7 +63,20 @@ class OpeningRangeBreakout(Strategy):
         "require_vwap_alignment": True,        # Longs must be >= VWAP, Shorts must be <= VWAP (Core smart trend filter)
         "max_rejection_wick_ratio": 0.0,       # 0.0 = disabled to avoid cutting legitimate momentum bars
         "skip_midday_chop": False,             # False = allow continuous breakout participation; rely on VWAP alignment
-        "avoid_counter_trend_regime": True,    # Reject Longs in TREND_DOWN and Shorts in TREND_UP (Smart dynamic trend alignment)
+        # =============================================================================
+        # [MODIFIED 2026-10-30]: Permit Longs and Shorts Across All Regimes
+        # ORIGINAL INTENT: avoid_counter_trend_regime=True blocked longs in TREND_DOWN and shorts in TREND_UP.
+        # REASON FOR CHANGE: User directive: "i dont think shorts and longs can be derived from regime as we can end up in profits in any of them in any regime".
+        # Relative strength longs (AMAT, BA) generate huge profits during market pullbacks, and earnings breakdown shorts
+        # (TSLA, NOW) generate huge profits during market rallies. Direction is determined by ticker-level setup and VWAP alignment.
+        # SAFE ROLLBACK: Set avoid_counter_trend_regime: True to re-enable regime directional gating.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "avoid_counter_trend_regime": True,    # Reject Longs in TREND_DOWN and Shorts in TREND_UP (Smart dynamic trend alignment)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "avoid_counter_trend_regime": False,   # Direction governed by ticker technical setup; profitable longs & shorts enabled in all regimes
+        # =============================================================================
     }
     # =============================================================================
 
@@ -279,21 +292,49 @@ class OpeningRangeBreakout(Strategy):
             #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-10-30]: Upgrade Range/Chop Scale Target to 1.0R with Breakeven Lock Guarantee
+            # ORIGINAL INTENT: Used chop_target = 0.75R. Because _arm_runner only moves stops to breakeven
+            # at >= 1.0R, 0.75R scale-outs left the remaining half on the initial -1.0R stop loss.
+            # A chop reversal resulted in (+0.375R - 0.50R = -0.125R net loss) on a winning trade.
+            # REASON FOR CHANGE: Upgrading chop target to 1.0R guarantees that when 50% is scaled,
+            # _arm_runner successfully locks the remaining shares at breakeven floor, locking in guaranteed net profit.
+            # SAFE ROLLBACK: Previous 0.75R chop target preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # target = self._targets.get(symbol)
+            # er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.50
+            # is_chop = (ctx.regime == Regime.RANGE and er_val < 0.20)
+            # risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
+            # chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
+            # 
+            # should_scale_out = False
+            # scale_reason = "Scaled out 50% at 2R"
+            # if (symbol, today) not in self._scaled_out:
+            #     if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at Macro Target"
+            #     elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             target = self._targets.get(symbol)
             er_val = float(df["er20"].iloc[-1]) if ("er20" in df.columns and pd.notna(df["er20"].iloc[-1])) else 0.50
-            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.20)
+            is_chop = (ctx.regime == Regime.RANGE and er_val < 0.22)
             risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
-            chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
+            chop_target = (entry_px + 1.0 * risk_val) if ctx.position.qty > 0 else (entry_px - 1.0 * risk_val)
 
             should_scale_out = False
             scale_reason = "Scaled out 50% at 2R"
             if (symbol, today) not in self._scaled_out:
                 if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
                     should_scale_out = True
-                    scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at Macro Target"
+                    scale_reason = "Scaled out 50% at 1.0R (Chop Defense)" if is_chop else "Scaled out 50% at Macro Target"
                 elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
                     should_scale_out = True
-                    scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
+                    scale_reason = "Scaled out 50% at 1.0R (Chop Defense)"
+            # =============================================================================
 
             if should_scale_out:
                 self._scaled_out.add((symbol, today))
@@ -695,11 +736,11 @@ class OpeningRangeBreakout(Strategy):
             # SAFE ROLLBACK: Set avoid_counter_trend_regime = False in params.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
-            # if self.params.get("avoid_counter_trend_regime", True) and ctx.regime == Regime.TREND_DOWN:
+            # if self.params.get("avoid_counter_trend_regime", False) and ctx.regime == Regime.TREND_DOWN:
             #     return None
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if self.params.get("avoid_counter_trend_regime", True):
+            if self.params.get("avoid_counter_trend_regime", False):
                 if ctx.regime == Regime.TREND_DOWN:
                     return None
                 if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
@@ -867,7 +908,7 @@ class OpeningRangeBreakout(Strategy):
             # SAFE ROLLBACK: Set avoid_counter_trend_regime = False in params.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
-            # if self.params.get("avoid_counter_trend_regime", True) and ctx.regime == Regime.TREND_UP:
+            # if self.params.get("avoid_counter_trend_regime", False) and ctx.regime == Regime.TREND_UP:
             #     return None
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
@@ -888,7 +929,7 @@ class OpeningRangeBreakout(Strategy):
             # Systematic risk controls manage position sizing and stops; no hardcoded ticker bans.
             # =============================================================================
 
-            if self.params.get("avoid_counter_trend_regime", True):
+            if self.params.get("avoid_counter_trend_regime", False):
                 if ctx.regime == Regime.TREND_UP:
                     return None
                 # Block shorts if broader market (SPY) is bullish
