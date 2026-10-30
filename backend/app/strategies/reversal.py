@@ -68,18 +68,20 @@ class VwapReversion(Strategy):
     # =============================================================================
 
     # =============================================================================
-    # [MODIFIED 2026-10-16]: Set VwapReversion enabled_by_default = False
-    # ORIGINAL INTENT: VwapReversion inherited enabled_by_default = True from base Strategy.
-    # REASON FOR CHANGE: Forensic loss analysis proved counter-trend mean reversion generated
-    # -$1,287.65 across 6 trades with 0% win rate by attempting to fade strong institutional momentum.
-    # Disabling by default eliminates counter-trend knife catching and preserves account equity.
-    # SAFE ROLLBACK: Set enabled_by_default = True to re-enable.
+    # [MODIFIED 2026-10-30]: Re-Enable VwapReversion Exclusively for Regime.RANGE
+    # ORIGINAL INTENT: VwapReversion was set to enabled_by_default = False on 2026-10-16 because
+    # counter-trend fades into directional momentum thrusts (TREND_UP/TREND_DOWN) lost money.
+    # REASON FOR CHANGE: Per user directive to trade differently based on market condition and profit
+    # across regimes: VwapReversion is strictly gated to Regime.RANGE (blocking TREND_UP, TREND_DOWN,
+    # and VOLATILE) and requires post-09:50 stabilization with wick rejection. Enabling by default
+    # provides high-expectancy oscillation profits during range-bound chop.
+    # SAFE ROLLBACK: Set enabled_by_default = False below to disable.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # (inherited default: enabled_by_default = True)
+    # enabled_by_default: bool = False
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    enabled_by_default: bool = False
+    enabled_by_default: bool = True
     # =============================================================================
 
     from app.core.domain import Regime
@@ -176,8 +178,22 @@ class VwapReversion(Strategy):
         # Only process REVERSAL events
         if ctx.event_type != EventType.REVERSAL:
             return None
-        if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+        # =============================================================================
+        # [MODIFIED 2026-10-30]: Strict Regime.RANGE Confinement for VwapReversion
+        # ORIGINAL INTENT: Blocked TREND_UP and TREND_DOWN, leaving RANGE and VOLATILE open.
+        # REASON FOR CHANGE: Mean reversion thrives in range-bound compression (Regime.RANGE).
+        # In Regime.VOLATILE or trending regimes, momentum expansion easily overwhelms fades.
+        # Confining entries strictly to ctx.regime == Regime.RANGE optimizes win rate and expectancy.
+        # SAFE ROLLBACK: Preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if ctx.regime != Regime.RANGE:
             return None
+        # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-16]: Enforce start_time (minimum 09:50 ET floor) in VwapReversion
         # ORIGINAL INTENT: Entered reversals on EventType.REVERSAL regardless of time of day.
