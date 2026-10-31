@@ -25,6 +25,19 @@ class TrendPullback(Strategy):
 
     is_breakout = False
     # =============================================================================
+    # [MODIFIED 2026-11-01]: Explicitly Enable TrendPullback by Default
+    # ORIGINAL INTENT: TrendPullback inherited enabled_by_default = True implicitly from base.py.
+    # REASON FOR CHANGE: Explicitly declaring enabled_by_default = True ensures TrendPullback
+    # is active across all modes and backtests, matching Peak's profitable configuration (+$692.10 on Oct 30).
+    # SAFE ROLLBACK: Set enabled_by_default = False to disable.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # # (inherited default: enabled_by_default = True)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enabled_by_default: bool = True
+    # =============================================================================
+    # =============================================================================
     # [MODIFIED 2026-10-12]: Calibrate TrendPullback ML Threshold to 0.48
     # ORIGINAL INTENT: ml_threshold = 0.53
     # REASON FOR CHANGE: Model probability scores on clean pullbacks center around 0.49-0.52.

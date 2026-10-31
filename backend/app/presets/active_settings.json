@@ -130,15 +130,15 @@
       }
     },
     "trend_pullback": {
-      "enabled": false,
+      "enabled": true,
       "params": {
-        "min_er20": 0.35,
-        "max_vol_z": 1.5,
-        "min_wick_ratio": 0.25,
-        "reward_risk": 3.0,
+        "min_er20": 0.25,
+        "max_vol_z": 1.2,
+        "min_wick_ratio": 0.15,
+        "reward_risk": 2.5,
         "stop_atr_buffer": 0.75,
-        "start_time": "09:30",
-        "end_time": "15:58"
+        "start_time": "10:15",
+        "end_time": "15:30"
       }
     },
     "rsi2_reversion": {
