@@ -73,6 +73,7 @@ export default function App() {
   const hardHalted = status?.state === "halted" || status?.risk?.hard_halted;
   const dailyHalted = status?.risk?.daily_halted;
   const cooldownUntil = status?.risk?.cooldown_until;
+  // =============================================================================
 
   return (
     <div className="app">
@@ -101,7 +102,6 @@ export default function App() {
             ⏳ COOLDOWN ACTIVE — Loss streak cooldown active until {new Date(cooldownUntil).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })} ET.
           </div>
         )}
-  // =============================================================================
         <div className="main" style={{ flex: 1, minHeight: 0 }}>
           <Watchlist />
           <div className="center">
