@@ -651,3 +651,35 @@ table.grid th.r { text-align: right; }
 .row { display: flex; align-items: center; gap: 8px; }
 .mono { font-family: var(--mono); }
 a { color: var(--accent); }
+
+/* =============================================================================
+   [MODIFIED 2026-11-02]: Resizable table headers and column resizer controls
+   ORIGINAL INTENT: Table headers were static with no resizing capabilities.
+   REASON FOR CHANGE: Allow user resizing of Backtest history and data columns.
+   ----------------------------------------------------------------------------- */
+.th-resizer {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  user-select: none;
+  z-index: 2;
+}
+.th-resizer:hover,
+.th-resizer.is-resizing {
+  background: var(--primary, #4f8cff);
+}
+
+table.grid.resizable {
+  table-layout: fixed;
+  width: 100%;
+}
+table.grid.resizable th,
+table.grid.resizable td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* ============================================================================= */

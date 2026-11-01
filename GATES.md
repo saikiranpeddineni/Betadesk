@@ -1,15 +1,15 @@
-# Gates: UI Wiring & Frontend Fixes
+# Gates: Backtest Controls, Resizable History Columns & Multi-Symbol Scanner
 
-OWNS: frontend/src/**, scripts/verify-ui-fixes.mjs
+OWNS: frontend/src/components/BacktestModal.tsx, frontend/src/components/Watchlist.tsx, frontend/src/styles.css, scripts/verify-new-ui-features.mjs
 
-Scope: Resolve all UI wiring disconnects, percentage formatting errors, missing state synchronizations, and unhandled status states across the frontend dashboard without touching any core logic.
+Scope: Add Select All and Clear All symbol controls to backtest screen, implement resizable history table columns with auto-aligned metrics and indentation, and enable comma-separated multiple symbol additions in scanner watchlist.
 
-- [x] G1: BacktestModal fixes for win rate multiplier, null percent formatting, history refresh, and symbol input commit
-  CHECK: node scripts/verify-ui-fixes.mjs
-  EXPECT: All UI fix assertions passed successfully.
-  EVIDENCE: automatic-evidence=v1; definition-sha256=b20ca5ff6441e41a5e58333e3242e052d59fd2b6b2e4b89ea5860e7cceb60258; exit=0; EXPECT=matched; output-sha256=eefeb65ffde88161059c4efa92415fa3051e51ab8fb0d3677de8d3c0a2343916; output-bytes=43; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=a5bbb5f35938/58 entries
+- [x] G1: New UI features verification (Select all/Clear all buttons, resizable history columns, multi-symbol scanner)
+  CHECK: node scripts/verify-new-ui-features.mjs
+  EXPECT: All new UI feature assertions passed successfully.
+  EVIDENCE: automatic-evidence=v1; definition-sha256=011e75d4ed2efede8b0b34c4fc8f97032bad8d454c5ad169f80a6fc58cd0c511; exit=0; EXPECT=matched; output-sha256=ad5d8b4152b444e0af8b673f6802cf8f089af64ec3a900b27b9af408431d9dd7; output-bytes=51; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=a5bbb5f35938/58 entries
 
 - [x] G2: Full frontend TypeScript build and bundle compilation passes cleanly
   CHECK: npm --prefix frontend run build
   EXPECT: built in
-  EVIDENCE: automatic-evidence=v1; definition-sha256=250c19f65fd15114884293eb677977607a982f7a312b07c3454c6606414aeabb; exit=0; EXPECT=matched; output-sha256=fd1b16f3c4816b0a9d824c2c21d302338b5daf6ec9427d52b05bcaca8d554be4; output-bytes=577; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=a5bbb5f35938/58 entries
+  EVIDENCE: automatic-evidence=v1; definition-sha256=250c19f65fd15114884293eb677977607a982f7a312b07c3454c6606414aeabb; exit=0; EXPECT=matched; output-sha256=48c33ac2f2253a3e1b41c11ccd3661a0fe15ac5fc227fd5b44a41ece9658360e; output-bytes=577; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=a5bbb5f35938/58 entries

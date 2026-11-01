@@ -6,6 +6,17 @@ import type { BacktestResult, BacktestSummary } from "../types";
 import { EquityChart } from "./EquityChart";
 import { Modal } from "./Modal";
 
+const HISTORY_COLS = [
+  { key: "time", label: "Time", defaultWidth: 110, align: "left" },
+  { key: "symbols", label: "Symbols", defaultWidth: 230, align: "left" },
+  { key: "days", label: "Days", defaultWidth: 55, align: "center" },
+  { key: "return", label: "Return", defaultWidth: 80, align: "right" },
+  { key: "max_dd", label: "Max DD", defaultWidth: 80, align: "right" },
+  { key: "trades", label: "Trades", defaultWidth: 70, align: "right" },
+  { key: "win_rate", label: "Win Rate", defaultWidth: 85, align: "right" },
+  { key: "action", label: "", defaultWidth: 60, align: "center" },
+] as const;
+
 const METRIC_LABELS: [string, string, boolean][] = [
   // [key, label, colorize]
   ["total_return_pct", "Total return %", true],
@@ -41,6 +52,42 @@ export function BacktestModal(props: { onClose: () => void }) {
   const [history, setHistory] = useState<BacktestSummary[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [draftSymbol, setDraftSymbol] = useState("");
+
+  // =============================================================================
+  // [MODIFIED 2026-11-02]: Column resizing state for Backtest History table
+  // ORIGINAL INTENT: History table used unconstrained columns that blew out table width.
+  // REASON FOR CHANGE: User directive ("In backtest history update columns to resizable and make sure on resizing the trades auto allign and auto indent").
+  // -----------------------------------------------------------------------------
+  const [historyColWidths, setHistoryColWidths] = useState<number[]>(() =>
+    HISTORY_COLS.map((c) => c.defaultWidth)
+  );
+  const [resizingCol, setResizingCol] = useState<{ index: number; startX: number; startWidth: number } | null>(null);
+
+  const onMouseDownResize = (index: number, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setResizingCol({ index, startX: e.clientX, startWidth: historyColWidths[index] });
+  };
+
+  useEffect(() => {
+    if (!resizingCol) return;
+    const onMouseMove = (e: MouseEvent) => {
+      const delta = e.clientX - resizingCol.startX;
+      setHistoryColWidths((prev) => {
+        const next = [...prev];
+        next[resizingCol.index] = Math.max(35, resizingCol.startWidth + delta);
+        return next;
+      });
+    };
+    const onMouseUp = () => setResizingCol(null);
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [resizingCol]);
+  // =============================================================================
 
   // =============================================================================
   // [MODIFIED 2026-11-02]: Refresh backtest history on tab switch and add manual helper
@@ -175,7 +222,36 @@ export function BacktestModal(props: { onClose: () => void }) {
           <>
             <div className="form-grid">
           <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label>Symbols</label>
+            {/* =============================================================================
+            [MODIFIED 2026-11-02]: Add Select all and Clear all buttons to backtest symbols
+            ORIGINAL INTENT: Only individual symbol toggle buttons were available.
+            REASON FOR CHANGE: User directive ("in backtest screen add 2 buttons clear all and select all").
+            ----------------------------------------------------------------------------- */}
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+              <label style={{ margin: 0 }}>Symbols ({symbols.length} selected)</label>
+              <div style={{ display: "flex", gap: "8px" }}>
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  onClick={() => {
+                    const all = Array.from(new Set([...watchlist, ...symbols]));
+                    setSymbols(all);
+                  }}
+                  title="Select all available symbols"
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  onClick={() => setSymbols([])}
+                  title="Clear all selected symbols"
+                >
+                  Clear all
+                </button>
+              </div>
+            </div>
+            {/* ============================================================================= */}
             <div className="row" style={{ flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
               {Array.from(new Set([...watchlist, ...symbols])).map((sym) => (
                 <button
@@ -332,51 +408,75 @@ export function BacktestModal(props: { onClose: () => void }) {
           <div className="history-list">
             {loadingHistory && <div className="muted">Loading history...</div>}
             {!loadingHistory && history.length === 0 && <div className="muted">No backtest history found.</div>}
+            {/* =============================================================================
+            [MODIFIED 2026-11-02]: Resizable History table with auto-aligned and auto-indented trades
+            ORIGINAL INTENT: Static table layout blew out horizontal width when symbols list was long.
+            REASON FOR CHANGE: Enable user column resizing, prevent blowout with ellipsis, and cleanly indent trades and metrics.
+            ----------------------------------------------------------------------------- */}
             {!loadingHistory && history.length > 0 && (
-              <table className="grid">
+              <table className="grid resizable" style={{ tableLayout: "fixed", width: "100%" }}>
                 <thead>
                   <tr>
-                    <th>Time</th><th>Symbols</th><th>Days</th><th className="r">Return</th>
-                    <th className="r">Max DD</th><th className="r">Trades</th><th className="r">Win Rate</th><th></th>
+                    {HISTORY_COLS.map((col, idx) => (
+                      <th
+                        key={col.key}
+                        className={col.align === "right" ? "r" : ""}
+                        style={{
+                          width: historyColWidths[idx],
+                          position: "relative",
+                          userSelect: "none",
+                          textAlign: col.align as any,
+                          paddingRight: col.align === "right" ? "12px" : "8px",
+                          boxSizing: "border-box",
+                        }}
+                      >
+                        <span>{col.label}</span>
+                        {idx < HISTORY_COLS.length - 1 && (
+                          <div
+                            className={`th-resizer ${resizingCol?.index === idx ? "is-resizing" : ""}`}
+                            onMouseDown={(e) => onMouseDownResize(idx, e)}
+                            title="Drag to resize column"
+                          />
+                        )}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {/* =============================================================================
-                  [MODIFIED 2026-11-02]: Correct win rate (already 0-100) and null percent formatting in history
-                  ORIGINAL INTENT: Multiplied win_rate by 100 and placed % outside null coalesce.
-                  REASON FOR CHANGE: win_rate from backend is already percent; avoid 6550% and "—%".
-                  SAFE ROLLBACK: Original row preserved below.
-                  -----------------------------------------------------------------------------
-                  [PREVIOUS CODE - PRESERVED]:
-                  {history.map(h => (
+                  {history.map((h) => (
                     <tr key={h.id}>
-                      <td className="muted">{fmtDateTime(h.created_at)}</td>
-                      <td>{h.symbols.join(", ")}</td>
-                      <td>{h.days}</td>
-                      <td className={`r num ${h.total_return_pct && h.total_return_pct >= 0 ? "pos" : "neg"}`}>{h.total_return_pct?.toFixed(2) ?? "—"}%</td>
-                      <td className="r num">{h.max_drawdown_pct?.toFixed(2) ?? "—"}%</td>
-                      <td className="r num">{h.total_trades ?? 0}</td>
-                      <td className="r num">{h.win_rate ? (h.win_rate * 100).toFixed(1) + "%" : "—"}</td>
-                      <td className="r"><button className="btn sm ghost" onClick={() => loadRun(h.id)}>View</button></td>
-                    </tr>
-                  ))}
-                  -----------------------------------------------------------------------------
-                  [NEW CODE]: */}
-                  {history.map(h => (
-                    <tr key={h.id}>
-                      <td className="muted">{fmtDateTime(h.created_at)}</td>
-                      <td>{h.symbols.join(", ")}</td>
-                      <td>{h.days ?? "—"}</td>
-                      <td className={`r num ${h.total_return_pct != null ? (h.total_return_pct >= 0 ? "pos" : "neg") : ""}`}>
+                      <td className="muted" style={{ width: historyColWidths[0], overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {fmtDateTime(h.created_at)}
+                      </td>
+                      <td
+                        style={{ width: historyColWidths[1], overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        title={h.symbols.join(", ")}
+                      >
+                        {h.symbols.join(", ")}
+                      </td>
+                      <td style={{ width: historyColWidths[2], textAlign: "center" }}>
+                        {h.days ?? "—"}
+                      </td>
+                      <td
+                        className={`r num ${h.total_return_pct != null ? (h.total_return_pct >= 0 ? "pos" : "neg") : ""}`}
+                        style={{ width: historyColWidths[3], textAlign: "right", paddingRight: "12px" }}
+                      >
                         {h.total_return_pct != null ? `${h.total_return_pct >= 0 ? "+" : ""}${h.total_return_pct.toFixed(2)}%` : "—"}
                       </td>
-                      <td className="r num">{h.max_drawdown_pct != null ? `${h.max_drawdown_pct.toFixed(2)}%` : "—"}</td>
-                      <td className="r num">{h.total_trades ?? 0}</td>
-                      <td className="r num">{h.win_rate != null ? `${h.win_rate.toFixed(1)}%` : "—"}</td>
-                      <td className="r"><button className="btn sm ghost" onClick={() => loadRun(h.id)}>View</button></td>
+                      <td className="r num" style={{ width: historyColWidths[4], textAlign: "right", paddingRight: "12px" }}>
+                        {h.max_drawdown_pct != null ? `${h.max_drawdown_pct.toFixed(2)}%` : "—"}
+                      </td>
+                      <td className="r num" style={{ width: historyColWidths[5], textAlign: "right", paddingRight: "12px" }}>
+                        {h.total_trades ?? 0}
+                      </td>
+                      <td className="r num" style={{ width: historyColWidths[6], textAlign: "right", paddingRight: "12px" }}>
+                        {h.win_rate != null ? `${h.win_rate.toFixed(1)}%` : "—"}
+                      </td>
+                      <td className="r" style={{ width: historyColWidths[7], textAlign: "center" }}>
+                        <button className="btn sm ghost" onClick={() => loadRun(h.id)}>View</button>
+                      </td>
                     </tr>
                   ))}
-                  {/* ============================================================================= */}
                 </tbody>
               </table>
             )}

@@ -37,16 +37,50 @@ export function Watchlist() {
 
   const quoteBySymbol = new Map(quotes.map((q) => [q.symbol, q]));
 
+  // =============================================================================
+  // [MODIFIED 2026-11-02]: Support multiple comma-separated symbols in Watchlist input
+  // ORIGINAL INTENT: Handled only single symbol string without splitting.
+  // REASON FOR CHANGE: User directive ("on scanner i should be able to add , seperated symbols multiple").
+  // SAFE ROLLBACK: Previous addSymbol function preserved below.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // async function addSymbol() {
+  //   const sym = draft.trim().toUpperCase();
+  //   if (!sym) return;
+  //   try {
+  //     await api.setWatchlist([...watchlist, sym]);
+  //     setDraft("");
+  //   } catch (e) {
+  //     showToast("error", (e as Error).message);
+  //   }
+  // }
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
   async function addSymbol() {
-    const sym = draft.trim().toUpperCase();
-    if (!sym) return;
-    try {
-      await api.setWatchlist([...watchlist, sym]);
+    const raw = draft.trim();
+    if (!raw) return;
+    const items = raw
+      .split(/[,\s]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => s.length > 0);
+    const newItems = items.filter((s) => !watchlist.includes(s));
+    if (newItems.length === 0) {
       setDraft("");
+      if (items.length > 0) {
+        showToast("info", "All entered symbol(s) are already in watchlist");
+      }
+      return;
+    }
+    try {
+      const merged = Array.from(new Set([...watchlist, ...newItems]));
+      await api.setWatchlist(merged);
+      setDraft("");
+      showToast("info", `Added ${newItems.length} symbol${newItems.length > 1 ? "s" : ""}: ${newItems.join(", ")}`);
     } catch (e) {
       showToast("error", (e as Error).message);
     }
   }
+  // =============================================================================
 
   async function removeSymbol(sym: string) {
     try {
@@ -156,13 +190,12 @@ export function Watchlist() {
       <div className="watch-add">
         <input
           type="text"
-          placeholder="Add symbol…"
+          placeholder="Add symbol(s)… (e.g. AAPL, TSLA)"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && addSymbol()}
-          maxLength={8}
         />
-        <button className="btn sm" onClick={addSymbol}>+</button>
+        <button className="btn sm" onClick={addSymbol} title="Add symbol(s)">+</button>
       </div>
     </div>
   );
