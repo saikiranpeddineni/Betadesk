@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
 import type { RiskConfig } from "../types";
@@ -27,10 +27,31 @@ export function SettingsModal(props: { onClose: () => void }) {
   const setStrategies = useStore((s) => s.setStrategies);
   const showToast = useStore((s) => s.showToast);
   const initial = status?.risk?.config;
+  // =============================================================================
+  // [MODIFIED 2026-11-02]: Synchronize SettingsModal form state when status.risk.config arrives
+  // ORIGINAL INTENT: Loaded initial values once on mount; if status was null, draft stayed empty.
+  // REASON FOR CHANGE: Opening Settings before WebSocket bootstrap populated all fields with blank/NaN.
+  // SAFE ROLLBACK: Previous state declarations preserved below.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // const [draft, setDraft] = useState<Record<string, string>>(() => {
+  //   const d: Record<string, string> = {};
+  //   if (initial) {
+  //     for (const f of FIELDS) d[f.key] = String(initial[f.key]);
+  //   }
+  //   return d;
+  // });
+  // const [saving, setSaving] = useState(false);
+  // const [geminiEnabled, setGeminiEnabled] = useState(() => status?.gemini?.enabled ?? true);
+  // const [geminiModel, setGeminiModel] = useState(() => status?.gemini?.model ?? "gemini-3.8-flash");
+  // const [allowShorts, setAllowShorts] = useState(() => status?.risk?.config?.allow_short_trades ?? false);
+  // const [incubationMinutes, setIncubationMinutes] = useState(() => status?.risk?.config?.bot_incubation_minutes ?? 15);
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
   const [draft, setDraft] = useState<Record<string, string>>(() => {
     const d: Record<string, string> = {};
     if (initial) {
-      for (const f of FIELDS) d[f.key] = String(initial[f.key]);
+      for (const f of FIELDS) d[f.key] = String(initial[f.key] ?? "");
     }
     return d;
   });
@@ -39,6 +60,33 @@ export function SettingsModal(props: { onClose: () => void }) {
   const [geminiModel, setGeminiModel] = useState(() => status?.gemini?.model ?? "gemini-3.8-flash");
   const [allowShorts, setAllowShorts] = useState(() => status?.risk?.config?.allow_short_trades ?? false);
   const [incubationMinutes, setIncubationMinutes] = useState(() => status?.risk?.config?.bot_incubation_minutes ?? 15);
+
+  useEffect(() => {
+    if (initial) {
+      setDraft((prev) => {
+        // If draft has not been edited or was empty, fill with initial
+        const updated: Record<string, string> = { ...prev };
+        let hasChanges = false;
+        for (const f of FIELDS) {
+          if (updated[f.key] == null || updated[f.key] === "") {
+            updated[f.key] = String(initial[f.key] ?? "");
+            hasChanges = true;
+          }
+        }
+        return hasChanges ? updated : prev;
+      });
+      if (initial.allow_short_trades != null) setAllowShorts(initial.allow_short_trades);
+      if (initial.bot_incubation_minutes != null) setIncubationMinutes(initial.bot_incubation_minutes);
+    }
+  }, [initial]);
+
+  useEffect(() => {
+    if (status?.gemini) {
+      setGeminiEnabled(status.gemini.enabled);
+      if (status.gemini.model) setGeminiModel(status.gemini.model);
+    }
+  }, [status?.gemini]);
+  // =============================================================================
   const geminiHasKey = status?.gemini?.has_key ?? false;
 
   async function toggleStrategy(name: string, enabled: boolean) {
@@ -212,7 +260,17 @@ export function SettingsModal(props: { onClose: () => void }) {
             live trading <b>{status?.live_trading_enabled ? "ENABLED" : "disabled"}</b> ·
             Gemini AI <b>{status?.gemini?.enabled ? (status.gemini.has_key ? `active (${status.gemini.model})` : "local quant mode") : "disabled"}</b>
             <br />
+            {/* =============================================================================
+            [MODIFIED 2026-11-02]: Guard status?.model with optional chaining
+            ORIGINAL INTENT: Evaluated status?.model.trained directly, risking crash if model is undefined.
+            REASON FOR CHANGE: Prevent React unhandled exception if status payload lacks model.
+            -----------------------------------------------------------------------------
+            [PREVIOUS CODE - PRESERVED]:
             AI model: <b>{status?.model.trained ? `trained (${status.model.samples} samples)` : "heuristic (untrained)"}</b>
+            -----------------------------------------------------------------------------
+            [NEW CODE]: */}
+            AI model: <b>{status?.model?.trained ? `trained (${status?.model?.samples ?? 0} samples)` : "heuristic (untrained)"}</b>
+            {/* ============================================================================= */}
           </div>
         </div>
       </div>

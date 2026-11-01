@@ -16,21 +16,69 @@ export default function App() {
   const [showBacktest, setShowBacktest] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
 
+  // =============================================================================
+  // [MODIFIED 2026-11-02]: Bootstrap api.status() on mount
+  // ORIGINAL INTENT: Only fetched strategies, trades, and positions via REST.
+  // REASON FOR CHANGE: Prevent empty dashboard state if WebSocket handshake is delayed.
+  // SAFE ROLLBACK: Previous useEffect preserved below.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // useEffect(() => {
+  //   connectWebSocket();
+  //   // Bootstrap data the WS snapshot doesn't carry
+  //   api.strategies().then((s) => useStore.getState().setStrategies(s)).catch(() => undefined);
+  //   api.trades().then((t) => useStore.getState().setTrades(t)).catch(() => undefined);
+  //   api.positions().then((p) => useStore.getState().setPositions(p)).catch(() => undefined);
+  // }, []);
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
   useEffect(() => {
     connectWebSocket();
-    // Bootstrap data the WS snapshot doesn't carry
+    // REST bootstrap ensures dashboard state is active immediately without waiting for WS snapshot
+    api.status().then((s) => useStore.getState().setStatus(s)).catch(() => undefined);
     api.strategies().then((s) => useStore.getState().setStrategies(s)).catch(() => undefined);
     api.trades().then((t) => useStore.getState().setTrades(t)).catch(() => undefined);
     api.positions().then((p) => useStore.getState().setPositions(p)).catch(() => undefined);
   }, []);
+  // =============================================================================
 
-  const halted = status?.state === "halted" || status?.risk?.hard_halted;
+  // =============================================================================
+  // [MODIFIED 2026-11-02]: Surface daily halt and loss streak cooldown banners in UI
+  // ORIGINAL INTENT: Only checked hard_halted (kill switch), leaving session halts and cooldowns invisible.
+  // REASON FOR CHANGE: Provide immediate visual feedback when bot is in session loss halt or cooldown.
+  // SAFE ROLLBACK: Previous halt banner logic preserved below.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // const halted = status?.state === "halted" || status?.risk?.hard_halted;
+  // 
+  // return (
+  //   <div className="app">
+  //     <TopBar onBacktest={() => setShowBacktest(true)} onSettings={() => setShowSettings(true)} />
+  //     <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
+  //       {halted && (
+  //         <div className="halt-banner">
+  //           ⛔ KILL SWITCH — {status?.risk?.hard_halt_reason || "max drawdown breached"}
+  //           <button
+  //             className="btn sm danger"
+  //             onClick={() =>
+  //               api.resetHalt().then((s) => useStore.getState().setStatus(s)).catch(() => undefined)
+  //             }
+  //           >
+  //             Reset halt
+  //           </button>
+  //         </div>
+  //       )}
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
+  const hardHalted = status?.state === "halted" || status?.risk?.hard_halted;
+  const dailyHalted = status?.risk?.daily_halted;
+  const cooldownUntil = status?.risk?.cooldown_until;
 
   return (
     <div className="app">
       <TopBar onBacktest={() => setShowBacktest(true)} onSettings={() => setShowSettings(true)} />
       <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-        {halted && (
+        {hardHalted && (
           <div className="halt-banner">
             ⛔ KILL SWITCH — {status?.risk?.hard_halt_reason || "max drawdown breached"}
             <button
@@ -43,6 +91,17 @@ export default function App() {
             </button>
           </div>
         )}
+        {!hardHalted && dailyHalted && (
+          <div className="halt-banner" style={{ background: "rgba(239, 68, 68, 0.15)", borderColor: "var(--red)" }}>
+            ⚠️ SESSION HALT — Max daily loss reached for today. Trading is halted until next session.
+          </div>
+        )}
+        {!hardHalted && !dailyHalted && cooldownUntil && (
+          <div className="halt-banner" style={{ background: "rgba(245, 158, 11, 0.15)", borderColor: "var(--amber)", color: "var(--amber)" }}>
+            ⏳ COOLDOWN ACTIVE — Loss streak cooldown active until {new Date(cooldownUntil).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })} ET.
+          </div>
+        )}
+  // =============================================================================
         <div className="main" style={{ flex: 1, minHeight: 0 }}>
           <Watchlist />
           <div className="center">

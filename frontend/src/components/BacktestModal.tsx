@@ -42,15 +42,38 @@ export function BacktestModal(props: { onClose: () => void }) {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [draftSymbol, setDraftSymbol] = useState("");
 
+  // =============================================================================
+  // [MODIFIED 2026-11-02]: Refresh backtest history on tab switch and add manual helper
+  // ORIGINAL INTENT: Only fetched history if history.length === 0, causing new runs to never appear.
+  // REASON FOR CHANGE: Keep history list current after running a backtest.
+  // SAFE ROLLBACK: Previous useEffect preserved below.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // useEffect(() => {
+  //   if (activeTab === "history" && history.length === 0) {
+  //     setLoadingHistory(true);
+  //     api.backtests()
+  //       .then(setHistory)
+  //       .catch(e => showToast("error", (e as Error).message))
+  //       .finally(() => setLoadingHistory(false));
+  //   }
+  // }, [activeTab]);
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
+  function fetchHistory() {
+    setLoadingHistory(true);
+    api.backtests()
+      .then(setHistory)
+      .catch((e) => showToast("error", (e as Error).message))
+      .finally(() => setLoadingHistory(false));
+  }
+
   useEffect(() => {
-    if (activeTab === "history" && history.length === 0) {
-      setLoadingHistory(true);
-      api.backtests()
-        .then(setHistory)
-        .catch(e => showToast("error", (e as Error).message))
-        .finally(() => setLoadingHistory(false));
+    if (activeTab === "history") {
+      fetchHistory();
     }
   }, [activeTab]);
+  // =============================================================================
 
   async function loadRun(id: string) {
     setRunning(true);
@@ -70,8 +93,34 @@ export function BacktestModal(props: { onClose: () => void }) {
     setSymbols((prev) => (prev.includes(sym) ? prev.filter((s) => s !== sym) : [...prev, sym]));
   }
 
+  // =============================================================================
+  // [MODIFIED 2026-11-02]: Commit pending draftSymbol on run
+  // ORIGINAL INTENT: Only symbols toggled or confirmed via Enter were sent.
+  // REASON FOR CHANGE: Typing a symbol and immediately clicking "Run" ignored the typed input.
+  // SAFE ROLLBACK: Previous run function start preserved below.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // async function run() {
+  //   if (symbols.length === 0) {
+  //     showToast("error", "Select at least one symbol");
+  //     return;
+  //   }
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
   async function run() {
-    if (symbols.length === 0) {
+    let effectiveSymbols = [...symbols];
+    if (draftSymbol.trim()) {
+      const extra = draftSymbol
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => s && !effectiveSymbols.includes(s));
+      if (extra.length > 0) {
+        effectiveSymbols = [...effectiveSymbols, ...extra];
+        setSymbols(effectiveSymbols);
+        setDraftSymbol("");
+      }
+    }
+    if (effectiveSymbols.length === 0) {
       showToast("error", "Select at least one symbol");
       return;
     }
@@ -79,7 +128,7 @@ export function BacktestModal(props: { onClose: () => void }) {
     setResult(null);
     try {
       const payload: any = {
-        symbols,
+        symbols: effectiveSymbols,
         starting_cash: cash,
         use_ml_gate: mlGate,
         disable_scanner: disableScanner,
@@ -292,6 +341,13 @@ export function BacktestModal(props: { onClose: () => void }) {
                   </tr>
                 </thead>
                 <tbody>
+                  {/* =============================================================================
+                  [MODIFIED 2026-11-02]: Correct win rate (already 0-100) and null percent formatting in history
+                  ORIGINAL INTENT: Multiplied win_rate by 100 and placed % outside null coalesce.
+                  REASON FOR CHANGE: win_rate from backend is already percent; avoid 6550% and "—%".
+                  SAFE ROLLBACK: Original row preserved below.
+                  -----------------------------------------------------------------------------
+                  [PREVIOUS CODE - PRESERVED]:
                   {history.map(h => (
                     <tr key={h.id}>
                       <td className="muted">{fmtDateTime(h.created_at)}</td>
@@ -304,6 +360,23 @@ export function BacktestModal(props: { onClose: () => void }) {
                       <td className="r"><button className="btn sm ghost" onClick={() => loadRun(h.id)}>View</button></td>
                     </tr>
                   ))}
+                  -----------------------------------------------------------------------------
+                  [NEW CODE]: */}
+                  {history.map(h => (
+                    <tr key={h.id}>
+                      <td className="muted">{fmtDateTime(h.created_at)}</td>
+                      <td>{h.symbols.join(", ")}</td>
+                      <td>{h.days ?? "—"}</td>
+                      <td className={`r num ${h.total_return_pct != null ? (h.total_return_pct >= 0 ? "pos" : "neg") : ""}`}>
+                        {h.total_return_pct != null ? `${h.total_return_pct >= 0 ? "+" : ""}${h.total_return_pct.toFixed(2)}%` : "—"}
+                      </td>
+                      <td className="r num">{h.max_drawdown_pct != null ? `${h.max_drawdown_pct.toFixed(2)}%` : "—"}</td>
+                      <td className="r num">{h.total_trades ?? 0}</td>
+                      <td className="r num">{h.win_rate != null ? `${h.win_rate.toFixed(1)}%` : "—"}</td>
+                      <td className="r"><button className="btn sm ghost" onClick={() => loadRun(h.id)}>View</button></td>
+                    </tr>
+                  ))}
+                  {/* ============================================================================= */}
                 </tbody>
               </table>
             )}
@@ -312,9 +385,11 @@ export function BacktestModal(props: { onClose: () => void }) {
       </div>
       <div className="modal-foot">
         <button className="btn ghost" onClick={props.onClose}>Close</button>
-        <button className="btn primary" onClick={run} disabled={running}>
-          {running ? "Running…" : "Run backtest"}
-        </button>
+        {activeTab === "new" && (
+          <button className="btn primary" onClick={run} disabled={running}>
+            {running ? "Running…" : "Run backtest"}
+          </button>
+        )}
       </div>
     </Modal>
   );

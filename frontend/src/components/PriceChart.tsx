@@ -179,9 +179,20 @@ export function PriceChart() {
     const overlays = computeOverlays(bars);
     emaRef.current?.setData(overlays.ema);
     vwapRef.current?.setData(overlays.vwap);
-    if (bars.length) {
-      candlesRef.current.setMarkers(toMarkers(trades, symbol, bars[0].t, tf.seconds));
-    }
+    // =============================================================================
+    // [MODIFIED 2026-11-02]: Clear markers when switching to ticker with 0 bars
+    // ORIGINAL INTENT: Only called setMarkers if bars.length > 0, leaving old ghost markers.
+    // REASON FOR CHANGE: Explicitly clear markers when bars are empty.
+    // SAFE ROLLBACK: Previous if block preserved below.
+    // -----------------------------------------------------------------------------
+    // [PREVIOUS CODE - PRESERVED]:
+    // if (bars.length) {
+    //   candlesRef.current.setMarkers(toMarkers(trades, symbol, bars[0].t, tf.seconds));
+    // }
+    // -----------------------------------------------------------------------------
+    // [NEW CODE]:
+    candlesRef.current.setMarkers(bars.length ? toMarkers(trades, symbol, bars[0].t, tf.seconds) : []);
+    // =============================================================================
   }
 
   // ---- (re)load history on symbol / timeframe change ----

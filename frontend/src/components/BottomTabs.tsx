@@ -120,22 +120,61 @@ function PositionsTable() {
   );
 }
 
+// =============================================================================
+// [MODIFIED 2026-11-02]: Subscribe to selectedSymbol and add submitting lock to OrdersTable
+// ORIGINAL INTENT: Placeholder read getState().selectedSymbol statically, and lacked submitting lock.
+// REASON FOR CHANGE: Keep placeholder updated with active ticker and prevent double-submission on fast clicks.
+// SAFE ROLLBACK: Previous function header preserved below.
+// -----------------------------------------------------------------------------
+// [PREVIOUS CODE - PRESERVED]:
+// function OrdersTable() {
+//   const orders = useStore((s) => s.orders);
+//   const status = useStore((s) => s.status);
+//   const showToast = useStore((s) => s.showToast);
+//   const [symbol, setSymbol] = useState("");
+//   const [side, setSide] = useState<"buy" | "sell">("buy");
+//   const [qty, setQty] = useState("10");
+//   const running = status?.state === "running";
+// 
+//   async function place() {
+//     const sym = (symbol || useStore.getState().selectedSymbol).trim().toUpperCase();
+//     const q = Number(qty);
+//     if (!sym || !Number.isFinite(q) || q <= 0) {
+//       showToast("error", "Enter a symbol and a positive quantity");
+//       return;
+//     }
+//     try {
+//       const order = await api.submitOrder({ symbol: sym, side, qty: q });
+//       showToast(
+//         order.status === "rejected" ? "error" : "info",
+//         `Order ${order.status}: ${side.toUpperCase()} ${q} ${sym}`,
+//       );
+//     } catch (e) {
+//       showToast("error", (e as Error).message);
+//     }
+//   }
+// -----------------------------------------------------------------------------
+// [NEW CODE]:
 function OrdersTable() {
   const orders = useStore((s) => s.orders);
   const status = useStore((s) => s.status);
+  const selectedSymbol = useStore((s) => s.selectedSymbol);
+  const selectSymbol = useStore((s) => s.selectSymbol);
   const showToast = useStore((s) => s.showToast);
   const [symbol, setSymbol] = useState("");
   const [side, setSide] = useState<"buy" | "sell">("buy");
   const [qty, setQty] = useState("10");
+  const [submitting, setSubmitting] = useState(false);
   const running = status?.state === "running";
 
   async function place() {
-    const sym = (symbol || useStore.getState().selectedSymbol).trim().toUpperCase();
+    const sym = (symbol || selectedSymbol).trim().toUpperCase();
     const q = Number(qty);
     if (!sym || !Number.isFinite(q) || q <= 0) {
       showToast("error", "Enter a symbol and a positive quantity");
       return;
     }
+    setSubmitting(true);
     try {
       const order = await api.submitOrder({ symbol: sym, side, qty: q });
       showToast(
@@ -144,8 +183,11 @@ function OrdersTable() {
       );
     } catch (e) {
       showToast("error", (e as Error).message);
+    } finally {
+      setSubmitting(false);
     }
   }
+// =============================================================================
 
   return (
     <div>
@@ -154,7 +196,7 @@ function OrdersTable() {
           <label>Symbol</label>
           <input
             type="text"
-            placeholder={useStore.getState().selectedSymbol}
+            placeholder={selectedSymbol}
             value={symbol}
             onChange={(e) => setSymbol(e.target.value.toUpperCase())}
           />
@@ -170,8 +212,8 @@ function OrdersTable() {
           <label>Qty</label>
           <input type="number" className="num" min={1} value={qty} onChange={(e) => setQty(e.target.value)} />
         </div>
-        <button className={`btn ${side === "buy" ? "success" : "danger"}`} onClick={place} disabled={!running}>
-          {running ? `${side === "buy" ? "Buy" : "Sell"} market` : "Engine stopped"}
+        <button className={`btn ${side === "buy" ? "success" : "danger"}`} onClick={place} disabled={!running || submitting}>
+          {submitting ? "Submitting…" : running ? `${side === "buy" ? "Buy" : "Sell"} market` : "Engine stopped"}
         </button>
       </div>
       {orders.length === 0 ? (
@@ -186,7 +228,7 @@ function OrdersTable() {
           </thead>
           <tbody>
             {orders.map((o) => (
-              <tr key={o.id}>
+              <tr key={o.id} onClick={() => selectSymbol(o.symbol)} style={{ cursor: "pointer" }} title={`Click to view ${o.symbol} chart`}>
                 <td className="num faint">{fmtTime(o.submitted_at)}</td>
                 <td><b>{o.symbol}</b></td>
                 <td><span className={`side-tag ${o.side}`}>{o.side}</span></td>
@@ -209,6 +251,7 @@ function OrdersTable() {
 
 function TradesTable() {
   const trades = useStore((s) => s.trades);
+  const selectSymbol = useStore((s) => s.selectSymbol);
   if (trades.length === 0) {
     return <div className="empty-state">No closed trades yet</div>;
   }
@@ -223,7 +266,7 @@ function TradesTable() {
       </thead>
       <tbody>
         {trades.map((t) => (
-          <tr key={t.id}>
+          <tr key={t.id} onClick={() => selectSymbol(t.symbol)} style={{ cursor: "pointer" }} title={`Click to view ${t.symbol} chart`}>
             <td className="num faint">{fmtDateTime(t.exit_at)}</td>
             <td><b>{t.symbol}</b></td>
             <td><span className={`side-tag ${t.side}`}>{t.side}</span></td>

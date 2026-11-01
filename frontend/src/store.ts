@@ -90,9 +90,29 @@ export const useStore = create<AppState>((set, get) => ({
       case "bootstrap":
         get().applyBootstrap(msg.data);
         break;
-      case "status":
-        set({ status: msg.data });
+      // =============================================================================
+      // [MODIFIED 2026-11-02]: Re-anchor selectedSymbol if removed from watchlist on status update
+      // ORIGINAL INTENT: status only replaced status object, leaving selectedSymbol orphaned if purged.
+      // REASON FOR CHANGE: Keep chart and manual order form focused on active watchlist tickers.
+      // SAFE ROLLBACK: Previous case statement preserved below.
+      // -----------------------------------------------------------------------------
+      // [PREVIOUS CODE - PRESERVED]:
+      // case "status":
+      //   set({ status: msg.data });
+      //   break;
+      // -----------------------------------------------------------------------------
+      // [NEW CODE]:
+      case "status": {
+        const curSel = get().selectedSymbol;
+        const wl = msg.data.watchlist ?? [];
+        if (wl.length > 0 && !wl.includes(curSel)) {
+          set({ status: msg.data, selectedSymbol: wl[0] });
+        } else {
+          set({ status: msg.data });
+        }
         break;
+      }
+      // =============================================================================
       case "account":
         set({ account: msg.data });
         break;
