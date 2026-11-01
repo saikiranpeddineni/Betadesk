@@ -27,7 +27,7 @@ export default function App() {
   //   connectWebSocket();
   //   // Bootstrap data the WS snapshot doesn't carry
   //   api.strategies().then((s) => useStore.getState().setStrategies(s)).catch(() => undefined);
-  //   api.trades().then((t) => useStore.getState().setTrades(t)).catch(() => undefined);
+  //   api.trades(1000).then((t) => useStore.getState().setTrades(t)).catch(() => undefined);
   //   api.positions().then((p) => useStore.getState().setPositions(p)).catch(() => undefined);
   // }, []);
   // -----------------------------------------------------------------------------

@@ -249,38 +249,190 @@ function OrdersTable() {
   );
 }
 
+// =============================================================================
+// [MODIFIED 2026-11-02]: Add Pagination and Entry/Exit Timestamps to TradesTable
+// ORIGINAL INTENT: Displayed only Closed time (exit_at) without paging or entry time.
+// REASON FOR CHANGE: User directive ("in trades screen add paging at bottom to see old trades, also add entry and exit of each trade on UI trades screen").
+// SAFE ROLLBACK: Previous TradesTable preserved below.
+// -----------------------------------------------------------------------------
+// [PREVIOUS CODE - PRESERVED]:
+// function TradesTable() {
+//   const trades = useStore((s) => s.trades);
+//   const selectSymbol = useStore((s) => s.selectSymbol);
+//   if (trades.length === 0) {
+//     return <div className="empty-state">No closed trades yet</div>;
+//   }
+//   return (
+//     <table className="grid">
+//       <thead>
+//         <tr>
+//           <th>Closed</th><th>Symbol</th><th>Side</th><th className="r">Qty</th>
+//           <th className="r">Entry</th><th className="r">Exit</th><th className="r">P&L</th>
+//           <th className="r">P&L %</th><th className="r">R</th><th>Strategy</th><th>Exit reason</th>
+//         </tr>
+//       </thead>
+//       <tbody>
+//         {trades.map((t) => (
+//           <tr key={t.id} onClick={() => selectSymbol(t.symbol)} style={{ cursor: "pointer" }} title={`Click to view ${t.symbol} chart`}>
+//             <td className="num faint">{fmtDateTime(t.exit_at)}</td>
+//             <td><b>{t.symbol}</b></td>
+//             <td><span className={`side-tag ${t.side}`}>{t.side}</span></td>
+//             <td className="r num">{fmtQty(t.qty)}</td>
+//             <td className="r num">{t.entry_price.toFixed(2)}</td>
+//             <td className="r num">{t.exit_price.toFixed(2)}</td>
+//             <td className={`r num ${pnlClass(t.pnl)}`}>{fmtSigned(t.pnl)}</td>
+//             <td className={`r num ${pnlClass(t.pnl_pct)}`}>{fmtPct(t.pnl_pct)}</td>
+//             <td className={`r num ${pnlClass(t.r_multiple)}`}>{t.r_multiple?.toFixed(1) ?? "—"}</td>
+//             <td className="muted">{t.strategy}</td>
+//             <td className="muted">{t.exit_reason}</td>
+//           </tr>
+//         ))}
+//       </tbody>
+//     </table>
+//   );
+// }
+// -----------------------------------------------------------------------------
+// [NEW CODE]:
 function TradesTable() {
   const trades = useStore((s) => s.trades);
   const selectSymbol = useStore((s) => s.selectSymbol);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+
   if (trades.length === 0) {
     return <div className="empty-state">No closed trades yet</div>;
   }
+
+  const totalPages = Math.max(1, Math.ceil(trades.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const startIdx = (currentPage - 1) * pageSize;
+  const pageTrades = trades.slice(startIdx, startIdx + pageSize);
+
   return (
-    <table className="grid">
-      <thead>
-        <tr>
-          <th>Closed</th><th>Symbol</th><th>Side</th><th className="r">Qty</th>
-          <th className="r">Entry</th><th className="r">Exit</th><th className="r">P&L</th>
-          <th className="r">P&L %</th><th className="r">R</th><th>Strategy</th><th>Exit reason</th>
-        </tr>
-      </thead>
-      <tbody>
-        {trades.map((t) => (
-          <tr key={t.id} onClick={() => selectSymbol(t.symbol)} style={{ cursor: "pointer" }} title={`Click to view ${t.symbol} chart`}>
-            <td className="num faint">{fmtDateTime(t.exit_at)}</td>
-            <td><b>{t.symbol}</b></td>
-            <td><span className={`side-tag ${t.side}`}>{t.side}</span></td>
-            <td className="r num">{fmtQty(t.qty)}</td>
-            <td className="r num">{t.entry_price.toFixed(2)}</td>
-            <td className="r num">{t.exit_price.toFixed(2)}</td>
-            <td className={`r num ${pnlClass(t.pnl)}`}>{fmtSigned(t.pnl)}</td>
-            <td className={`r num ${pnlClass(t.pnl_pct)}`}>{fmtPct(t.pnl_pct)}</td>
-            <td className={`r num ${pnlClass(t.r_multiple)}`}>{t.r_multiple?.toFixed(1) ?? "—"}</td>
-            <td className="muted">{t.strategy}</td>
-            <td className="muted">{t.exit_reason}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+      <div style={{ flex: 1, overflowX: "auto" }}>
+        <table className="grid">
+          <thead>
+            <tr>
+              <th>Entry Time</th>
+              <th>Exit Time</th>
+              <th>Symbol</th>
+              <th>Side</th>
+              <th className="r">Qty</th>
+              <th className="r">Entry Px</th>
+              <th className="r">Exit Px</th>
+              <th className="r">P&L</th>
+              <th className="r">P&L %</th>
+              <th className="r">R</th>
+              <th>Strategy</th>
+              <th>Exit Reason</th>
+            </tr>
+          </thead>
+          <tbody>
+            {pageTrades.map((t) => (
+              <tr
+                key={t.id}
+                onClick={() => selectSymbol(t.symbol)}
+                style={{ cursor: "pointer" }}
+                title={`Click to view ${t.symbol} chart | Entry: ${fmtDateTime(t.entry_at)} @ $${t.entry_price.toFixed(2)} -> Exit: ${fmtDateTime(t.exit_at)} @ $${t.exit_price.toFixed(2)}`}
+              >
+                <td className="num faint">{fmtDateTime(t.entry_at)}</td>
+                <td className="num faint">{fmtDateTime(t.exit_at)}</td>
+                <td><b>{t.symbol}</b></td>
+                <td><span className={`side-tag ${t.side}`}>{t.side}</span></td>
+                <td className="r num">{fmtQty(t.qty)}</td>
+                <td className="r num">{t.entry_price.toFixed(2)}</td>
+                <td className="r num">{t.exit_price.toFixed(2)}</td>
+                <td className={`r num ${pnlClass(t.pnl)}`}>{fmtSigned(t.pnl)}</td>
+                <td className={`r num ${pnlClass(t.pnl_pct)}`}>{fmtPct(t.pnl_pct)}</td>
+                <td className={`r num ${pnlClass(t.r_multiple)}`}>{t.r_multiple?.toFixed(1) ?? "—"}</td>
+                <td className="muted">{t.strategy}</td>
+                <td className="muted">{t.exit_reason}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Pagination Footer */}
+      <div
+        className="table-pagination"
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          padding: "8px 12px",
+          borderTop: "1px solid var(--border)",
+          fontSize: "11px",
+          color: "var(--muted)",
+          flexShrink: 0,
+        }}
+      >
+        <div>
+          Showing <b className="num" style={{ color: "var(--fg)" }}>{startIdx + 1}</b>–<b className="num" style={{ color: "var(--fg)" }}>{Math.min(startIdx + pageSize, trades.length)}</b> of <b className="num" style={{ color: "var(--fg)" }}>{trades.length}</b> trades
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <span>Rows per page:</span>
+          <select
+            value={pageSize}
+            onChange={(e) => {
+              setPageSize(Number(e.target.value));
+              setPage(1);
+            }}
+            style={{
+              background: "var(--panel-2)",
+              border: "1px solid var(--border)",
+              color: "var(--fg)",
+              borderRadius: 4,
+              padding: "2px 6px",
+              fontSize: "11px",
+            }}
+          >
+            <option value={15}>15</option>
+            <option value={25}>25</option>
+            <option value={50}>50</option>
+            <option value={100}>100</option>
+          </select>
+          <div style={{ display: "flex", gap: "4px" }}>
+            <button
+              className="btn xs ghost"
+              disabled={currentPage <= 1}
+              onClick={() => setPage(1)}
+              title="First Page"
+            >
+              «
+            </button>
+            <button
+              className="btn xs ghost"
+              disabled={currentPage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              title="Previous Page"
+            >
+              ‹ Prev
+            </button>
+            <span style={{ padding: "2px 8px", fontWeight: 600, color: "var(--fg)" }}>
+              Page {currentPage} of {totalPages}
+            </span>
+            <button
+              className="btn xs ghost"
+              disabled={currentPage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              title="Next Page"
+            >
+              Next ›
+            </button>
+            <button
+              className="btn xs ghost"
+              disabled={currentPage >= totalPages}
+              onClick={() => setPage(totalPages)}
+              title="Last Page"
+            >
+              »
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
+// =============================================================================

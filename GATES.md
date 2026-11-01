@@ -1,15 +1,15 @@
-# Gates: Backtest Controls, Resizable History Columns & Multi-Symbol Scanner
+# Gates: Trades Screen Paging & Entry/Exit Timestamps
 
-OWNS: frontend/src/components/BacktestModal.tsx, frontend/src/components/Watchlist.tsx, frontend/src/styles.css, scripts/verify-new-ui-features.mjs
+OWNS: frontend/src/components/BottomTabs.tsx, frontend/src/store.ts, frontend/src/App.tsx, scripts/verify-trades-paging.mjs
 
-Scope: Add Select All and Clear All symbol controls to backtest screen, implement resizable history table columns with auto-aligned metrics and indentation, and enable comma-separated multiple symbol additions in scanner watchlist.
+Scope: Add pagination controls to the Trades screen with page navigation and rows-per-page selection, and display both entry and exit timestamps and prices for each trade.
 
-- [x] G1: New UI features verification (Select all/Clear all buttons, resizable history columns, multi-symbol scanner)
-  CHECK: node scripts/verify-new-ui-features.mjs
-  EXPECT: All new UI feature assertions passed successfully.
-  EVIDENCE: automatic-evidence=v1; definition-sha256=011e75d4ed2efede8b0b34c4fc8f97032bad8d454c5ad169f80a6fc58cd0c511; exit=0; EXPECT=matched; output-sha256=ad5d8b4152b444e0af8b673f6802cf8f089af64ec3a900b27b9af408431d9dd7; output-bytes=51; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=a5bbb5f35938/58 entries
+- [x] G1: Trades table paging controls and entry/exit verification
+  CHECK: node scripts/verify-trades-paging.mjs
+  EXPECT: All trades paging and entry/exit assertions passed successfully.
+  EVIDENCE: automatic-evidence=v1; definition-sha256=df542693f504e6dc5b16f5d00e0371a10a529c7bc8709dd0a72560679eeb0ac3; exit=0; EXPECT=matched; output-sha256=19ad7e4753e169a4f21abbcf570feffc528ece3de53a57a66d6221d779ea5661; output-bytes=65; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=a5bbb5f35938/58 entries
 
 - [x] G2: Full frontend TypeScript build and bundle compilation passes cleanly
   CHECK: npm --prefix frontend run build
   EXPECT: built in
-  EVIDENCE: automatic-evidence=v1; definition-sha256=250c19f65fd15114884293eb677977607a982f7a312b07c3454c6606414aeabb; exit=0; EXPECT=matched; output-sha256=48c33ac2f2253a3e1b41c11ccd3661a0fe15ac5fc227fd5b44a41ece9658360e; output-bytes=577; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=a5bbb5f35938/58 entries
+  EVIDENCE: automatic-evidence=v1; definition-sha256=250c19f65fd15114884293eb677977607a982f7a312b07c3454c6606414aeabb; exit=0; EXPECT=matched; output-sha256=1f15b52b311422808b49ab5036dd379c1b4b0911518abca4bf282a43095938e2; output-bytes=577; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=a5bbb5f35938/58 entries

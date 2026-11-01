@@ -19,7 +19,17 @@ import type {
 
 const MAX_LOGS = 400;
 const MAX_INSIGHTS = 60;
-const MAX_TRADES = 300;
+// =============================================================================
+// [MODIFIED 2026-11-02]: Increase client trade history capacity for pagination
+// ORIGINAL INTENT: MAX_TRADES = 300 limited in-memory trades.
+// REASON FOR CHANGE: Support paging through up to 1000 historical trades.
+// -----------------------------------------------------------------------------
+// [PREVIOUS CODE - PRESERVED]:
+// const MAX_TRADES = 300;
+// -----------------------------------------------------------------------------
+// [NEW CODE]:
+const MAX_TRADES = 1000;
+// =============================================================================
 
 interface AppState {
   connected: boolean;
