@@ -16,6 +16,52 @@ const MOVER_TAGS: Record<string, { label: string; cls: string; title: string }> 
   gap:    { label: "⇪ GAP", cls: "mover-gap", title: "Scanner: gap mover" },
 };
 
+// =============================================================================
+// [ADDED 2026-11-02]: TopPinIcon component representing top-down view of pushpin/thumbtack
+// ORIGINAL INTENT: Watchlist previously used plain text emojis "📌" and "⚲" in ticker header
+// REASON FOR CHANGE: User directive: "for pinned it should show top view of pin", matching uploaded visual
+// SAFE ROLLBACK: Component can be safely removed or bypassed
+// -----------------------------------------------------------------------------
+function TopPinIcon({ size = 12 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      style={{ verticalAlign: "middle", display: "inline-block" }}
+    >
+      <defs>
+        <radialGradient id="pinBaseGlow" cx="40%" cy="40%" r="60%">
+          <stop offset="0%" stopColor="#4ade80" />
+          <stop offset="70%" stopColor="#22c55e" />
+          <stop offset="100%" stopColor="#15803d" />
+        </radialGradient>
+        <radialGradient id="pinCapGrad" cx="35%" cy="35%" r="65%">
+          <stop offset="0%" stopColor="#bbf7d0" />
+          <stop offset="35%" stopColor="#4ade80" />
+          <stop offset="85%" stopColor="#16a34a" />
+          <stop offset="100%" stopColor="#14532d" />
+        </radialGradient>
+        <filter id="pinGlow" x="-20%" y="-20%" width="140%" height="140%">
+          <feDropShadow dx="0" dy="0" stdDeviation="1.5" floodColor="#22c55e" floodOpacity="0.7" />
+        </filter>
+      </defs>
+      {/* Outer flange ring */}
+      <circle cx="12" cy="12" r="10.5" fill="url(#pinBaseGlow)" filter="url(#pinGlow)" />
+      <circle cx="12" cy="12" r="10" stroke="#86efac" strokeWidth="0.8" opacity="0.6" fill="none" />
+      {/* Mid bevel groove */}
+      <circle cx="12" cy="12" r="8" fill="#14532d" opacity="0.5" />
+      {/* Elevated center head / cap */}
+      <circle cx="12" cy="12" r="6.8" fill="url(#pinCapGrad)" />
+      {/* Gloss reflection highlight */}
+      <ellipse cx="10" cy="9" rx="2.5" ry="1.5" fill="#ffffff" opacity="0.45" />
+    </svg>
+  );
+}
+// =============================================================================
+
 export function Watchlist() {
   const quotes = useStore((s) => s.quotes);
   const status = useStore((s) => s.status);
@@ -144,13 +190,20 @@ export function Watchlist() {
             >
               <div className="watch-top">
                 <span className="sym">
-                  <button
-                    className={`pin-btn ${isPinned ? "is-pinned" : ""}`}
-                    title={isPinned ? `Pinned (permanent, never purged) — click to unpin` : `Click to pin ${sym} to permanent watchlist`}
-                    onClick={(e) => togglePin(e, sym)}
-                  >
-                    {isPinned ? "📌" : "⚲"}
-                  </button>
+                  {/* =============================================================================
+                  // [MODIFIED 2026-11-02]: Pin button relocated from watch-top sym to watch-bot before Vol
+                  // ORIGINAL INTENT: Render pin button next to ticker in top row
+                  // REASON FOR CHANGE: User request: "also move the pin below to ticker before vol"
+                  // SAFE ROLLBACK: Previous button preserved below
+                  // -----------------------------------------------------------------------------
+                  // <button
+                  //   className={`pin-btn ${isPinned ? "is-pinned" : ""}`}
+                  //   title={isPinned ? `Pinned (permanent, never purged) — click to unpin` : `Click to pin ${sym} to permanent watchlist`}
+                  //   onClick={(e) => togglePin(e, sym)}
+                  // >
+                  //   {isPinned ? "📌" : "⚲"}
+                  // </button>
+                  // ============================================================================= */}
                   {sym}{" "}
                   {q?.regime && (
                     <span className="faint" title={q.regime}>
@@ -167,6 +220,21 @@ export function Watchlist() {
               </div>
               <div className="watch-bot">
                 <span className="sub">
+                  {/* =============================================================================
+                  // [MODIFIED 2026-11-02]: Render pin button before Vol; pinned shows TopPinIcon, unpinned shows 📌
+                  // ORIGINAL INTENT: Vol label was directly first child in watch-bot .sub
+                  // REASON FOR CHANGE: User request: "in watch list pin symbol whatever is shown now should be shown to unpinned and for pinned it should show top view of pin also move the pin below to ticker before vol"
+                  // SAFE ROLLBACK: Previous layout preserved in comments
+                  // -----------------------------------------------------------------------------
+                  // Vol {q ? fmtCompact(q.volume) : "—"}
+                  // ----------------------------------------------------------------------------- */}
+                  <button
+                    className={`pin-btn ${isPinned ? "is-pinned" : ""}`}
+                    title={isPinned ? `Pinned (permanent, never purged) — click to unpin` : `Click to pin ${sym} to permanent watchlist`}
+                    onClick={(e) => togglePin(e, sym)}
+                  >
+                    {isPinned ? <TopPinIcon /> : "📌"}
+                  </button>
                   Vol {q ? fmtCompact(q.volume) : "—"}
                   <button
                     className="del"
