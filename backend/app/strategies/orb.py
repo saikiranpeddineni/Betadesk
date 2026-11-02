@@ -62,20 +62,33 @@ class OpeningRangeBreakout(Strategy):
         "max_stretch_atr": 10.0,               # 10.0 = only block extreme blowoffs
         "require_vwap_alignment": True,        # Longs must be >= VWAP, Shorts must be <= VWAP (Core smart trend filter)
         "max_rejection_wick_ratio": 0.0,       # 0.0 = disabled to avoid cutting legitimate momentum bars
-        "skip_midday_chop": False,             # False = allow continuous breakout participation; rely on VWAP alignment
         # =============================================================================
-        # [MODIFIED 2026-10-30]: Permit Longs and Shorts Across All Regimes
-        # ORIGINAL INTENT: avoid_counter_trend_regime=True blocked longs in TREND_DOWN and shorts in TREND_UP.
-        # REASON FOR CHANGE: User directive: "i dont think shorts and longs can be derived from regime as we can end up in profits in any of them in any regime".
-        # Relative strength longs (AMAT, BA) generate huge profits during market pullbacks, and earnings breakdown shorts
-        # (TSLA, NOW) generate huge profits during market rallies. Direction is determined by ticker-level setup and VWAP alignment.
-        # SAFE ROLLBACK: Set avoid_counter_trend_regime: True to re-enable regime directional gating.
+        # [MODIFIED 2026-11-02]: Activate Midday Chop Quarantine (vol_z >= 0.8 during 11:30-13:30 ET)
+        # ORIGINAL INTENT: skip_midday_chop: False allowed continuous breakout participation.
+        # REASON FOR CHANGE: Empirical 10-session audit proves unconstrained midday breakouts produced
+        # -$2,059 bleed on Oct 28 and -$1,959 on Peak. Activating skip_midday_chop enforces vol_z >= 0.8
+        # during 11:30-13:30 ET, eliminating chop bleed while preserving institutional runners.
+        # SAFE ROLLBACK: Set skip_midday_chop: False below.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # "avoid_counter_trend_regime": True,    # Reject Longs in TREND_DOWN and Shorts in TREND_UP (Smart dynamic trend alignment)
+        # "skip_midday_chop": False,             # False = allow continuous breakout participation; rely on VWAP alignment
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        "avoid_counter_trend_regime": False,   # Direction governed by ticker technical setup; profitable longs & shorts enabled in all regimes
+        "skip_midday_chop": True,              # Enforce vol_z >= 0.8 during 11:30-13:30 ET to eliminate lunch chop
+        # =============================================================================
+        # =============================================================================
+        # [MODIFIED 2026-11-02]: Enforce Strict Counter-Trend & Macro SPY Alignment Gate
+        # ORIGINAL INTENT: avoid_counter_trend_regime=False allowed buying longs in TREND_DOWN and shorting in TREND_UP.
+        # REASON FOR CHANGE: 10-session forensic audit proves that disabling this gate caused -$798.13
+        # in catastrophic airline stop-outs (AAL, DAL, UAL, LUV) on 2026-11-02 by buying longs into a
+        # -1.27% SPY gap-down selloff. Re-enabling avoid_counter_trend_regime restores institutional trend alignment.
+        # SAFE ROLLBACK: Set avoid_counter_trend_regime: False below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "avoid_counter_trend_regime": False,   # Direction governed by ticker technical setup; profitable longs & shorts enabled in all regimes
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "avoid_counter_trend_regime": True,    # Reject Longs in TREND_DOWN/SPY below VWAP, Shorts in TREND_UP/SPY above VWAP
         # =============================================================================
     }
     # =============================================================================

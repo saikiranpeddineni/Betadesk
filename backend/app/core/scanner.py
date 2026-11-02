@@ -194,7 +194,21 @@ _MAX_PER_SECTOR     = 6     # diversity cap per sector across expanded universe
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
 _FETCH_SEM          = 8     # concurrent fetch limit
-_MIN_PRICE          = 5.0   # minimum stock price (filters out penny stock churn)
+# =============================================================================
+# [MODIFIED 2026-11-02]: Lower Price Floor to $0.50 to Enable Small-Cap Momentum Discovery
+# ORIGINAL INTENT: _MIN_PRICE was set to 5.0 to filter out penny stock churn.
+# REASON FOR CHANGE: Empirical trade audit proved that Alpha-Bot Master captured massive
+# +$200+ winners (OFRM +$1,293.75, PHAT +$614.50, VEEA +$446.50) using _MIN_PRICE = 0.50.
+# Setting _MIN_PRICE = 0.50 allows high-conviction breakout and momentum discovery on sub-$5
+# movers while the $500k dollar volume and symbology filters eliminate illiquid junk.
+# SAFE ROLLBACK: The original code is preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# _MIN_PRICE          = 5.0   # minimum stock price (filters out penny stock churn)
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_MIN_PRICE          = 0.50  # minimum stock price (allows high-momentum runners >= $0.50)
+# =============================================================================
 _GAP_THRESHOLD_PCT  = 0.5   # gap >= 0.5% -> flagged as gap mover
 _MOVER_THRESHOLD_PCT = 0.5  # intraday move >= 0.5% -> flagged as gainer/loser
 _MOVER_SCORE_BOOST  = 0.25  # composite score boost for flagged movers
@@ -236,7 +250,19 @@ def is_clean_equity_symbol(sym: str) -> bool:
         return False
     return True
 # =============================================================================
-_MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 250_000.0))
+# =============================================================================
+# [MODIFIED 2026-11-02]: Calibrate Minimum Live Mover Dollar Volume to $500,000
+# ORIGINAL INTENT: Defaulted to 250,000.0 dollar volume.
+# REASON FOR CHANGE: With _MIN_PRICE = 0.50, requiring at least $500k in dollar volume
+# ensures only institutional-grade, liquid penny/small-cap runners are scanned, preventing illiquid churn.
+# SAFE ROLLBACK: The original code is preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# _MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 250_000.0))
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 500_000.0))
+# =============================================================================
 _MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0.50))
 
 # Broader liquid universe for snapshot-based mover discovery when the Alpaca

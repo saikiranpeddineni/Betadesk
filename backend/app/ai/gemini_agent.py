@@ -598,15 +598,68 @@ class GeminiAgentCouncil:
         #         )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-02]: Hard 3.0 ATR VWAP Ceiling for ORB and Parabolic Long Cap
+        # ORIGINAL INTENT: is_momentum_runner permitted ORB and momentum to run up to 15.0 ATR
+        # from VWAP, relying on RSI > 80.0 to catch blow-offs.
+        # REASON FOR CHANGE: On 2026-11-02, LUV was bought at 4.32 ATR above VWAP with RSI 78.4
+        # and high volume, completely bypassing the trap check and suffering an immediate -$192 blow-off loss.
+        # Breakout setups (especially ORB) entering > 3.0 ATR above VWAP suffer severe mean-reversion risk.
+        # Enforce hard 3.0 ATR ceiling on ORB and hard 4.0 ATR ceiling unconditionally on all longs.
+        # SAFE ROLLBACK: The original code is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
+        # if side == "LONG":
+        #     is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
+        #
+        #     # Exhaustion rejection: Extended > 15 ATR OR non-momentum runner extended > 3.5 ATR OR extended without high volume OR extreme blow-off > 4.0 ATR with RSI > 80
+        #     if (
+        #         vwap_dist > 15.0
+        #         or (vwap_dist > 3.5 and not is_momentum_runner)
+        #         or (vwap_dist > 4.0 and rsi14 > 80.0)
+        #         or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5)
+        #     ):
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.92,
+        #             trap_risk="HIGH",
+        #             reason=f"Parabolic exhaustion: price {vwap_dist:.1f} ATR above VWAP (RSI14={rsi14:.0f})",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Blow-off top trap risk",
+        #         )
+        #     # For momentum runners with volume (vol_z >= 1.5), allow RSI up to 95. For others, cap at 82.
+        #     rsi_cap = 95.0 if (is_momentum_runner and vol_z >= 1.5) else 82.0
+        #     if rsi14 > rsi_cap:
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.88,
+        #             trap_risk="HIGH",
+        #             reason=f"Extreme RSI14 overbought ({rsi14:.1f}) - elevated mean-reversion risk",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Severe RSI exhaustion",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
         if side == "LONG":
-            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
+            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback")
 
-            # Exhaustion rejection: Extended > 15 ATR OR non-momentum runner extended > 3.5 ATR OR extended without high volume OR extreme blow-off > 4.0 ATR with RSI > 80
+            # Hard 3.0 ATR ceiling for ORB: opening range breakouts stretched > 3.0 ATR from VWAP are chasing
+            if strategy == "orb" and vwap_dist > 3.0:
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.92,
+                    trap_risk="HIGH",
+                    reason=f"Parabolic exhaustion: ORB price {vwap_dist:.1f} ATR above VWAP exceeds 3.0 ATR ceiling",
+                    recommended_size_multiplier=0.0,
+                    key_observation="ORB chase trap risk",
+                )
+
+            # Hard 4.0 ATR unconditional ceiling for all longs, and 3.5 ATR for non-runners or low-volume runners
             if (
-                vwap_dist > 15.0
-                or (vwap_dist > 3.5 and not is_momentum_runner)
-                or (vwap_dist > 4.0 and rsi14 > 80.0)
+                vwap_dist > 4.0
+                or (vwap_dist > 3.5 and (not is_momentum_runner or vol_z < 2.0))
                 or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5)
             ):
                 return GeminiDecision(
@@ -617,8 +670,8 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Blow-off top trap risk",
                 )
-            # For momentum runners with volume (vol_z >= 1.5), allow RSI up to 95. For others, cap at 82.
-            rsi_cap = 95.0 if (is_momentum_runner and vol_z >= 1.5) else 82.0
+            # For momentum runners with volume (vol_z >= 1.5), allow RSI up to 90. For others, cap at 80.
+            rsi_cap = 90.0 if (is_momentum_runner and vol_z >= 1.5) else 80.0
             if rsi14 > rsi_cap:
                 return GeminiDecision(
                     verdict="REJECTED",
@@ -628,6 +681,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Severe RSI exhaustion",
                 )
+        # =============================================================================
         # =============================================================================
 
         # 1B. COUNTER-TREND FALLING KNIFE (Mean Reversion into Market Downtrend)
