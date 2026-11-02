@@ -555,11 +555,25 @@ class TradingEngine:
                 self.portfolio.day_realized_pnl += t.pnl
                 self.portfolio.day_trades_today += 1
                 r = t.r_multiple
+                # =============================================================================
+                # [MODIFIED 2026-11-03]: Synchronize Ground Truth Scratch Threshold with manager.py
+                # ORIGINAL INTENT: Used 0.08% / 0.15R threshold.
+                # REASON FOR CHANGE: Breakeven / trail exits were misclassified as full risk blowout losses.
+                # SAFE ROLLBACK: Previous lines preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_scratch = t.pnl == 0.0 or (
+                #     t.pnl_pct is not None
+                #     and abs(t.pnl_pct) <= 0.08
+                #     and (r is not None and abs(float(r)) <= 0.15)
+                # )
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 is_scratch = t.pnl == 0.0 or (
-                    t.pnl_pct is not None
-                    and abs(t.pnl_pct) <= 0.08
-                    and (r is not None and abs(float(r)) <= 0.15)
+                    (r is not None and abs(float(r)) <= 0.30 and (t.pnl_pct is None or abs(float(t.pnl_pct)) <= 0.30))
+                    or (t.pnl_pct is not None and abs(float(t.pnl_pct)) <= 0.20 and (r is None or abs(float(r)) <= 0.30))
                 )
+                # =============================================================================
                 if t.pnl < 0 and not is_scratch:
                     sym_upper = t.symbol.upper()
                     gt_info = ground_truth_losses.setdefault(
@@ -826,6 +840,17 @@ class TradingEngine:
             if not closed_orders:
                 return
 
+            # =============================================================================
+            # [MODIFIED 2026-11-03]: Sort Closed Orders Chronologically for Reconciliation
+            # ORIGINAL INTENT: Processed closed_orders in arbitrary broker return order.
+            # REASON FOR CHANGE: If closed orders are processed reverse-chronologically or out
+            # of order, streaks are inverted and winning trades cannot accurately reset loss streaks.
+            # SAFE ROLLBACK: Comment out sorting call.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            closed_orders.sort(key=lambda o: getattr(o, "filled_at", None) or datetime.min.replace(tzinfo=UTC))
+            # =============================================================================
+
             # Fetch current broker positions to avoid confusing open position entries with completed exits
             try:
                 cur_positions = {p.symbol.upper(): p for p in await self.broker.positions()}
@@ -942,12 +967,43 @@ class TradingEngine:
                 #         self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
+                # =============================================================================
+                # [MODIFIED 2026-11-03]: Synchronize Scratch Detection & Call on_trade_closed for All Reconciled Trades
+                # ORIGINAL INTENT: is_rec_scratch checked strict 0.08% / 0.15R, and risk.on_trade_closed was only
+                # called when rec_trade.pnl < 0. Winning reconciled trades were completely skipped, preventing
+                # consecutive_losses from ever resetting and creating artificial 22+ loss streaks.
+                # REASON FOR CHANGE: Calibrate scratch threshold with manager.py and pass all trades (wins and losses)
+                # to RiskManager so streak counters accurately match ground truth.
+                # SAFE ROLLBACK: Previous lines preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # r_mult_rec = rec_trade.r_multiple
+                # is_rec_scratch = rec_trade.pnl == 0.0 or (
+                #     rec_trade.pnl_pct is not None
+                #     and abs(rec_trade.pnl_pct) <= 0.08
+                #     and (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.15)
+                # )
+                # if rec_trade.pnl < 0 and not is_rec_scratch:
+                #     sym_upper = sym.upper()
+                #     loss_info = self._session_ticker_losses.get(
+                #         sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at}
+                #     )
+                #     loss_info["loss_count"] += 1
+                #     loss_info["total_loss"] += rec_trade.pnl
+                #     rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)
+                #     if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:
+                #         loss_info["last_loss_at"] = rec_exit_aware
+                #     self._session_ticker_losses[sym_upper] = loss_info
+                #     if hasattr(self, "risk") and self.risk is not None:
+                #         self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 r_mult_rec = rec_trade.r_multiple
                 is_rec_scratch = rec_trade.pnl == 0.0 or (
-                    rec_trade.pnl_pct is not None
-                    and abs(rec_trade.pnl_pct) <= 0.08
-                    and (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.15)
+                    (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.30 and (rec_trade.pnl_pct is None or abs(float(rec_trade.pnl_pct)) <= 0.30))
+                    or (rec_trade.pnl_pct is not None and abs(float(rec_trade.pnl_pct)) <= 0.20 and (r_mult_rec is None or abs(float(r_mult_rec)) <= 0.30))
                 )
+                rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)
                 if rec_trade.pnl < 0 and not is_rec_scratch:
                     sym_upper = sym.upper()
                     loss_info = self._session_ticker_losses.get(
@@ -955,12 +1011,14 @@ class TradingEngine:
                     )
                     loss_info["loss_count"] += 1
                     loss_info["total_loss"] += rec_trade.pnl
-                    rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)
                     if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:
                         loss_info["last_loss_at"] = rec_exit_aware
                     self._session_ticker_losses[sym_upper] = loss_info
-                    if hasattr(self, "risk") and self.risk is not None:
-                        self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
+
+                # Pass all reconciled trades (wins, losses, scratches) to RiskManager so loss streaks accurately reset on wins
+                if hasattr(self, "risk") and self.risk is not None:
+                    self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
+                # =============================================================================
                 # =============================================================================
 
                 applog.info(
@@ -3428,11 +3486,25 @@ class TradingEngine:
                 # Track cross-strategy ticker health
                 sym = trade.symbol.upper()
                 r = trade.r_multiple
+                # =============================================================================
+                # [MODIFIED 2026-11-03]: Synchronize Cross-Strategy Scratch Threshold with manager.py
+                # ORIGINAL INTENT: Used strict 0.08% / 0.15R threshold.
+                # REASON FOR CHANGE: Breakeven / trail exits were misclassified as full risk blowout losses.
+                # SAFE ROLLBACK: Previous lines preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_scratch = trade.pnl == 0.0 or (
+                #     trade.pnl_pct is not None
+                #     and abs(trade.pnl_pct) <= 0.08
+                #     and (r is not None and abs(float(r)) <= 0.15)
+                # )
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 is_scratch = trade.pnl == 0.0 or (
-                    trade.pnl_pct is not None
-                    and abs(trade.pnl_pct) <= 0.08
-                    and (r is not None and abs(float(r)) <= 0.15)
+                    (r is not None and abs(float(r)) <= 0.30 and (trade.pnl_pct is None or abs(float(trade.pnl_pct)) <= 0.30))
+                    or (trade.pnl_pct is not None and abs(float(trade.pnl_pct)) <= 0.20 and (r is None or abs(float(r)) <= 0.30))
                 )
+                # =============================================================================
                 # =============================================================================
                 # [MODIFIED 2026-10-27]: Atomic State Persistence on Trade Exit (Recommendation #2)
                 # ORIGINAL INTENT: _persist_runtime_state was deferred until end of fill drain.

@@ -386,8 +386,40 @@ class RiskManager:
 
     def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None) -> None:
         strategy = trade.strategy or "manual"
-        now_dt = now or datetime.now(UTC)
+        # =============================================================================
+        # [MODIFIED 2026-11-03]: Timezone Normalization and Expired Cooldown Decay on Trade Close
+        # ORIGINAL INTENT: now_dt = now or datetime.now(UTC) without ensuring tz-awareness.
+        # Expired global and strategy cooldowns were not cleared prior to processing new trade,
+        # causing stale consecutive loss counts to persist indefinitely.
+        # REASON FOR CHANGE: When a cooldown penalty window has elapsed (e.g. 10m has passed),
+        # the loss streak must reset to 0 so the strategy/bot is not perpetually penalized on the
+        # very next single loss.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # now_dt = now or datetime.now(UTC)
+        # symbol = trade.symbol.upper()
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        raw_now = now or datetime.now(UTC)
+        now_dt = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=UTC)
         symbol = trade.symbol.upper()
+
+        # Decay expired global cooldown if timeout penalty has already been served
+        if self.cooldown_until is not None:
+            cd_tz = self.cooldown_until if self.cooldown_until.tzinfo is not None else self.cooldown_until.replace(tzinfo=UTC)
+            if now_dt >= cd_tz:
+                self.cooldown_until = None
+                self.consecutive_losses = 0
+
+        # Decay expired per-strategy cooldown if timeout penalty has already been served
+        strat_cd = self.strategy_cooldowns.get(strategy)
+        if strat_cd is not None:
+            sc_tz = strat_cd if strat_cd.tzinfo is not None else strat_cd.replace(tzinfo=UTC)
+            if now_dt >= sc_tz:
+                self.strategy_cooldowns.pop(strategy, None)
+                self.strategy_consecutive_losses[strategy] = 0
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-27]: Align Scratch Detection with True Breakeven / Trail Threshold
@@ -472,9 +504,36 @@ class RiskManager:
                     f"pausing for {self.config.strategy_cooldown_minutes} minutes",
                 )
         else:
+            # =============================================================================
+            # [MODIFIED 2026-11-03]: Clear Active Cooldown Timestamps on Confirmed Win
+            # ORIGINAL INTENT: Only reset consecutive_losses counters to 0, but left
+            # self.cooldown_until and self.strategy_cooldowns active until timer expired.
+            # REASON FOR CHANGE: If a trade closes with a confirmed profit (not a scratch), the
+            # losing thesis is invalidated. The engine must immediately lift the cooldown pause
+            # rather than artificially blocking subsequent valid entries.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if not is_scratch:
+            #     self.consecutive_losses = 0
+            #     self.strategy_consecutive_losses[strategy] = 0
+            #     # Post-win cooldown: 0 = disabled (allows immediate continuation trades on winning runners)
+            #     win_cooldown = getattr(self.config, "symbol_win_cooldown_minutes", 0)
+            #     if win_cooldown > 0 and trade.pnl > 0:
+            #         existing_cd = self.symbol_cooldowns.get(symbol)
+            #         target_cd = now_dt + timedelta(minutes=win_cooldown)
+            #         self.symbol_cooldowns[symbol] = max(existing_cd, target_cd) if existing_cd else target_cd
+            # self.symbol_loss_streaks.pop(trade.symbol.upper(), None)
+            # # Clear expired strategy cooldowns
+            # now_dt2 = now_dt
+            # self.strategy_cooldowns = {k: v for k, v in self.strategy_cooldowns.items() if v > now_dt2}
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if not is_scratch:
                 self.consecutive_losses = 0
                 self.strategy_consecutive_losses[strategy] = 0
+                self.cooldown_until = None
+                self.strategy_cooldowns.pop(strategy, None)
                 # Post-win cooldown: 0 = disabled (allows immediate continuation trades on winning runners)
                 win_cooldown = getattr(self.config, "symbol_win_cooldown_minutes", 0)
                 if win_cooldown > 0 and trade.pnl > 0:
@@ -482,9 +541,12 @@ class RiskManager:
                     target_cd = now_dt + timedelta(minutes=win_cooldown)
                     self.symbol_cooldowns[symbol] = max(existing_cd, target_cd) if existing_cd else target_cd
             self.symbol_loss_streaks.pop(trade.symbol.upper(), None)
-            # Clear expired strategy cooldowns
-            now_dt2 = now_dt
-            self.strategy_cooldowns = {k: v for k, v in self.strategy_cooldowns.items() if v > now_dt2}
+            # Clear expired strategy cooldowns with timezone awareness
+            self.strategy_cooldowns = {
+                k: v for k, v in self.strategy_cooldowns.items()
+                if (v if v.tzinfo is not None else v.replace(tzinfo=UTC)) > now_dt
+            }
+            # =============================================================================
 
     def roll_session(self, session_date) -> None:  # noqa: ANN001
         # A daily halt may only clear on a verified forward session transition.
@@ -733,21 +795,77 @@ class RiskManager:
             # =============================================================================
         return None
 
+    # =============================================================================
+    # [MODIFIED 2026-11-03]: Timezone-Safe Cooldown Evaluation with Automatic Streak Decay
+    # ORIGINAL INTENT: Evaluated now < cooldown_until directly without timezone normalization.
+    # When cooldown expired, consecutive_losses was not reset, causing the very next loss to
+    # immediately trigger another cooldown pause.
+    # REASON FOR CHANGE: Timezone mismatch (naive vs aware) causes TypeErrors. Furthermore, once
+    # the timeout penalty is served, the streak must reset to 0 to prevent perpetual cooldown
+    # locking on subsequent single trades.
+    # SAFE ROLLBACK: Previous implementations preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def in_cooldown(self, now: datetime | None = None) -> bool:
+    #     now = now or datetime.now(UTC)
+    #     return self.cooldown_until is not None and now < self.cooldown_until
+    #
+    # def is_strategy_in_cooldown(self, strategy: str, now: datetime | None = None) -> bool:
+    #     """Check if a specific strategy is currently in its per-strategy cooldown."""
+    #     now = now or datetime.now(UTC)
+    #     cooldown_until = self.strategy_cooldowns.get(strategy)
+    #     return cooldown_until is not None and now < cooldown_until
+    #
+    # def is_symbol_in_cooldown(self, symbol: str, now: datetime | None = None) -> bool:
+    #     """Check if a specific symbol is currently in its per-symbol cooldown."""
+    #     now = now or datetime.now(UTC)
+    #     cooldown_until = self.symbol_cooldowns.get(symbol.upper())
+    #     return cooldown_until is not None and now < cooldown_until
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def in_cooldown(self, now: datetime | None = None) -> bool:
-        now = now or datetime.now(UTC)
-        return self.cooldown_until is not None and now < self.cooldown_until
+        if self.cooldown_until is None:
+            return False
+        raw_now = now or datetime.now(UTC)
+        now_dt = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=UTC)
+        cd_tz = self.cooldown_until if self.cooldown_until.tzinfo is not None else self.cooldown_until.replace(tzinfo=UTC)
+        if now_dt >= cd_tz:
+            # Cooldown penalty served: clear window and reset streak
+            self.cooldown_until = None
+            self.consecutive_losses = 0
+            return False
+        return True
 
     def is_strategy_in_cooldown(self, strategy: str, now: datetime | None = None) -> bool:
         """Check if a specific strategy is currently in its per-strategy cooldown."""
-        now = now or datetime.now(UTC)
         cooldown_until = self.strategy_cooldowns.get(strategy)
-        return cooldown_until is not None and now < cooldown_until
+        if cooldown_until is None:
+            return False
+        raw_now = now or datetime.now(UTC)
+        now_dt = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=UTC)
+        cd_tz = cooldown_until if cooldown_until.tzinfo is not None else cooldown_until.replace(tzinfo=UTC)
+        if now_dt >= cd_tz:
+            # Strategy cooldown penalty served: pop and reset streak
+            self.strategy_cooldowns.pop(strategy, None)
+            self.strategy_consecutive_losses[strategy] = 0
+            return False
+        return True
 
     def is_symbol_in_cooldown(self, symbol: str, now: datetime | None = None) -> bool:
         """Check if a specific symbol is currently in its per-symbol cooldown."""
-        now = now or datetime.now(UTC)
-        cooldown_until = self.symbol_cooldowns.get(symbol.upper())
-        return cooldown_until is not None and now < cooldown_until
+        sym_key = symbol.upper()
+        cooldown_until = self.symbol_cooldowns.get(sym_key)
+        if cooldown_until is None:
+            return False
+        raw_now = now or datetime.now(UTC)
+        now_dt = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=UTC)
+        cd_tz = cooldown_until if cooldown_until.tzinfo is not None else cooldown_until.replace(tzinfo=UTC)
+        if now_dt >= cd_tz:
+            # Symbol cooldown penalty served: pop from active quarantines
+            self.symbol_cooldowns.pop(sym_key, None)
+            return False
+        return True
+    # =============================================================================
 
     def should_flatten(self, now: datetime | None = None) -> bool:
         # =============================================================================
