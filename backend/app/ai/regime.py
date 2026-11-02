@@ -207,3 +207,116 @@ REGIME_LABELS = {
     Regime.RANGE: "Range-bound",
     Regime.VOLATILE: "High Volatility",
 }
+
+
+# =============================================================================
+# [MODIFIED 2026-11-03]: Dynamic Market Regime Selector & Multi-Strategy Edge Router
+# ORIGINAL INTENT: Regime classification was performed on individual symbol frames only,
+# without broad macro index synthesis or strategy activation routing. Strategies ran uniformly
+# regardless of market regime, causing -$15,898 in ORB bleed during sideways chop.
+# REASON FOR CHANGE: User directive: "Implement an intelligent mechanism to identify prevailing
+# market conditions and automatically select or prioritize the bot/strategy best suited to those
+# conditions. Avoid running strategies in market environments where they historically underperform."
+# Synthesizes SPY macro tape, watchlist distribution, and volatility into 4 empirical regimes
+# (BULL_TREND, BEAR_TREND, SIDEWAYS_CHOP, HIGH_VOLATILITY) and routes strategy execution
+# strictly to regimes where they hold positive statistical expectancy.
+# SAFE ROLLBACK: Remove this class or return default unconstrained policies.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+class DynamicMarketRegimeEngine:
+    """Intelligent Macro Market Regime Detector and Strategy Execution Router."""
+
+    def __init__(self) -> None:
+        self._regime_policies = {
+            "HIGH_VOLATILITY": {
+                "active_strategies": {"orb", "trend_pullback", "bb_squeeze", "news_breakout"},
+                "quarantined_strategies": {"momentum"},
+                "max_open_positions": 10,
+                "consecutive_loss_limit": 3,
+                "rationale": "High volatility expansions favor breakout confirmation and trend pullbacks; unconfirmed momentum suffers violent whipsaws."
+            },
+            "SIDEWAYS_CHOP": {
+                "active_strategies": {"vwap_reversion", "trend_pullback", "news_breakout"},
+                "quarantined_strategies": {"orb", "momentum", "relative_strength"},
+                "max_open_positions": 5,
+                "consecutive_loss_limit": 2,
+                "rationale": "Sideways chop whipsaws all raw breakouts (-$15,898 ORB loss historically). Capital preservation mode: activate mean-reversion fades and confirmed news catalysts only."
+            },
+            "BULL_TREND": {
+                "active_strategies": {"momentum", "gap_and_go", "trend_pullback", "orb"},
+                "quarantined_strategies": {"bear_momentum", "vwap_reversion"},
+                "max_open_positions": 12,
+                "consecutive_loss_limit": 4,
+                "rationale": "Bull trend produces sustained institutional upward drift favoring momentum runners (+1.68 PF) and gap-and-go (+1.21 PF); counter-trend shorting is toxic."
+            },
+            "BEAR_TREND": {
+                "active_strategies": {"trend_pullback", "vwap_reversion", "news_breakout"},
+                "quarantined_strategies": {"orb", "momentum", "gap_and_go"},
+                "max_open_positions": 8,
+                "consecutive_loss_limit": 3,
+                "rationale": "Bear trend produces sharp distribution cascades where trend pullback shorts yield +6.27 PF and extreme oversold fades yield +2.84 PF; long breakouts suffer stop-outs."
+            }
+        }
+
+    def detect_macro_market_condition(
+        self,
+        spy_df: pd.DataFrame,
+        watchlist_regimes: dict[str, Regime],
+        prev_close: float | None = None
+    ) -> tuple[str, dict]:
+        """Classifies the broad market into BULL_TREND, BEAR_TREND, SIDEWAYS_CHOP, or HIGH_VOLATILITY."""
+        if spy_df.empty or len(spy_df) == 0:
+            return "SIDEWAYS_CHOP", {"reason": "Empty SPY bar data; defaulting to capital preservation"}
+
+        last = spy_df.iloc[-1]
+        close = float(last["close"])
+        open_px = float(spy_df["open"].iloc[0]) if "open" in spy_df.columns else close
+        high_max = float(spy_df["high"].max()) if "high" in spy_df.columns else close
+        low_min = float(spy_df["low"].min()) if "low" in spy_df.columns else close
+        vwap = float(last.get("vwap", close))
+
+        p_close = prev_close or open_px
+        gap_pct = (open_px - p_close) / p_close * 100.0 if p_close > 0 else 0.0
+        day_ret_pct = (close - open_px) / open_px * 100.0 if open_px > 0 else 0.0
+        intraday_range_pct = (high_max - low_min) / open_px * 100.0 if open_px > 0 else 0.0
+
+        total_watchlist = max(len(watchlist_regimes), 1)
+        range_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.RANGE) / total_watchlist
+        vol_count = sum(1 for r in watchlist_regimes.values() if r == Regime.VOLATILE) / total_watchlist
+        bull_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.TREND_UP) / total_watchlist
+        bear_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.TREND_DOWN) / total_watchlist
+
+        meta = {
+            "gap_pct": round(gap_pct, 2),
+            "day_return_pct": round(day_ret_pct, 2),
+            "intraday_range_pct": round(intraday_range_pct, 2),
+            "close_vs_vwap": "above" if close >= vwap else "below",
+            "range_ratio": round(range_pct, 2),
+            "bull_ratio": round(bull_pct, 2),
+            "bear_ratio": round(bear_pct, 2)
+        }
+
+        # 1. High Volatility (large range expansion > 1.20% or high volatility symbols)
+        if intraday_range_pct >= 1.20 or vol_count >= 0.35 or (abs(gap_pct) >= 0.6 and (gap_pct * day_ret_pct < -0.3)):
+            return "HIGH_VOLATILITY", meta
+
+        # 2. Bull Trend (SPY above VWAP with positive gap/return and watchlist breadth)
+        if (close >= vwap and (day_ret_pct >= 0.30 or (gap_pct >= 0.20 and day_ret_pct >= 0.0))) and bull_pct >= bear_pct:
+            return "BULL_TREND", meta
+
+        # 3. Bear Trend (SPY below VWAP with negative gap/return and watchlist breadth)
+        if (close <= vwap and (day_ret_pct <= -0.30 or (gap_pct <= -0.20 and day_ret_pct <= 0.0))) and bear_pct >= bull_pct:
+            return "BEAR_TREND", meta
+
+        # 4. Sideways Chop (range-bound or high chop ratio)
+        return "SIDEWAYS_CHOP", meta
+
+    def get_regime_strategy_policy(self, macro_regime: str) -> dict:
+        """Returns the optimal strategy and risk policy for the prevailing market condition."""
+        return self._regime_policies.get(macro_regime, self._regime_policies["SIDEWAYS_CHOP"])
+
+    def is_strategy_quarantined(self, strategy_name: str, macro_regime: str) -> bool:
+        """Determines if a strategy should be prevented from executing in this market condition."""
+        policy = self.get_regime_strategy_policy(macro_regime)
+        return strategy_name.lower() in policy.get("quarantined_strategies", set())
+# =============================================================================

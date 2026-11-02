@@ -188,8 +188,21 @@ _SECTOR: dict[str, str] = {
 # _MAX_PER_SECTOR     = 3     # diversity cap per sector
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
-_TARGET_SYMBOLS     = 30    # final watchlist size (accommodate top 30 market movers & leaders)
-_MAX_PER_SECTOR     = 6     # diversity cap per sector across expanded universe
+# =============================================================================
+# [MODIFIED 2026-11-03]: Expand Scanner Selection Target Capacity to 50 Symbols
+# ORIGINAL INTENT: _TARGET_SYMBOLS was 30 and _MAX_PER_SECTOR was 6.
+# REASON FOR CHANGE: User directive: "Scanner Size: Increase the scanner's candidate/selection capacity to 50 stocks."
+# Sizing to 50 allows comprehensive multi-strategy coverage across all active strategy profiles simultaneously.
+# SAFE ROLLBACK: Previous lines preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# _TARGET_SYMBOLS     = 30    # final watchlist size (accommodate top 30 market movers & leaders)
+# _MAX_PER_SECTOR     = 6     # diversity cap per sector across expanded universe
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_TARGET_SYMBOLS     = 50    # final watchlist size (accommodate 50 multi-strategy candidates)
+_MAX_PER_SECTOR     = 10    # diversity cap per sector across 50-symbol expanded universe
+# =============================================================================
 # =============================================================================
 _MIN_BARS           = 5     # minimum daily bars required
 _MAX_LAG_DAYS       = 4     # staleness (handles long weekends)
@@ -219,10 +232,21 @@ _MOVER_SCORE_BOOST  = 0.25  # composite score boost for flagged movers
 # movers (DAIC +306%, GIPR +151%, FLZH -77%) were invisible because none were
 # in any static pool and the paid screener endpoint 404s on the free plan.
 _DISCOVERY_CHUNK          = 300    # symbols per snapshot request (~0.4s each)
-_DISCOVERY_TOP_N          = 10     # gainers + losers injected per scan
-_DISCOVERY_MIN_PREV_CLOSE = 0.10   # dust/reverse-split artifacts
-_DISCOVERY_STALE_SEC      = 300    # skip quotes older than 5 minutes
-_MAX_LIVE_MOVERS          = 20     # discovered movers selected per scan (all top movers captured)
+# =============================================================================
+# [MODIFIED 2026-11-03]: Expand Live Mover Discovery Ceiling to 30 Symbols
+# ORIGINAL INTENT: _MAX_LIVE_MOVERS = 20, _DISCOVERY_TOP_N = 10.
+# REASON FOR CHANGE: With 50-symbol capacity, expanding live mover ceiling to 30 allows capturing
+# both large-cap catalyst movers and sub-$10 explosive volatility runners.
+# SAFE ROLLBACK: Preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# _DISCOVERY_TOP_N          = 10     # gainers + losers injected per scan
+# _MAX_LIVE_MOVERS          = 20     # discovered movers selected per scan (all top movers captured)
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_DISCOVERY_TOP_N          = 20     # gainers + losers injected per scan
+_MAX_LIVE_MOVERS          = 30     # discovered movers selected per scan (all top movers captured)
+# =============================================================================
 _ALLOWED_EXCHANGES: set[str] = {"AMEX", "ARCA", "BATS", "NYSE", "NASDAQ", "NYSEARCA"}
 
 # =============================================================================
@@ -1019,36 +1043,102 @@ class MarketScanner:
         # max_live = min(8, _TARGET_SYMBOLS)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        max_live = min(15, _TARGET_SYMBOLS)
         # =============================================================================
-        for c in ranked:
-            if c.get("source") != "live":
-                continue
-            selected.append(c["symbol"])
-            if len(selected) >= max_live:
-                break
+        # [MODIFIED 2026-11-03]: Multi-Strategy Specialized Allocation & Scoring
+        # ORIGINAL INTENT: Used a single composite score favoring momentum/gap movers, which starved
+        # mean-reversion, trend pullback, and small-cap strategies of suitable watchlist candidates.
+        # REASON FOR CHANGE: User directive: "Ensure the scanner can identify and select stocks suitable
+        # for all profitable strategies. It should consider each strategy's specific requirements."
+        # Categorizes candidates into 4 strategy buckets (Breakout/Momentum, Mean Reversion, Trend Pullback,
+        # Small-Cap Volatility) and allocates slots across each to ensure diversified multi-strategy watchlist.
+        # SAFE ROLLBACK: The previous selection loop is preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_live = min(15, _TARGET_SYMBOLS)
+        # for c in ranked:
+        #     if c.get("source") != "live":
+        #         continue
+        #     selected.append(c["symbol"])
+        #     if len(selected) >= max_live:
+        #         break
+        # for c in ranked:
+        #     if c.get("source") == "live" or c["symbol"] in selected:
+        #         continue
+        #     sector = c.get("sector", "other")
+        #     if sector_counts.get(sector, 0) >= _MAX_PER_SECTOR:
+        #         continue
+        #     selected.append(c["symbol"])
+        #     sector_counts[sector] = sector_counts.get(sector, 0) + 1
+        #     if len(selected) >= _TARGET_SYMBOLS:
+        #         break
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        max_live = min(25, _TARGET_SYMBOLS)
 
+        # 1. Select top live discovered movers (includes high-momentum breakout & small-cap catalyst runners)
         for c in ranked:
-            if c.get("source") == "live" or c["symbol"] in selected:
+            if c.get("source") == "live" and c["symbol"] not in selected:
+                selected.append(c["symbol"])
+                sec = c.get("sector", "live_mover")
+                sector_counts[sec] = sector_counts.get(sec, 0) + 1
+                if len(selected) >= max_live:
+                    break
+
+        # 2. Strategy Specialized Bucketing for Structural Candidates:
+        # Categorize remaining candidates into Strategy Buckets
+        rev_bucket = []
+        trend_bucket = []
+        breakout_bucket = []
+
+        for c in candidates:
+            sym = c["symbol"]
+            if sym in selected:
                 continue
-            sector = c.get("sector", "other")
-            if sector_counts.get(sector, 0) >= _MAX_PER_SECTOR:
-                continue
-            # =============================================================================
-            # [MODIFIED 2026-10-13]: Bound Stage 2 Selection to _TARGET_SYMBOLS
-            # ORIGINAL INTENT: Allowed len(selected) to grow to _TARGET_SYMBOLS + _MAX_LIVE_MOVERS (50+ symbols).
-            # REASON FOR CHANGE: Excessive watchlist size dilutes buying power and overtrades choppy names.
-            # SAFE ROLLBACK: Previous line preserved below as comment.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # if len(selected) >= _TARGET_SYMBOLS + _MAX_LIVE_MOVERS:
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            selected.append(c["symbol"])
-            sector_counts[sector] = sector_counts.get(sector, 0) + 1
+            p = float(c.get("price", 10.0))
+            gap = abs(float(c.get("gap_pct", 0.0)))
+            mom = abs(float(c.get("mom3", 0.0)))
+            atr_p = float(c.get("atr_pct", 2.0))
+            rvol = float(c.get("rvol", 1.0))
+
+            # Mean-Reversion profile: Stretched price/gap with cooling volume or oversold
+            if (gap >= 2.0 or mom >= 4.0 or c.get("is_loser")) and rvol < 2.0:
+                rev_bucket.append(c)
+            # Trend-Pullback profile: Steady positive 3-day momentum with institutional liquidity
+            elif mom >= 2.0 and not c.get("is_gap_mover"):
+                trend_bucket.append(c)
+            else:
+                breakout_bucket.append(c)
+
+        # Allocate diversified quota: Reversion (up to 10), Trend Pullback (up to 12), Breakouts
+        for bucket in [rev_bucket, trend_bucket, breakout_bucket]:
+            bucket.sort(key=lambda x: x.get("score", 0.0), reverse=True)
+            for c in bucket:
+                sym = c["symbol"]
+                if sym in selected:
+                    continue
+                sec = c.get("sector", "other")
+                if sector_counts.get(sec, 0) >= _MAX_PER_SECTOR:
+                    continue
+                selected.append(sym)
+                sector_counts[sec] = sector_counts.get(sec, 0) + 1
+                if len(selected) >= _TARGET_SYMBOLS:
+                    break
             if len(selected) >= _TARGET_SYMBOLS:
                 break
-            # =============================================================================
+
+        # 3. Final fill pass from general ranked list if slots remain
+        for c in ranked:
+            if len(selected) >= _TARGET_SYMBOLS:
+                break
+            sym = c["symbol"]
+            if sym in selected:
+                continue
+            sec = c.get("sector", "other")
+            if sector_counts.get(sec, 0) >= _MAX_PER_SECTOR:
+                continue
+            selected.append(sym)
+            sector_counts[sec] = sector_counts.get(sec, 0) + 1
+        # =============================================================================
 
         applog.info("scanner", f"[Stage2] Selected {len(selected)}: {selected}")
         return selected

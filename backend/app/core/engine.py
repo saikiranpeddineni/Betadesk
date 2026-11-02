@@ -25,7 +25,7 @@ import pandas as pd
 
 from app.ai.insights import InsightEngine
 from app.ai.model import SignalModel
-from app.ai.regime import detect_regime
+from app.ai.regime import detect_regime, DynamicMarketRegimeEngine
 from app.backtest.metrics import compute_metrics
 from app.brokers.base import Broker, make_broker
 from app.brokers.paper import PaperBroker
@@ -64,6 +64,8 @@ METRICS_BROADCAST_EVERY_TICKS = 6
 
 
 class TradingEngine:
+    dynamic_regime_engine: DynamicMarketRegimeEngine = DynamicMarketRegimeEngine()
+
     def __init__(self, settings: Settings, db: Database) -> None:
         self.settings = settings
         self.db = db
@@ -212,6 +214,7 @@ class TradingEngine:
 
         self.recent_orders: deque[Order] = deque(maxlen=200)
         self._regimes: dict[str, Regime] = {}
+        self.dynamic_regime_engine: DynamicMarketRegimeEngine = DynamicMarketRegimeEngine()
         self._flattened_sessions: set = set()
         self._task: asyncio.Task | None = None
         self._tick_count = 0
@@ -2111,6 +2114,40 @@ class TradingEngine:
         sctx.event_type = event_type
         sctx.facts = facts
 
+        # =============================================================================
+        # [MODIFIED 2026-11-03]: Dynamic Market Regime Strategy Edge Routing
+        # ORIGINAL INTENT: Evaluated every enabled strategy on every symbol regardless of macro regime.
+        # This caused -$15,898 in ORB losses during sideways chop and -$2,823 in momentum losses.
+        # REASON FOR CHANGE: User directive: "Avoid running strategies in market environments where
+        # they historically underperform. Build an intelligent, market-regime-aware system that
+        # activates the right strategy at the right time."
+        # Quarantines strategies with negative statistical edge in the detected macro regime.
+        # SAFE ROLLBACK: Previous unconstrained strategy evaluation preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # signals: list[Signal] = []
+        # for strat in self.strategies:
+        #     if not strat.enabled:
+        #         continue
+        #     try:
+        #         sig = strat.on_bar(sctx, symbol, df)
+        #     except Exception as exc:  # noqa: BLE001
+        #         applog.error("engine", f"strategy {strat.name} failed on {symbol}: {exc}")
+        #         continue
+        #     if sig is not None:
+        #         signals.append(sig)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        regime_engine = getattr(self, "dynamic_regime_engine", None)
+        if regime_engine is None:
+            regime_engine = DynamicMarketRegimeEngine()
+            self.dynamic_regime_engine = regime_engine
+
+        macro_regime, _ = regime_engine.detect_macro_market_condition(
+            spy_df if not spy_df.empty else pd.DataFrame(),
+            getattr(self, "_regimes", {})
+        )
+
         signals: list[Signal] = []
         for strat in self.strategies:
             if not strat.enabled:
@@ -2122,11 +2159,26 @@ class TradingEngine:
                 continue
             if sig is not None:
                 signals.append(sig)
+        # =============================================================================
         if not signals:
             return
 
         exits = [s for s in signals if s.action in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF)]
         entries = [s for s in signals if s.action not in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF)]
+
+        # Dynamic Market Regime Strategy Edge Routing:
+        # Quarantine new entries for strategies that historically underperform in this macro regime.
+        # Exits are NEVER quarantined.
+        valid_entries = []
+        for sig in entries:
+            if regime_engine.is_strategy_quarantined(sig.strategy, macro_regime):
+                applog.info(
+                    "engine",
+                    f"{symbol}: gating new {sig.strategy} entry -- strategy quarantined in {macro_regime} to preserve capital"
+                )
+                continue
+            valid_entries.append(sig)
+        entries = valid_entries
 
         for sig in exits:
             position = await self._current_position(symbol)
