@@ -3648,20 +3648,50 @@ class TradingEngine:
                     #         pass
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
+                    # =============================================================================
+                    # [MODIFIED 2026-11-03]: Calibrated Penny Stock Stop Buffer on Slippage Adjustment
+                    # ORIGINAL INTENT: Handled slippage when fill passed planned stop using 1.5% or 1 cent fallback.
+                    # REASON FOR CHANGE: On low-priced / penny stocks (< $5.00), a 1.5% or 1-cent stop is narrower
+                    # than the normal 2-5 cent bid-ask spread, causing instantaneous stop-outs on tick noise.
+                    # Calibrating sub-$5 stocks to at least 3% or $0.05 ensures penny stock trades survive spread noise.
+                    # SAFE ROLLBACK: Original logic preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if is_long and stop >= fill.price:
+                    #     planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else round(0.015 * fill.price, 2)
+                    #     stop = round(fill.price - max(planned_risk, 0.01), 2)
+                    #     applog.warning(
+                    #         "engine",
+                    #         f"{fill.symbol}: fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f}",
+                    #     )
+                    # elif not is_long and stop <= fill.price:
+                    #     planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else round(0.015 * fill.price, 2)
+                    #     stop = round(fill.price + max(planned_risk, 0.01), 2)
+                    #     applog.warning(
+                    #         "engine",
+                    #         f"{fill.symbol}: short fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f}",
+                    #     )
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    min_risk_buf = max(0.05, round(0.03 * fill.price, 2)) if fill.price < 5.0 else max(0.01, round(0.015 * fill.price, 2))
                     if is_long and stop >= fill.price:
-                        planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else round(0.015 * fill.price, 2)
-                        stop = round(fill.price - max(planned_risk, 0.01), 2)
+                        planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else min_risk_buf
+                        planned_risk = max(planned_risk, min_risk_buf)
+                        stop = round(fill.price - planned_risk, 2)
                         applog.warning(
                             "engine",
-                            f"{fill.symbol}: fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f}",
+                            f"{fill.symbol}: fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f} (risk buffer: {planned_risk:.2f})",
                         )
                     elif not is_long and stop <= fill.price:
-                        planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else round(0.015 * fill.price, 2)
-                        stop = round(fill.price + max(planned_risk, 0.01), 2)
+                        min_risk_buf = max(0.05, round(0.03 * fill.price, 2)) if fill.price < 5.0 else max(0.01, round(0.015 * fill.price, 2))
+                        planned_risk = abs(order.limit_price - stop) if (order and order.limit_price) else min_risk_buf
+                        planned_risk = max(planned_risk, min_risk_buf)
+                        stop = round(fill.price + planned_risk, 2)
                         applog.warning(
                             "engine",
-                            f"{fill.symbol}: short fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f}",
+                            f"{fill.symbol}: short fill {fill.price:.2f} slipped through planned stop. Adjusted stop to {stop:.2f} (risk buffer: {planned_risk:.2f})",
                         )
+                    # =============================================================================
 
                     if self.broker is not None and not isinstance(self.broker, PaperBroker):
                         try:

@@ -45,3 +45,25 @@ Scope: Comprehensive audit of all backtest and live execution logs (task-1999, t
 - [x] A4: Trade payload consistency & exit reason anomaly audit across all backtests exits zero.
   CHECK: .venv\Scripts\python.exe scratch/audit_trade_payloads.py
   EXPECT: A4 TRADE PAYLOAD AUDIT COMPLETE
+
+# Gates: Live Parity, Penny Stock Trading & Live Engine Audit (/unlazy)
+
+OWNS: backend/app/core/engine.py, data/alphadesk.db, scratch/run_10_session_backtests.py, GATES.md
+
+Scope: Implement penny stock spread-cushioned stop adjustments, sync live database risk parameters (disable 2% profit lock, max_open_positions=20, symbol_max_daily_losses=2), and audit today's live engine execution logs.
+
+- [x] B1: Penny stock slippage stop protection implemented and verified with minimum risk buffer.
+  CHECK: .venv\Scripts\python.exe scratch/verify_penny_stock_stop.py
+  EXPECT: VERIFICATION SUCCESS: Penny stock stop protection confirmed!
+
+- [x] B2: Live database risk parameters synchronized in data/alphadesk.db (enable_daily_profit_lock=False, max_open_positions=20, symbol_max_daily_losses=2).
+  CHECK: .venv\Scripts\python.exe scratch/check_db_loss_limit.py
+  EXPECT: symbol_max_daily_losses: 2
+
+- [x] B3: Full regression test suite passes with zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
+  EXPECT: 43 passed
+
+- [x] B4: Live engine execution logs for today (data/logs/alphadesk.log) analyzed and reported.
+  CHECK: .venv\Scripts\python.exe scratch/inspect_live_db.py
+  EXPECT: Trades TODAY (2026-11-03)
