@@ -23,3 +23,25 @@ Scope: Fix backtest SPY parity, refine regime-aware strategy routing to prevent 
 - [x] G5: Standard 3 Backtest Suites (Run 4, Run 3, Run 1) executed and verified.
   CHECK: .venv\Scripts\python.exe scripts/run_standard_3_backtests.py
   EXPECT: STANDARD 3 BACKTESTS COMPLETE (90-day excluded)
+
+# Gates: Execution Log & Trade Anomaly Audit (/unlazy)
+
+OWNS: scratch/audit_log_anomalies.py, scratch/audit_trade_payloads.py, GATES.md
+
+Scope: Comprehensive audit of all backtest and live execution logs (task-1999, task-2202, task-2297, task-2335, alphadesk.db) to identify execution slippage, risk quarantine bugs, exit anomalies, and edge-case failures.
+
+- [x] A1: Comprehensive error & traceback scanner over all task logs exits zero with structured anomaly inventory.
+  CHECK: .venv\Scripts\python.exe scratch/audit_log_anomalies.py --category errors
+  EXPECT: A1 LOG ERROR AUDIT COMPLETE
+
+- [x] A2: Slippage & stop tightening anomaly audit over all logs exits zero with quantified slippage distribution.
+  CHECK: .venv\Scripts\python.exe scratch/audit_log_anomalies.py --category slippage
+  EXPECT: A2 SLIPPAGE AUDIT COMPLETE
+
+- [x] A3: Ticker quarantine & cooldown logic audit exits zero with lockout frequency and false-positive checks.
+  CHECK: .venv\Scripts\python.exe scratch/audit_log_anomalies.py --category risk_quarantine
+  EXPECT: A3 RISK QUARANTINE AUDIT COMPLETE
+
+- [x] A4: Trade payload consistency & exit reason anomaly audit across all backtests exits zero.
+  CHECK: .venv\Scripts\python.exe scratch/audit_trade_payloads.py
+  EXPECT: A4 TRADE PAYLOAD AUDIT COMPLETE
