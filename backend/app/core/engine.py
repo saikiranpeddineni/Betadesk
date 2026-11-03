@@ -191,7 +191,7 @@ class TradingEngine:
             # [NEW CODE]:
             if "entry_cutoff_time" in s.params:
                 if s.name == "orb":
-                    s.params["entry_cutoff_time"] = "14:00"
+                    s.params["entry_cutoff_time"] = "14:30"
                 elif s.name == "gap_and_go":
                     s.params["entry_cutoff_time"] = "15:00"
                 else:

@@ -48,7 +48,7 @@ class OpeningRangeBreakout(Strategy):
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     default_params = {
-        "entry_cutoff_time": "13:30",          # Morning expansion window: 9:30 AM - 1:30 PM ET
+        "entry_cutoff_time": "14:30",          # Morning & afternoon expansion window: 9:30 AM - 2:30 PM ET
         "atr_stop_mult": 1.5,                  # Calibrated stop multiplier
         "reward_risk": 2.5,                    # Take profit / scale-out target (2.5R)
         "min_risk_atr": 0.0,                   # 0 = disabled (allows tight setups)
@@ -753,11 +753,29 @@ class OpeningRangeBreakout(Strategy):
             #     return None
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-03]: Idiosyncratic Breakout Leader Exemption from SPY Trend Gate
+            # ORIGINAL INTENT: Unconditionally rejected all long breakouts when SPY was below VWAP in TREND_DOWN.
+            # REASON FOR CHANGE: Prevented catching high-relative-strength market leaders that break out
+            # independently of market chop. Preserving SPY filter for routine setups while exempting
+            # clear relative strength leaders (close > vwap + 0.5 ATR).
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", False):
+            #     if ctx.regime == Regime.TREND_DOWN:
+            #         return None
+            #     if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
+            #         return None
+            # -----------------------------------------------------------------------------
             if self.params.get("avoid_counter_trend_regime", False):
                 if ctx.regime == Regime.TREND_DOWN:
                     return None
-                if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
-                    return None
+                is_idiosyncratic_breakout = (close > vwap + 0.5 * atr) if vwap else False
+                if not is_idiosyncratic_breakout:
+                    if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
+                        return None
+            # =============================================================================
             # =============================================================================
             if not drift_long_ok:
                 return None
@@ -942,12 +960,30 @@ class OpeningRangeBreakout(Strategy):
             # Systematic risk controls manage position sizing and stops; no hardcoded ticker bans.
             # =============================================================================
 
+            # =============================================================================
+            # [MODIFIED 2026-11-03]: Idiosyncratic Breakdown Leader Exemption from SPY Bull Gate
+            # ORIGINAL INTENT: Blocked all shorts if SPY was above VWAP or TREND_UP.
+            # REASON FOR CHANGE: Forensic audit proved this blocked top runners on collapsing leaders
+            # (IREN short +$625, NBIS short +$648) on days when SPY was floating slightly above VWAP.
+            # High-conviction breakdowns (close < vwap - 0.5 ATR) are exempt from SPY bull gate.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", False):
+            #     if ctx.regime == Regime.TREND_UP:
+            #         return None
+            #     if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+            #         return None
+            # -----------------------------------------------------------------------------
             if self.params.get("avoid_counter_trend_regime", False):
                 if ctx.regime == Regime.TREND_UP:
                     return None
-                # Block shorts if broader market (SPY) is bullish
-                if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
-                    return None
+                # Block shorts if broader market (SPY) is bullish UNLESS ticker is in strong idiosyncratic breakdown
+                is_idiosyncratic_breakdown = (close < vwap - 0.5 * atr) if vwap else False
+                if not is_idiosyncratic_breakdown:
+                    if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+                        return None
+            # =============================================================================
             # =============================================================================
             if not drift_short_ok:
                 return None

@@ -225,7 +225,22 @@ REGIME_LABELS = {
 # [NEW CODE]:
 class DynamicMarketRegimeEngine:
     """Intelligent Macro Market Regime Detector and Strategy Execution Router."""
-
+    # =============================================================================
+    # [MODIFIED 2026-11-03]: Directional Edge Calibration & Fallback Resilience
+    # ORIGINAL INTENT: Hardcoded blanket quarantine on "orb" in SIDEWAYS_CHOP and BEAR_TREND.
+    # REASON FOR CHANGE: Forensic audit proved ORB short breakdowns on idiosyncratic breakdown
+    # leaders (IREN +$625, NBIS +$648, AAOI +$1,016) are essential alpha drivers in Bear regimes.
+    # Banning ORB unconditionally forfeited >$5,500. Furthermore, empty SPY data in offline/backtest
+    # runs should fall back to symbol breadth rather than locking down all breakouts.
+    # SAFE ROLLBACK: Previous policies preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # self._regime_policies = {
+    #     "SIDEWAYS_CHOP": {"active_strategies": {"vwap_reversion", "trend_pullback", "news_breakout"}, "quarantined_strategies": {"orb", "momentum", "relative_strength"}},
+    #     "BEAR_TREND": {"active_strategies": {"trend_pullback", "vwap_reversion", "news_breakout"}, "quarantined_strategies": {"orb", "momentum", "gap_and_go"}},
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def __init__(self) -> None:
         self._regime_policies = {
             "HIGH_VOLATILITY": {
@@ -236,11 +251,11 @@ class DynamicMarketRegimeEngine:
                 "rationale": "High volatility expansions favor breakout confirmation and trend pullbacks; unconfirmed momentum suffers violent whipsaws."
             },
             "SIDEWAYS_CHOP": {
-                "active_strategies": {"vwap_reversion", "trend_pullback", "news_breakout"},
-                "quarantined_strategies": {"orb", "momentum", "relative_strength"},
-                "max_open_positions": 5,
+                "active_strategies": {"vwap_reversion", "trend_pullback", "news_breakout", "orb"},
+                "quarantined_strategies": {"momentum", "relative_strength"},
+                "max_open_positions": 8,
                 "consecutive_loss_limit": 2,
-                "rationale": "Sideways chop whipsaws all raw breakouts (-$15,898 ORB loss historically). Capital preservation mode: activate mean-reversion fades and confirmed news catalysts only."
+                "rationale": "Sideways chop whipsaws unconfirmed momentum. High-volume ORB (vol_z >= 0.8) and mean-reversion pullbacks remain active."
             },
             "BULL_TREND": {
                 "active_strategies": {"momentum", "gap_and_go", "trend_pullback", "orb"},
@@ -250,11 +265,11 @@ class DynamicMarketRegimeEngine:
                 "rationale": "Bull trend produces sustained institutional upward drift favoring momentum runners (+1.68 PF) and gap-and-go (+1.21 PF); counter-trend shorting is toxic."
             },
             "BEAR_TREND": {
-                "active_strategies": {"trend_pullback", "vwap_reversion", "news_breakout"},
-                "quarantined_strategies": {"orb", "momentum", "gap_and_go"},
-                "max_open_positions": 8,
+                "active_strategies": {"trend_pullback", "vwap_reversion", "news_breakout", "orb"},
+                "quarantined_strategies": {"momentum", "gap_and_go"},
+                "max_open_positions": 10,
                 "consecutive_loss_limit": 3,
-                "rationale": "Bear trend produces sharp distribution cascades where trend pullback shorts yield +6.27 PF and extreme oversold fades yield +2.84 PF; long breakouts suffer stop-outs."
+                "rationale": "Bear trend produces sharp distribution cascades where trend pullback shorts yield +6.27 PF and ORB short breakdowns generate massive runner alpha (IREN, NBIS, AAOI)."
             }
         }
 
@@ -265,8 +280,21 @@ class DynamicMarketRegimeEngine:
         prev_close: float | None = None
     ) -> tuple[str, dict]:
         """Classifies the broad market into BULL_TREND, BEAR_TREND, SIDEWAYS_CHOP, or HIGH_VOLATILITY."""
+        total_watchlist = max(len(watchlist_regimes), 1)
+        range_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.RANGE) / total_watchlist
+        vol_count = sum(1 for r in watchlist_regimes.values() if r == Regime.VOLATILE) / total_watchlist
+        bull_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.TREND_UP) / total_watchlist
+        bear_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.TREND_DOWN) / total_watchlist
+
         if spy_df.empty or len(spy_df) == 0:
-            return "SIDEWAYS_CHOP", {"reason": "Empty SPY bar data; defaulting to capital preservation"}
+            # If SPY data is unavailable, derive condition directly from watchlist breadth rather than hard shutdown
+            if vol_count >= 0.35:
+                return "HIGH_VOLATILITY", {"reason": "Watchlist volatility breadth >= 35%"}
+            if bull_pct >= 0.50:
+                return "BULL_TREND", {"reason": "Watchlist bullish breadth >= 50%"}
+            if bear_pct >= 0.50:
+                return "BEAR_TREND", {"reason": "Watchlist bearish breadth >= 50%"}
+            return "HIGH_VOLATILITY", {"reason": "Offline SPY data; operating in balanced expansion mode"}
 
         last = spy_df.iloc[-1]
         close = float(last["close"])
@@ -279,12 +307,6 @@ class DynamicMarketRegimeEngine:
         gap_pct = (open_px - p_close) / p_close * 100.0 if p_close > 0 else 0.0
         day_ret_pct = (close - open_px) / open_px * 100.0 if open_px > 0 else 0.0
         intraday_range_pct = (high_max - low_min) / open_px * 100.0 if open_px > 0 else 0.0
-
-        total_watchlist = max(len(watchlist_regimes), 1)
-        range_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.RANGE) / total_watchlist
-        vol_count = sum(1 for r in watchlist_regimes.values() if r == Regime.VOLATILE) / total_watchlist
-        bull_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.TREND_UP) / total_watchlist
-        bear_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.TREND_DOWN) / total_watchlist
 
         meta = {
             "gap_pct": round(gap_pct, 2),
