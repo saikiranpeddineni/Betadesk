@@ -554,6 +554,19 @@ class TradingEngine:
             if t.exit_at.astimezone(ET).date() == today:
                 self.portfolio.day_realized_pnl += t.pnl
                 self.portfolio.day_trades_today += 1
+                # =============================================================================
+                # [MODIFIED 2026-11-04]: Restore Ground-Truth Symbol Daily Profits on Startup
+                # ORIGINAL INTENT: symbol_daily_profits was only restored from serialized risk_state,
+                # which omits trades executed prior to setting checkpointing.
+                # REASON FOR CHANGE: Ensure every closed trade from today directly populates RiskManager's
+                # symbol_daily_profits so banked winners (>= $100) are never ignored or forgotten on restart.
+                # SAFE ROLLBACK: Remove the symbol_daily_profits update block below.
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if hasattr(self, "risk") and self.risk is not None and hasattr(self.risk, "symbol_daily_profits"):
+                    sym_upper = t.symbol.upper()
+                    self.risk.symbol_daily_profits[sym_upper] = self.risk.symbol_daily_profits.get(sym_upper, 0.0) + t.pnl
+                # =============================================================================
                 r = t.r_multiple
                 # =============================================================================
                 # [MODIFIED 2026-11-03]: Synchronize Ground Truth Scratch Threshold with manager.py
