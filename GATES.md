@@ -95,3 +95,7 @@ Scope: Calibrate TrendPullback high-conviction parameters (min_er20=0.35, max_vo
 - [x] C3: Full regression test suite passes with zero regressions.
   CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
   EXPECT: 43 passed
+
+- [x] C4: Standard 3 Backtests (Run 4, Run 3, Run 1) executed and verified with positive cumulative net profit.
+  CHECK: .venv\Scripts\python.exe scratch/verify_standard_3_results.py
+  EXPECT: STANDARD 3 BACKTESTS VERIFIED: +$12,459.79 total profit across all suites!
