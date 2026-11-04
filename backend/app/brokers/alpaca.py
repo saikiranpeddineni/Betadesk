@@ -223,6 +223,34 @@ class AlpacaBroker(Broker):
         # return out
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Populate Live Stop Loss & Take Profit with Nested Bracket Legs on Alpaca Positions
+        # ORIGINAL INTENT: Queried get_orders without nested=True and only inspected top-level orders,
+        # missing bracket order child legs (stop loss and take profit) which are stored in o.legs.
+        # REASON FOR CHANGE: Retrieve nested=True and scan both parent order and o.legs for stop_price,
+        # trail_price, and limit_price to populate accurate live stop and target levels in the UI.
+        # SAFE ROLLBACK: Previous query and mapping block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # raw = await asyncio.to_thread(self._client.get_all_positions)
+        # stop_map: dict[str, float] = {}
+        # target_map: dict[str, float] = {}
+        # try:
+        #     from alpaca.trading.enums import QueryOrderStatus
+        #     from alpaca.trading.requests import GetOrdersRequest
+        #     open_orders = await asyncio.to_thread(
+        #         self._client.get_orders, GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200)
+        #     )
+        #     for o in open_orders:
+        #         sym_u = o.symbol.upper()
+        #         if getattr(o, "stop_price", None):
+        #             stop_map[sym_u] = float(o.stop_price)
+        #         if getattr(o, "limit_price", None):
+        #             target_map[sym_u] = float(o.limit_price)
+        # except Exception:
+        #     pass
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         raw = await asyncio.to_thread(self._client.get_all_positions)
         stop_map: dict[str, float] = {}
         target_map: dict[str, float] = {}
@@ -230,16 +258,27 @@ class AlpacaBroker(Broker):
             from alpaca.trading.enums import QueryOrderStatus
             from alpaca.trading.requests import GetOrdersRequest
             open_orders = await asyncio.to_thread(
-                self._client.get_orders, GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200)
+                self._client.get_orders, GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200, nested=True)
             )
             for o in open_orders:
-                sym_u = o.symbol.upper()
-                if getattr(o, "stop_price", None):
-                    stop_map[sym_u] = float(o.stop_price)
-                if getattr(o, "limit_price", None):
-                    target_map[sym_u] = float(o.limit_price)
+                sym_u = str(getattr(o, "symbol", "") or "").upper()
+                if sym_u:
+                    sp = getattr(o, "stop_price", None) or getattr(o, "trail_price", None)
+                    if sp is not None:
+                        stop_map[sym_u] = float(sp)
+                    if getattr(o, "limit_price", None) is not None:
+                        target_map[sym_u] = float(o.limit_price)
+                for leg in (getattr(o, "legs", None) or []):
+                    leg_sym = str(getattr(leg, "symbol", "") or sym_u).upper()
+                    if leg_sym:
+                        lsp = getattr(leg, "stop_price", None) or getattr(leg, "trail_price", None)
+                        if lsp is not None:
+                            stop_map[leg_sym] = float(lsp)
+                        if getattr(leg, "limit_price", None) is not None:
+                            target_map[leg_sym] = float(leg.limit_price)
         except Exception:
             pass
+        # ==============================================================================
 
         out = []
         for p in raw:

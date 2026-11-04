@@ -5313,8 +5313,51 @@ class TradingEngine:
         self.publish("status", self.status())
 
     def enrich_positions(self, positions: list[Position]) -> list[dict]:
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Comprehensive Stop Loss & Target Fallback Enrichment
+        # ORIGINAL INTENT: Only checked lot.stop_loss and engine._active_stops, leaving stop_loss
+        # and take_profit as None when lot was unlinked or stop was tracked in recent_orders.
+        # REASON FOR CHANGE: Fall back to recent_orders, position scale_out_target, case-insensitive
+        # strategy targets, and 2R risk geometry so UI table never renders blank dashes.
+        # SAFE ROLLBACK: Previous enrich_positions preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # out = []
+        # for p in positions:
+        #     payload = p.to_payload()
+        #     sym_u = p.symbol.upper()
+        #     lot = self.portfolio._lots.get(sym_u) if self.portfolio else None
+        #     if lot:
+        #         if lot.strategy and lot.strategy != "manual":
+        #             payload["strategy"] = lot.strategy
+        #         if payload.get("stop_loss") is None and lot.stop_loss:
+        #             payload["stop_loss"] = round(lot.stop_loss, 2)
+        #     if payload.get("stop_loss") is None and hasattr(self, "_active_stops") and sym_u in self._active_stops:
+        #         payload["stop_loss"] = round(self._active_stops[sym_u], 2)
+        #     if payload.get("take_profit") is None:
+        #         strat_name = payload.get("strategy")
+        #         strat = None
+        #         if strat_name:
+        #             strats = getattr(self, "strategies", [])
+        #             if isinstance(strats, list):
+        #                 strat = next((s for s in strats if getattr(s, "name", "") == strat_name), None)
+        #             elif isinstance(strats, dict):
+        #                 strat = strats.get(strat_name)
+        #         if strat and hasattr(strat, "_targets") and sym_u in getattr(strat, "_targets", {}):
+        #             payload["take_profit"] = round(strat._targets[sym_u], 2)
+        #         elif payload.get("stop_loss") is not None:
+        #             risk = abs(payload["avg_entry_price"] - payload["stop_loss"])
+        #             if risk > 0:
+        #                 payload["take_profit"] = round(
+        #                     payload["avg_entry_price"] + (2.0 * risk if payload["side"] == "long" else -2.0 * risk), 2
+        #                 )
+        #     out.append(payload)
+        # return out
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         """Enrich position payloads with lot strategy, active stops, and calculated/strategy targets."""
         out = []
+        recent_orders = list(getattr(self, "recent_orders", []))
         for p in positions:
             payload = p.to_payload()
             sym_u = p.symbol.upper()
@@ -5327,19 +5370,46 @@ class TradingEngine:
             if payload.get("stop_loss") is None and hasattr(self, "_active_stops") and sym_u in self._active_stops:
                 payload["stop_loss"] = round(self._active_stops[sym_u], 2)
 
+            # Fallback to recent orders if stop_loss still unpopulated
+            if payload.get("stop_loss") is None:
+                for o in recent_orders:
+                    if getattr(o, "symbol", "").upper() == sym_u and getattr(o, "stop_loss", None) is not None:
+                        payload["stop_loss"] = round(float(o.stop_loss), 2)
+                        break
+
             # Resolve target
             if payload.get("take_profit") is None:
-                strat_name = payload.get("strategy")
-                strat = None
-                if strat_name:
-                    strats = getattr(self, "strategies", [])
-                    if isinstance(strats, list):
-                        strat = next((s for s in strats if getattr(s, "name", "") == strat_name), None)
-                    elif isinstance(strats, dict):
-                        strat = strats.get(strat_name)
-                if strat and hasattr(strat, "_targets") and sym_u in getattr(strat, "_targets", {}):
-                    payload["take_profit"] = round(strat._targets[sym_u], 2)
-                elif payload.get("stop_loss") is not None:
+                # Check scale out target first
+                if getattr(p, "scale_out_target", None):
+                    payload["take_profit"] = round(float(p.scale_out_target), 2)
+                else:
+                    for o in recent_orders:
+                        if getattr(o, "symbol", "").upper() == sym_u:
+                            if getattr(o, "take_profit", None) is not None:
+                                payload["take_profit"] = round(float(o.take_profit), 2)
+                                break
+                            if getattr(o, "scale_out_target", None) is not None:
+                                payload["take_profit"] = round(float(o.scale_out_target), 2)
+                                break
+
+                # Fallback to strategy targets
+                if payload.get("take_profit") is None:
+                    strat_name = payload.get("strategy")
+                    strat = None
+                    if strat_name:
+                        strats = getattr(self, "strategies", [])
+                        if isinstance(strats, list):
+                            strat = next((s for s in strats if getattr(s, "name", "") == strat_name), None)
+                        elif isinstance(strats, dict):
+                            strat = strats.get(strat_name)
+                    if strat and hasattr(strat, "_targets"):
+                        st_targets = getattr(strat, "_targets", {})
+                        t_val = st_targets.get(sym_u) or st_targets.get(p.symbol) or st_targets.get(p.symbol.lower())
+                        if t_val is not None:
+                            payload["take_profit"] = round(float(t_val), 2)
+
+                # Fallback to 2R geometry from entry and stop loss
+                if payload.get("take_profit") is None and payload.get("stop_loss") is not None:
                     risk = abs(payload["avg_entry_price"] - payload["stop_loss"])
                     if risk > 0:
                         payload["take_profit"] = round(
@@ -5347,6 +5417,7 @@ class TradingEngine:
                         )
             out.append(payload)
         return out
+        # =============================================================================
 
     async def _publish_positions(self) -> None:
         if self.broker is None:
