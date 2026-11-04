@@ -99,3 +99,21 @@ Scope: Calibrate TrendPullback high-conviction parameters (min_er20=0.35, max_vo
 - [x] C4: Standard 3 Backtests (Run 4, Run 3, Run 1) executed and verified with positive cumulative net profit.
   CHECK: .venv\Scripts\python.exe scratch/verify_standard_3_results.py
   EXPECT: STANDARD 3 BACKTESTS VERIFIED: +$12,459.79 total profit across all suites!
+
+# Gates: Backtest Anomaly Audit & Production Run Readiness (/unlazy)
+
+OWNS: scratch/audit_backtest_anomalies.py, scratch/sync_and_verify_prod_settings.py, scratch/verify_prod_premarket_readiness.py, backend/app/presets/active_settings.json, data/alphadesk.db, GATES.md
+
+Scope: Comprehensive anomaly audit across 765 backtest trades, sync paper risk configuration (disable profit lock, max_open_positions=20, symbol_max_daily_losses=2), reset previous-day session cooldowns, and confirm full pre-market readiness for today's live/paper session.
+
+- [x] P1: Comprehensive anomaly audit of task-260 backtest execution logs confirms 0 unhandled exceptions, 0 catastrophic risk breaches (all trades within $300 risk ceiling), and valid execution telemetry.
+  CHECK: .venv\Scripts\python.exe scratch/audit_backtest_anomalies.py
+  EXPECT: P1 AUDIT PASSED: 765 trades audited across 3 benchmark suites. 0 exceptions, 0 risk breaches, 0 missing exits.
+
+- [x] P2: Production risk parameters synchronized across active_settings.json and data/alphadesk.db (enable_daily_profit_lock=False, max_open_positions=20, symbol_max_daily_losses=2).
+  CHECK: .venv\Scripts\python.exe scratch/sync_and_verify_prod_settings.py
+  EXPECT: P2 VERIFICATION SUCCESS: All risk parameters and session state synchronized!
+
+- [x] P3: Pre-market production readiness verified (clean session date 2026-11-04, empty cooldowns, all strategies registered and enabled).
+  CHECK: .venv\Scripts\python.exe scratch/verify_prod_premarket_readiness.py
+  EXPECT: P3 VERIFICATION SUCCESS: All pre-market production readiness checks confirmed!
