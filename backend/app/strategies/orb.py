@@ -48,6 +48,7 @@ class OpeningRangeBreakout(Strategy):
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     default_params = {
+        "start_time": "09:45",                 # Enforce 09:45 AM ET incubation window (15m RTH range)
         "entry_cutoff_time": "14:30",          # Morning & afternoon expansion window: 9:30 AM - 2:30 PM ET
         "atr_stop_mult": 1.5,                  # Calibrated stop multiplier
         "reward_risk": 2.5,                    # Take profit / scale-out target (2.5R)
@@ -174,6 +175,20 @@ class OpeningRangeBreakout(Strategy):
         last = df.iloc[-1]
         close = float(last["close"])
         now_time = df.index[-1].astimezone(ET).time()
+
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Enforce 09:45 AM ET Opening Range Incubation Gate
+        # ORIGINAL INTENT: Allowed evaluating signals immediately after market open if bars were present.
+        # REASON FOR CHANGE: With premarket bars present, the strategy was evaluating breakdowns as early as
+        # 09:31-09:35 AM ET before the true 15-minute RTH opening range formed. Enforcing start_time >= 09:45 ET
+        # ensures initial market price discovery completes before taking breakout expansion trades.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        start_t = time.fromisoformat(self.params.get("start_time", "09:45"))
+        if now_time < start_t and ctx.position is None:
+            return None
+        # =============================================================================
 
         # --- Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
@@ -585,13 +600,33 @@ class OpeningRangeBreakout(Strategy):
         # Get ATR for risk
         atr = float(last.get("atr14", close * 0.01))
 
-        # We need the ORB high/low to set a structural stop
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Isolate Structural Stop Range to RTH 15m Bars (09:30-16:00 ET)
+        # ORIGINAL INTENT: today_df.iloc[:15] took first 15 bars of day, which were premarket bars when present.
+        # REASON FOR CHANGE: Slicing premarket bars placed stops at arbitrary premarket levels rather than
+        # true regular market opening range high/low. Slicing with between_time("09:30", "16:00") and
+        # requiring len(rth_df) >= 15 strictly binds structural stops to the genuine 15m RTH range.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # We need the ORB high/low to set a structural stop
+        # today_df = df[et_dates == today]
+        # if len(today_df) < 15:
+        #     return None
+        #
+        # or_high = float(today_df["high"].iloc[:15].max())
+        # or_low = float(today_df["low"].iloc[:15].min())
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # We need the ORB high/low to set a structural stop (from true 15m RTH opening range)
         today_df = df[et_dates == today]
-        if len(today_df) < 15:
+        rth_df = today_df.between_time("09:30", "16:00")
+        if len(rth_df) < 15:
             return None
 
-        or_high = float(today_df["high"].iloc[:15].max())
-        or_low = float(today_df["low"].iloc[:15].min())
+        or_high = float(rth_df["high"].iloc[:15].max())
+        or_low = float(rth_df["low"].iloc[:15].min())
+        # =============================================================================
 
         dist_orb = ctx.facts.distance_from_orb_pct
 
@@ -805,11 +840,35 @@ class OpeningRangeBreakout(Strategy):
             # safety_stop = close - self.params["atr_stop_mult"] * atr
             # stop = max(structural_stop, safety_stop)
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-04]: Volatility & Price-Scaled Stop Cushion for ORB Longs
+            # ORIGINAL INTENT: Used static 0.45% cushion. On high-priced stocks ($200+/$500+),
+            # this created razor-thin stops that were whipsawed by single 1-minute noise candles.
+            # REASON FOR CHANGE: Scale minimum cushion by price tier and ATR (0.80% / 1.8x ATR for >=$500,
+            # 0.65% / 1.6x ATR for >=$200, 0.45% / 1.2x ATR base) to prevent false noise stop-outs.
+            # SAFE ROLLBACK: Previous code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # structural_stop = or_low
+            # safety_stop = close - self.params["atr_stop_mult"] * atr
+            # stop = max(structural_stop, safety_stop)
+            # min_stop_cushion = close * 0.0045
+            # stop = min(stop, close - min_stop_cushion)
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             structural_stop = or_low
             safety_stop = close - self.params["atr_stop_mult"] * atr
             stop = max(structural_stop, safety_stop)
-            min_stop_cushion = close * 0.0045
+            if close >= 500.0:
+                min_cushion_pct = 0.0080
+                min_atr_cushion = 1.8 * atr
+            elif close >= 200.0:
+                min_cushion_pct = 0.0065
+                min_atr_cushion = 1.6 * atr
+            else:
+                min_cushion_pct = 0.0045
+                min_atr_cushion = 1.2 * atr
+            min_stop_cushion = max(close * min_cushion_pct, min_atr_cushion)
             stop = min(stop, close - min_stop_cushion)
             # =============================================================================
 
@@ -1033,11 +1092,35 @@ class OpeningRangeBreakout(Strategy):
             # safety_stop = close + self.params["atr_stop_mult"] * atr
             # stop = min(structural_stop, safety_stop)
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-04]: Volatility & Price-Scaled Stop Cushion for ORB Shorts
+            # ORIGINAL INTENT: Used static 0.45% cushion. On high-priced stocks ($200+/$500+ like CAT),
+            # this created razor-thin stops that were whipsawed by single 1-minute noise candles.
+            # REASON FOR CHANGE: Scale minimum cushion by price tier and ATR (0.80% / 1.8x ATR for >=$500,
+            # 0.65% / 1.6x ATR for >=$200, 0.45% / 1.2x ATR base) to prevent false noise stop-outs.
+            # SAFE ROLLBACK: Previous code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # structural_stop = or_high
+            # safety_stop = close + self.params["atr_stop_mult"] * atr
+            # stop = min(structural_stop, safety_stop)
+            # min_stop_cushion = close * 0.0045
+            # stop = max(stop, close + min_stop_cushion)
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             structural_stop = or_high
             safety_stop = close + self.params["atr_stop_mult"] * atr
             stop = min(structural_stop, safety_stop)
-            min_stop_cushion = close * 0.0045
+            if close >= 500.0:
+                min_cushion_pct = 0.0080
+                min_atr_cushion = 1.8 * atr
+            elif close >= 200.0:
+                min_cushion_pct = 0.0065
+                min_atr_cushion = 1.6 * atr
+            else:
+                min_cushion_pct = 0.0045
+                min_atr_cushion = 1.2 * atr
+            min_stop_cushion = max(close * min_cushion_pct, min_atr_cushion)
             stop = max(stop, close + min_stop_cushion)
             # =============================================================================
 

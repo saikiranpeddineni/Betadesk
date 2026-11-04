@@ -641,9 +641,51 @@ class GeminiAgentCouncil:
         #         )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Post-Climax Rollover & Blow-Off Top Defense (MRNA Fix)
+        # ORIGINAL INTENT: Checked only instantaneous vwap_dist > 3.0 for ORB.
+        # REASON FOR CHANGE: If a parabolic gapper already peaked at 6.2 ATR above VWAP (e.g. MRNA at $256)
+        # and then pulls back to $250.47 (2.8 ATR above VWAP), instantaneous vwap_dist <= 3.0 passed,
+        # buying an exhausted post-climax rollover. We reject long ORB/gap entries if session high
+        # exceeded 4.0 ATR above VWAP and price has rolled over > 1.5 ATR from the climax peak.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
+        # if side == "LONG":
+        #     is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback")
+        #
+        #     # Hard 3.0 ATR ceiling for ORB: opening range breakouts stretched > 3.0 ATR from VWAP are chasing
+        #     if strategy == "orb" and vwap_dist > 3.0:
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.92,
+        #             trap_risk="HIGH",
+        #             reason=f"Parabolic exhaustion: ORB price {vwap_dist:.1f} ATR above VWAP exceeds 3.0 ATR ceiling",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="ORB chase trap risk",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
         if side == "LONG":
             is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback")
+
+            # Post-climax rollover defense: reject fading runners that already peaked > 4.0 ATR above VWAP
+            if strategy in ("orb", "gap_and_go") and df is not None and not df.empty:
+                atr_val = float(df.iloc[-1].get("atr14", close * 0.01))
+                session_high = float(df["high"].max())
+                if atr_val > 0 and session_high > close:
+                    peak_vwap_dist = (session_high - vwap) / atr_val if vwap else 0.0
+                    if peak_vwap_dist > 4.0 and (session_high - close) > 1.5 * atr_val:
+                        return GeminiDecision(
+                            verdict="REJECTED",
+                            confidence=0.92,
+                            trap_risk="HIGH",
+                            reason=f"Post-climax rollover: session high reached {peak_vwap_dist:.1f} ATR above VWAP (fading blow-off top)",
+                            recommended_size_multiplier=0.0,
+                            key_observation="Fading blow-off top trap risk",
+                        )
 
             # Hard 3.0 ATR ceiling for ORB: opening range breakouts stretched > 3.0 ATR from VWAP are chasing
             if strategy == "orb" and vwap_dist > 3.0:
@@ -655,6 +697,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="ORB chase trap risk",
                 )
+        # =============================================================================
 
             # Hard 4.0 ATR unconditional ceiling for all longs, and 3.5 ATR for non-runners or low-volume runners
             if (

@@ -195,23 +195,78 @@ class AlpacaBroker(Broker):
     # =============================================================================
 
     async def positions(self) -> list[Position]:
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Populate Live Stop Loss & Take Profit on Alpaca Positions
+        # ORIGINAL INTENT: Only fetched get_all_positions, which omits resting stop & limit orders.
+        # This resulted in Position(stop_loss=None, take_profit=None), rendering blank dashes in the UI.
+        # REASON FOR CHANGE: Cross-reference open resting orders to map live stop_price and limit_price
+        # (with 2R target fallback) onto Position domain objects so UI and consumers show active stops/targets.
+        # SAFE ROLLBACK: Previous loop preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # raw = await asyncio.to_thread(self._client.get_all_positions)
+        # out = []
+        # for p in raw:
+        #     qty = float(p.qty)
+        #     if str(p.side) == "PositionSide.SHORT" or qty < 0:
+        #         qty = -abs(qty)
+        #     out.append(
+        #         Position(
+        #             symbol=p.symbol,
+        #             qty=qty,
+        #             avg_entry_price=float(p.avg_entry_price),
+        #             market_price=float(p.current_price or p.avg_entry_price),
+        #             strategy="alpaca",
+        #             trail_stop_dist=self._trail_meta.get(p.symbol.upper()),
+        #         )
+        #     )
+        # return out
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         raw = await asyncio.to_thread(self._client.get_all_positions)
+        stop_map: dict[str, float] = {}
+        target_map: dict[str, float] = {}
+        try:
+            from alpaca.trading.enums import QueryOrderStatus
+            from alpaca.trading.requests import GetOrdersRequest
+            open_orders = await asyncio.to_thread(
+                self._client.get_orders, GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=200)
+            )
+            for o in open_orders:
+                sym_u = o.symbol.upper()
+                if getattr(o, "stop_price", None):
+                    stop_map[sym_u] = float(o.stop_price)
+                if getattr(o, "limit_price", None):
+                    target_map[sym_u] = float(o.limit_price)
+        except Exception:
+            pass
+
         out = []
         for p in raw:
             qty = float(p.qty)
             if str(p.side) == "PositionSide.SHORT" or qty < 0:
                 qty = -abs(qty)
+            sym_u = p.symbol.upper()
+            entry_px = float(p.avg_entry_price)
+            stop_px = stop_map.get(sym_u)
+            target_px = target_map.get(sym_u)
+            if target_px is None and stop_px is not None:
+                risk = abs(entry_px - stop_px)
+                target_px = round(entry_px + (2.0 * risk if qty > 0 else -2.0 * risk), 2)
             out.append(
                 Position(
                     symbol=p.symbol,
                     qty=qty,
-                    avg_entry_price=float(p.avg_entry_price),
+                    avg_entry_price=entry_px,
                     market_price=float(p.current_price or p.avg_entry_price),
                     strategy="alpaca",
-                    trail_stop_dist=self._trail_meta.get(p.symbol.upper()),
+                    stop_loss=stop_px,
+                    take_profit=target_px,
+                    trail_stop_dist=self._trail_meta.get(sym_u),
                 )
             )
         return out
+        # =============================================================================
 
     async def open_orders(self) -> list[Order]:
         from alpaca.trading.enums import QueryOrderStatus
@@ -942,12 +997,40 @@ class AlpacaBroker(Broker):
                     if "limit" in _resolve_type(o.type) and getattr(o, "limit_price", None):
                         current_take = float(o.limit_price)
 
+                # =============================================================================
+                # [MODIFIED 2026-11-04]: Cancel Stale Partially-Filled Entry Remnants to Unlock Shares
+                # ORIGINAL INTENT: Only cancelled all_protective orders, strictly excluding own_entries.
+                # REASON FOR CHANGE: If an entry order was PARTIALLY_FILLED (e.g. PLTR 111 of 125 filled),
+                # Alpaca held all filled shares against the open remnant order, rejecting all stop placement
+                # attempts with "insufficient qty available for order". Cancelling partially filled entry
+                # remnants unencumbers the filled shares so broker stops land immediately.
+                # SAFE ROLLBACK: Previous cancellation loop preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # for o in all_protective:
+                #     try:
+                #         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
+                #     except Exception:  # noqa: BLE001
+                #         pass
+                # await asyncio.sleep(0.15)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 for o in all_protective:
                     try:
                         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
                     except Exception:  # noqa: BLE001
                         pass
+                # Also cancel any partially filled entry orders that hold position shares
+                for eo in raw:
+                    eo_status = str(getattr(eo, "status", "")).lower()
+                    if "partially" in eo_status:
+                        applog.info("broker.alpaca", f"{symbol}: Cancelling stale partially filled entry ({eo.id}) to unencumber position shares for protective stop")
+                        try:
+                            await asyncio.to_thread(self._client.cancel_order_by_id, str(eo.id))
+                        except Exception:  # noqa: BLE001
+                            pass
                 await asyncio.sleep(0.15)
+                # =============================================================================
 
                 if qty >= 1:
                     placed = False

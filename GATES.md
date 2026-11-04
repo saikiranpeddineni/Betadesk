@@ -117,3 +117,69 @@ Scope: Comprehensive anomaly audit across 765 backtest trades, sync paper risk c
 - [x] P3: Pre-market production readiness verified (clean session date 2026-11-04, empty cooldowns, all strategies registered and enabled).
   CHECK: .venv\Scripts\python.exe scratch/verify_prod_premarket_readiness.py
   EXPECT: P3 VERIFICATION SUCCESS: All pre-market production readiness checks confirmed!
+
+# Gates: ORB RTH Isolation, Premarket Pollution Elimination & Opening Window Defense (/unlazy)
+
+OWNS: backend/app/strategies/events.py, backend/app/strategies/orb.py, GATES.md, scratch/verify_orb_rth_isolation.py, scratch/verify_nov4_replay_elimination.py
+
+Scope: Isolate Opening Range calculation in events.py and orb.py to Regular Trading Hours (09:30-16:00 ET), eliminate premarket bar pollution, enforce 09:45 ET incubation boundary for ORB, and verify non-regression across existing unit and regression tests.
+
+- [x] R1: events.py and orb.py isolate RTH (09:30-16:00 ET) bars and require len(rth_df) >= 15 before computing ORB levels.
+  CHECK: .venv\Scripts\python.exe scratch/verify_orb_rth_isolation.py
+  EXPECT: ORB RTH ISOLATION VERIFICATION PASSED: Premarket pollution eliminated, 09:45 ET incubation enforced, true RTH 15m range verified!
+
+- [x] R2: Strategy unit tests and upgrades pass with zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_strategies.py backend/tests/test_strategy_upgrades.py
+  EXPECT: 23 passed
+
+- [x] R3: Core risk and execution regression test suites pass with zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
+  EXPECT: 43 passed
+
+- [x] R4: Replay on live Nov 4 bars confirms 0 premature whipsaw signals generated during 09:30-09:44 ET on NVDA, MU, and INTC.
+  CHECK: .venv\Scripts\python.exe scratch/verify_nov4_replay_elimination.py
+  EXPECT: ALL 4 PREMATURE NOV 4 WHIPSAW TRADES (NVDA short, MU short, INTC short) CONFIRMED ELIMINATED!
+
+# Gates: Volatility-Aware Stop Sizing & Parabolic Blow-Off Protection (/unlazy)
+
+OWNS: backend/app/strategies/orb.py, backend/app/ai/gemini_agent.py, backend/app/brokers/alpaca.py, GATES.md, scratch/verify_orb_stop_cushion.py, scratch/verify_mrna_post_climax_gate.py, scratch/verify_alpaca_partially_filled_cleanup.py
+
+Scope: Calibrate volatility-aware stop geometry for high-priced stocks in ORB (CAT fix), eliminate post-climax blow-off rollover chasing in Gemini Quant Council (MRNA fix), and auto-cancel stale partially-filled entry remnants in Alpaca broker (PLTR fix).
+
+- [x] S1: ORB stop geometry incorporates volatility and price-scaled minimum cushion (>=0.75% for stocks >=$500) preventing 1-minute noise stop-outs.
+  CHECK: .venv\Scripts\python.exe scratch/verify_orb_stop_cushion.py
+  EXPECT: ORB STOP CUSHION VERIFICATION PASSED: High-priced stock volatility cushion verified!
+
+- [x] S2: Deterministic quant council rejects long ORB entries if session peak extended >4.0 ATR above VWAP (preventing catching post-climax fading traps).
+  CHECK: .venv\Scripts\python.exe scratch/verify_mrna_post_climax_gate.py
+  EXPECT: MRNA POST-CLIMAX GATE VERIFICATION PASSED: Exhausted blow-off tops rejected, normal breakouts approved!
+
+- [x] S3: Alpaca broker update_stop_loss auto-cancels partially filled entry remnants to unencumber position shares for broker-side stop placement.
+  CHECK: .venv\Scripts\python.exe scratch/verify_alpaca_partially_filled_cleanup.py
+  EXPECT: ALPACAPARTIALFILL CLEANUP VERIFICATION PASSED: Stale partially filled entries auto-cancelled to unlock stop placement!
+
+- [x] S4: Full regression test suite passes with zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
+  EXPECT: 43 passed
+
+# Gates: UI Position Stop & Target Enrichment (/unlazy)
+
+OWNS: backend/app/brokers/alpaca.py, backend/app/core/engine.py, backend/app/api/routes.py, GATES.md, scratch/test_position_enrichment.py, scratch/verify_ui_stops_targets.py
+
+Scope: Enrich positions in AlpacaBroker, TradingEngine._publish_positions, and GET /api/positions with live resting stop orders, active synthetic stops, lot intent, and strategy take-profit targets so the Positions table never shows blank/dash values.
+
+- [x] U1: AlpacaBroker.positions queries open orders and populates stop_loss and take_profit on Position domain objects.
+  CHECK: .venv\Scripts\python.exe scratch/verify_ui_stops_targets.py --broker
+  EXPECT: U1 BROKER POSITIONS ENRICHMENT VERIFIED
+
+- [x] U2: TradingEngine._publish_positions and GET /api/positions enrich payloads with _active_stops and strategy targets.
+  CHECK: .venv\Scripts\python.exe scratch/verify_ui_stops_targets.py --engine
+  EXPECT: U2 ENGINE & API POSITIONS ENRICHMENT VERIFIED
+
+- [x] U3: Full regression test suite passes with zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_strategies.py backend/tests/test_strategy_upgrades.py backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
+  EXPECT: 66 passed
+
+
+
+

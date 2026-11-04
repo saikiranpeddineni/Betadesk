@@ -156,18 +156,35 @@ async def get_quotes(request: Request) -> list[dict]:
 
 @router.get("/positions")
 async def get_positions(request: Request) -> list[dict]:
+    # =============================================================================
+    # [MODIFIED 2026-11-04]: Enrich GET /positions with Live Stops & Targets
+    # ORIGINAL INTENT: Only enriched lot.strategy, returning null stop_loss and take_profit
+    # on REST calls upon page load/refresh, rendering blank dashes in the UI table.
+    # REASON FOR CHANGE: Cross-reference engine._active_stops, lot.stop_loss, strategy targets,
+    # and 2R risk geometry so initial page load and refreshes display live stops and targets.
+    # SAFE ROLLBACK: Previous loop preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # engine = _engine(request)
+    # if engine.broker is None:
+    #     return []
+    # positions = await engine.broker.positions()
+    # out = []
+    # for p in positions:
+    #     payload = p.to_payload()
+    #     lot = engine.portfolio._lots.get(p.symbol.upper())
+    #     if lot:
+    #         payload["strategy"] = lot.strategy
+    #     out.append(payload)
+    # return out
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     engine = _engine(request)
     if engine.broker is None:
         return []
     positions = await engine.broker.positions()
-    out = []
-    for p in positions:
-        payload = p.to_payload()
-        lot = engine.portfolio._lots.get(p.symbol.upper())
-        if lot:
-            payload["strategy"] = lot.strategy
-        out.append(payload)
-    return out
+    return engine.enrich_positions(positions)
+    # =============================================================================
 
 
 @router.post("/positions/{symbol}/close")

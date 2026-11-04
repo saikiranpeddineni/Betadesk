@@ -111,7 +111,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         if engine.broker is not None:
             try:
-                bootstrap["positions"] = [p.to_payload() for p in await engine.broker.positions()]
+                # =============================================================================
+                # [MODIFIED 2026-11-04]: Enrich bootstrap positions with live stops & targets
+                # ORIGINAL INTENT: bootstrap only used raw p.to_payload(), leaving stop_loss & take_profit None on initial load.
+                # REASON FOR CHANGE: Use engine.enrich_positions so initial WebSocket bootstrap contains stops and targets.
+                # SAFE ROLLBACK: bootstrap["positions"] = [p.to_payload() for p in await engine.broker.positions()]
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # bootstrap["positions"] = [p.to_payload() for p in await engine.broker.positions()]
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                bootstrap["positions"] = engine.enrich_positions(await engine.broker.positions())
+                # =============================================================================
                 account = await engine.broker.account()
                 day_pnl = engine.portfolio.day_pnl(account.equity) if engine.portfolio else 0.0
                 base_eq = (engine.portfolio.session_start_equity or account.equity or 1.0) if engine.portfolio else 1.0

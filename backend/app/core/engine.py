@@ -5312,6 +5312,42 @@ class TradingEngine:
             self.publish("metrics", self.metrics_payload())
         self.publish("status", self.status())
 
+    def enrich_positions(self, positions: list[Position]) -> list[dict]:
+        """Enrich position payloads with lot strategy, active stops, and calculated/strategy targets."""
+        out = []
+        for p in positions:
+            payload = p.to_payload()
+            sym_u = p.symbol.upper()
+            lot = self.portfolio._lots.get(sym_u) if self.portfolio else None
+            if lot:
+                if lot.strategy and lot.strategy != "manual":
+                    payload["strategy"] = lot.strategy
+                if payload.get("stop_loss") is None and lot.stop_loss:
+                    payload["stop_loss"] = round(lot.stop_loss, 2)
+            if payload.get("stop_loss") is None and hasattr(self, "_active_stops") and sym_u in self._active_stops:
+                payload["stop_loss"] = round(self._active_stops[sym_u], 2)
+
+            # Resolve target
+            if payload.get("take_profit") is None:
+                strat_name = payload.get("strategy")
+                strat = None
+                if strat_name:
+                    strats = getattr(self, "strategies", [])
+                    if isinstance(strats, list):
+                        strat = next((s for s in strats if getattr(s, "name", "") == strat_name), None)
+                    elif isinstance(strats, dict):
+                        strat = strats.get(strat_name)
+                if strat and hasattr(strat, "_targets") and sym_u in getattr(strat, "_targets", {}):
+                    payload["take_profit"] = round(strat._targets[sym_u], 2)
+                elif payload.get("stop_loss") is not None:
+                    risk = abs(payload["avg_entry_price"] - payload["stop_loss"])
+                    if risk > 0:
+                        payload["take_profit"] = round(
+                            payload["avg_entry_price"] + (2.0 * risk if payload["side"] == "long" else -2.0 * risk), 2
+                        )
+            out.append(payload)
+        return out
+
     async def _publish_positions(self) -> None:
         if self.broker is None:
             return
@@ -5319,14 +5355,28 @@ class TradingEngine:
             positions = await self.broker.positions()
         except Exception:  # noqa: BLE001
             return
-        out = []
-        for p in positions:
-            payload = p.to_payload()
-            lot = self.portfolio._lots.get(p.symbol.upper())
-            if lot:
-                payload["strategy"] = lot.strategy
-            out.append(payload)
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Enrich Positions Broadcast with Live Stops & Targets
+        # ORIGINAL INTENT: Only enriched lot.strategy, leaving stop_loss and take_profit as None
+        # when broker position omitted them, broadcasting blank dashes to the UI over WebSocket.
+        # REASON FOR CHANGE: Cross-reference engine._active_stops, lot.stop_loss, strategy targets,
+        # and 2R risk geometry so the frontend Positions table displays live, accurate stops and targets.
+        # SAFE ROLLBACK: Previous loop preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # out = []
+        # for p in positions:
+        #     payload = p.to_payload()
+        #     lot = self.portfolio._lots.get(p.symbol.upper())
+        #     if lot:
+        #         payload["strategy"] = lot.strategy
+        #     out.append(payload)
+        # self.publish("positions", out)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        out = self.enrich_positions(positions)
         self.publish("positions", out)
+        # =============================================================================
 
     def quotes_payload(self) -> list[dict]:
         if self.data is None:

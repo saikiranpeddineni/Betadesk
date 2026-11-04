@@ -60,10 +60,28 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
         if prev_close > 0:
             gap_pct = (today_open - prev_close) / prev_close * 100.0
 
-    # ORB calculations (assuming 15min)
+    # =============================================================================
+    # [MODIFIED 2026-11-04]: Isolate Opening Range Calculation to Regular Trading Hours (09:30-16:00 ET)
+    # ORIGINAL INTENT: today_df.iloc[:15] assumed today_df started at 09:30 AM ET market open.
+    # REASON FOR CHANGE: Live feeds (Alpaca) load premarket bars from 08:00 AM ET. Taking iloc[:15]
+    # sliced 08:00-08:54 AM premarket bars, causing false ORB breakdown signals at 09:34-09:37 ET
+    # that shorted the bottom of the opening drive into a +4 point SPY rip. Filtering to RTH bars
+    # and requiring len(rth_df) >= 15 ensures only the true 09:30-09:45 AM ET range is established.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # # ORB calculations (assuming 15min)
+    # today_df = df[et_dates == today]
+    # or_high = float(today_df["high"].iloc[:15].max()) if len(today_df) >= 15 else None
+    # or_low = float(today_df["low"].iloc[:15].min()) if len(today_df) >= 15 else None
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    # ORB calculations (true 15min Regular Trading Hours opening range: 09:30 - 09:44:59 ET)
     today_df = df[et_dates == today]
-    or_high = float(today_df["high"].iloc[:15].max()) if len(today_df) >= 15 else None
-    or_low = float(today_df["low"].iloc[:15].min()) if len(today_df) >= 15 else None
+    rth_df = today_df.between_time("09:30", "16:00")
+    or_high = float(rth_df["high"].iloc[:15].max()) if len(rth_df) >= 15 else None
+    or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
+    # =============================================================================
 
     dist_orb = None
     if or_high and or_low:
