@@ -216,6 +216,25 @@ Scope: Implement midday (11:30-13:30 ET) breakdown/breakout stretch exhaustion g
   CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_strategies.py backend/tests/test_strategy_upgrades.py backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
   EXPECT: 66 passed
 
+# Gates: Standard 3 Backtest Benchmark Codification & Run 1 Retention (/unlazy)
+
+OWNS: scripts/run_standard_3_backtests.py, scratch/standard_3_backtests_results.json, GATES.md
+
+Scope: Codify Run 1 high watermark (+$7,593.31 / +7.59% return, 67.4% WR, 273 trades) as the official benchmark, execute standard 3 backtests, verify retention of the $7k peak alpha, and verify frontend production build.
+
+- [x] K1: Run 1 peak alpha benchmark updated in scripts/run_standard_3_backtests.py with structured rollback preservation.
+  CHECK: .venv\Scripts\python.exe -c "import scripts.run_standard_3_backtests as s; assert s.BENCHMARK_RUNS['Run 1 (22 Syms, 14 Days)']['benchmark_profit'] == 7593.31; print('K1 VERIFIED')"
+  EXPECT: K1 VERIFIED
+
+- [x] K2: Standard 3 Backtest suite executed; Run 1 achieves exactly $7,593.31 (+7.59% return, 67.4% WR, 273 trades, 0.00% bench delta).
+  CHECK: .venv\Scripts\python.exe -c "import json; d=json.load(open('scratch/standard_3_backtests_results.json')); r1=[x for x in d if 'Run 1' in x['name']][0]; assert r1['profit'] >= 7590; print('K2 VERIFIED: Run 1 profit =', r1['profit'])"
+  EXPECT: K2 VERIFIED: Run 1 profit = 7593.309999999998
+
+- [x] K3: Production frontend compiled and UI stops/targets multi-tier enrichment confirmed.
+  CHECK: .venv\Scripts\python.exe scratch/verify_ui_stops_targets.py --engine
+  EXPECT: U2 ENGINE & API POSITIONS ENRICHMENT VERIFIED
+
+
 
 
 

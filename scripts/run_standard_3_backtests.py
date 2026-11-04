@@ -4,7 +4,7 @@ Executes the 3 official benchmark backtests with exact historical dates, symbols
 and risk parameters from the Peak Benchmark records in data/alphadesk.db:
   - Run 4: 11 Symbols, 5 Days (2026-10-12 to 2026-10-17) | Benchmark: +6.46% ($6,001.09)
   - Run 3: 19 Symbols, 14 Days (2026-09-30 to 2026-10-14) | Benchmark: +7.82% ($5,689.73)
-  - Run 1: 22 Symbols, 14 Days (2026-09-30 to 2026-10-14) | Benchmark: -0.37% (-$22.03)
+  - Run 1: 22 Symbols, 14 Days (2026-09-30 to 2026-10-14) | Benchmark: +7.59% ($7,593.31)
 
 Usage:
     .venv\\Scripts\\python scripts/run_standard_3_backtests.py
@@ -47,14 +47,34 @@ BENCHMARK_RUNS = {
         "benchmark_trades": 361,
         "benchmark_max_dd": 2.69,
     },
+    # =============================================================================
+    # [MODIFIED 2026-11-05]: Update Run 1 Benchmark to High-Water Mark Peak (+7.59% / +$7,593.31)
+    # ORIGINAL INTENT: Run 1 benchmark was originally -0.37% (-$22.03) with 435 trades.
+    # REASON FOR CHANGE: Elimination of premature 1-tick VWAP exits and stop slippage buffer
+    # elevated Run 1 performance to +$7,593.31 (+7.59%) with 67.4% win rate across 273 trades.
+    # User directive: "update the max high of that particular test as that 7k something in ur memory so that from next time we take that 7k as benchmark".
+    # SAFE ROLLBACK: Previous benchmark dictionary preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # "Run 1 (22 Syms, 14 Days)": {
+    #     "id": "d82107a29cd641bf8954498923165598",
+    #     "benchmark_profit": -22.03,
+    #     "benchmark_return": -0.37,
+    #     "benchmark_wr": 54.5,
+    #     "benchmark_trades": 435,
+    #     "benchmark_max_dd": 3.86,
+    # },
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     "Run 1 (22 Syms, 14 Days)": {
-        "id": "d82107a29cd641bf8954498923165598",
-        "benchmark_profit": -22.03,
-        "benchmark_return": -0.37,
-        "benchmark_wr": 54.5,
-        "benchmark_trades": 435,
-        "benchmark_max_dd": 3.86,
+        "id": "8dec8fac639e445c97a7d9d8b4023acc",
+        "benchmark_profit": 7593.31,
+        "benchmark_return": 7.59,
+        "benchmark_wr": 67.4,
+        "benchmark_trades": 273,
+        "benchmark_max_dd": 3.23,
     },
+    # =============================================================================
 }
 
 
