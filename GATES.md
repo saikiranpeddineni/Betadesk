@@ -180,6 +180,42 @@ Scope: Enrich positions in AlpacaBroker, TradingEngine._publish_positions, and G
   CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_strategies.py backend/tests/test_strategy_upgrades.py backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
   EXPECT: 66 passed
 
+# Gates: Forensic Midday Drawdown Analysis (INTC, SNOW, LRCX) & Profit Preservation (/unlazy)
+
+OWNS: scratch/audit_midday_drawdown_forensics.py, scratch/audit_macro_squeeze_correlation.py, scratch/audit_profit_lock_and_reentry.py, GATES.md
+
+Scope: Comprehensive forensic investigation into how session P&L retreated from peak ~$1,000 to $300-$400, analyzing the specific mechanics, timing, macro index squeeze, extension traps, and re-entry policies on INTC, SNOW, LRCX, and RKLB.
+
+- [x] D1: Forensic audit reconstructing session equity curve, peak P&L ($790.12 realized, >$1,000 unrealized), and exact trade losses for INTC, SNOW, LRCX, and RKLB.
+  CHECK: .venv\Scripts\python.exe scratch/audit_midday_drawdown_forensics.py
+  EXPECT: MIDDAY FORENSIC AUDIT COMPLETE
+
+- [x] D2: Macro correlation audit proving SPY staged a +$5.54 (+0.73%) midday short squeeze (11:28-11:55 ET) directly clashing with bottom-tick short entries in LRCX, SNOW, and INTC.
+  CHECK: .venv\Scripts\python.exe scratch/audit_macro_squeeze_correlation.py
+  EXPECT: MACRO SQUEEZE CORRELATION AUDIT COMPLETE
+
+- [x] D3: Risk policy audit quantifying the impact of disabled daily profit lock (giveback protection) and zero-minute win cooldown on INTC re-entry churn.
+  CHECK: .venv\Scripts\python.exe scratch/audit_profit_lock_and_reentry.py
+  EXPECT: PROFIT LOCK AND REENTRY AUDIT COMPLETE
+
+# Gates: Midday Drawdown Prevention & Banked Profit Protection (/unlazy)
+
+OWNS: backend/app/strategies/orb.py, backend/app/ai/gemini_agent.py, backend/app/risk/manager.py, scratch/verify_midday_exhaustion_gate.py, scratch/verify_winner_midday_protection.py, GATES.md
+
+Scope: Implement midday (11:30-13:30 ET) breakdown/breakout stretch exhaustion gate (cap at 3.0 ATR from VWAP) and winning ticker midday rest gate (protecting banked profits from midday churn), and verify full regression suite.
+
+- [x] M1: Midday stretch exhaustion gate in ORB and Gemini Quant Council rejects midday entries >3.0 ATR from VWAP (eliminating bottom-tick flush shorts like LRCX and late flushes like SNOW).
+  CHECK: .venv\Scripts\python.exe scratch/verify_midday_exhaustion_gate.py
+  EXPECT: MIDDAY EXHAUSTION GATE VERIFIED
+
+- [x] M2: Prior intraday winner midday rest gate protects banked winners (>=1.0R or >=$100) from lunch chop re-entries (eliminating INTC #6 -$293 loss at 12:03 ET).
+  CHECK: .venv\Scripts\python.exe scratch/verify_winner_midday_protection.py
+  EXPECT: WINNER MIDDAY PROTECTION VERIFIED
+
+- [x] M3: Full regression test suite passes with zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_strategies.py backend/tests/test_strategy_upgrades.py backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
+  EXPECT: 66 passed
+
 
 
 

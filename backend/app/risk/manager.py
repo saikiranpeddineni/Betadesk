@@ -134,6 +134,8 @@ class RiskManager:
         # Cumulative session tracking for daily trade quotas and hard lockout
         self.symbol_daily_trades: dict[str, int] = {}
         self.symbol_daily_losses: dict[str, int] = {}
+        # Cumulative session profits per symbol to protect banked winners from lunch churn
+        self.symbol_daily_profits: dict[str, float] = {}
         self._session_peak_pnl: float = 0.0
         self._pdt_warned = False
         self._blocked_windows: list[tuple[time, time]] | None = None
@@ -222,6 +224,7 @@ class RiskManager:
             "symbol_loss_streaks": dict(self.symbol_loss_streaks),
             "symbol_daily_trades": dict(self.symbol_daily_trades),
             "symbol_daily_losses": dict(self.symbol_daily_losses),
+            "symbol_daily_profits": dict(self.symbol_daily_profits),
             "live_mover_symbols": list(self.live_mover_symbols),
             "pdt_warned": self._pdt_warned,
         }
@@ -368,6 +371,8 @@ class RiskManager:
                 self.symbol_daily_trades.update(data["symbol_daily_trades"])
             if data.get("symbol_daily_losses"):
                 self.symbol_daily_losses.update(data["symbol_daily_losses"])
+            if data.get("symbol_daily_profits"):
+                self.symbol_daily_profits.update(data["symbol_daily_profits"])
             if data.get("live_mover_symbols"):
                 self.live_mover_symbols.update(data["live_mover_symbols"])
         else:
@@ -376,6 +381,7 @@ class RiskManager:
             self._session_peak_pnl = 0.0
             self.symbol_daily_trades.clear()
             self.symbol_daily_losses.clear()
+            self.symbol_daily_profits.clear()
             # On fresh session, symbol_loss_streaks is empty or reconstructed exclusively from today's ground truth trades
         # =============================================================================
 
@@ -456,6 +462,8 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
+        if trade.pnl > 0 and not is_scratch:
+            self.symbol_daily_profits[symbol] = self.symbol_daily_profits.get(symbol, 0.0) + trade.pnl
         # =============================================================================
 
         if trade.pnl <= 0 and not is_scratch:
@@ -562,6 +570,7 @@ class RiskManager:
         self.symbol_loss_streaks.clear()
         self.symbol_daily_trades.clear()
         self.symbol_daily_losses.clear()
+        self.symbol_daily_profits.clear()
         self._session_peak_pnl = 0.0
         self.daily_halt_reason = ""
 
@@ -923,6 +932,22 @@ class RiskManager:
         if now is not None or not getattr(self.clock, "always_open", False):
             now_dt = now or datetime.now(UTC)
             local_t = now_dt.astimezone(ET).time()
+            # =============================================================================
+            # [MODIFIED 2026-11-04]: Banked Winner Midday Rest Gate (11:30 - 13:30 ET)
+            # ORIGINAL INTENT: Allowed winning tickers to re-enter continuously throughout the session.
+            # REASON FOR CHANGE: Forensic audit proved tickers with massive morning wins (e.g. INTC +$313)
+            # re-entered during midday lunch chop (12:03 ET) and gave back all profits (-$293 loss).
+            # When a ticker has banked >= $100.00 profit, lock out re-entries during 11:30-13:30 ET lunch chop.
+            # SAFE ROLLBACK: Remove the check below.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            banked_win = self.symbol_daily_profits.get(symbol, 0.0)
+            if time(11, 30) <= local_t <= time(13, 30) and banked_win >= 100.0:
+                return RiskDecision(
+                    False,
+                    f"Banked winner protection: {symbol} has already banked +${banked_win:.2f} today -- midday re-entry during 11:30-13:30 ET lunch chop is locked out to protect daily gains",
+                )
+            # =============================================================================
             for start_t, end_t in self._blocked_entry_windows():
                 if start_t <= local_t <= end_t:
                     # =============================================================================

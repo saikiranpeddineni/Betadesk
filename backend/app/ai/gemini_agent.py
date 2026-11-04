@@ -817,11 +817,33 @@ class GeminiAgentCouncil:
             #         is_exhausted = True
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-04]: Midday (11:30 - 13:30 ET) Exhaustion & Extension Cap
+            # ORIGINAL INTENT: Allowed bear runners (orb, momentum) to stretch to -12.0 ATR throughout the day.
+            # REASON FOR CHANGE: Forensic audit proved that selling into breakdowns >3.0 ATR from VWAP
+            # during 11:30 - 13:30 ET lunch chop results in selling the absolute bottom tick (e.g. LRCX down 4.1 ATR
+            # at 11:40 ET, -$216 loss) right before a mean-reversion short squeeze. During midday chop, cap stretch at -3.0 ATR.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_bear_runner = strategy in ("bear_momentum", "momentum", "news_breakout", "orb")
+            # is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
+            # is_exhausted = False
+            # if is_bear_runner:
+            #     if vwap_dist < -12.0 or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+            #         is_exhausted = True
+            # else:
+            #     if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+            #         is_exhausted = True
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             is_bear_runner = strategy in ("bear_momentum", "momentum", "news_breakout", "orb")
             is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
             is_exhausted = False
             if is_bear_runner:
-                if vwap_dist < -12.0 or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+                if t.get("is_midday") and vwap_dist < -3.0:
+                    is_exhausted = True
+                elif vwap_dist < -12.0 or (vwap_dist < -4.5 and (rsi14 < 20.0 or t.get("is_midday")) and not is_penny_liquidation):
                     is_exhausted = True
             else:
                 if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
@@ -1425,6 +1447,26 @@ class GeminiAgentCouncil:
         # }
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        is_midday = False
+        if not df.empty:
+            last_ts = df.index[-1]
+            try:
+                import pytz
+                from datetime import time as dt_time
+                ET_TZ = pytz.timezone("US/Eastern")
+                if hasattr(last_ts, "tz_convert"):
+                    ts_et = last_ts.tz_convert(ET_TZ).time()
+                elif hasattr(last_ts, "astimezone"):
+                    ts_et = last_ts.astimezone(ET_TZ).time()
+                elif hasattr(last_ts, "time"):
+                    ts_et = last_ts.time()
+                else:
+                    ts_et = None
+                if ts_et is not None:
+                    is_midday = (dt_time(11, 30) <= ts_et <= dt_time(13, 30))
+            except Exception:
+                pass
+
         from app.indicators.ta import extract_premarket_levels
         pm_info = extract_premarket_levels(df)
         pm_h = pm_info.get("pm_high")
@@ -1482,6 +1524,7 @@ class GeminiAgentCouncil:
             "bounce_pm_support": bounce_pm_support,
             "is_pm_breakout": is_pm_breakout,
             "is_pm_breakdown": is_pm_breakdown,
+            "is_midday": is_midday,
         }
         # =============================================================================
 

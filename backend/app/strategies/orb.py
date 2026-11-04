@@ -739,8 +739,24 @@ class OpeningRangeBreakout(Strategy):
         # max_stretch_atr = float(self.params.get("max_stretch_atr", 6.0) or 6.0)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Midday (11:30 - 13:30 ET) Exhaustion Gate
+        # ORIGINAL INTENT: max_stretch_atr was 10.0 throughout the entire session.
+        # REASON FOR CHANGE: Forensic audit proved that selling into breakdowns >3.0 ATR from VWAP
+        # during 11:30 - 13:30 ET lunch chop results in selling the absolute bottom tick (e.g. LRCX down 4.1 ATR
+        # at 11:40 ET, -$216 loss) right before a mean-reversion short squeeze. During 11:30-13:30 ET,
+        # cap max_stretch_atr to 3.0 ATR.
+        # SAFE ROLLBACK: Set max_stretch_atr = 10.0 unconditionally.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_dist_orb = float(self.params.get("max_dist_orb_atr", 0.0) or 0.0)
+        # max_stretch_atr = float(self.params.get("max_stretch_atr", 10.0) or 10.0)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         max_dist_orb = float(self.params.get("max_dist_orb_atr", 0.0) or 0.0)
         max_stretch_atr = float(self.params.get("max_stretch_atr", 10.0) or 10.0)
+        if time(11, 30) <= now_time <= time(13, 30):
+            max_stretch_atr = min(max_stretch_atr, float(self.params.get("midday_max_stretch_atr", 3.0)))
         # =============================================================================
 
         # =============================================================================
