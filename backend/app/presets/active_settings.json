@@ -93,12 +93,12 @@
     "trend_pullback": {
       "enabled": true,
       "params": {
-        "min_er20": 0.25,
-        "max_vol_z": 1.2,
-        "min_wick_ratio": 0.15,
+        "min_er20": 0.35,
+        "max_vol_z": 0.8,
+        "min_wick_ratio": 0.3,
         "reward_risk": 2.5,
         "stop_atr_buffer": 0.75,
-        "start_time": "10:00",
+        "start_time": "10:15",
         "end_time": "15:30"
       }
     },

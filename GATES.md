@@ -67,3 +67,31 @@ Scope: Implement penny stock spread-cushioned stop adjustments, sync live databa
 - [x] B4: Live engine execution logs for today (data/logs/alphadesk.log) analyzed and reported.
   CHECK: .venv\Scripts\python.exe scratch/inspect_live_db.py
   EXPECT: Trades TODAY (2026-11-03)
+
+# Gates: Forensic Trade & Minute-by-Minute Session Audit (/unlazy)
+
+OWNS: scratch/verify_forensic_gates.py, scratch/trade_evaluations_nov3.json, scratch/symbol_profiles_nov3.json, GATES.md
+
+Scope: Complete forensic analysis of every trade and minute-by-minute session analysis for Nov 3 (and comparative audit with Nov 2), evaluating entry justification, timing, exit quality, stop/target management, execution gate compliance, counterfactual hold analysis, and evidence-backed root cause synthesis.
+
+- [x] F1: Forensic trade ledger and minute-by-minute profiles for all 33 trades and 22 symbols verified.
+  CHECK: .venv\Scripts\python.exe scratch/verify_forensic_gates.py
+  EXPECT: FORENSIC GATES VERIFIED: All 33 trades and 22 symbol minute-by-minute profiles verified!
+
+# Gates: TrendPullback Quality Shield & Macro Defense Remediation (/unlazy)
+
+OWNS: backend/app/strategies/trend_pullback.py, backend/app/presets/active_settings.json, data/alphadesk.db, scratch/verify_trend_pullback_calibration.py, scratch/verify_nov3_counterfactual_remediation.py, GATES.md
+
+Scope: Calibrate TrendPullback high-conviction parameters (min_er20=0.35, max_vol_z=0.80, min_wick_ratio=0.30), enforce macro levered ETF direction shield and mover bias protection, eliminate falling knife entries, preserve ORB baseline settings, and verify full non-regression.
+
+- [x] C1: TrendPullback calibrated high-conviction parameters and active_settings verified.
+  CHECK: .venv\Scripts\python.exe scratch/verify_trend_pullback_calibration.py
+  EXPECT: TREND PULLBACK CALIBRATION VERIFIED: Strategy defaults and active_settings aligned!
+
+- [x] C2: Counterfactual remediation confirms TQQQ macro short, SHOP gainer short, and CRWD falling knife long are eliminated.
+  CHECK: .venv\Scripts\python.exe scratch/verify_nov3_counterfactual_remediation.py
+  EXPECT: REMEDIATION VERIFICATION SUCCESSFUL: TQQQ macro short, SHOP counter-trend short, and CRWD falling knife long all blocked!
+
+- [x] C3: Full regression test suite passes with zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
+  EXPECT: 43 passed

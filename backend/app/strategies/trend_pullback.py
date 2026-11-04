@@ -110,10 +110,25 @@ class TrendPullback(Strategy):
     # }
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # default_params = {
+    #     "min_er20": 0.25,         # Efficiency Ratio -- trend strength gate
+    #     "max_vol_z": 1.2,         # max volume Z on the pullback
+    #     "min_wick_ratio": 0.15,   # rejection wick >= 15% of candle range
+    #     "reward_risk": 2.5,       # 2.5R target with dynamic trailing runner
+    #     "stop_atr_buffer": 0.75,  # ATR buffer below swing pivot
+    #     "start_time": "10:15",    # active after morning ORB expansion window
+    #     "end_time": "15:30",
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE - MODIFIED 2026-11-04]: Restore High-Conviction Trend Pullback Calibration
+    # REASON FOR CHANGE: Forensic audit of 2026-11-03 showed 0.25 ER and 0.15 wick triggered 5 chop
+    # losses (-$869.07). Calibrating to min_er20=0.35, max_vol_z=0.80, min_wick_ratio=0.30 filters noise.
     default_params = {
-        "min_er20": 0.25,         # Efficiency Ratio -- trend strength gate
-        "max_vol_z": 1.2,         # max volume Z on the pullback
-        "min_wick_ratio": 0.15,   # rejection wick >= 15% of candle range
+        "min_er20": 0.35,         # Efficiency Ratio -- filter out sideways chop
+        "max_vol_z": 0.80,        # max volume Z on pullback (low-volume digestion)
+        "min_wick_ratio": 0.30,   # rejection wick >= 30% of candle range
         "reward_risk": 2.5,       # 2.5R target with dynamic trailing runner
         "stop_atr_buffer": 0.75,  # ATR buffer below swing pivot
         "start_time": "10:15",    # active after morning ORB expansion window
@@ -376,6 +391,23 @@ class TrendPullback(Strategy):
         prev_low = float(df.iloc[-2]["low"]) if len(df) >= 2 else low_px
         prev_high = float(df.iloc[-2]["high"]) if len(df) >= 2 else high_px
 
+        # =============================================================================
+        # [MODIFIED 2026-11-04]: Add Macro Leveraged ETF Defense, Mover Bias Gate, and EMA9 Alignment
+        # ORIGINAL INTENT: Evaluated EMA20/EMA50 on 1-min timeframe without SPY macro check or mover bias.
+        # REASON FOR CHANGE: On 2026-11-03, trend_pullback shorted TQQQ against a bullish SPY, shorted SHOP (+3.98% gainer),
+        # and bought CRWD long into a broken EMA9 falling knife.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # is_uptrend = (ema20 > ema50) and ((ema20 - ema50) / ema50 >= 0.0015)
+        # if vwap is not None and close_px < vwap:
+        #     is_uptrend = False # Structural check: don't buy if price is below VWAP
+        #
+        # is_downtrend = (ema20 < ema50) and ((ema50 - ema20) / ema50 >= 0.0015)
+        # if vwap is not None and close_px > vwap:
+        #     is_downtrend = False # Structural check: don't short if price is above VWAP
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         is_uptrend = (ema20 > ema50) and ((ema20 - ema50) / ema50 >= 0.0015)
         if vwap is not None and close_px < vwap:
             is_uptrend = False # Structural check: don't buy if price is below VWAP
@@ -383,6 +415,36 @@ class TrendPullback(Strategy):
         is_downtrend = (ema20 < ema50) and ((ema50 - ema20) / ema50 >= 0.0015)
         if vwap is not None and close_px > vwap:
             is_downtrend = False # Structural check: don't short if price is above VWAP
+
+        # 1. Macro Leveraged ETF Shield:
+        _BULL_LEVERED = {"TQQQ", "SPXL", "SOXL", "UPRO", "TECL", "FAS", "QQQ", "SPY"}
+        _BEAR_LEVERED = {"SQQQ", "SPXS", "SOXS", "SPXU", "TECS", "FAZ", "QID", "SDS"}
+        if getattr(ctx, "spy_vwap_bias", None) == "above":
+            if symbol in _BULL_LEVERED:
+                is_downtrend = False # Never short bull index ETFs when market is bullish
+            if symbol in _BEAR_LEVERED:
+                is_uptrend = False   # Never buy bear index ETFs when market is bullish
+        elif getattr(ctx, "spy_vwap_bias", None) == "below":
+            if symbol in _BULL_LEVERED:
+                is_uptrend = False   # Never buy bull index ETFs when market is bearish
+            if symbol in _BEAR_LEVERED:
+                is_downtrend = False # Never short bear index ETFs when market is bearish
+
+        # 2. Intraday Mover Direction Gate:
+        # Never short strong daily runners (> +1.5% or designated gainers)
+        if getattr(ctx, "mover_bias", None) == "gainer" or getattr(ctx, "mover_change_pct", 0.0) >= 1.5 or (vwap is not None and close_px > vwap * 1.01):
+            is_downtrend = False
+        # Never buy strong daily dumps (< -1.5% or designated losers)
+        if getattr(ctx, "mover_bias", None) == "loser" or getattr(ctx, "mover_change_pct", 0.0) <= -1.5 or (vwap is not None and close_px < vwap * 0.99):
+            is_uptrend = False
+
+        # 3. Short-Term EMA9 Momentum Alignment:
+        ema9 = float(last_row["ema9"]) if "ema9" in last_row and pd.notna(last_row["ema9"]) else close_px
+        if is_uptrend and (close_px < ema9 and ema9 < ema20):
+            is_uptrend = False # Falling knife: short-term momentum has broken down
+        if is_downtrend and (close_px > ema9 and ema9 > ema20):
+            is_downtrend = False # Short squeeze: short-term momentum has broken up
+        # =============================================================================
 
         # High volume invalidates the "low volume dip" thesis
         if vol_z > p["max_vol_z"]:
