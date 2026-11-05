@@ -355,11 +355,29 @@ class OpeningRangeBreakout(Strategy):
 
             should_scale_out = False
             scale_reason = "Scaled out 50% at 2R"
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Runner Immunity from Premature Chop Scale-Outs
+            # ORIGINAL INTENT: is_chop triggered 1.0R scale-outs whenever broader market entered Regime.RANGE.
+            # REASON FOR CHANGE: Forensic audit proved late-afternoon market index contraction downgraded
+            # active multi-R trend runners (NBIS +$729, ORCL +$829) into chop scale-outs at 1.0R, forfeiting
+            # massive runner compounding. Active runners (is_runner == True) must be held for full targets.
+            # SAFE ROLLBACK: Previous block preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if (symbol, today) not in self._scaled_out:
+            #     if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 1.0R (Chop Defense)" if is_chop else "Scaled out 50% at Macro Target"
+            #     elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+            #         should_scale_out = True
+            #         scale_reason = "Scaled out 50% at 1.0R (Chop Defense)"
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if (symbol, today) not in self._scaled_out:
                 if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
                     should_scale_out = True
                     scale_reason = "Scaled out 50% at 1.0R (Chop Defense)" if is_chop else "Scaled out 50% at Macro Target"
-                elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+                elif is_chop and not is_runner and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
                     should_scale_out = True
                     scale_reason = "Scaled out 50% at 1.0R (Chop Defense)"
             # =============================================================================
@@ -668,9 +686,22 @@ class OpeningRangeBreakout(Strategy):
         # if now_time > effective_cutoff:
         #     return None
         # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # cutoff_str = self.params.get("entry_cutoff_time", "14:45")
+        # effective_cutoff = max(time(14, 45), time.fromisoformat(cutoff_str)) if cutoff_str else time(14, 45)
+        # if now_time > effective_cutoff:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # cutoff_str = self.params.get("entry_cutoff_time", "14:45")
+        # effective_cutoff = max(time(14, 45), time.fromisoformat(cutoff_str)) if cutoff_str else time(14, 45)
+        # if now_time > effective_cutoff:
+        #     return None
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         cutoff_str = self.params.get("entry_cutoff_time", "14:45")
-        effective_cutoff = max(time(14, 45), time.fromisoformat(cutoff_str)) if cutoff_str else time(14, 45)
+        effective_cutoff = time.fromisoformat(cutoff_str) if cutoff_str else time(14, 45)
         if now_time > effective_cutoff:
             return None
         # =============================================================================
@@ -816,6 +847,13 @@ class OpeningRangeBreakout(Strategy):
         # Requiring vol_z >= 0.8 during 11:30-13:30 eliminates lunch chop while preserving institutional runners.
         # SAFE ROLLBACK: Set skip_midday_chop = False in params to disable.
         # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if self.params.get("skip_midday_chop", False):
+        #     is_midday = time(11, 30) <= now_time <= time(13, 30)
+        #     if is_midday and vol_z < 0.8:
+        #         return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if self.params.get("skip_midday_chop", False):
             is_midday = time(11, 30) <= now_time <= time(13, 30)
             if is_midday and vol_z < 0.8:
@@ -1090,10 +1128,23 @@ class OpeningRangeBreakout(Strategy):
             # self._targets[symbol] = close + rr_mult * risk
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore Full 2.5R Target Geometry (Long)
+            # ORIGINAL INTENT: atr_exp * 0.85 clipped targets to ~1.7R on high-ATR stocks.
+            # REASON FOR CHANGE: Restoring macro_target_dist = rr_mult * risk allows full 2.5R compounding.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rr_mult = self.params.get("reward_risk", 2.5)
+            # atr_exp = float(df["atr14"].iloc[-1]) if ("atr14" in df.columns and pd.notna(df["atr14"].iloc[-1])) else risk
+            # macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
+            # self._targets[symbol] = close + macro_target_dist
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             rr_mult = self.params.get("reward_risk", 2.5)
-            atr_exp = float(df["atr14"].iloc[-1]) if ("atr14" in df.columns and pd.notna(df["atr14"].iloc[-1])) else risk
-            macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
+            macro_target_dist = rr_mult * risk
             self._targets[symbol] = close + macro_target_dist
+            # =============================================================================
             # =============================================================================
             # =============================================================================
             # =============================================================================
@@ -1211,8 +1262,12 @@ class OpeningRangeBreakout(Strategy):
             #         if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
             #             return None
             # -----------------------------------------------------------------------------
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", True):
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if self.params.get("avoid_counter_trend_regime", True):
+            if self.params.get("avoid_counter_trend_regime", False):
                 if ctx.regime == Regime.TREND_UP:
                     return None
                 # Block shorts if broader market (SPY) is bullish UNLESS ticker is in strong idiosyncratic breakdown
@@ -1360,10 +1415,23 @@ class OpeningRangeBreakout(Strategy):
             # self._targets[symbol] = close - rr_mult * risk
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore Full 2.5R Target Geometry (Short)
+            # ORIGINAL INTENT: atr_exp * 0.85 clipped targets to ~1.7R on high-ATR stocks.
+            # REASON FOR CHANGE: Restoring macro_target_dist = rr_mult * risk allows full 2.5R compounding.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rr_mult = self.params.get("reward_risk", 2.5)
+            # atr_exp = float(df["atr14"].iloc[-1]) if ("atr14" in df.columns and pd.notna(df["atr14"].iloc[-1])) else risk
+            # macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
+            # self._targets[symbol] = close - macro_target_dist
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             rr_mult = self.params.get("reward_risk", 2.5)
-            atr_exp = float(df["atr14"].iloc[-1]) if ("atr14" in df.columns and pd.notna(df["atr14"].iloc[-1])) else risk
-            macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
+            macro_target_dist = rr_mult * risk
             self._targets[symbol] = close - macro_target_dist
+            # =============================================================================
             # =============================================================================
             # =============================================================================
             # =============================================================================

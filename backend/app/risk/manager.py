@@ -1981,7 +1981,18 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         ai_mult = getattr(signal, "ai_size_multiplier", None)
-        if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        # =============================================================================
+        # [MODIFIED 2026-11-05]: Default enable_ai_size_multiplier to False for Full Sizing
+        # ORIGINAL INTENT: Defaulted to True, which throttled position sizing down to 0.3x/0.5x on prime setups (ORCL, NBIS).
+        # REASON FOR CHANGE: Backtests and production require full position sizes on high-conviction setups.
+        # SAFE ROLLBACK: Previous line preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        # =============================================================================
             risk_amount = risk_amount * float(ai_mult)
         qty = int(risk_amount / stop_distance)
         # =============================================================================

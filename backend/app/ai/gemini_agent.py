@@ -501,9 +501,34 @@ class GeminiAgentCouncil:
         #         )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-05]: Calibrate Structural Trend Reclamation Volume Threshold
+        # ORIGINAL INTENT: Enforced req_vol = 1.0 when prior_loss >= 100.0 to prevent low-volume repeat chop.
+        # REASON FOR CHANGE: Forensic audit proved this rejected multi-R structural breakouts (NBIS +$729,
+        # INTC +$540) where price decisively reclaimed structural trend (VWAP + EMA cross) with vol_z between 0.5 and 0.9.
+        # Restoring req_vol = 0.5 for confirmed structural trend reclamation recovers massive runner alpha.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # prior_loss = t.get("prior_session_ticker_loss", 0.0)
+        # if prior_loss > 0.0:
+        #     req_vol = 1.0 if prior_loss >= 100.0 else 0.5
+        #     is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= req_vol)
+        #     is_short_reclaimed = (side == "SHORT" and ((strategy == "vwap_reversion" and close > vwap) or (close < vwap and ema_cross == "BEARISH_CROSS")) and vol_z >= req_vol)
+        #     if not (is_long_reclaimed or is_short_reclaimed or vol_z >= 2.0):
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.92,
+        #             trap_risk="HIGH",
+        #             reason=f"Repeat ticker loss guard: {symbol} lost ${prior_loss:.2f} earlier; price has not reclaimed structural trend (VWAP/EMA alignment, vol_z {vol_z:.1f} < {req_vol:.1f})",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Repeat loss chop lockout",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         prior_loss = t.get("prior_session_ticker_loss", 0.0)
         if prior_loss > 0.0:
-            req_vol = 1.0 if prior_loss >= 100.0 else 0.5
+            req_vol = 0.5
             is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= req_vol)
             is_short_reclaimed = (side == "SHORT" and ((strategy == "vwap_reversion" and close > vwap) or (close < vwap and ema_cross == "BEARISH_CROSS")) and vol_z >= req_vol)
             if not (is_long_reclaimed or is_short_reclaimed or vol_z >= 2.0):
@@ -690,10 +715,18 @@ class GeminiAgentCouncil:
             # SAFE ROLLBACK: Previous line preserved below.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
-            # is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback") or (strategy == "orb" and vol_z >= 0.8)
+            # is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback") or (strategy == "orb" and (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS"))
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback") or (strategy == "orb" and (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS"))
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restrict ORB Momentum Runners to Institutional Volume (vol_z >= 0.8)
+            # ORIGINAL INTENT: Allowed ema_cross == "BULLISH_CROSS" to qualify ORB as momentum runner.
+            # REASON FOR CHANGE: Forensic audit proved low-volume EMA crosses allowed overstretched (>3 ATR)
+            # low-volume chop entries (SOFI, SHOP) causing -$1,668 losses. Requiring vol_z >= 0.8 ensures
+            # only institutional volume breakouts qualify for runner extension.
+            # SAFE ROLLBACK: Previous line preserved above.
+            # -----------------------------------------------------------------------------
+            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback") or (strategy == "orb" and vol_z >= 0.8)
             # =============================================================================
 
             # Post-climax rollover defense: reject fading runners that already peaked > 4.0 ATR above VWAP
@@ -826,8 +859,11 @@ class GeminiAgentCouncil:
             #     or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5)
             # ):
             # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_orb_continuation = (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS") and (close >= vwap)
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_orb_continuation = (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS") and (close >= vwap)
+            is_orb_continuation = (vol_z >= 0.8) and (close >= vwap)
             if strategy == "orb" and vwap_dist > 3.0 and not is_orb_continuation:
                 return GeminiDecision(
                     verdict="REJECTED",
@@ -1414,26 +1450,51 @@ class GeminiAgentCouncil:
             #     return GeminiExitDecision(...)
             # return GeminiExitDecision(should_exit=True, ...)
             # -----------------------------------------------------------------------------
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if direction == "LONG" and close >= vwap and vol_z >= -1.0:
+            #     return GeminiExitDecision(
+            #         should_exit=False,
+            #         urgency="HOLD",
+            #         confidence=0.85,
+            #         reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+            #     )
+            # if direction == "SHORT" and close <= vwap and vol_z >= -1.0:
+            #     return GeminiExitDecision(
+            #         should_exit=False,
+            #         urgency="HOLD",
+            #         confidence=0.85,
+            #         reason=f"Runner structure healthy below VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+            #     )
+            # return GeminiExitDecision(
+            #     should_exit=True,
+            #     urgency="EXIT_CONFIRMED",
+            #     confidence=0.85,
+            #     reason=f"Confirmed exit: broken across VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
+            # )
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if direction == "LONG" and close >= vwap and vol_z >= -1.0:
+            # If price is holding within 1.0 ATR of VWAP with structural stop intact, veto premature panic dumps
+            if direction == "LONG" and (close >= (vwap - 1.0 * atr_val)) and stop_intact:
                 return GeminiExitDecision(
                     should_exit=False,
                     urgency="HOLD",
                     confidence=0.85,
-                    reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+                    reason=f"Structural support intact within 1.0 ATR of VWAP (${vwap - 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason}) to let trade develop",
                 )
-            if direction == "SHORT" and close <= vwap and vol_z >= -1.0:
+            if direction == "SHORT" and (close <= (vwap + 1.0 * atr_val)) and stop_intact:
                 return GeminiExitDecision(
                     should_exit=False,
                     urgency="HOLD",
                     confidence=0.85,
-                    reason=f"Runner structure healthy below VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+                    reason=f"Structural resistance intact within 1.0 ATR of VWAP (${vwap + 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason})",
                 )
+            # If confirmed structural breakdown beyond 1.0 ATR from VWAP, confirm strategy exit
             return GeminiExitDecision(
                 should_exit=True,
                 urgency="EXIT_CONFIRMED",
                 confidence=0.85,
-                reason=f"Confirmed exit: broken across VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
+                reason=f"Confirmed exit: broken below VWAP structural support (${vwap - 1.0 * atr_val:.2f}) with strategy thesis exhausted ({strategy_reason})",
             )
             # =============================================================================
         # =============================================================================
