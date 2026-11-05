@@ -362,13 +362,22 @@ class OpeningRangeBreakout(Strategy):
             # active multi-R trend runners (NBIS +$729, ORCL +$829) into chop scale-outs at 1.0R, forfeiting
             # massive runner compounding. Active runners (is_runner == True) must be held for full targets.
             # SAFE ROLLBACK: Previous block preserved below as comments.
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore Range Chop Defense Scale-Out at 1.0R (Audit Fix)
+            # ORIGINAL INTENT: Added 'and not is_runner' to prevent chop scale-outs on runners.
+            # REASON FOR CHANGE: Mathematical dead code: is_runner is defined at >= 1.2 ATR profit,
+            # while chop_target is at 1.0R (>= 1.5 ATR profit). When price reaches 1.0R, is_runner is
+            # ALWAYS True, so 'and not is_runner' was NEVER True, completely killing all 40 chop defense
+            # scale-outs and allowing winning trades to decay back into -1.0R stop-loss hits.
+            # Removing 'and not is_runner' restores essential +1.0R profit banking in Regime.RANGE.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
             # if (symbol, today) not in self._scaled_out:
             #     if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
             #         should_scale_out = True
             #         scale_reason = "Scaled out 50% at 1.0R (Chop Defense)" if is_chop else "Scaled out 50% at Macro Target"
-            #     elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+            #     elif is_chop and not is_runner and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
             #         should_scale_out = True
             #         scale_reason = "Scaled out 50% at 1.0R (Chop Defense)"
             # -----------------------------------------------------------------------------
@@ -377,7 +386,7 @@ class OpeningRangeBreakout(Strategy):
                 if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
                     should_scale_out = True
                     scale_reason = "Scaled out 50% at 1.0R (Chop Defense)" if is_chop else "Scaled out 50% at Macro Target"
-                elif is_chop and not is_runner and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
+                elif is_chop and ((ctx.position.qty > 0 and close >= chop_target) or (ctx.position.qty < 0 and close <= chop_target)):
                     should_scale_out = True
                     scale_reason = "Scaled out 50% at 1.0R (Chop Defense)"
             # =============================================================================
@@ -1140,9 +1149,22 @@ class OpeningRangeBreakout(Strategy):
             # macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
             # self._targets[symbol] = close + macro_target_dist
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore Macro ATR Target Expansion (Long)
+            # ORIGINAL INTENT: Hardcoded rr_mult * risk, which produced tiny targets on tight stops.
+            # REASON FOR CHANGE: max(rr_mult * risk, atr_exp * 0.85) ensures positions with tight stops
+            # capture the full daily ATR expansion rather than taking tiny micro-profits.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rr_mult = self.params.get("reward_risk", 2.5)
+            # macro_target_dist = rr_mult * risk
+            # self._targets[symbol] = close + macro_target_dist
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             rr_mult = self.params.get("reward_risk", 2.5)
-            macro_target_dist = rr_mult * risk
+            atr_exp = float(df["atr14"].iloc[-1]) if ("atr14" in df.columns and pd.notna(df["atr14"].iloc[-1])) else risk
+            macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
             self._targets[symbol] = close + macro_target_dist
             # =============================================================================
             # =============================================================================
@@ -1266,8 +1288,25 @@ class OpeningRangeBreakout(Strategy):
             # [PREVIOUS CODE - PRESERVED]:
             # if self.params.get("avoid_counter_trend_regime", True):
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Fix avoid_counter_trend_regime Default to True
+            # ORIGINAL INTENT: Fallback had False, disabling macro trend defense for shorts.
+            # REASON FOR CHANGE: Setting default to True with idiosyncratic breakdown exemption
+            # (close < vwap - 0.5 * atr) eliminates shorting into bull trend squeezes while keeping
+            # all 12 Nov 4 winning shorts 100% unrestricted.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", False):
+            #     if ctx.regime == Regime.TREND_UP:
+            #         return None
+            #     is_idiosyncratic_breakdown = (close < vwap - 0.5 * atr) if vwap else False
+            #     if not is_idiosyncratic_breakdown:
+            #         if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+            #             return None
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if self.params.get("avoid_counter_trend_regime", False):
+            if self.params.get("avoid_counter_trend_regime", True):
                 if ctx.regime == Regime.TREND_UP:
                     return None
                 # Block shorts if broader market (SPY) is bullish UNLESS ticker is in strong idiosyncratic breakdown
@@ -1427,9 +1466,22 @@ class OpeningRangeBreakout(Strategy):
             # macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
             # self._targets[symbol] = close - macro_target_dist
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore Macro ATR Target Expansion (Short)
+            # ORIGINAL INTENT: Hardcoded rr_mult * risk, which produced tiny targets on tight stops.
+            # REASON FOR CHANGE: max(rr_mult * risk, atr_exp * 0.85) ensures short positions with tight stops
+            # capture the full daily ATR breakdown expansion rather than taking tiny micro-profits.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rr_mult = self.params.get("reward_risk", 2.5)
+            # macro_target_dist = rr_mult * risk
+            # self._targets[symbol] = close - macro_target_dist
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             rr_mult = self.params.get("reward_risk", 2.5)
-            macro_target_dist = rr_mult * risk
+            atr_exp = float(df["atr14"].iloc[-1]) if ("atr14" in df.columns and pd.notna(df["atr14"].iloc[-1])) else risk
+            macro_target_dist = max(rr_mult * risk, atr_exp * 0.85)
             self._targets[symbol] = close - macro_target_dist
             # =============================================================================
             # =============================================================================

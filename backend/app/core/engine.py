@@ -880,164 +880,151 @@ class TradingEngine:
                 except Exception:  # noqa: BLE001
                     continue
 
+            # =============================================================================
+            # [MODIFIED 2026-11-06]: FIFO Lot-Matching Offline Trade Reconciliation
+            # ORIGINAL INTENT: Naively iterated over closed_orders and paired any preceding opposite
+            # order (entry_candidates[0]). This assumed all closed orders are exits, erroneously
+            # pairing prior buy-to-cover orders with subsequent short entries and synthesizing disastrous
+            # fake "long" losses (e.g. NBIS -$661.74, QQQ -$242.10, NET -$184.30).
+            # REASON FOR CHANGE: A stream of closed orders contains both entries and exits. Reconstructing
+            # real trades requires stateful FIFO lot tracking per symbol, where entries add to open lots
+            # and opposite orders consume lots in FIFO sequence, preventing cross-trade contamination.
+            # SAFE ROLLBACK: Previous linear loop preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # for o in closed_orders:\n            # qty = float(getattr(o, "filled_qty", 0) or 0)\n            # px = float(getattr(o, "filled_avg_price", 0) or 0)\n            # if qty <= 1e-9 or px <= 1e-9:\n            # continue\n            # \n            # sym = str(o.symbol).upper()\n            # sig = (sym, round(qty, 2), round(px, 2))\n            # if sig in recorded_exits:\n            # continue\n            # \n            # # Check if this order is an open position's entry\n            # order_side = str(getattr(o, "side", "")).split(".")[-1].lower()\n            # open_pos = cur_positions.get(sym)\n            # if open_pos:\n            # is_open_entry = (order_side == "buy" and open_pos.qty > 0) or (order_side == "sell" and open_pos.qty < 0)\n            # if is_open_entry:\n            # continue\n            # \n            # # Find opposite side entry candidate filled before this exit\n            # entry_candidates = [\n            # eo for eo in closed_orders\n            # if str(eo.symbol).upper() == sym\n            # and str(getattr(eo, "side", "")).split(".")[-1].lower() != order_side\n            # and (getattr(eo, "filled_at", None) or datetime.min.replace(tzinfo=UTC)) < (getattr(o, "filled_at", None) or datetime.max.replace(tzinfo=UTC))\n            # ]\n            # if not entry_candidates:\n            # continue\n            # \n            # entry_order = entry_candidates[0]\n            # entry_px = float(getattr(entry_order, "filled_avg_price", 0) or 0)\n            # if entry_px <= 1e-9:\n            # continue\n            # \n            # direction = 1.0 if order_side == "sell" else -1.0\n            # pnl = round((px - entry_px) * qty * direction, 2)\n            # basis = entry_px * qty\n            # pnl_pct = round(pnl / basis * 100.0, 3) if basis else 0.0\n            # \n            # # Recover strategy and initial risk per share\n            # strat = self.db.get_last_strategy(sym, mode) if hasattr(self, "db") else "orb"\n            # initial_risk = None\n            # for dbo in self.recent_orders:\n            # if dbo.symbol.upper() == sym:\n            # strat = dbo.strategy or strat\n            # if dbo.stop_loss and dbo.stop_loss > 0:\n            # initial_risk = max(1e-4, abs(entry_px - dbo.stop_loss))\n            # break\n            # \n            # r_mult = round(pnl / (initial_risk * qty), 2) if initial_risk and initial_risk > 0 else None\n            # otype = str(getattr(o, "type", "") or getattr(o, "order_type", "")).lower()\n            # exit_reason = "stop_loss" if "stop" in otype else "exit"\n            # \n            # rec_trade = TradeRecord(\n            # symbol=sym,\n            # side="long" if direction > 0 else "short",\n            # qty=qty,\n            # entry_price=round(entry_px, 4),\n            # exit_price=round(px, 4),\n            # entry_at=getattr(entry_order, "filled_at", None) or (o.filled_at or utcnow()),\n            # exit_at=o.filled_at or utcnow(),\n            # pnl=pnl,\n            # pnl_pct=pnl_pct,\n            # r_multiple=r_mult,\n            # initial_risk_per_share=round(initial_risk, 4) if initial_risk else None,\n            # strategy=strat,\n            # exit_reason=exit_reason,\n            # )\n            # \n            # # Persist and integrate\n            # if hasattr(self, "db") and hasattr(self.db, "save_trade"):\n            # self.db.save_trade(rec_trade, mode)\n            # self.portfolio.trades.append(rec_trade)\n            # self.portfolio.realized_pnl += rec_trade.pnl\n            # self.portfolio.day_realized_pnl += rec_trade.pnl\n            # self.portfolio.day_trades_today += 1\n            # recorded_exits.add(sig)\n            # offline_reconciled_count += 1\n            # \n            # # =============================================================================\n            # # [MODIFIED 2026-10-27]: Offline Reconciliation Loss Memory & Risk Hook (Recommendation #2)\n            # # ORIGINAL INTENT: Updated loss_count without is_scratch check and omitted risk.on_trade_closed.\n            # # REASON FOR CHANGE: Ensure offline stop fills immediately trigger RiskManager cooldowns and\n            # # persist state to DB.\n            # # SAFE ROLLBACK: Previous block preserved below as comments.\n            # # -----------------------------------------------------------------------------\n            # # [PREVIOUS CODE - PRESERVED]:\n            # # # Reconstruct loss memory if loss\n            # # if rec_trade.pnl < 0:\n            # #     sym_upper = sym.upper()\n            # #     loss_info = self._session_ticker_losses.get(sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at})\n            # #     loss_info["loss_count"] += 1\n            # #     loss_info["total_loss"] += rec_trade.pnl\n            # #     if rec_trade.exit_at > loss_info["last_loss_at"]:\n            # #         loss_info["last_loss_at"] = rec_trade.exit_at\n            # #     self._session_ticker_losses[sym_upper] = loss_info\n            # #     if hasattr(self, "risk") and self.risk is not None:\n            # #         self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]\n            # # -----------------------------------------------------------------------------\n            # # [NEW CODE]:\n            # # =============================================================================\n            # # [MODIFIED 2026-11-03]: Synchronize Scratch Detection & Call on_trade_closed for All Reconciled Trades\n            # # ORIGINAL INTENT: is_rec_scratch checked strict 0.08% / 0.15R, and risk.on_trade_closed was only\n            # # called when rec_trade.pnl < 0. Winning reconciled trades were completely skipped, preventing\n            # # consecutive_losses from ever resetting and creating artificial 22+ loss streaks.\n            # # REASON FOR CHANGE: Calibrate scratch threshold with manager.py and pass all trades (wins and losses)\n            # # to RiskManager so streak counters accurately match ground truth.\n            # # SAFE ROLLBACK: Previous lines preserved below.\n            # # -----------------------------------------------------------------------------\n            # # [PREVIOUS CODE - PRESERVED]:\n            # # r_mult_rec = rec_trade.r_multiple\n            # # is_rec_scratch = rec_trade.pnl == 0.0 or (\n            # #     rec_trade.pnl_pct is not None\n            # #     and abs(rec_trade.pnl_pct) <= 0.08\n            # #     and (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.15)\n            # # )\n            # # if rec_trade.pnl < 0 and not is_rec_scratch:\n            # #     sym_upper = sym.upper()\n            # #     loss_info = self._session_ticker_losses.get(\n            # #         sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at}\n            # #     )\n            # #     loss_info["loss_count"] += 1\n            # #     loss_info["total_loss"] += rec_trade.pnl\n            # #     rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)\n            # #     if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:\n            # #         loss_info["last_loss_at"] = rec_exit_aware\n            # #     self._session_ticker_losses[sym_upper] = loss_info\n            # #     if hasattr(self, "risk") and self.risk is not None:\n            # #         self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)\n            # # -----------------------------------------------------------------------------\n            # # [NEW CODE]:\n            # r_mult_rec = rec_trade.r_multiple\n            # is_rec_scratch = rec_trade.pnl == 0.0 or (\n            # (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.30 and (rec_trade.pnl_pct is None or abs(float(rec_trade.pnl_pct)) <= 0.30))\n            # or (rec_trade.pnl_pct is not None and abs(float(rec_trade.pnl_pct)) <= 0.20 and (r_mult_rec is None or abs(float(r_mult_rec)) <= 0.30))\n            # )\n            # rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)\n            # if rec_trade.pnl < 0 and not is_rec_scratch:\n            # sym_upper = sym.upper()\n            # loss_info = self._session_ticker_losses.get(\n            # sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at}\n            # )\n            # loss_info["loss_count"] += 1\n            # loss_info["total_loss"] += rec_trade.pnl\n            # if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:\n            # loss_info["last_loss_at"] = rec_exit_aware\n            # self._session_ticker_losses[sym_upper] = loss_info\n            # \n            # # Pass all reconciled trades (wins, losses, scratches) to RiskManager so loss streaks accurately reset on wins\n            # if hasattr(self, "risk") and self.risk is not None:\n            # self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)\n            # # =============================================================================\n            # # =============================================================================\n            # \n            # applog.info(\n            # "engine.reconcile",\n            # f"Reconciled offline execution: {rec_trade.symbol} {rec_trade.qty} sh @ {rec_trade.exit_price} -> P&L {rec_trade.pnl:+,.2f} ({rec_trade.exit_reason})",\n            # )\n            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            orders_by_symbol = {}
             for o in closed_orders:
-                qty = float(getattr(o, "filled_qty", 0) or 0)
-                px = float(getattr(o, "filled_avg_price", 0) or 0)
-                if qty <= 1e-9 or px <= 1e-9:
-                    continue
+                sym_name = str(getattr(o, "symbol", "")).upper()
+                if sym_name:
+                    orders_by_symbol.setdefault(sym_name, []).append(o)
 
-                sym = str(o.symbol).upper()
-                sig = (sym, round(qty, 2), round(px, 2))
-                if sig in recorded_exits:
-                    continue
+            for sym, sym_orders in orders_by_symbol.items():
+                sym_orders.sort(key=lambda o: getattr(o, "filled_at", None) or datetime.min.replace(tzinfo=UTC))
+                open_lots = []
 
-                # Check if this order is an open position's entry
-                order_side = str(getattr(o, "side", "")).split(".")[-1].lower()
-                open_pos = cur_positions.get(sym)
-                if open_pos:
-                    is_open_entry = (order_side == "buy" and open_pos.qty > 0) or (order_side == "sell" and open_pos.qty < 0)
-                    if is_open_entry:
+                for o in sym_orders:
+                    qty = float(getattr(o, "filled_qty", 0) or 0)
+                    px = float(getattr(o, "filled_avg_price", 0) or 0)
+                    if qty <= 1e-9 or px <= 1e-9:
                         continue
 
-                # Find opposite side entry candidate filled before this exit
-                entry_candidates = [
-                    eo for eo in closed_orders
-                    if str(eo.symbol).upper() == sym
-                    and str(getattr(eo, "side", "")).split(".")[-1].lower() != order_side
-                    and (getattr(eo, "filled_at", None) or datetime.min.replace(tzinfo=UTC)) < (getattr(o, "filled_at", None) or datetime.max.replace(tzinfo=UTC))
-                ]
-                if not entry_candidates:
-                    continue
+                    order_side = str(getattr(o, "side", "")).split(".")[-1].lower()
+                    order_filled_at = getattr(o, "filled_at", None) or utcnow()
 
-                entry_order = entry_candidates[0]
-                entry_px = float(getattr(entry_order, "filled_avg_price", 0) or 0)
-                if entry_px <= 1e-9:
-                    continue
+                    # Check if this order is opening or adding to current direction
+                    if not open_lots or open_lots[0]["side"] == order_side:
+                        open_lots.append({
+                            "side": order_side,
+                            "qty": qty,
+                            "price": px,
+                            "order": o,
+                            "filled_at": order_filled_at,
+                        })
+                        continue
 
-                direction = 1.0 if order_side == "sell" else -1.0
-                pnl = round((px - entry_px) * qty * direction, 2)
-                basis = entry_px * qty
-                pnl_pct = round(pnl / basis * 100.0, 3) if basis else 0.0
+                    # Order is an exit reducing/closing opposite open lots in FIFO order
+                    rem_qty = qty
+                    while rem_qty > 1e-9 and open_lots and open_lots[0]["side"] != order_side:
+                        lot = open_lots[0]
+                        matched_qty = min(rem_qty, lot["qty"])
+                        entry_px = lot["price"]
+                        entry_order = lot["order"]
+                        entry_at = lot["filled_at"]
+                        exit_at = order_filled_at
 
-                # Recover strategy and initial risk per share
-                strat = self.db.get_last_strategy(sym, mode) if hasattr(self, "db") else "orb"
-                initial_risk = None
-                for dbo in self.recent_orders:
-                    if dbo.symbol.upper() == sym:
-                        strat = dbo.strategy or strat
-                        if dbo.stop_loss and dbo.stop_loss > 0:
-                            initial_risk = max(1e-4, abs(entry_px - dbo.stop_loss))
-                            break
+                        # Position direction: lot side determines trade orientation
+                        # A "buy" entry lot closed by a "sell" order is a LONG trade.
+                        # A "sell" entry lot closed by a "buy" order is a SHORT trade.
+                        lot_side = lot["side"]
+                        direction = 1.0 if lot_side == "buy" else -1.0
+                        pnl = round((px - entry_px) * matched_qty * direction, 2)
+                        basis = entry_px * matched_qty
+                        pnl_pct = round(pnl / basis * 100.0, 3) if basis else 0.0
 
-                r_mult = round(pnl / (initial_risk * qty), 2) if initial_risk and initial_risk > 0 else None
-                otype = str(getattr(o, "type", "") or getattr(o, "order_type", "")).lower()
-                exit_reason = "stop_loss" if "stop" in otype else "exit"
+                        sig = (sym, round(matched_qty, 2), round(px, 2))
+                        if sig not in recorded_exits:
+                            # Recover strategy and initial risk per share
+                            strat = self.db.get_last_strategy(sym, mode) if hasattr(self, "db") else "orb"
+                            initial_risk = None
+                            for dbo in self.recent_orders:
+                                if dbo.symbol.upper() == sym:
+                                    strat = dbo.strategy or strat
+                                    if dbo.stop_loss and dbo.stop_loss > 0:
+                                        initial_risk = max(1e-4, abs(entry_px - dbo.stop_loss))
+                                        break
 
-                rec_trade = TradeRecord(
-                    symbol=sym,
-                    side="long" if direction > 0 else "short",
-                    qty=qty,
-                    entry_price=round(entry_px, 4),
-                    exit_price=round(px, 4),
-                    entry_at=getattr(entry_order, "filled_at", None) or (o.filled_at or utcnow()),
-                    exit_at=o.filled_at or utcnow(),
-                    pnl=pnl,
-                    pnl_pct=pnl_pct,
-                    r_multiple=r_mult,
-                    initial_risk_per_share=round(initial_risk, 4) if initial_risk else None,
-                    strategy=strat,
-                    exit_reason=exit_reason,
-                )
+                            r_mult = round(pnl / (initial_risk * matched_qty), 2) if initial_risk and initial_risk > 0 else None
+                            otype = str(getattr(o, "type", "") or getattr(o, "order_type", "")).lower()
+                            exit_reason = "stop_loss" if "stop" in otype else "exit"
 
-                # Persist and integrate
-                if hasattr(self, "db") and hasattr(self.db, "save_trade"):
-                    self.db.save_trade(rec_trade, mode)
-                self.portfolio.trades.append(rec_trade)
-                self.portfolio.realized_pnl += rec_trade.pnl
-                self.portfolio.day_realized_pnl += rec_trade.pnl
-                self.portfolio.day_trades_today += 1
-                recorded_exits.add(sig)
-                offline_reconciled_count += 1
+                            rec_trade = TradeRecord(
+                                symbol=sym,
+                                side="long" if direction > 0 else "short",
+                                qty=matched_qty,
+                                entry_price=round(entry_px, 4),
+                                exit_price=round(px, 4),
+                                entry_at=entry_at,
+                                exit_at=exit_at,
+                                pnl=pnl,
+                                pnl_pct=pnl_pct,
+                                r_multiple=r_mult,
+                                initial_risk_per_share=round(initial_risk, 4) if initial_risk else None,
+                                strategy=strat,
+                                exit_reason=exit_reason,
+                            )
 
-                # =============================================================================
-                # [MODIFIED 2026-10-27]: Offline Reconciliation Loss Memory & Risk Hook (Recommendation #2)
-                # ORIGINAL INTENT: Updated loss_count without is_scratch check and omitted risk.on_trade_closed.
-                # REASON FOR CHANGE: Ensure offline stop fills immediately trigger RiskManager cooldowns and
-                # persist state to DB.
-                # SAFE ROLLBACK: Previous block preserved below as comments.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # # Reconstruct loss memory if loss
-                # if rec_trade.pnl < 0:
-                #     sym_upper = sym.upper()
-                #     loss_info = self._session_ticker_losses.get(sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at})
-                #     loss_info["loss_count"] += 1
-                #     loss_info["total_loss"] += rec_trade.pnl
-                #     if rec_trade.exit_at > loss_info["last_loss_at"]:
-                #         loss_info["last_loss_at"] = rec_trade.exit_at
-                #     self._session_ticker_losses[sym_upper] = loss_info
-                #     if hasattr(self, "risk") and self.risk is not None:
-                #         self.risk.symbol_loss_streaks[sym_upper] = loss_info["loss_count"]
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
-                # =============================================================================
-                # [MODIFIED 2026-11-03]: Synchronize Scratch Detection & Call on_trade_closed for All Reconciled Trades
-                # ORIGINAL INTENT: is_rec_scratch checked strict 0.08% / 0.15R, and risk.on_trade_closed was only
-                # called when rec_trade.pnl < 0. Winning reconciled trades were completely skipped, preventing
-                # consecutive_losses from ever resetting and creating artificial 22+ loss streaks.
-                # REASON FOR CHANGE: Calibrate scratch threshold with manager.py and pass all trades (wins and losses)
-                # to RiskManager so streak counters accurately match ground truth.
-                # SAFE ROLLBACK: Previous lines preserved below.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # r_mult_rec = rec_trade.r_multiple
-                # is_rec_scratch = rec_trade.pnl == 0.0 or (
-                #     rec_trade.pnl_pct is not None
-                #     and abs(rec_trade.pnl_pct) <= 0.08
-                #     and (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.15)
-                # )
-                # if rec_trade.pnl < 0 and not is_rec_scratch:
-                #     sym_upper = sym.upper()
-                #     loss_info = self._session_ticker_losses.get(
-                #         sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at}
-                #     )
-                #     loss_info["loss_count"] += 1
-                #     loss_info["total_loss"] += rec_trade.pnl
-                #     rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)
-                #     if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:
-                #         loss_info["last_loss_at"] = rec_exit_aware
-                #     self._session_ticker_losses[sym_upper] = loss_info
-                #     if hasattr(self, "risk") and self.risk is not None:
-                #         self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
-                r_mult_rec = rec_trade.r_multiple
-                is_rec_scratch = rec_trade.pnl == 0.0 or (
-                    (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.30 and (rec_trade.pnl_pct is None or abs(float(rec_trade.pnl_pct)) <= 0.30))
-                    or (rec_trade.pnl_pct is not None and abs(float(rec_trade.pnl_pct)) <= 0.20 and (r_mult_rec is None or abs(float(r_mult_rec)) <= 0.30))
-                )
-                rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)
-                if rec_trade.pnl < 0 and not is_rec_scratch:
-                    sym_upper = sym.upper()
-                    loss_info = self._session_ticker_losses.get(
-                        sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at}
-                    )
-                    loss_info["loss_count"] += 1
-                    loss_info["total_loss"] += rec_trade.pnl
-                    if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:
-                        loss_info["last_loss_at"] = rec_exit_aware
-                    self._session_ticker_losses[sym_upper] = loss_info
+                            # Persist and integrate
+                            if hasattr(self, "db") and hasattr(self.db, "save_trade"):
+                                self.db.save_trade(rec_trade, mode)
+                            self.portfolio.trades.append(rec_trade)
+                            self.portfolio.realized_pnl += rec_trade.pnl
+                            self.portfolio.day_realized_pnl += rec_trade.pnl
+                            self.portfolio.day_trades_today += 1
+                            recorded_exits.add(sig)
+                            offline_reconciled_count += 1
 
-                # Pass all reconciled trades (wins, losses, scratches) to RiskManager so loss streaks accurately reset on wins
-                if hasattr(self, "risk") and self.risk is not None:
-                    self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
-                # =============================================================================
-                # =============================================================================
+                            r_mult_rec = rec_trade.r_multiple
+                            is_rec_scratch = rec_trade.pnl == 0.0 or (
+                                (r_mult_rec is not None and abs(float(r_mult_rec)) <= 0.30 and (rec_trade.pnl_pct is None or abs(float(rec_trade.pnl_pct)) <= 0.30))
+                                or (rec_trade.pnl_pct is not None and abs(float(rec_trade.pnl_pct)) <= 0.20 and (r_mult_rec is None or abs(float(r_mult_rec)) <= 0.30))
+                            )
+                            rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)
+                            if rec_trade.pnl < 0 and not is_rec_scratch:
+                                sym_upper = sym.upper()
+                                loss_info = self._session_ticker_losses.get(
+                                    sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at}
+                                )
+                                loss_info["loss_count"] += 1
+                                loss_info["total_loss"] += rec_trade.pnl
+                                if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:
+                                    loss_info["last_loss_at"] = rec_exit_aware
+                                self._session_ticker_losses[sym_upper] = loss_info
 
-                applog.info(
-                    "engine.reconcile",
-                    f"Reconciled offline execution: {rec_trade.symbol} {rec_trade.qty} sh @ {rec_trade.exit_price} -> P&L {rec_trade.pnl:+,.2f} ({rec_trade.exit_reason})",
-                )
+                            if hasattr(self, "risk") and self.risk is not None:
+                                self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
+
+                            applog.info(
+                                "engine.reconcile",
+                                f"Reconciled offline execution: {rec_trade.symbol} {rec_trade.qty} sh @ {rec_trade.exit_price} -> P&L {rec_trade.pnl:+,.2f} ({rec_trade.exit_reason})",
+                            )
+
+                        lot["qty"] -= matched_qty
+                        rem_qty -= matched_qty
+                        if lot["qty"] <= 1e-9:
+                            open_lots.pop(0)
+
+                    # If this order flipped the net position, leftover shares open a new lot
+                    if rem_qty > 1e-9:
+                        open_lots.append({
+                            "side": order_side,
+                            "qty": rem_qty,
+                            "price": px,
+                            "order": o,
+                            "filled_at": order_filled_at,
+                        })
+            # =============================================================================
             # =============================================================================
             # [MODIFIED 2026-10-30]: Fix NameError: offline_executed_orders in offline trade reconciliation
             # ORIGINAL INTENT: Persist runtime state if any offline trade was reconciled.

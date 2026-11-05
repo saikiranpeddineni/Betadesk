@@ -781,10 +781,34 @@ class RiskManager:
                 #         )
                 #         return "daily"
                 # -----------------------------------------------------------------------------
+                # =============================================================================
+                # [MODIFIED 2026-11-06]: Universal Trailing Giveback & Banked Profit Protection
+                # ORIGINAL INTENT: Gated giveback floor check behind target_pct <= 0.0.
+                # REASON FOR CHANGE: When daily_profit_target_pct is configured (> 0, e.g. 2.5%), gating behind
+                # target_pct <= 0.0 completely disabled trailing giveback. On Nov 5, when bot reached a peak of
+                # +$3,372 realized / +$4,356 total equity, zero giveback protection engaged, allowing a full giveback
+                # down to +$658. Arming trailing giveback whenever session peak >= arm_dollar ($1,000 / $1,500)
+                # ensures banked gains are permanently secured once reached.
+                # SAFE ROLLBACK: Previous condition preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
+                # if target_pct <= 0.0 and self._session_peak_pnl >= arm_dollar:
+                #     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
+                #     giveback_mult = giveback_pct / 100.0
+                #     floor = self._session_peak_pnl * (1.0 - giveback_mult)
+                #     if ctx.day_pnl <= floor:
+                #         self.daily_halted = True
+                #         self.daily_halt_date = self.clock.session_date(now)
+                #         self.daily_halt_reason = (
+                #             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+                #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
+                #         )
+                #         return "daily"
+                # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-                if target_pct <= 0.0 and self._session_peak_pnl >= arm_dollar:
-                    giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
+                if self._session_peak_pnl >= arm_dollar:
+                    giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 35.0)
                     giveback_mult = giveback_pct / 100.0
                     floor = self._session_peak_pnl * (1.0 - giveback_mult)
                     if ctx.day_pnl <= floor:

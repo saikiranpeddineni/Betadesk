@@ -352,7 +352,27 @@ class GeminiAgentCouncil:
             reason = str(result.get("reason", "Institutional setup validated"))
             mult = float(result.get("recommended_size_multiplier", 1.0 if verdict == "APPROVED" else 0.5 if verdict == "DERISK" else 0.0))
 
-            return GeminiDecision(
+            # =============================================================================
+            # [MODIFIED 2026-11-06]: Hard Quantitative Invariant Guardrail for LLM Approvals
+            # ORIGINAL INTENT: Returned LLM verdict directly.
+            # REASON FOR CHANGE: On Nov 5, Gemini LLM hallucinated and approved META short at -7.1 ATR below
+            # VWAP because volume was high (vol_z=3.17), misinterpreting a selling climax as institutional
+            # continuation momentum. Running deterministic safety invariant checks on any LLM approval
+            # ensures that quantitative trap gates (selling climax, parabolic blow-off) strictly override LLM errors.
+            # SAFE ROLLBACK: Previous return preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # return GeminiDecision(
+            #     verdict=verdict,
+            #     confidence=conf,
+            #     trap_risk=trap,
+            #     reason=reason,
+            #     recommended_size_multiplier=mult,
+            #     key_observation=str(result.get("key_observation", "")),
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            llm_decision = GeminiDecision(
                 verdict=verdict,
                 confidence=conf,
                 trap_risk=trap,
@@ -360,6 +380,18 @@ class GeminiAgentCouncil:
                 recommended_size_multiplier=mult,
                 key_observation=str(result.get("key_observation", "")),
             )
+            if verdict == "APPROVED":
+                det_decision = self._deterministic_evaluate_entry(
+                    signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+                )
+                if det_decision.verdict == "REJECTED":
+                    applog.warning(
+                        "gemini_agent",
+                        f"{symbol}: Deterministic quantitative safety invariant overrode LLM approval -> REJECTED: {det_decision.reason}",
+                    )
+                    return det_decision
+            return llm_decision
+            # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-12]: Eliminate Blind Approval on Gemini Timeout (Audit Finding P0)
@@ -1051,11 +1083,36 @@ class GeminiAgentCouncil:
                 #     is_exhausted = True
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
+                # =============================================================================
+                # [MODIFIED 2026-11-06]: Selling Climax & Capitulation Washout Gate
+                # ORIGINAL INTENT: Allowed bear runners outside midday to stretch to -12.0 ATR unless RSI < 20.
+                # REASON FOR CHANGE: On Nov 5, META was shorted at -7.1 ATR below VWAP and QQQ at -8.0 ATR below VWAP
+                # at 10:55 ET right at the bottom of the flush. When price is >4.5 ATR below VWAP with volume expansion (vol_z >= 1.5)
+                # or >6.0 ATR below VWAP, it represents a Selling Climax / Capitulation Washout, not a breakdown continuation.
+                # Rejecting climax washouts prevents selling into bottom-tick short squeezes.
+                # SAFE ROLLBACK: Previous lines preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_midday = bool(t.get("is_midday"))
+                # if is_midday and vol_z < 0.8 and vwap_dist < -3.0:
+                #     is_exhausted = True
+                # elif vwap_dist < -12.0 or (vwap_dist < -6.0 and is_midday) or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+                #     is_exhausted = True
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 is_midday = bool(t.get("is_midday"))
-                if is_midday and vol_z < 0.8 and vwap_dist < -3.0:
+                is_selling_climax = (
+                    not is_penny_liquidation and (
+                        (vwap_dist < -4.5 and vol_z >= 1.5)  # Panic volume spike into deep extension
+                        or (vwap_dist < -6.0)               # Severe structural extension (>6 ATR)
+                        or (is_midday and vwap_dist < -3.5) # Midday bottom-tick extension
+                        or (is_midday and vol_z < 0.8 and vwap_dist < -3.0)
+                        or (vwap_dist < -4.0 and rsi14 < 25.0) # Deep oversold exhaustion
+                    )
+                )
+                if is_selling_climax or vwap_dist < -12.0:
                     is_exhausted = True
-                elif vwap_dist < -12.0 or (vwap_dist < -6.0 and is_midday) or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
-                    is_exhausted = True
+                # =============================================================================
                 # =============================================================================
             else:
                 if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
@@ -1473,28 +1530,56 @@ class GeminiAgentCouncil:
             #     reason=f"Confirmed exit: broken across VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
             # )
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore Clean VWAP Exit Confirmation (Anti-Stop-Out Drain)
+            # ORIGINAL INTENT: Vetoed strategy exits as long as price was within 1.0 ATR of VWAP.
+            # REASON FOR CHANGE: Forensic audit proved this directly clashed with ORB's 0.85 ATR fade exit,
+            # vetoing timely loss-cutting and forcing 65 trades to absorb full -1.0R stop loss hits (-$4,511 drain).
+            # Restoring clean VWAP exit confirmation allows failed trades to scratch cleanly at VWAP.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if direction == "LONG" and (close >= (vwap - 1.0 * atr_val)) and stop_intact:
+            #     return GeminiExitDecision(
+            #         should_exit=False,
+            #         urgency="HOLD",
+            #         confidence=0.85,
+            #         reason=f"Structural support intact within 1.0 ATR of VWAP (${vwap - 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason}) to let trade develop",
+            #     )
+            # if direction == "SHORT" and (close <= (vwap + 1.0 * atr_val)) and stop_intact:
+            #     return GeminiExitDecision(
+            #         should_exit=False,
+            #         urgency="HOLD",
+            #         confidence=0.85,
+            #         reason=f"Structural resistance intact within 1.0 ATR of VWAP (${vwap + 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason})",
+            #     )
+            # return GeminiExitDecision(
+            #     should_exit=True,
+            #     urgency="EXIT_CONFIRMED",
+            #     confidence=0.85,
+            #     reason=f"Confirmed exit: broken below VWAP structural support (${vwap - 1.0 * atr_val:.2f}) with strategy thesis exhausted ({strategy_reason})",
+            # )
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            # If price is holding within 1.0 ATR of VWAP with structural stop intact, veto premature panic dumps
-            if direction == "LONG" and (close >= (vwap - 1.0 * atr_val)) and stop_intact:
+            if direction == "LONG" and close >= vwap and vol_z >= -1.0:
                 return GeminiExitDecision(
                     should_exit=False,
                     urgency="HOLD",
                     confidence=0.85,
-                    reason=f"Structural support intact within 1.0 ATR of VWAP (${vwap - 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason}) to let trade develop",
+                    reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
                 )
-            if direction == "SHORT" and (close <= (vwap + 1.0 * atr_val)) and stop_intact:
+            if direction == "SHORT" and close <= vwap and vol_z >= -1.0:
                 return GeminiExitDecision(
                     should_exit=False,
                     urgency="HOLD",
                     confidence=0.85,
-                    reason=f"Structural resistance intact within 1.0 ATR of VWAP (${vwap + 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason})",
+                    reason=f"Runner structure healthy below VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
                 )
-            # If confirmed structural breakdown beyond 1.0 ATR from VWAP, confirm strategy exit
             return GeminiExitDecision(
                 should_exit=True,
                 urgency="EXIT_CONFIRMED",
                 confidence=0.85,
-                reason=f"Confirmed exit: broken below VWAP structural support (${vwap - 1.0 * atr_val:.2f}) with strategy thesis exhausted ({strategy_reason})",
+                reason=f"Confirmed exit: broken across VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
             )
             # =============================================================================
         # =============================================================================

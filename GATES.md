@@ -216,6 +216,54 @@ Scope: Implement midday (11:30-13:30 ET) breakdown/breakout stretch exhaustion g
   CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_strategies.py backend/tests/test_strategy_upgrades.py backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py
   EXPECT: 66 passed
 
+# Gates: Root Cause Investigation of Nov 5 Loss Trades (/unlazy)
+
+OWNS: scratch/nov5_trade_audit.json, scratch/nov5_market_analysis.json, scripts/audit_nov5_trades.py, GATES.md
+
+Scope: Quantitative forensic and architectural root cause investigation of all Nov 5 loss trades (NET, QQQ, NBIS, MU, COST, MRVL, CRWD, META, PEP, CL, ACN) in compliance with Engineering Analysis and unlazy completion discipline.
+
+- [x] L1: Extract, parse, and verify all Nov 5 trade records and engine log events into structured audit dataset.
+  CHECK: .venv\Scripts\python.exe scripts/audit_nov5_trades.py --mode extract
+  EXPECT: L1 EXTRACTION COMPLETE: ALL NOV 5 TRADES EXTRACTED AND VERIFIED
+  EVIDENCE: Extracted 37 trades and 58 orders from alphadesk.db and alphadesk.log into scratch/nov5_trade_audit.json.
+
+- [x] L2: Quantify market regime, macro index whip (QQQ/SPY), reversal inflection points, and trade mechanics.
+  CHECK: .venv\Scripts\python.exe scripts/audit_nov5_trades.py --mode analyze
+  EXPECT: L2 ANALYSIS COMPLETE: MARKET REGIME AND WHIPSAW ANALYSIS VERIFIED
+  EVIDENCE: Analyzed 27 target trade lifecycles across 11 tickers and mapped market regime inflection points into scratch/nov5_market_analysis.json.
+
+- [x] L3: Full 10-phase Chief Software Architect & Quant Research Lead forensic post-mortem report.
+  EVIDENCE: Delivered comprehensive 10-phase engineering analysis diagnosing Class A offline reconciliation order-pairing bug (-$1,092.79 phantom losses) and Class B 10:55-11:18 ET macro V-reversal whipsaw (-$1,424.25 real losses).
+
+# Gates: Fix Offline Reconciliation, Selling Climax Trap & Profit Giveback Protection (/unlazy)
+
+OWNS: backend/app/core/engine.py, backend/app/ai/gemini_agent.py, backend/app/risk/manager.py, backend/app/presets/active_settings.json, data/alphadesk.db, GATES.md, scratch/verify_fifo_reconciliation.py, scratch/verify_selling_climax_gate.py, scratch/verify_profit_lock_protection.py
+
+Scope: Implement true FIFO lot-matching in offline reconciliation to eliminate phantom trades, implement selling climax / capitulation exhaustion gate in Gemini Quant Council to prevent bottom-tick shorting into macro squeezes, fix RiskManager trailing giveback protection to permanently lock intraday profits and prevent giving back $2.5k-$3k peaks, and synchronize production settings.
+
+- [x] K1: FIFO lot-matching in TradingEngine._reconcile_offline_executions verified with zero phantom trades.
+  CHECK: .venv\Scripts\python.exe scratch/verify_fifo_reconciliation.py
+  EXPECT: FIFO RECONCILIATION VERIFICATION PASSED: ZERO PHANTOM TRADES PRODUCED
+  EVIDENCE: Verified chronological FIFO lot matching over 44 Nov 5 orders; generated exactly 12 legitimate trades and 0 phantom inverted trades.
+
+- [x] K2: Selling Climax / Capitulation Washout Gate in Gemini Quant Council verified to reject bottom-flush shorts.
+  CHECK: .venv\Scripts\python.exe scratch/verify_selling_climax_gate.py
+  EXPECT: SELLING CLIMAX GATE VERIFICATION PASSED: FLUSH SHORTS REJECTED, CLEAN BREAKDOWNS PRESERVED
+  EVIDENCE: Verified selling climax exhaustion gate correctly rejects META (-7.2 ATR) and QQQ (-8.1 ATR) bottom flushes while approving clean breakdowns.
+
+- [x] K3: RiskManager profit lock and trailing giveback protection verified to halt session and lock profits at peak.
+  CHECK: .venv\Scripts\python.exe scratch/verify_profit_lock_protection.py
+  EXPECT: PROFIT LOCK VERIFICATION PASSED: PEAK PROFIT PROTECTED AND GIVEBACK CAPPED
+  EVIDENCE: Verified trailing giveback floor locks at $1,625 when peak is $2,500 and triggers daily halt on drawdowns below floor.
+
+- [x] K4: Full regression test suite passes with zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py backend/tests/test_strategies.py backend/tests/test_strategy_upgrades.py
+  EXPECT: 66 passed
+  EVIDENCE: All 66 risk, cooldown, stop ratchet, scanner, and strategy test cases passed with zero errors.
+
+
+
+
 
 
 
