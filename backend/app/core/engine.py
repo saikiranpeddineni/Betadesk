@@ -1452,7 +1452,9 @@ class TradingEngine:
                 if is_transient:
                     applog.warning("engine", f"transient tick error (will retry next interval): {exc}")
                 else:
-                    applog.error("engine", f"tick failed ({self._consec_errors}/{MAX_CONSECUTIVE_TICK_ERRORS}): {exc}")
+                    import traceback
+                    tb = traceback.format_exc()
+                    applog.error("engine", f"tick failed ({self._consec_errors}/{MAX_CONSECUTIVE_TICK_ERRORS}): {exc}\n{tb}")
                 if self._consec_errors >= MAX_CONSECUTIVE_TICK_ERRORS:
                     applog.error("engine", "Too many consecutive non-transient errors -- stopping engine")
                     self.state = EngineState.STOPPED
@@ -4081,6 +4083,7 @@ class TradingEngine:
         for pos in positions:
             sym = pos.symbol.upper()
             lot = self.portfolio._lots.get(sym)
+            lot_strat = (lot.strategy if lot else None) or getattr(pos, "strategy", None) or "orb"
             risk = lot.initial_risk_per_share if lot else None
             if (not risk or risk <= 0) and pos.stop_loss is not None:
                 risk = abs(pos.avg_entry_price - pos.stop_loss)
@@ -4088,6 +4091,30 @@ class TradingEngine:
                     lot.initial_risk_per_share = risk
             if not risk or risk <= 0:
                 continue
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Synthesize Missing _OpenLot & Safeguard Against NoneType.strategy
+            # ORIGINAL INTENT: Assumed self.portfolio._lots.get(sym) always populated for open positions.
+            # REASON FOR CHANGE: Forensic audit identified tick crash: 'NoneType' object has no attribute 'strategy'
+            # when external broker positions (e.g. from Alpaca or reconnect) lacked in-memory _lots, causing 30 consecutive
+            # tick errors and engine shutdown. Synthesizing _OpenLot preserves full R-multiples and milestone harvests safely.
+            # SAFE ROLLBACK: Previous lines preserved above as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if not risk or risk <= 0:
+            #     continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if lot is None:
+                lot = _OpenLot(
+                    qty=pos.qty,
+                    avg_price=pos.avg_entry_price,
+                    entry_ts=getattr(pos, "opened_at", None) or utcnow(),
+                    strategy=lot_strat,
+                    stop_loss=pos.stop_loss,
+                    initial_risk_per_share=risk,
+                )
+                self.portfolio._lots[sym] = lot
+            # =============================================================================
             direction = 1.0 if pos.qty > 0 else -1.0
 
             # track peak favorable excursion in R from real bar extremes
@@ -4245,7 +4272,18 @@ class TradingEngine:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 5.0))
-            if (is_new_milestone or has_unhit_rung) and lot.strategy and lot.strategy != "manual":
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Guard lot.strategy against NoneType
+            # ORIGINAL INTENT: Accessed lot.strategy directly without checking if lot is None.
+            # REASON FOR CHANGE: Prevents AttributeError if lot is None.
+            # SAFE ROLLBACK: Previous line preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if (is_new_milestone or has_unhit_rung) and lot.strategy and lot.strategy != "manual":
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if (is_new_milestone or has_unhit_rung) and (lot and lot.strategy and lot.strategy != "manual"):
+            # =============================================================================
             # =============================================================================
             # =============================================================================
                 self._last_harvest_eval_r[sym] = peak_r
@@ -4591,7 +4629,7 @@ class TradingEngine:
                                 side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
                                 qty=bank_qty,
                                 order_type=OrderType.MARKET,
-                                strategy=lot.strategy,
+                                strategy=(lot.strategy if lot else lot_strat),
                                 reason=bank_reason,
                             )
                             res = self.broker.submit(req)
@@ -4650,7 +4688,18 @@ class TradingEngine:
                 # if is_exhaustion and lot.strategy and lot.strategy != "manual":
                 # -----------------------------------------------------------------------------
                 harvest_active = False if is_silent_replay else (bank_1r_on or ladder_on or (gemini_council and getattr(gemini_council, "enabled", False)))
-                if harvest_active and is_exhaustion and lot.strategy and lot.strategy != "manual":
+                # =============================================================================
+                # [MODIFIED 2026-11-05]: Guard Exhaustion Harvest lot.strategy against NoneType
+                # ORIGINAL INTENT: lot.strategy called directly without verifying lot existence.
+                # REASON FOR CHANGE: Prevents AttributeError when evaluating unlinked broker positions.
+                # SAFE ROLLBACK: Previous condition preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if harvest_active and is_exhaustion and lot.strategy and lot.strategy != "manual":
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if harvest_active and is_exhaustion and (lot and lot.strategy and lot.strategy != "manual"):
+                # =============================================================================
                 # =============================================================================
                     cur_pos = await self._current_position(sym)
                     if cur_pos is not None and abs(cur_pos.qty) >= 1:
@@ -4681,7 +4730,7 @@ class TradingEngine:
                             side=OrderSide.SELL if cur_pos.qty > 0 else OrderSide.BUY,
                             qty=harvest_qty,
                             order_type=OrderType.MARKET,
-                            strategy=lot.strategy,
+                            strategy=(lot.strategy if lot else lot_strat),
                             reason=f"Exhaustion Peak Harvest (RSI2={rsi2:.0f}, {vwap_dist:.1f}x ATR VWAP stretch)",
                         )
                         order = await self.broker.submit(req)
