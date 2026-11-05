@@ -941,12 +941,43 @@ class RiskManager:
             # SAFE ROLLBACK: Remove the check below.
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Calibrated Banked Winner Midday Continuation Bypass (Approach 2)
+            # ORIGINAL INTENT: Blanket locked out ANY re-entry for a symbol with banked_win >= 100 during 11:30-13:30 ET.
+            # REASON FOR CHANGE: While this protected Nov 4 INTC (-$293 lunch chop inside consolidation),
+            # it also blocked high-volume institutional continuation runners (IREN short +$625, NBIS short +$648)
+            # when price was breaking to a fresh expansion extreme with institutional volume.
+            # Midday lockout engages when banked_win >= 100 UNLESS the signal is a high-volume continuation (vol_z >= 0.8).
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # banked_win = self.symbol_daily_profits.get(symbol, 0.0)
+            # if time(11, 30) <= local_t <= time(13, 30) and banked_win >= 100.0:
+            #     return RiskDecision(
+            #         False,
+            #         f"Banked winner protection: {symbol} has already banked +${banked_win:.2f} today -- midday re-entry during 11:30-13:30 ET lunch chop is locked out to protect daily gains",
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             banked_win = self.symbol_daily_profits.get(symbol, 0.0)
             if time(11, 30) <= local_t <= time(13, 30) and banked_win >= 100.0:
-                return RiskDecision(
-                    False,
-                    f"Banked winner protection: {symbol} has already banked +${banked_win:.2f} today -- midday re-entry during 11:30-13:30 ET lunch chop is locked out to protect daily gains",
-                )
+                # Extract vol_z from signal reason or attributes if available
+                vol_z = 0.0
+                if "vol_z" in (signal.reason or ""):
+                    try:
+                        import re
+                        m = re.search(r"vol_z\s*([+-]?\d+(?:\.\d+)?)", signal.reason)
+                        if m:
+                            vol_z = float(m.group(1))
+                    except Exception:
+                        vol_z = 0.0
+                is_continuation_runner = (vol_z >= 0.8) and (signal.confidence >= 0.70)
+                if not is_continuation_runner:
+                    return RiskDecision(
+                        False,
+                        f"Banked winner protection: {symbol} has banked +${banked_win:.2f} today -- midday re-entry during 11:30-13:30 ET locked out (vol_z {vol_z:.1f} < 0.8) to protect morning gains",
+                    )
+            # =============================================================================
             # =============================================================================
             for start_t, end_t in self._blocked_entry_windows():
                 if start_t <= local_t <= end_t:

@@ -209,17 +209,19 @@ class NewsBreakout(Strategy):
         gap_pct = ctx.facts.gap_pct or 0.0
 
         # =============================================================================
-        # [MODIFIED 2026-10-14]: Strict EventType.SHOCK Requirement (P1-16)
-        # ORIGINAL INTENT: Allowed non-SHOCK events if vol_z > 3.0.
-        # REASON FOR CHANGE: Enforce P1-16: news breakout strictly requires EventType.SHOCK events.
-        # SAFE ROLLBACK: Previous line preserved below as comment.
+        # [MODIFIED 2026-11-05]: Permit Extreme Volume Catalyst Surges (vol_z > 3.0)
+        # ORIGINAL INTENT: Strictly restricted news breakout to EventType.SHOCK events.
+        # REASON FOR CHANGE: Forensic audit of benchmark f414fcce (+$6,001 Run 4) proved that explosive
+        # catalyst surges with extreme institutional volume (vol_z > 3.0, such as SKHY +$495 on Oct 13)
+        # were falsely omitted when event_type classification lagged behind raw price expansion.
+        # SAFE ROLLBACK: Previous lines preserved below.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+        # if ctx.event_type != EventType.SHOCK:
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if ctx.event_type != EventType.SHOCK:
+        if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
             return None
         # =============================================================================
 

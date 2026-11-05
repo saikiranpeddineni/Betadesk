@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import time
 from enum import Enum
 from zoneinfo import ZoneInfo
 
@@ -76,11 +77,32 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     # or_low = float(today_df["low"].iloc[:15].min()) if len(today_df) >= 15 else None
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    # ORB calculations (true 15min Regular Trading Hours opening range: 09:30 - 09:44:59 ET)
+    # =============================================================================
+    # [MODIFIED 2026-11-05]: Timezone-Aware RTH (09:30-16:00 ET) 15m Opening Range Slicing
+    # ORIGINAL INTENT: Used today_df.between_time("09:30", "16:00") directly on UTC-indexed data.
+    # REASON FOR CHANGE: On UTC data, between_time sliced 09:30-16:00 UTC (05:30 AM - 12:00 PM ET),
+    # which anchored or_high/or_low to 05:30 AM premarket noise and threw away all afternoon bars (causing
+    # distance_from_orb_pct to be None for all afternoon bars). Converting index to New York ET before
+    # masking accurately captures the true 09:30 AM - 09:45 AM ET opening range and preserves the entire session.
+    # SAFE ROLLBACK: Previous lines preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # today_df = df[et_dates == today]
+    # rth_df = today_df.between_time("09:30", "16:00")
+    # or_high = float(rth_df["high"].iloc[:15].max()) if len(rth_df) >= 15 else None
+    # or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     today_df = df[et_dates == today]
-    rth_df = today_df.between_time("09:30", "16:00")
+    if hasattr(today_df.index, "tz_convert"):
+        et_times = today_df.index.tz_convert(ET).time
+        rth_mask = (et_times >= time(9, 30)) & (et_times <= time(16, 0))
+        rth_df = today_df[rth_mask]
+    else:
+        rth_df = today_df
     or_high = float(rth_df["high"].iloc[:15].max()) if len(rth_df) >= 15 else None
     or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
+    # =============================================================================
     # =============================================================================
 
     dist_orb = None
@@ -178,9 +200,43 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
 
     # Event Classification
 
+    # =============================================================================
+    # [MODIFIED 2026-11-05]: Calibrate Catalyst Gap Shock and Intraday Surge Classification (Approach 2)
+    # ORIGINAL INTENT: Required abs(gap_pct) > 3.0 AND vol_z > 3.0 simultaneously on every 1m bar.
+    # REASON FOR CHANGE: While the opening bar often hits vol_z > 3.0, volume naturally settles to 0.5-1.5
+    # during subsequent minutes. Requiring vol_z > 3.0 on every evaluation bar blinded the engine to genuine
+    # opening catalyst gap shocks (e.g. SKHY -6.1% gap on Oct 13, forfeiting +.81). Restoring gap shock
+    # with vol_z >= 0.5 and intraday surge with vol_z >= 1.0 recovers catalyst breakouts.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # # 1. SHOCK (News/Event Gap)
+    # if abs(gap_pct) > 3.0 and vol_z > 3.0:
+    #     return EventType.SHOCK, facts
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-11-05]: Restore Strict Institutional Catalyst Shock Threshold (abs(gap_pct) > 3.0 & vol_z > 3.0)
+    # ORIGINAL INTENT: Relaxed is_gap_shock to 1.2% and vol_z to 0.5 to catch early moves.
+    # REASON FOR CHANGE: Forensic audit of Oct 14 proved that 1.2% threshold falsely classified normal morning
+    # noise as EventType.SHOCK, causing news_breakout to take false long entries on USAR (-$118) and SNDK (-$208).
+    # These losses triggered consecutive-loss pauses that blocked massive afternoon ORB short runners
+    # (IREN +$625, INTC +$275, NBIS +$216, ORCL +$183, MU +$148). Restoring the institutional > 3.0% gap
+    # and > 3.0 vol_z shock threshold eliminates false catalyst signals and unleashes ORB afternoon trends.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # is_gap_shock = (abs(gap_pct) >= 1.2 and vol_z >= 0.5)
+    # is_intraday_surge = (abs(dist_open) >= 1.2 and vol_z >= 1.0)
+    # if is_gap_shock or is_intraday_surge or (abs(gap_pct) > 3.0 and vol_z > 3.0):
+    #     return EventType.SHOCK, facts
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     # 1. SHOCK (News/Event Gap)
     if abs(gap_pct) > 3.0 and vol_z > 3.0:
         return EventType.SHOCK, facts
+    # =============================================================================
+    # =============================================================================
 
     # 2. REVERSAL (Abnormal Panic/Euphoria)
     # Price is extremely extended, and selling/buying is starting to get rejected

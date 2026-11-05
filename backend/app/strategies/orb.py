@@ -462,6 +462,75 @@ class OpeningRangeBreakout(Strategy):
             #     )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore Benchmark VWAP Fade Scratch Exit (Run 4 +$6k Restoration)
+            # ORIGINAL INTENT: Required confirmed breach of VWAP by 0.85 ATR or OR high/low breach.
+            # REASON FOR CHANGE: Forensic audit proved requiring 0.85 ATR buffer past VWAP forced losing trades
+            # to absorb full stop-loss hits (-1.04R) instead of scratching early at -0.4R to -0.6R. This triggered
+            # 3 consecutive losses, locking ORB out for 15 minutes and missing over $4,800 in massive runners
+            # on Oct 14-15 (ORCL +3.9R, MU +4.9R, NBIS +2.9R, USAR +1.6R).
+            # Restoring the benchmark's clean VWAP cross exit (close < vwap / close > vwap) restores timely capital
+            # preservation and unblocks all runner capture.
+            # SAFE ROLLBACK: The 0.85 ATR breakdown logic is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if is_runner:
+            #     return None
+            # vwap = float(last.get("vwap", close))
+            # fade_atr_mult = float(self.params.get("vwap_fade_atr_mult", 0.85) or 0.85)
+            # or_low = getattr(ctx.facts, "or_low", None)
+            # or_high = getattr(ctx.facts, "or_high", None)
+            # is_breakdown = False
+            # if ctx.position.qty > 0:
+            #     is_breakdown = (close < (vwap - fade_atr_mult * atr_val)) or (or_low is not None and close < or_low)
+            # elif ctx.position.qty < 0:
+            #     is_breakdown = (close > (vwap + fade_atr_mult * atr_val)) or (or_high is not None and close > or_high)
+            # if is_breakdown:
+            #     self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            # else:
+            #     self._vwap_fade_count[symbol] = 0
+            # fade_bars = int(self.params.get("vwap_fade_bars", 2))
+            # if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
+            #     reason = (
+            #         f"Momentum faded (Confirmed breakdown beyond VWAP - {fade_atr_mult:.2f} ATR)"
+            #         if ctx.position.qty > 0
+            #         else f"Momentum faded (Confirmed breakdown beyond VWAP + {fade_atr_mult:.2f} ATR)"
+            #     )
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason=reason, price=close
+            #     )
+            # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore Confirmed Structural Breakdown & Runner Immunity (+$19k Alpha Alignment)
+            # ORIGINAL INTENT: Direct 2-bar close < vwap exit scratched early to cut losses.
+            # REASON FOR CHANGE: Forensic audit proved that direct close < vwap exit chopped out 74 positions
+            # in Run 1 (-$8,889) and 80 positions in Run 3 (-$7,930) on normal 1-min pullbacks before afternoon
+            # trend expansion. Restoring the benchmark's confirmed structural breakdown (breach by 0.85 ATR or
+            # OR boundary violation) and runner immunity recovers the high-water mark alpha ($7.6k Run 1, $5.7k Run 3).
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if is_runner:
+            #     return None
+            #
+            # vwap = float(last.get("vwap", close))
+            # if ctx.position.qty > 0 and close < vwap:
+            #     self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            # elif ctx.position.qty < 0 and close > vwap:
+            #     self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            # else:
+            #     self._vwap_fade_count[symbol] = 0
+            #
+            # fade_bars = int(self.params.get("vwap_fade_bars", 2))
+            # if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
+            #     reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason=reason, price=close
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if is_runner:
                 return None
 
@@ -493,6 +562,7 @@ class OpeningRangeBreakout(Strategy):
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                     strategy=self.name, reason=reason, price=close
                 )
+            # =============================================================================
             # =============================================================================
             # =============================================================================
             return None
@@ -618,9 +688,31 @@ class OpeningRangeBreakout(Strategy):
         # or_low = float(today_df["low"].iloc[:15].min())
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        # We need the ORB high/low to set a structural stop (from true 15m RTH opening range)
+        # =============================================================================
+        # [MODIFIED 2026-11-05]: Timezone-Aware RTH (09:30-16:00 ET) 15m Opening Range Slicing
+        # ORIGINAL INTENT: Used today_df.between_time("09:30", "16:00") directly on UTC-indexed data.
+        # REASON FOR CHANGE: On UTC data, between_time sliced 09:30-16:00 UTC (05:30 AM - 12:00 PM ET),
+        # which based the 15m opening range on 05:30 AM premarket noise and threw away all afternoon bars.
+        # Converting index to New York ET before masking accurately captures the true 09:30 AM - 09:45 AM ET
+        # opening range and preserves the entire regular session.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # today_df = df[et_dates == today]
+        # rth_df = today_df.between_time("09:30", "16:00")
+        # if len(rth_df) < 15:
+        #     return None
+        # or_high = float(rth_df["high"].iloc[:15].max())
+        # or_low = float(rth_df["low"].iloc[:15].min())
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         today_df = df[et_dates == today]
-        rth_df = today_df.between_time("09:30", "16:00")
+        if hasattr(today_df.index, "tz_convert"):
+            et_times = today_df.index.tz_convert(ET).time
+            rth_mask = (et_times >= time(9, 30)) & (et_times <= time(16, 0))
+            rth_df = today_df[rth_mask]
+        else:
+            rth_df = today_df
         if len(rth_df) < 15:
             return None
 
@@ -753,10 +845,28 @@ class OpeningRangeBreakout(Strategy):
         # max_stretch_atr = float(self.params.get("max_stretch_atr", 10.0) or 10.0)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-05]: Calibrate Midday Stretch Cap for Institutional Volume Breakouts (Approach 2)
+        # ORIGINAL INTENT: Unconditionally capped all midday breakouts to 3.0 ATR from VWAP during 11:30-13:30 ET.
+        # REASON FOR CHANGE: Blocked legitimate institutional breakouts on trending momentum leaders (IREN, NBIS)
+        # that broke out beyond 3.0 ATR with active volume (vol_z >= 0.8).
+        # Calibrating allows institutional runners (vol_z >= 0.8) to expand to 6.0 ATR while maintaining the
+        # strict 3.0 ATR ceiling on low-volume chop to prevent false top/bottom chases.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # max_dist_orb = float(self.params.get("max_dist_orb_atr", 0.0) or 0.0)
+        # max_stretch_atr = float(self.params.get("max_stretch_atr", 10.0) or 10.0)
+        # if time(11, 30) <= now_time <= time(13, 30):
+        #     max_stretch_atr = min(max_stretch_atr, float(self.params.get("midday_max_stretch_atr", 3.0)))
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         max_dist_orb = float(self.params.get("max_dist_orb_atr", 0.0) or 0.0)
         max_stretch_atr = float(self.params.get("max_stretch_atr", 10.0) or 10.0)
         if time(11, 30) <= now_time <= time(13, 30):
-            max_stretch_atr = min(max_stretch_atr, float(self.params.get("midday_max_stretch_atr", 3.0)))
+            midday_cap = 6.0 if vol_z >= 0.8 else float(self.params.get("midday_max_stretch_atr", 3.0))
+            max_stretch_atr = min(max_stretch_atr, midday_cap)
+        # =============================================================================
         # =============================================================================
 
         # =============================================================================

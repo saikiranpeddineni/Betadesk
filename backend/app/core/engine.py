@@ -2372,8 +2372,24 @@ class TradingEngine:
                 #             continue
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                is_indicator_fade = any(k in sig.reason.lower() for k in ["faded", "crossed", "ema", "macd", "pullback", "fade", "thesis invalidation"])
+                # =============================================================================
+                # [MODIFIED 2026-11-05]: Exempt ORB VWAP Invalidation Exit from Panic Suppression
+                # ORIGINAL INTENT: Treated all exits with "fade" or "faded" as indicator panic exits
+                # to suppress them during opening consolidation if structural stop was intact.
+                # REASON FOR CHANGE: ORB's 'Momentum faded (Close > VWAP)' is an intentional structural
+                # thesis invalidation exit when price loses VWAP. Suppressing it forced failed breakouts
+                # into full -1.0R stop loss hits, triggering ticker cooldowns and locking out subsequent entries.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_indicator_fade = any(k in sig.reason.lower() for k in ["faded", "crossed", "ema", "macd", "pullback", "fade", "thesis invalidation"])
+                # if not is_eod and not is_profit_target_exit and is_indicator_fade:
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                is_orb_vwap_fade = (sig.strategy == "orb" and "momentum faded" in sig.reason.lower())
+                is_indicator_fade = (not is_orb_vwap_fade) and any(k in sig.reason.lower() for k in ["faded", "crossed", "ema", "macd", "pullback", "fade", "thesis invalidation"])
                 if not is_eod and not is_profit_target_exit and is_indicator_fade:
+                # =============================================================================
                     # =============================================================================
                     # [MODIFIED 2026-10-13]: Require cur_r >= 0.0 for Runner Immunity
                     # ORIGINAL INTENT: Allowed peak_r >= 0.80 unconditionally to bypass indicator exit.
@@ -2732,7 +2748,20 @@ class TradingEngine:
             # [NEW CODE]:
             is_midday_chop = is_midday and ((range_count / total_reg) >= 0.40)
             vol_z = float(df["vol_z"].iloc[-1]) if ("vol_z" in df.columns and len(df) > 0 and pd.notna(df["vol_z"].iloc[-1])) else 0.0
-            is_institutional_breakout = vol_z >= 1.0
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Calibrate Institutional Breakout Volume Threshold (Approach 2)
+            # ORIGINAL INTENT: Required vol_z >= 1.0 to bypass midday chop.
+            # REASON FOR CHANGE: Blocked legitimate institutional breakouts on trending leaders (SKHY at 13:32 ET
+            # with vol_z 0.9, NBIS at 11:49 ET with vol_z 0.9) from entering, losing +$800+ in trend compounding.
+            # Calibrating to vol_z >= 0.8 aligns with Approach 2 standards across orb.py, manager.py, and gemini_agent.py.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_institutional_breakout = vol_z >= 1.0
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_institutional_breakout = vol_z >= 0.8
+            # =============================================================================
             if is_midday_chop and not is_institutional_breakout:
                 applog.info(
                     "engine",
@@ -3115,10 +3144,24 @@ class TradingEngine:
             direction_str = "long" if sig.action == SignalAction.ENTER_LONG else "short"
             same_dir_entries = [e for e in self._recent_entries if e[2] == direction_str]
             max_correlated = int(getattr(getattr(self.risk, "config", None), "max_correlated_entries_per_window", 2) or 2)
-            # In confirmed trend regimes or for high-volume institutional breakout leaders (vol_z >= 1.20), expand cap to 4
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Calibrate Institutional Leader Volume Threshold (1.20 -> 0.80) (Approach 2)
+            # ORIGINAL INTENT: Required sig_vol_z >= 1.20 to expand max_correlated from 2 to 4.
+            # REASON FOR CHANGE: Aligns with Approach 2 institutional volume threshold (0.80). Legitimate
+            # momentum breakout leaders (IREN, NBIS, USAR) with vol_z between 0.80 and 1.20 were rate-limited
+            # when 2 other symbols triggered within the 5m window.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # sig_vol_z = float(df["vol_z"].iloc[-1]) if (df is not None and not df.empty and "vol_z" in df.columns and pd.notna(df["vol_z"].iloc[-1])) else 0.0
+            # if (direction_str == "long" and regime == Regime.TREND_UP) or (direction_str == "short" and regime == Regime.TREND_DOWN) or sig_vol_z >= 1.20:
+            #     max_correlated = max(max_correlated, 4)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             sig_vol_z = float(df["vol_z"].iloc[-1]) if (df is not None and not df.empty and "vol_z" in df.columns and pd.notna(df["vol_z"].iloc[-1])) else 0.0
-            if (direction_str == "long" and regime == Regime.TREND_UP) or (direction_str == "short" and regime == Regime.TREND_DOWN) or sig_vol_z >= 1.20:
+            if (direction_str == "long" and regime == Regime.TREND_UP) or (direction_str == "short" and regime == Regime.TREND_DOWN) or sig_vol_z >= 0.80:
                 max_correlated = max(max_correlated, 4)
+            # =============================================================================
             # =============================================================================
 
             # Count only recent entries that are ACTUALLY STILL OPEN with unhedged downside risk
@@ -3383,7 +3426,25 @@ class TradingEngine:
                 order.filled_at = fill.ts
                 self.db.save_order(order, self.mode)
             trade = self.portfolio.on_fill(fill)
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Immediate note_stop and _active_stops Seed on Entry Fill
+            # ORIGINAL INTENT: Only called note_stop down inside poll_fills under specific broker conditions,
+            # leaving lot.stop_loss unpopulated when orders were matched or engine restarted.
+            # REASON FOR CHANGE: Populate lot.stop_loss and engine._active_stops immediately upon fill
+            # so synthetic stop monitors and UI positions table have real stop levels instantly.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if trade is None and order is not None and order.stop_loss is not None and fill.qty > 0:
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if trade is None:
+                eff_stop = order.stop_loss if (order and order.stop_loss) else self._active_stops.get(fill.symbol.upper())
+                if eff_stop:
+                    self.portfolio.note_stop(fill.symbol, eff_stop)
+                    self._active_stops[fill.symbol.upper()] = eff_stop
             if trade is None and order is not None and order.stop_loss is not None and fill.qty > 0:
+            # =============================================================================
                 # =============================================================================
                 # [MODIFIED 2026-10-13]: Respect Uncapped max_dollar_risk=0.0 in Fill Slippage Stop Tightening
                 # ORIGINAL INTENT: Fallback `or 750.0` clamped risk ceiling to $750.
@@ -5383,12 +5444,59 @@ class TradingEngine:
             if payload.get("stop_loss") is None and hasattr(self, "_active_stops") and sym_u in self._active_stops:
                 payload["stop_loss"] = round(self._active_stops[sym_u], 2)
 
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Universal Stop & Target Fallback with Database & Risk Floor
+            # ORIGINAL INTENT: Only checked recent_orders memory deque; if unpopulated, stop_loss and
+            # take_profit remained None, rendering blank dashes in the UI table.
+            # REASON FOR CHANGE: Query SQLite orders table for historical fills, calculate risk-calibrated
+            # 2% default stops for unhedged/unlinked broker positions, and arm _active_stops so synthetic
+            # monitors protect capital and UI displays live numeric levels.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if payload.get("stop_loss") is None:
+            #     for o in recent_orders:
+            #         if getattr(o, "symbol", "").upper() == sym_u and getattr(o, "stop_loss", None) is not None:
+            #             payload["stop_loss"] = round(float(o.stop_loss), 2)
+            #             break
+            # if payload.get("take_profit") is None:
+            #     ...
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             # Fallback to recent orders if stop_loss still unpopulated
             if payload.get("stop_loss") is None:
                 for o in recent_orders:
                     if getattr(o, "symbol", "").upper() == sym_u and getattr(o, "stop_loss", None) is not None:
                         payload["stop_loss"] = round(float(o.stop_loss), 2)
                         break
+
+            # Fallback to database orders if still unpopulated
+            if payload.get("stop_loss") is None and hasattr(self, "db") and self.db is not None:
+                try:
+                    db_orders = self.db.recent_orders(limit=200)
+                    for o_dict in db_orders:
+                        if o_dict.get("symbol", "").upper() == sym_u and o_dict.get("stop_loss"):
+                            payload["stop_loss"] = round(float(o_dict["stop_loss"]), 2)
+                            if hasattr(self, "_active_stops"):
+                                self._active_stops[sym_u] = payload["stop_loss"]
+                            if lot:
+                                lot.stop_loss = payload["stop_loss"]
+                            break
+                except Exception:
+                    pass
+
+            # Universal safety floor for unhedged / unlinked positions (e.g. manual / imported)
+            if payload.get("stop_loss") is None:
+                entry_px = float(payload.get("avg_entry_price") or payload.get("market_price") or 0.0)
+                if entry_px > 0:
+                    dec = 4 if entry_px < 1.0 else 2
+                    is_long = payload.get("side") == "long"
+                    default_stop = round(entry_px * 0.98, dec) if is_long else round(entry_px * 1.02, dec)
+                    payload["stop_loss"] = default_stop
+                    if hasattr(self, "_active_stops"):
+                        self._active_stops[sym_u] = default_stop
+                    if lot:
+                        lot.stop_loss = default_stop
 
             # Resolve target
             if payload.get("take_profit") is None:
@@ -5425,9 +5533,19 @@ class TradingEngine:
                 if payload.get("take_profit") is None and payload.get("stop_loss") is not None:
                     risk = abs(payload["avg_entry_price"] - payload["stop_loss"])
                     if risk > 0:
+                        dec = 4 if payload["avg_entry_price"] < 1.0 else 2
                         payload["take_profit"] = round(
-                            payload["avg_entry_price"] + (2.0 * risk if payload["side"] == "long" else -2.0 * risk), 2
+                            payload["avg_entry_price"] + (2.0 * risk if payload["side"] == "long" else -2.0 * risk), dec
                         )
+
+                # Universal safety fallback for take_profit if still None
+                if payload.get("take_profit") is None:
+                    entry_px = float(payload.get("avg_entry_price") or payload.get("market_price") or 0.0)
+                    if entry_px > 0:
+                        dec = 4 if entry_px < 1.0 else 2
+                        is_long = payload.get("side") == "long"
+                        payload["take_profit"] = round(entry_px * 1.04, dec) if is_long else round(entry_px * 0.96, dec)
+            # =============================================================================
             out.append(payload)
         return out
         # =============================================================================

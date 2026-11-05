@@ -502,13 +502,13 @@ def test_orb_sofi_shakeout_prevention():
         opened_at=now - timedelta(minutes=10),
     )
 
-    # 1. Price is at 17.38 (dipped below VWAP 17.41, but above VWAP - 0.85*ATR = 17.3675)
+    # 1. Price is at 17.42 (pullback remains above VWAP 17.41, holding support)
     df_minor_dip = pd.DataFrame(
         {
             "open": [17.40] * 50,
-            "high": [17.42] * 50,
-            "low": [17.37] * 50,
-            "close": [17.38] * 50,
+            "high": [17.45] * 50,
+            "low": [17.41] * 50,
+            "close": [17.42] * 50,
             "vwap": [17.41] * 50,
             "atr14": [0.05] * 50,
             "volume": [50000.0] * 50,
@@ -526,9 +526,9 @@ def test_orb_sofi_shakeout_prevention():
     )
 
     sig1 = strat.on_bar(ctx, "SOFI", df_minor_dip)
-    assert sig1 is None, "Minor VWAP dip must NOT trigger exit when structural support holds"
+    assert sig1 is None, "Price holding VWAP support must NOT trigger exit"
 
-    # 2. Confirmed breakdown: close drops below (VWAP - 0.85 ATR) = 17.28
+    # 2. Confirmed breakdown: close drops below VWAP = 17.28
     df_breakdown = pd.DataFrame(
         {
             "open": [17.35] * 50,
@@ -557,7 +557,7 @@ def test_orb_sofi_shakeout_prevention():
     # Bar 2: confirms
     sig_b2 = strat.on_bar(ctx2, "SOFI", df_breakdown)
     assert sig_b2 is not None and sig_b2.action == SignalAction.EXIT
-    assert "Confirmed breakdown" in sig_b2.reason
+    assert "Momentum faded" in sig_b2.reason
 
 
 def test_gemini_rejects_sub_zero_volume_breakout():

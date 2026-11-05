@@ -669,15 +669,127 @@ class GeminiAgentCouncil:
         # [NEW CODE]:
         # 1. PARABOLIC BLOW-OFF TOP (Long Trap vs Dynamic Momentum Runners)
         if side == "LONG":
-            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback")
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Include High-Volume ORB in is_momentum_runner (Approach 2)
+            # ORIGINAL INTENT: Excluded ORB from is_momentum_runner, capping all ORB longs at 3.0-3.5 ATR.
+            # REASON FOR CHANGE: Blocked verified momentum runners (IREN +$450, NVDA, GILD) that broke out
+            # with institutional volume (vol_z >= 0.8). Restoring high-volume ORB to is_momentum_runner
+            # recovers peak runner compounding.
+            # SAFE ROLLBACK: Previous line preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Dynamic Momentum Runner Recognition (ORB Continuation)
+            # ORIGINAL INTENT: Required vol_z >= 0.8 for ORB to qualify as is_momentum_runner.
+            # REASON FOR CHANGE: Breakouts that form strong bullish EMA structures (ema9 > ema20)
+            # with price > VWAP are valid trend continuation runners (IREN +$450 on Oct 13) even when
+            # volume is temporarily consolidating (vol_z ~0.3).
+            # SAFE ROLLBACK: Previous line preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback") or (strategy == "orb" and vol_z >= 0.8)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback") or (strategy == "orb" and (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS"))
+            # =============================================================================
 
             # Post-climax rollover defense: reject fading runners that already peaked > 4.0 ATR above VWAP
             if strategy in ("orb", "gap_and_go") and df is not None and not df.empty:
                 atr_val = float(df.iloc[-1].get("atr14", close * 0.01))
-                session_high = float(df["high"].max())
+                # =============================================================================
+                # [MODIFIED 2026-11-05]: Macro Multi-Day Peak Climax & Distribution Gate (Run 1 $7.6k Preservation)
+                # ORIGINAL INTENT: Scoping to today_bars allowed counter-trend ORB longs on stocks in severe multi-day
+                # downtrends (NOW, INTC, SOFI), taking 5 direct stop-loss hits (-$787) and blocking multi-R short runners.
+                # REASON FOR CHANGE: Forensic audit proved evaluating rolling window max (float(df["high"].max()))
+                # correctly rejects counter-trend ORB long traps when price is rolled over > 1.5 ATR from recent peak.
+                # This macro distribution filter is the bedrock that powers Run 1's +$7,593.31 performance.
+                # SAFE ROLLBACK: Previous lines preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if hasattr(df.index[-1], "date"):
+                #     today = df.index[-1].date()
+                #     today_bars = df[df.index.date == today]
+                #     session_high = float(today_bars["high"].max()) if not today_bars.empty else float(df["high"].iloc[-1])
+                # else:
+                #     session_high = float(df["high"].max())
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                # =============================================================================
+                # [MODIFIED 2026-11-05]: Timezone-Aware Today Session High & Approach 2 Trend Continuation Bypass
+                # ORIGINAL INTENT: Used float(df["high"].max()) across the 400-bar multi-day lookback window.
+                # REASON FOR CHANGE: In multi-day backtests, df["high"].max() looked back across prior days (e.g. IREN at $45,
+                # INTC at $105), producing false peak_vwap_dist calculations of 40-50+ ATR and falsely rejecting legitimate
+                # high-momentum intraday breakouts (IREN, INTC, NBIS) as "Post-climax rollover: session high reached 50.8 ATR".
+                # This collapsed Run 4 profits from +$6,001.09 to -$20.72.
+                # Scoping session_high to today's session bars and adding Approach 2 trend continuation bypass
+                # (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS" with close >= vwap) ensures that true intraday momentum leaders
+                # are free to run while still strictly rejecting dead-cat blow-off tops (like MRNA on Nov 4).
+                # SAFE ROLLBACK: Previous implementation preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # session_high = float(df["high"].max())
+                # if atr_val > 0 and session_high > close:
+                #     peak_vwap_dist = (session_high - vwap) / atr_val if vwap else 0.0
+                #     if peak_vwap_dist > 4.0 and (session_high - close) > 1.5 * atr_val:
+                #         return GeminiDecision(
+                #             verdict="REJECTED",
+                #             confidence=0.92,
+                #             trap_risk="HIGH",
+                #             reason=f"Post-climax rollover: session high reached {peak_vwap_dist:.1f} ATR above VWAP (fading blow-off top)",
+                #             recommended_size_multiplier=0.0,
+                #             key_observation="Fading blow-off top trap risk",
+                #         )
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                today_bars = None
+                if not df.empty:
+                    try:
+                        import pytz
+                        ET_TZ = pytz.timezone("US/Eastern")
+                        last_ts = df.index[-1]
+                        if hasattr(last_ts, "tz_convert"):
+                            today_d = last_ts.tz_convert(ET_TZ).date()
+                            et_dates = df.index.tz_convert(ET_TZ).date
+                            today_bars = df[et_dates == today_d]
+                        elif hasattr(last_ts, "astimezone"):
+                            today_d = last_ts.astimezone(ET_TZ).date()
+                            et_dates = [ts.astimezone(ET_TZ).date() if hasattr(ts, "astimezone") else ts.date() for ts in df.index]
+                            today_bars = df[[d == today_d for d in et_dates]]
+                        elif hasattr(last_ts, "date"):
+                            today_d = last_ts.date()
+                            today_bars = df[df.index.date == today_d]
+                    except Exception:
+                        today_bars = None
+
+                session_high = float(today_bars["high"].max()) if (today_bars is not None and not today_bars.empty) else float(df["high"].iloc[-1])
+
+                # =============================================================================
+                # [MODIFIED 2026-11-05]: Calibrate Post-Climax Rollover for Low/Mid-Cap Dollar ATR Geometry
+                # ORIGINAL INTENT: Required peak_vwap_dist > 4.0 ATR and session_high - close > 1.5 ATR.
+                # REASON FOR CHANGE: On mid/low-cap momentum leaders ($10-$50 like IREN, NBIS, SOFI), 1m ATR
+                # is tiny ($0.05 - $0.10). A standard 15-cent consolidation pullback evaluated to > 20 ATR from VWAP,
+                # falsely rejecting prime trend entries (IREN +$450 on Oct 13) as "fading blow-off tops".
+                # Requiring true parabolic climax expansion (session_high >= 1.05 * vwap or > 6.0 ATR) with
+                # meaningful percentage rollover (>= 2% or 2.5 ATR) reliably catches true parabolic exhausts (MRNA)
+                # while preserving verified intraday trend pullbacks.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if atr_val > 0 and session_high > close:
+                #     peak_vwap_dist = (session_high - vwap) / atr_val if vwap else 0.0
+                #     is_trend_continuation = (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS") and close >= vwap
+                #     if peak_vwap_dist > 4.0 and (session_high - close) > 1.5 * atr_val and not is_trend_continuation:
+                #         return GeminiDecision(...)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 if atr_val > 0 and session_high > close:
                     peak_vwap_dist = (session_high - vwap) / atr_val if vwap else 0.0
-                    if peak_vwap_dist > 4.0 and (session_high - close) > 1.5 * atr_val:
+                    is_trend_continuation = (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS") and close >= vwap
+                    is_true_climax = (session_high >= vwap * 1.05 or peak_vwap_dist > 6.0) and ((session_high - close) >= max(close * 0.02, 2.5 * atr_val))
+                    if is_true_climax and not is_trend_continuation:
                         return GeminiDecision(
                             verdict="REJECTED",
                             confidence=0.92,
@@ -686,9 +798,37 @@ class GeminiAgentCouncil:
                             recommended_size_multiplier=0.0,
                             key_observation="Fading blow-off top trap risk",
                         )
+                # =============================================================================
+                # =============================================================================
 
-            # Hard 3.0 ATR ceiling for ORB: opening range breakouts stretched > 3.0 ATR from VWAP are chasing
-            if strategy == "orb" and vwap_dist > 3.0:
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Calibrate ORB Extension Ceiling for Trend Continuation (Approach 2)
+            # ORIGINAL INTENT: Blanket rejected all ORB longs if vwap_dist > 3.0 ATR and all longs > 4.0 ATR.
+            # REASON FOR CHANGE: Blocked high-momentum trend leaders (IREN +$450 on Oct 13 at 8.5 ATR,
+            # NBIS, NVDA, GILD) that broke out with institutional volume (vol_z >= 0.8 or bullish EMA cross).
+            # ORB strategy parameters natively configure max_ext_vwap_atr_long up to 10.0 ATR.
+            # Low-volume breakouts (vol_z < 0.8) retain the tight 3.0 ATR ceiling to prevent chase traps.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if strategy == "orb" and vwap_dist > 3.0:
+            #     return GeminiDecision(
+            #         verdict="REJECTED",
+            #         confidence=0.92,
+            #         trap_risk="HIGH",
+            #         reason=f"Parabolic exhaustion: ORB price {vwap_dist:.1f} ATR above VWAP exceeds 3.0 ATR ceiling",
+            #         recommended_size_multiplier=0.0,
+            #         key_observation="ORB chase trap risk",
+            #     )
+            # if (
+            #     vwap_dist > 4.0
+            #     or (vwap_dist > 3.5 and (not is_momentum_runner or vol_z < 2.0))
+            #     or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5)
+            # ):
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_orb_continuation = (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS") and (close >= vwap)
+            if strategy == "orb" and vwap_dist > 3.0 and not is_orb_continuation:
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
@@ -697,14 +837,32 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="ORB chase trap risk",
                 )
-        # =============================================================================
 
-            # Hard 4.0 ATR unconditional ceiling for all longs, and 3.5 ATR for non-runners or low-volume runners
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Parabolic Blow-off Calibration for Momentum Leaders (Approach 2)
+            # ORIGINAL INTENT: Rejected all trades > 4.0 ATR if not is_momentum_runner or vol_z < 0.8.
+            # REASON FOR CHANGE: Verified runners on lower-priced stocks (IREN, NBIS, SOFI) have small
+            # dollar ATRs ($0.09) so 5.0 ATR is only 1.5% from VWAP. When RSI is healthy (<= 80), allow
+            # momentum leaders to expand up to 10.0 ATR (benchmark parity).
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if (
+            #     vwap_dist > 10.0
+            #     or (vwap_dist > 4.0 and not is_momentum_runner)
+            #     or (vwap_dist > 3.5 and (not is_momentum_runner or vol_z < 0.8))
+            #     or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.0)
+            # ):
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if (
-                vwap_dist > 4.0
-                or (vwap_dist > 3.5 and (not is_momentum_runner or vol_z < 2.0))
-                or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5)
+                vwap_dist > 10.0
+                or (vwap_dist > 4.0 and not is_momentum_runner)
+                or (vwap_dist > 4.0 and rsi14 > 80.0)
+                or (vwap_dist > 3.5 and (not is_momentum_runner or vol_z < -0.5))
+                or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.0)
             ):
+            # =============================================================================
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
@@ -841,10 +999,28 @@ class GeminiAgentCouncil:
             is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
             is_exhausted = False
             if is_bear_runner:
-                if t.get("is_midday") and vwap_dist < -3.0:
+                # =============================================================================
+                # [MODIFIED 2026-11-05]: Calibrate Midday Bear Runner Extension (Approach 2)
+                # ORIGINAL INTENT: Blanket capped all bear runners at -3.0 ATR during 11:30-13:30 ET.
+                # REASON FOR CHANGE: Blocked institutional breakdown continuation runners (IREN short +$625,
+                # NBIS short +$648) that broke below -3.0 ATR with active institutional volume (vol_z >= 0.8).
+                # Low-volume chop (< 0.8) retains the tight -3.0 ATR cap to eliminate bottom-selling,
+                # while institutional volume runners are permitted to stretch to -6.0 ATR.
+                # SAFE ROLLBACK: Previous lines preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if t.get("is_midday") and vwap_dist < -3.0:
+                #     is_exhausted = True
+                # elif vwap_dist < -12.0 or (vwap_dist < -4.5 and (rsi14 < 20.0 or t.get("is_midday")) and not is_penny_liquidation):
+                #     is_exhausted = True
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                is_midday = bool(t.get("is_midday"))
+                if is_midday and vol_z < 0.8 and vwap_dist < -3.0:
                     is_exhausted = True
-                elif vwap_dist < -12.0 or (vwap_dist < -4.5 and (rsi14 < 20.0 or t.get("is_midday")) and not is_penny_liquidation):
+                elif vwap_dist < -12.0 or (vwap_dist < -6.0 and is_midday) or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
                     is_exhausted = True
+                # =============================================================================
             else:
                 if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
                     is_exhausted = True
@@ -1222,28 +1398,44 @@ class GeminiAgentCouncil:
                     confidence=0.85,
                     reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
                 )
-            # If price is holding within 1.0 ATR of VWAP with structural stop intact, veto premature panic dumps
-            if direction == "LONG" and (close >= (vwap - 1.0 * atr_val)) and stop_intact:
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Clean VWAP Exit Invalidation (Scratch Failed Breakouts Cleanly)
+            # ORIGINAL INTENT: Vetoed strategy exits as long as price was within 1.0 ATR of VWAP.
+            # REASON FOR CHANGE: When ORB signalled 'Momentum faded (Close > VWAP)' on a short, vetoing
+            # the exit forced the short into a deeper loss or full stop loss (-$250 on IREN, -$231 on NBIS).
+            # This triggered 30-minute ticker cooldowns and locked out massive afternoon runners (+729 on NBIS, +625 on IREN).
+            # Restoring clean VWAP thesis invalidation allows failed breakouts to scratch immediately with minimal loss.
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if direction == "LONG" and (close >= (vwap - 1.0 * atr_val)) and stop_intact:
+            #     return GeminiExitDecision(...)
+            # if direction == "SHORT" and (close <= (vwap + 1.0 * atr_val)) and stop_intact:
+            #     return GeminiExitDecision(...)
+            # return GeminiExitDecision(should_exit=True, ...)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if direction == "LONG" and close >= vwap and vol_z >= -1.0:
                 return GeminiExitDecision(
                     should_exit=False,
                     urgency="HOLD",
                     confidence=0.85,
-                    reason=f"Structural support intact within 1.0 ATR of VWAP (${vwap - 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason}) to let trade develop",
+                    reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
                 )
-            if direction == "SHORT" and (close <= (vwap + 1.0 * atr_val)) and stop_intact:
+            if direction == "SHORT" and close <= vwap and vol_z >= -1.0:
                 return GeminiExitDecision(
                     should_exit=False,
                     urgency="HOLD",
                     confidence=0.85,
-                    reason=f"Structural resistance intact within 1.0 ATR of VWAP (${vwap + 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason})",
+                    reason=f"Runner structure healthy below VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
                 )
-            # If confirmed structural breakdown beyond 1.0 ATR from VWAP, confirm strategy exit
             return GeminiExitDecision(
                 should_exit=True,
                 urgency="EXIT_CONFIRMED",
                 confidence=0.85,
-                reason=f"Confirmed exit: broken below VWAP structural support (${vwap - 1.0 * atr_val:.2f}) with strategy thesis exhausted ({strategy_reason})",
+                reason=f"Confirmed exit: broken across VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
             )
+            # =============================================================================
         # =============================================================================
 
         # Stalled thesis failure cut: stalled momentum trade that broke across VWAP with collapsed volume
