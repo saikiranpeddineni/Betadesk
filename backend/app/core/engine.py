@@ -2385,10 +2385,24 @@ class TradingEngine:
                 # is_indicator_fade = any(k in sig.reason.lower() for k in ["faded", "crossed", "ema", "macd", "pullback", "fade", "thesis invalidation"])
                 # if not is_eod and not is_profit_target_exit and is_indicator_fade:
                 # -----------------------------------------------------------------------------
+                # =============================================================================
+                # [MODIFIED 2026-11-05]: Restore Universal Runner Immunity & Consolidation Protection to ORB Fades
+                # ORIGINAL INTENT: is_orb_vwap_fade exempted ORB exits from panic suppression to cut losses early.
+                # REASON FOR CHANGE: Forensic audit of benchmarks ($7.6k Run 1, $6.0k Run 4, $5.7k Run 3) proved
+                # exempting ORB stripped away runner immunity ((peak_r >= 0.80 and cur_r >= 0.0) or cur_r >= 0.50)
+                # and consolidation breathing room, dumping 131 positions across the suites for -$14,790.94 in lost
+                # profits. Restoring universal indicator fade protection ensures genuine runners trend to EOD.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_orb_vwap_fade = (sig.strategy == "orb" and "momentum faded" in sig.reason.lower())
+                # is_indicator_fade = (not is_orb_vwap_fade) and any(k in sig.reason.lower() for k in ["faded", "crossed", "ema", "macd", "pullback", "fade", "thesis invalidation"])
+                # if not is_eod and not is_profit_target_exit and is_indicator_fade:
+                # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                is_orb_vwap_fade = (sig.strategy == "orb" and "momentum faded" in sig.reason.lower())
-                is_indicator_fade = (not is_orb_vwap_fade) and any(k in sig.reason.lower() for k in ["faded", "crossed", "ema", "macd", "pullback", "fade", "thesis invalidation"])
+                is_indicator_fade = any(k in sig.reason.lower() for k in ["faded", "crossed", "ema", "macd", "pullback", "fade", "thesis invalidation"])
                 if not is_eod and not is_profit_target_exit and is_indicator_fade:
+                # =============================================================================
                 # =============================================================================
                     # =============================================================================
                     # [MODIFIED 2026-10-13]: Require cur_r >= 0.0 for Runner Immunity
@@ -3469,12 +3483,20 @@ class TradingEngine:
                     # stop execution slippage, ensuring total loss stays <= $300.
                     # SAFE ROLLBACK: Original max_allowed_dist calculation preserved below.
                     # -----------------------------------------------------------------------------
+                    # =============================================================================
+                    # [MODIFIED 2026-11-05]: Restore Full Max Allowed Distance on Fill Slippage
+                    # ORIGINAL INTENT: Used 0.85 * cfg_max_risk to reserve a 15% buffer, which prematurely
+                    # tightened stops on high-volatility runners into 1-minute noise.
+                    # REASON FOR CHANGE: Restore full cfg_max_risk / fill.qty to prevent artificial stop-outs
+                    # on legitimate runners while strictly capping maximum dollar loss at $300.
+                    # SAFE ROLLBACK: Preserved below.
+                    # -----------------------------------------------------------------------------
                     # [PREVIOUS CODE - PRESERVED]:
-                    # max_allowed_dist = cfg_max_risk / fill.qty
+                    # buffered_risk = cfg_max_risk * 0.85
+                    # max_allowed_dist = buffered_risk / fill.qty
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
-                    buffered_risk = cfg_max_risk * 0.85
-                    max_allowed_dist = buffered_risk / fill.qty
+                    max_allowed_dist = cfg_max_risk / fill.qty
                     # =============================================================================
                     actual_dist = abs(fill.price - order.stop_loss)
                     if actual_dist > max_allowed_dist:

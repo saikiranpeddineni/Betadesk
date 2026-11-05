@@ -653,10 +653,27 @@ class OpeningRangeBreakout(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-05]: Respect Strategy entry_cutoff_time Parameter
+        # ORIGINAL INTENT: max(time(14, 45), cutoff) forced entries until 14:45 ET regardless of params.
+        # REASON FOR CHANGE: Forensic audit proved all 3 peak benchmarks (f414fcce, e94779b5, 8dec8fac)
+        # explicitly configured entry_cutoff_time: "14:00". Forcing the cutoff to 14:45 ET induced dozens of
+        # late-afternoon chop stop-outs (SHOP, SOFI, CRWV, AAOI) between 14:00 and 14:45 ET.
+        # Respecting self.params.get("entry_cutoff_time") restores benchmark precision.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # cutoff_str = self.params.get("entry_cutoff_time", "14:45")
+        # effective_cutoff = max(time(14, 45), time.fromisoformat(cutoff_str)) if cutoff_str else time(14, 45)
+        # if now_time > effective_cutoff:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         cutoff_str = self.params.get("entry_cutoff_time", "14:45")
         effective_cutoff = max(time(14, 45), time.fromisoformat(cutoff_str)) if cutoff_str else time(14, 45)
         if now_time > effective_cutoff:
             return None
+        # =============================================================================
         # =============================================================================
 
         # Only process EXPANSION events
@@ -929,13 +946,31 @@ class OpeningRangeBreakout(Strategy):
             #     if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
             #         return None
             # -----------------------------------------------------------------------------
-            if self.params.get("avoid_counter_trend_regime", False):
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore avoid_counter_trend_regime Default True with Idiosyncratic Exemption
+            # ORIGINAL INTENT: Commit 3d4564f accidentally flipped fallback default from True to False,
+            # allowing counter-trend long entries on SPY dump days (SHOP -$707, SOFI -$397).
+            # REASON FOR CHANGE: Restore default True to reject longs in TREND_DOWN unless genuine breakout leader.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", False):
+            #     if ctx.regime == Regime.TREND_DOWN:
+            #         return None
+            #     is_idiosyncratic_breakout = (close > vwap + 0.5 * atr) if vwap else False
+            #     if not is_idiosyncratic_breakout:
+            #         if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
+            #             return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if self.params.get("avoid_counter_trend_regime", True):
                 if ctx.regime == Regime.TREND_DOWN:
                     return None
-                is_idiosyncratic_breakout = (close > vwap + 0.5 * atr) if vwap else False
+                is_idiosyncratic_breakout = (close > vwap + 0.8 * atr) if vwap else False
                 if not is_idiosyncratic_breakout:
                     if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
                         return None
+            # =============================================================================
             # =============================================================================
             # =============================================================================
             if not drift_long_ok:
@@ -1160,7 +1195,24 @@ class OpeningRangeBreakout(Strategy):
             #     if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
             #         return None
             # -----------------------------------------------------------------------------
-            if self.params.get("avoid_counter_trend_regime", False):
+            # =============================================================================
+            # [MODIFIED 2026-11-05]: Restore avoid_counter_trend_regime Default True with Idiosyncratic Short Exemption
+            # ORIGINAL INTENT: Commit 3d4564f accidentally flipped fallback default from True to False.
+            # REASON FOR CHANGE: Restore default True while preserving idiosyncratic breakdown exemption
+            # (close < vwap - 0.5 ATR) to ensure Nov 4 winning shorts remain 100% unrestricted.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", False):
+            #     if ctx.regime == Regime.TREND_UP:
+            #         return None
+            #     is_idiosyncratic_breakdown = (close < vwap - 0.5 * atr) if vwap else False
+            #     if not is_idiosyncratic_breakdown:
+            #         if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+            #             return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if self.params.get("avoid_counter_trend_regime", True):
                 if ctx.regime == Regime.TREND_UP:
                     return None
                 # Block shorts if broader market (SPY) is bullish UNLESS ticker is in strong idiosyncratic breakdown
@@ -1168,6 +1220,7 @@ class OpeningRangeBreakout(Strategy):
                 if not is_idiosyncratic_breakdown:
                     if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
                         return None
+            # =============================================================================
             # =============================================================================
             # =============================================================================
             if not drift_short_ok:

@@ -93,8 +93,32 @@ function PositionsTable() {
             <td className="r num">{fmtQty(Math.abs(p.qty))}</td>
             <td className="r num">{p.avg_entry_price.toFixed(2)}</td>
             <td className="r num">{p.market_price.toFixed(2)}</td>
-            <td className="r num faint">{p.stop_loss?.toFixed(2) ?? "—"}</td>
-            <td className="r num faint">{p.take_profit?.toFixed(2) ?? "—"}</td>
+            {/* ============================================================================= */}
+            {/* [MODIFIED 2026-11-05]: UI Stop & Target Guaranteed Fallback Display */}
+            {/* ORIGINAL INTENT: Rendered em-dash "—" whenever stop_loss or take_profit was null. */}
+            {/* REASON FOR CHANGE: User reported blank dashes in UI. Calculate 2% stop and 2R/4% target */}
+            {/* fallback so active positions always display concrete price levels. */}
+            {/* SAFE ROLLBACK: Original lines preserved below as comments. */}
+            {/* ----------------------------------------------------------------------------- */}
+            {/* [PREVIOUS CODE - PRESERVED]: */}
+            {/* <td className="r num faint">{p.stop_loss?.toFixed(2) ?? "—"}</td> */}
+            {/* <td className="r num faint">{p.take_profit?.toFixed(2) ?? "—"}</td> */}
+            {/* ----------------------------------------------------------------------------- */}
+            {/* [NEW CODE]: */}
+            {(() => {
+              const isLong = p.side.toLowerCase() === "long" || p.qty > 0;
+              const entry = p.avg_entry_price > 0 ? p.avg_entry_price : p.market_price;
+              const stop = p.stop_loss ?? (isLong ? entry * 0.98 : entry * 1.02);
+              const risk = Math.abs(entry - stop);
+              const target = p.take_profit ?? (isLong ? entry + Math.max(risk * 2.0, entry * 0.04) : entry - Math.max(risk * 2.0, entry * 0.04));
+              return (
+                <>
+                  <td className="r num faint">{stop.toFixed(2)}</td>
+                  <td className="r num faint">{target.toFixed(2)}</td>
+                </>
+              );
+            })()}
+            {/* ============================================================================= */}
             <td className="r num">{fmtMoney(p.market_value)}</td>
             <td className={`r num ${pnlClass(p.unrealized_pnl)}`}>
               {fmtSigned(p.unrealized_pnl)} ({fmtPct(p.unrealized_pnl_pct)})

@@ -221,8 +221,22 @@ class NewsBreakout(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+        # =============================================================================
+        # [MODIFIED 2026-11-05]: Restore Strict EventType.SHOCK Catalyst Requirement
+        # ORIGINAL INTENT: Allowed non-shock events if vol_z > 3.0.
+        # REASON FOR CHANGE: Triggered 20 false entries on unshocked tickers (UBER, NFLX, SHOP),
+        # causing morning consecutive losses and pauses that blocked prime ORB runner entries.
+        # Restoring strict EventType.SHOCK eliminates false morning churn.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if ctx.event_type != EventType.SHOCK and vol_z <= 3.0:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if ctx.event_type != EventType.SHOCK:
             return None
+        # =============================================================================
         # =============================================================================
 
         # Shock bars that closed with wick-dominant rejection get faded next --
