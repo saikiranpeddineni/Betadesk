@@ -14,7 +14,7 @@ export interface MarketStatus {
 export interface RiskStatus {
   hard_halted?: boolean;
   hard_halt_reason?: string;
-  daily_halted?: boolean;
+  daily_halted?: boolean; // Deprecated/disabled per user directive
   consecutive_losses?: number;
   cooldown_until?: string | null;
   config: RiskConfig;

@@ -218,8 +218,20 @@ class RiskManager:
             "strategy_cooldowns": {s: ts.isoformat() for s, ts in self.strategy_cooldowns.items()},
             "hard_halted": self.hard_halted,
             "hard_halt_reason": self.hard_halt_reason,
-            "daily_halted": self.daily_halted,
-            "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
+            # =============================================================================
+            # [MODIFIED 2026-11-06]: Permanently disable daily_halted in persisted state
+            # ORIGINAL INTENT: Saved self.daily_halted into risk checkpoint.
+            # REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # "daily_halted": self.daily_halted,
+            # "daily_halt_date": self.daily_halt_date.isoformat() if self.daily_halt_date else None,
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            "daily_halted": False,
+            "daily_halt_date": None,
+            # =============================================================================
             "session_peak_pnl": self._session_peak_pnl,
             "symbol_loss_streaks": dict(self.symbol_loss_streaks),
             "symbol_daily_trades": dict(self.symbol_daily_trades),
@@ -264,15 +276,28 @@ class RiskManager:
         # Persistent safety halts survive across sessions until manually reset
         self.hard_halted = bool(data.get("hard_halted", False))
         self.hard_halt_reason = data.get("hard_halt_reason", "")
-        self.daily_halted = data.get("daily_halted", False)
-        if data.get("daily_halt_date"):
-            try:
-                self.daily_halt_date = date.fromisoformat(data["daily_halt_date"])
-                if current_session_date and self.daily_halt_date < current_session_date:
-                    self.daily_halted = False
-                    self.daily_halt_date = None
-            except Exception:  # noqa: BLE001
-                pass
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Disallow restoring daily_halted state
+        # ORIGINAL INTENT: Restored daily_halted flag from persistent storage checkpoint.
+        # REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
+        # SAFE ROLLBACK: Previous restoration lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.daily_halted = data.get("daily_halted", False)
+        # if data.get("daily_halt_date"):
+        #     try:
+        #         self.daily_halt_date = date.fromisoformat(data["daily_halt_date"])
+        #         if current_session_date and self.daily_halt_date < current_session_date:
+        #             self.daily_halted = False
+        #             self.daily_halt_date = None
+        #     except Exception:  # noqa: BLE001
+        #         pass
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self.daily_halted = False
+        self.daily_halt_date = None
+        self.daily_halt_reason = ""
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-27]: Timezone-Normalized Cooldown Restoration & Merge (Recommendation #2)
@@ -1963,16 +1988,26 @@ class RiskManager:
             risk_amount = min(risk_amount, slippage_buffered_risk)
         # =============================================================================
 
-        # Dynamic Daily Budget Governor:
-        # Prevent new trades from risking more than the remaining buffer to max_daily_loss_pct
-        if ctx.session_start_equity > 0 and getattr(cfg, "max_daily_loss_pct", 0.0) > 0:
-            max_daily_loss_dollars = ctx.session_start_equity * (cfg.max_daily_loss_pct / 100.0)
-            current_loss = max(0.0, -ctx.day_pnl)
-            remaining_budget = max_daily_loss_dollars - current_loss
-            if remaining_budget <= 0:
-                return RiskDecision(False, f"daily loss limit reached (${current_loss:,.2f} >= ${max_daily_loss_dollars:,.2f})")
-            # Size new trade to at most 80% of remaining buffer to absorb potential slippage
-            risk_amount = min(risk_amount, remaining_budget * 0.80)
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Fully Disable Dynamic Daily Budget Governor
+        # ORIGINAL INTENT: Prevented new trades when day loss approached or reached max_daily_loss_pct.
+        # REASON FOR CHANGE: User directive ("not only baner remove the entire logic ... remove this code fully, i dont need this halt").
+        # SAFE ROLLBACK: Previous budget governor block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Dynamic Daily Budget Governor:
+        # # Prevent new trades from risking more than the remaining buffer to max_daily_loss_pct
+        # if ctx.session_start_equity > 0 and getattr(cfg, "max_daily_loss_pct", 0.0) > 0:
+        #     max_daily_loss_dollars = ctx.session_start_equity * (cfg.max_daily_loss_pct / 100.0)
+        #     current_loss = max(0.0, -ctx.day_pnl)
+        #     remaining_budget = max_daily_loss_dollars - current_loss
+        #     if remaining_budget <= 0:
+        #         return RiskDecision(False, f"daily loss limit reached (${current_loss:,.2f} >= ${max_daily_loss_dollars:,.2f})")
+        #     # Size new trade to at most 80% of remaining buffer to absorb potential slippage
+        #     risk_amount = min(risk_amount, remaining_budget * 0.80)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]: (Daily loss budget rejection fully disabled per user directive)
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Hard Ticker Bleed Lockout & Dollar Risk Ceiling
@@ -2506,7 +2541,7 @@ class RiskManager:
         return {
             "hard_halted": self.hard_halted,
             "hard_halt_reason": self.hard_halt_reason,
-            "daily_halted": self.daily_halted,
+            "daily_halted": False,
             "consecutive_losses": self.consecutive_losses,
             "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
             "config": self.config.model_dump(),

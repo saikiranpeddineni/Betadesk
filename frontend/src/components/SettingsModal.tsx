@@ -8,7 +8,18 @@ const FIELDS: { key: keyof RiskConfig; label: string; hint: string; step?: numbe
   { key: "risk_per_trade_pct", label: "Risk per trade %", hint: "Suggested: 0.5% – 2.0% | % of equity risked between entry and stop loss (No limit)", step: 0.1 },
   { key: "max_position_pct", label: "Max position %", hint: "Suggested: 20% – 50% | Maximum position capital ceiling vs account equity", step: 1 },
   { key: "max_open_positions", label: "Max open positions", hint: "Suggested: 4 – 12 | Maximum concurrent active trades across all symbols" },
-  { key: "max_daily_loss_pct", label: "Max daily loss % (Session halt)", hint: "Suggested: 2.0% – 5.0% | Session circuit breaker halts trading for the day", step: 0.5 },
+  // =============================================================================
+  // [MODIFIED 2026-11-06]: Update max_daily_loss_pct label to reflect disabled session halt
+  // ORIGINAL INTENT: Label indicated max_daily_loss_pct triggered a session circuit breaker halt.
+  // REASON FOR CHANGE: Session circuit breaker halts disabled per user directive.
+  // SAFE ROLLBACK: Previous line preserved below.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // { key: "max_daily_loss_pct", label: "Max daily loss % (Session halt)", hint: "Suggested: 2.0% – 5.0% | Session circuit breaker halts trading for the day", step: 0.5 },
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
+  { key: "max_daily_loss_pct", label: "Max daily loss % (Disabled)", hint: "Inactive | Session circuit breaker and daily halts are disabled", step: 0.5 },
+  // =============================================================================
   { key: "max_drawdown_pct", label: "Max drawdown % (Kill switch)", hint: "Suggested: 10% – 25% | Global emergency halt until manually reset", step: 1 },
   { key: "consecutive_loss_limit", label: "Loss streak limit", hint: "Suggested: 3 – 5 | Consecutive account losses before triggering cooldown" },
   { key: "cooldown_minutes", label: "Cooldown minutes", hint: "Suggested: 15 – 60 min | Global pause duration after a streak limit (0 to disable)" },

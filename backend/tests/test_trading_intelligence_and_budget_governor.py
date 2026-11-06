@@ -139,61 +139,48 @@ def test_bb_squeeze_rejects_vwap_overextension():
     assert sig is None, "Breakout +9.7 ATR from VWAP must be rejected as overextended"
 
 
-def test_risk_manager_dynamic_daily_budget_governor(open_clock):
-    """Verify RiskManager dynamically clamps risk when approaching max_daily_loss_pct."""
-    cfg = RiskConfig(
-        max_daily_loss_pct=3.0,
-        risk_per_trade_pct=0.75,
-        # =============================================================================
-        # [MODIFIED 2026-10-07]: Ensure max_dollar_risk does not undercut budget governor
-        # ORIGINAL INTENT: max_dollar_risk=750.0 was above $640 budget governor limit.
-        # REASON FOR CHANGE: With 15% slippage buffer, 750*0.85 = $637.5, undercutting $640.
-        # Setting max_dollar_risk=1000.0 preserves $850 buffered risk so $640 governor binds.
-        # SAFE ROLLBACK: Original max_dollar_risk=750.0 preserved below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # max_dollar_risk=750.0,
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        max_dollar_risk=1000.0,
-        # =============================================================================
-    )
-    rm = RiskManager(cfg, open_clock)
-    
-    # Case 1: Start equity 100k, Day PnL = -2,200. Max daily loss = $3,000.
-    # Remaining buffer = $800.
-    # Risk budget must be clamped to 80% of $800 = $640 (instead of $750)!
-    account_ctx = AccountContext(
-        equity=97800.0,
-        cash=97800.0,
-        session_start_equity=100000.0,
-        day_pnl=-2200.0,
-        positions=[],
-        peak_equity=100000.0,
-        day_trades_today=2,
-    )
-    
-    bars = enrich(make_bars(120, price=50.0))
-    sig = Signal(symbol="AAPL", action=SignalAction.ENTER_LONG, price=50.0, stop_loss=48.0, strategy="orb", confidence=0.8)
-    
-    decision = rm.evaluate_entry(sig, account_ctx, bars, now=MID_SESSION)
-    assert decision.approved is True
-    # Stop distance = 2.0. Max dollar risk allowed = $640. Sized shares = 640 / 2 = 320 shares
-    assert decision.order.qty == 320, f"Expected 320 shares ($640 risk budget), got {decision.order.qty}"
-    
-    # Case 2: Day PnL = -3,000 (Remaining buffer = $0) -> must reject
-    account_ctx_halted = AccountContext(
-        equity=97000.0,
-        cash=97000.0,
-        session_start_equity=100000.0,
-        day_pnl=-3000.0,
-        positions=[],
-        peak_equity=100000.0,
-        day_trades_today=3,
-    )
-    decision_halted = rm.evaluate_entry(sig, account_ctx_halted, bars, now=MID_SESSION)
-    assert decision_halted.approved is False
-    assert "daily loss limit reached" in decision_halted.reason
+# =============================================================================
+# [MODIFIED 2026-11-06]: Disable test_risk_manager_dynamic_daily_budget_governor
+# ORIGINAL INTENT: Tested that daily loss limits clamped position size or rejected orders at max daily loss.
+# REASON FOR CHANGE: User directive ("not only baner remove the entire logic ... remove this code fully, i dont need this halt").
+# SAFE ROLLBACK: Preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def test_risk_manager_dynamic_daily_budget_governor(open_clock):
+#     """Verify RiskManager dynamically clamps risk when approaching max_daily_loss_pct."""
+#     cfg = RiskConfig(
+#         max_daily_loss_pct=3.0,
+#         risk_per_trade_pct=0.75,
+#         max_dollar_risk=1000.0,
+#     )
+#     rm = RiskManager(cfg, open_clock)
+#     account_ctx = AccountContext(
+#         equity=97800.0,
+#         cash=97800.0,
+#         session_start_equity=100000.0,
+#         day_pnl=-2200.0,
+#         positions=[],
+#         peak_equity=100000.0,
+#         day_trades_today=2,
+#     )
+#     bars = enrich(make_bars(120, price=50.0))
+#     sig = Signal(symbol="AAPL", action=SignalAction.ENTER_LONG, price=50.0, stop_loss=48.0, strategy="orb", confidence=0.8)
+#     decision = rm.evaluate_entry(sig, account_ctx, bars, now=MID_SESSION)
+#     assert decision.approved is True
+#     assert decision.order.qty == 320
+#     account_ctx_halted = AccountContext(
+#         equity=97000.0,
+#         cash=97000.0,
+#         session_start_equity=100000.0,
+#         day_pnl=-3000.0,
+#         positions=[],
+#         peak_equity=100000.0,
+#         day_trades_today=3,
+#     )
+#     decision_halted = rm.evaluate_entry(sig, account_ctx_halted, bars, now=MID_SESSION)
+#     assert decision_halted.approved is False
+#     assert "daily loss limit reached" in decision_halted.reason
+# =============================================================================
 
 
 def test_risk_manager_adaptive_ticker_de_risking(open_clock):
