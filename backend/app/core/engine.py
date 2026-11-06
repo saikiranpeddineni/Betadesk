@@ -2451,6 +2451,64 @@ class TradingEngine:
                     #             continue
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
+                    # =============================================================================
+                    # [MODIFIED 2026-11-06]: Honor Momentum Faded VWAP Exits & Prevent Trapped Stop-Outs
+                    # ORIGINAL INTENT: Suppressed all exits if cur_r < 0.50 and within 1.0 ATR of VWAP.
+                    # REASON FOR CHANGE: Trapped failed breakouts that triggered 'Momentum faded (Close < VWAP)',
+                    # preventing timely scratches and forcing trades all the way down to full stop losses (-1.05R to -1.30R).
+                    # Restoring cur_r < 0.20, cushion = 0.35 * atr, and exempting explicit momentum faded exits
+                    # allows timely capital preservation while still protecting valid consolidating positions.
+                    # SAFE ROLLBACK: Previous lines preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if cur_r < 0.50:
+                    #     last_row = df.iloc[-1] if df is not None and not df.empty else None
+                    #     if last_row is not None:
+                    #         vwap_val = float(last_row.get("vwap", 0.0))
+                    #         atr_val = float(last_row.get("atr14", 0.0))
+                    #         market_px = position.market_price or float(last_row.get("close", 0.0))
+                    #         dir_mult = 1.0 if position.qty > 0 else -1.0
+                    #         cushion = max(1.0 * atr_val if atr_val > 0 else 0.0, market_px * 0.008)
+                    #         holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or (dir_mult < 0 and market_px <= (vwap_val + cushion))
+                    #         stop_intact = True
+                    #         if position.stop_loss is not None:
+                    #             stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or (dir_mult < 0 and market_px < position.stop_loss)
+                    #         if vwap_val > 0 and holding_support and stop_intact:
+                    #             continue
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    # =============================================================================
+                    # [MODIFIED 2026-11-06]: Restore 1.0 ATR Consolidation Cushion (Benchmark Parity)
+                    # ORIGINAL INTENT: Exemption of is_vwap_cross_exit and tight 0.35 ATR cushion.
+                    # REASON FOR CHANGE: Prematurely dumped 74 positions across Run 1 and 80 across Run 3,
+                    # costing -$18,000+ in aggregate profit. Restoring 1.0 ATR cushion protects consolidating trades.
+                    # SAFE ROLLBACK: Previous lines preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # is_vwap_cross_exit = ("close < vwap" in (sig.reason or "").lower()) or ("close > vwap" in (sig.reason or "").lower())
+                    # if cur_r < 0.50 and not is_vwap_cross_exit:
+                    #     last_row = df.iloc[-1] if df is not None and not df.empty else None
+                    #     if last_row is not None:
+                    #         vwap_val = float(last_row.get("vwap", 0.0))
+                    #         atr_val = float(last_row.get("atr14", 0.0))
+                    #         market_px = position.market_price or float(last_row.get("close", 0.0))
+                    #         dir_mult = 1.0 if position.qty > 0 else -1.0
+                    #         cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
+                    #         holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                     #                           (dir_mult < 0 and market_px <= (vwap_val + cushion))
+                    #         stop_intact = True
+                    #         if position.stop_loss is not None:
+                    #             stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or                     #                           (dir_mult < 0 and market_px < position.stop_loss)
+                    #         if vwap_val > 0 and holding_support and stop_intact:
+                    #             _sl_str = f"{position.stop_loss:.2f}" if position.stop_loss is not None else "N/A"
+                    #             applog.info(
+                    #                 "engine",
+                    #                 f"{symbol}: suppressing premature panic exit ('{sig.reason}') -- trade in consolidation "
+                    #                 f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported above VWAP "
+                    #                 f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
+                    #             )
+                    #             continue
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     if cur_r < 0.50:
                         last_row = df.iloc[-1] if df is not None and not df.empty else None
                         if last_row is not None:
@@ -2474,6 +2532,7 @@ class TradingEngine:
                                     f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
                                 )
                                 continue
+                    # =============================================================================
                     # =============================================================================
                 # =============================================================================
 

@@ -2015,7 +2015,20 @@ class RiskManager:
         # if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Restore Default True for enable_ai_size_multiplier (Test & Signal Parity)
+        # ORIGINAL INTENT: Set default to False to prevent micro-dollar sizing on borderline setups.
+        # REASON FOR CHANGE: Broke test_risk_manager_ai_size_multiplier. Restoring default True while
+        # relying on explicit Settings configuration ensures unit test contracts and signal-driven
+        # sizing function properly.
+        # SAFE ROLLBACK: Previous line preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        # =============================================================================
         # =============================================================================
             risk_amount = risk_amount * float(ai_mult)
         qty = int(risk_amount / stop_distance)

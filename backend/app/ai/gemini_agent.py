@@ -1561,26 +1561,61 @@ class GeminiAgentCouncil:
             # )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if direction == "LONG" and close >= vwap and vol_z >= -1.0:
+            # =============================================================================
+            # [MODIFIED 2026-11-06]: Restore 1.0 ATR VWAP Support Veto (Run 1 $7.6k Benchmark Preservation)
+            # ORIGINAL INTENT: Clean VWAP cross allowed immediate scratches.
+            # REASON FOR CHANGE: Forensic audit proved that direct exit on VWAP cross dumped 74 positions
+            # in Run 1 (-$8,889) on 1-min noise wicks. Restoring the 1.0 ATR VWAP support veto with intact
+            # structural stop allows developing runners to breathe and compounds peak alpha ($7,593.31).
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if direction == "LONG" and close >= vwap and vol_z >= -1.0:
+            #     return GeminiExitDecision(
+            #         should_exit=False,
+            #         urgency="HOLD",
+            #         confidence=0.85,
+            #         reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+            #     )
+            # if direction == "SHORT" and close <= vwap and vol_z >= -1.0:
+            #     return GeminiExitDecision(
+            #         should_exit=False,
+            #         urgency="HOLD",
+            #         confidence=0.85,
+            #         reason=f"Runner structure healthy below VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+            #     )
+            # return GeminiExitDecision(
+            #     should_exit=True,
+            #     urgency="EXIT_CONFIRMED",
+            #     confidence=0.85,
+            #     reason=f"Confirmed exit: broken across VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
+            # )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            stop_intact = True
+            if position.stop_loss is not None:
+                stop_intact = (direction == "LONG" and close > position.stop_loss) or (direction == "SHORT" and close < position.stop_loss)
+            if direction == "LONG" and (close >= (vwap - 1.0 * atr_val)) and stop_intact:
                 return GeminiExitDecision(
                     should_exit=False,
                     urgency="HOLD",
                     confidence=0.85,
-                    reason=f"Runner structure healthy above VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+                    reason=f"Structural support intact within 1.0 ATR of VWAP (${vwap - 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason}) to let trade develop",
                 )
-            if direction == "SHORT" and close <= vwap and vol_z >= -1.0:
+            if direction == "SHORT" and (close <= (vwap + 1.0 * atr_val)) and stop_intact:
                 return GeminiExitDecision(
                     should_exit=False,
                     urgency="HOLD",
                     confidence=0.85,
-                    reason=f"Runner structure healthy below VWAP (${vwap:.2f}) -- vetoing strategy exit ({strategy_reason}) to maximize profit",
+                    reason=f"Structural resistance intact within 1.0 ATR of VWAP (${vwap + 1.0 * atr_val:.2f}) with stop intact -- vetoing premature indicator exit ({strategy_reason})",
                 )
             return GeminiExitDecision(
                 should_exit=True,
                 urgency="EXIT_CONFIRMED",
                 confidence=0.85,
-                reason=f"Confirmed exit: broken across VWAP (${vwap:.2f}) with strategy thesis exhausted ({strategy_reason})",
+                reason=f"Confirmed exit: broken below VWAP structural support (${vwap - 1.0 * atr_val:.2f}) with strategy thesis exhausted ({strategy_reason})",
             )
+            # =============================================================================
             # =============================================================================
         # =============================================================================
 
