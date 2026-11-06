@@ -2508,15 +2508,42 @@ class TradingEngine:
                     #             )
                     #             continue
                     # -----------------------------------------------------------------------------
+                    # =============================================================================
+                    # [MODIFIED 2026-11-06]: Restore VWAP Cross Invalidation Exit & Calibrate Consolidation Cushion
+                    # ORIGINAL INTENT: Unconditionally suppressed all exits if cur_r < 0.50 and within 1.0 ATR of VWAP.
+                    # REASON FOR CHANGE: Trapped failed breakouts that triggered 'Momentum faded (Close < VWAP)' or
+                    # 'Momentum faded (Close > VWAP)', preventing timely scratches and forcing losing trades all the way
+                    # down to full stop losses (-1.05R to -1.30R), clustering consecutive losses and locking out strategies.
+                    # Exempting explicit VWAP cross exits (is_vwap_cross_exit) and applying 0.35 ATR cushion for cur_r < 0.20
+                    # restores timely capital preservation while protecting true consolidating positions.
+                    # SAFE ROLLBACK: Previous unconditional 1.0 ATR suppression preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if cur_r < 0.50:
+                    #     last_row = df.iloc[-1] if df is not None and not df.empty else None
+                    #     if last_row is not None:
+                    #         vwap_val = float(last_row.get("vwap", 0.0))
+                    #         atr_val = float(last_row.get("atr14", 0.0))
+                    #         market_px = position.market_price or float(last_row.get("close", 0.0))
+                    #         dir_mult = 1.0 if position.qty > 0 else -1.0
+                    #         cushion = max(1.0 * atr_val if atr_val > 0 else 0.0, market_px * 0.008)
+                    #         holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                     #                           (dir_mult < 0 and market_px <= (vwap_val + cushion))
+                    #         stop_intact = True
+                    #         if position.stop_loss is not None:
+                    #             stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or                     #                           (dir_mult < 0 and market_px < position.stop_loss)
+                    #         if vwap_val > 0 and holding_support and stop_intact:
+                    #             continue
+                    # -----------------------------------------------------------------------------
                     # [NEW CODE]:
-                    if cur_r < 0.50:
+                    is_vwap_cross_exit = ("close < vwap" in (sig.reason or "").lower()) or ("close > vwap" in (sig.reason or "").lower())
+                    if cur_r < 0.20 and not is_vwap_cross_exit:
                         last_row = df.iloc[-1] if df is not None and not df.empty else None
                         if last_row is not None:
                             vwap_val = float(last_row.get("vwap", 0.0))
                             atr_val = float(last_row.get("atr14", 0.0))
                             market_px = position.market_price or float(last_row.get("close", 0.0))
                             dir_mult = 1.0 if position.qty > 0 else -1.0
-                            cushion = max(1.0 * atr_val if atr_val > 0 else 0.0, market_px * 0.008)
+                            cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
 
                             holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                                               (dir_mult < 0 and market_px <= (vwap_val + cushion))
                             stop_intact = True
@@ -2528,10 +2555,11 @@ class TradingEngine:
                                 applog.info(
                                     "engine",
                                     f"{symbol}: suppressing premature panic exit ('{sig.reason}') -- trade in consolidation "
-                                    f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported within 1.0 ATR of VWAP "
+                                    f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported within 0.35 ATR of VWAP "
                                     f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
                                 )
                                 continue
+                    # =============================================================================
                     # =============================================================================
                     # =============================================================================
                 # =============================================================================
@@ -3359,17 +3387,41 @@ class TradingEngine:
                 # applog.info("engine", f"GEMINI [{ai_dec.verdict}] {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f}) -- full size executed")
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
+                # =============================================================================
+                # [MODIFIED 2026-11-06]: Fix Inverted Flag on Gemini DERISK Size Multiplier
+                # ORIGINAL INTENT: Intended to scale down qty when enable_ai_size_multiplier was active.
+                # REASON FOR CHANGE: Line 3392 had an inverted 'not getattr(cfg_risk_obj, "enable_ai_size_multiplier", True)',
+                # which forced 0.5x position sizing down to half shares when enable_ai_size_multiplier was False!
+                # Fixing the condition to honor cfg_risk_obj.enable_ai_size_multiplier restores full sizing
+                # when AI sizing multiplier is disabled.
+                # SAFE ROLLBACK: Previous lines preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # cfg_risk_obj = getattr(getattr(self, "risk", None), "config", None)
+                # if ai_dec.verdict == "DERISK":
+                #     if not getattr(cfg_risk_obj, "enable_ai_size_multiplier", True):
+                #         orig_qty = decision.order.qty
+                #         mult = ai_dec.recommended_size_multiplier if 0.0 < ai_dec.recommended_size_multiplier < 1.0 else 0.5
+                #         decision.order.qty = max(1, int(orig_qty * mult))
+                #         applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({mult:.2f}x) -- {ai_dec.reason}")
+                #     else:
+                #         applog.info("engine", f"GEMINI DERISK {symbol}: size reduced ({decision.order.qty} sh) -- {ai_dec.reason}")
+                # else:
+                #     applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 cfg_risk_obj = getattr(getattr(self, "risk", None), "config", None)
                 if ai_dec.verdict == "DERISK":
-                    if not getattr(cfg_risk_obj, "enable_ai_size_multiplier", True):
+                    if getattr(cfg_risk_obj, "enable_ai_size_multiplier", False):
                         orig_qty = decision.order.qty
                         mult = ai_dec.recommended_size_multiplier if 0.0 < ai_dec.recommended_size_multiplier < 1.0 else 0.5
                         decision.order.qty = max(1, int(orig_qty * mult))
                         applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({mult:.2f}x) -- {ai_dec.reason}")
                     else:
-                        applog.info("engine", f"GEMINI DERISK {symbol}: size reduced ({decision.order.qty} sh) -- {ai_dec.reason}")
+                        applog.info("engine", f"GEMINI DERISK {symbol}: full size executed ({decision.order.qty} sh, enable_ai_size_multiplier=False) -- {ai_dec.reason}")
                 else:
                     applog.info("engine", f"GEMINI APPROVED {symbol} {sig.strategy}: {ai_dec.reason} (conf: {ai_dec.confidence:.2f})")
+                # =============================================================================
                 # =============================================================================
 
             # =============================================================================

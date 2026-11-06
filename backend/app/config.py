@@ -300,6 +300,14 @@ class RiskConfig(BaseModel):
     ml_confidence_threshold: float = Field(0.0, ge=0.0, le=1.0)
     enable_ai_agent_gate: bool = Field(True, description="Enable Gemini AI Agent Council gate")
     # =============================================================================
+    # [ADDED 2026-11-06]: Explicit RiskConfig field for enable_ai_size_multiplier
+    # ORIGINAL INTENT: Field was omitted from RiskConfig model, causing Pydantic to discard it.
+    # REASON FOR CHANGE: Allows unit tests to explicitly enable AI size scaling while keeping
+    # default=False for full $300 risk parity in backtests and production.
+    # -----------------------------------------------------------------------------
+    enable_ai_size_multiplier: bool = Field(False, description="Enable Gemini AI size multiplier")
+    # =============================================================================
+    # =============================================================================
     # [MODIFIED 2026-10-07]: Enable short trades per explicit user directive
     # ORIGINAL INTENT: Set to False (Long-Only) to block asymmetric short squeeze losses.
     # REASON FOR CHANGE: User directive: "dont disable short trades fully and start implementing the fixes".

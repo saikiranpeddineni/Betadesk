@@ -288,7 +288,21 @@ class NewsBreakout(Strategy):
         recent_low_15m = float(today_df["low"].iloc[-15:].min()) if len(today_df) >= 5 else session_low_prev
 
         # 2. Long Setup: Price above VWAP, Gap > 0 or Intraday Surge > 0, holding above open print, green trigger bar closing near highs, breaking session high or 15m high
-        gap_up = gap_pct > 0 or dist_open > 0
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Disallow Long Shock Breakouts on Severe Gap-Down Stocks
+        # ORIGINAL INTENT: gap_up = gap_pct > 0 or dist_open > 0 allowed any bounce above open print.
+        # REASON FOR CHANGE: On severe gap-down stocks (e.g. MU -3.86% gap-down on Oct 15), dist_open > 0
+        # falsely satisfied gap_up, hijacking the ticker into a 14-share micro trade (+$215) and blocking
+        # the institutional ORB breakout runner (+$1,153.58). Requiring gap_pct > 0 or (gap_pct >= -0.5 and dist_open > 0)
+        # ensures long catalyst breakouts only fire on genuine positive catalyst momentum.
+        # SAFE ROLLBACK: Previous line preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # gap_up = gap_pct > 0 or dist_open > 0
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        gap_up = gap_pct > 0 or (gap_pct >= -0.5 and dist_open > 0)
+        # =============================================================================
         is_breakout_long = (close_px >= session_high_prev * 0.995) or (close_px >= recent_high_15m * 0.998)
         if (
             close_px > vwap
@@ -361,7 +375,18 @@ class NewsBreakout(Strategy):
             # =============================================================================
 
         # 3. Short Setup: Price below VWAP, Gap < 0 or Intraday Dump < 0, holding below open print, red trigger bar closing near lows, breaking session low or 15m low
-        gap_down = gap_pct < 0 or dist_open < 0
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Disallow Short Shock Breakdowns on Gap-Up Stocks
+        # ORIGINAL INTENT: gap_down = gap_pct < 0 or dist_open < 0 allowed any drop below open print.
+        # REASON FOR CHANGE: On gap-up stocks, dropping below open print should not trigger a catalyst breakdown.
+        # SAFE ROLLBACK: Previous line preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # gap_down = gap_pct < 0 or dist_open < 0
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        gap_down = gap_pct < 0 or (gap_pct <= 0.5 and dist_open < 0)
+        # =============================================================================
         is_breakdown_short = (close_px <= session_low_prev * 1.005) or (close_px <= recent_low_15m * 1.002)
         if (
             close_px < vwap

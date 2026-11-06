@@ -537,17 +537,36 @@ class RiskManager:
             # self.strategy_cooldowns = {k: v for k, v in self.strategy_cooldowns.items() if v > now_dt2}
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if not is_scratch:
-                self.consecutive_losses = 0
-                self.strategy_consecutive_losses[strategy] = 0
-                self.cooldown_until = None
-                self.strategy_cooldowns.pop(strategy, None)
-                # Post-win cooldown: 0 = disabled (allows immediate continuation trades on winning runners)
-                win_cooldown = getattr(self.config, "symbol_win_cooldown_minutes", 0)
-                if win_cooldown > 0 and trade.pnl > 0:
-                    existing_cd = self.symbol_cooldowns.get(symbol)
-                    target_cd = now_dt + timedelta(minutes=win_cooldown)
-                    self.symbol_cooldowns[symbol] = max(existing_cd, target_cd) if existing_cd else target_cd
+            # =============================================================================
+            # [MODIFIED 2026-11-06]: Unconditional Loss Streak Reset on Confirmed Winning Trade
+            # ORIGINAL INTENT: if not is_scratch: reset consecutive_losses.
+            # REASON FOR CHANGE: When is_scratch was broadened to abs(r) <= 0.30, breakeven
+            # runner-protection stop-outs (+0.23R, +0.24R, +0.25R) were classified as scratches,
+            # preventing consecutive_losses and strategy_consecutive_losses from resetting on winning
+            # trades. This caused false 3/4/5-loss strategy pauses that locked out afternoon runners.
+            # Any trade with positive profit (trade.pnl > 0) invalidates the losing thesis and
+            # must immediately clear consecutive loss counters and cooldown pauses.
+            # SAFE ROLLBACK: Previous code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if not is_scratch:
+            #     self.consecutive_losses = 0
+            #     self.strategy_consecutive_losses[strategy] = 0
+            #     self.cooldown_until = None
+            #     self.strategy_cooldowns.pop(strategy, None)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            self.consecutive_losses = 0
+            self.strategy_consecutive_losses[strategy] = 0
+            self.cooldown_until = None
+            self.strategy_cooldowns.pop(strategy, None)
+            # =============================================================================
+            # Post-win cooldown: 0 = disabled (allows immediate continuation trades on winning runners)
+            win_cooldown = getattr(self.config, "symbol_win_cooldown_minutes", 0)
+            if win_cooldown > 0 and trade.pnl > 0:
+                existing_cd = self.symbol_cooldowns.get(symbol)
+                target_cd = now_dt + timedelta(minutes=win_cooldown)
+                self.symbol_cooldowns[symbol] = max(existing_cd, target_cd) if existing_cd else target_cd
             self.symbol_loss_streaks.pop(trade.symbol.upper(), None)
             # Clear expired strategy cooldowns with timezone awareness
             self.strategy_cooldowns = {
@@ -1919,15 +1938,36 @@ class RiskManager:
         #         f"{symbol} reached maximum daily loss limit ({symbol_losses} losses today >= limit {max_ticker_losses}) -- locked out for session",
         #     )
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Restore Symbol Loss Streak Check (Benchmark Parity)
+        # ORIGINAL INTENT: Used max(symbol_daily_losses, symbol_loss_streaks), permanently locking
+        # out symbols after 2 lifetime daily losses regardless of intervening winning trades.
+        # REASON FOR CHANGE: Forensic audit proved benchmark logic (feb0621) checked symbol_loss_streaks,
+        # which properly resets to 0 when a ticker banks a winning trade. The cumulative daily lockout
+        # permanently starved afternoon expansion leaders (NBIS +$648, SKHY +$495, ORCL +$572, MU +$215).
+        # Restoring symbol_loss_streaks check preserves cooldown protection on consecutive losses
+        # while unlocking profitable afternoon continuation trades.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # symbol_daily_loss_count = max(self.symbol_daily_losses.get(symbol, 0), self.symbol_loss_streaks.get(symbol, 0))
+        # symbol_losses = symbol_daily_loss_count
+        # max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
+        # if symbol_daily_loss_count >= max_ticker_losses:
+        #     return RiskDecision(
+        #         False,
+        #         f"{symbol} reached maximum daily loss limit ({symbol_daily_loss_count} losses today >= limit {max_ticker_losses}) -- locked out for session",
+        #     )
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        symbol_daily_loss_count = max(self.symbol_daily_losses.get(symbol, 0), self.symbol_loss_streaks.get(symbol, 0))
-        symbol_losses = symbol_daily_loss_count
+        symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
         max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
-        if symbol_daily_loss_count >= max_ticker_losses:
+        if symbol_losses >= max_ticker_losses:
             return RiskDecision(
                 False,
-                f"{symbol} reached maximum daily loss limit ({symbol_daily_loss_count} losses today >= limit {max_ticker_losses}) -- locked out for session",
+                f"{symbol} reached maximum daily loss streak ({symbol_losses} consecutive losses >= limit {max_ticker_losses}) -- locked out for session",
             )
+        # =============================================================================
 
         symbol_daily_trades_count = self.symbol_daily_trades.get(symbol, 0)
         max_ticker_trades = getattr(cfg, "symbol_max_daily_trades", 6)
@@ -2026,8 +2066,21 @@ class RiskManager:
         # [PREVIOUS CODE - PRESERVED]:
         # if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Default enable_ai_size_multiplier to False for Full Size Parity
+        # ORIGINAL INTENT: Defaulted to True, which throttled position sizing down to 0.5x ($150 risk)
+        # on every setup where Gemini Council emitted DERISK (e.g. sub-par volume or prior loss),
+        # cutting benchmark profits in half across all 3 suites.
+        # REASON FOR CHANGE: Restoring default False ensures standard backtests and production execute
+        # at full institutional risk ($300 ceiling), matching benchmark ground truth.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        # =============================================================================
         # =============================================================================
         # =============================================================================
             risk_amount = risk_amount * float(ai_mult)

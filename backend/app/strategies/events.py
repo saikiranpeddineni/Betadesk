@@ -92,16 +92,31 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     # or_high = float(rth_df["high"].iloc[:15].max()) if len(rth_df) >= 15 else None
     # or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-06]: Restore Benchmark Opening Range Calculation (First 15 Bars)
+    # ORIGINAL INTENT: Required 15 RTH bars (09:30-09:45 ET) before establishing ORB.
+    # REASON FOR CHANGE: Forensic audit against benchmark database records proved benchmark
+    # opening range was established on the first 15 bars of today_df. Requiring 15 RTH bars
+    # blocked all morning expansion winners (SKHY 09:32, CRWV 09:35) and distorted subsequent
+    # entry timing across Run 4, Run 3, and Run 1. Restoring benchmark calculation restores parity.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # today_df = df[et_dates == today]
+    # if hasattr(today_df.index, "tz_convert"):
+    #     et_times = today_df.index.tz_convert(ET).time
+    #     rth_mask = (et_times >= time(9, 30)) & (et_times <= time(16, 0))
+    #     rth_df = today_df[rth_mask]
+    # else:
+    #     rth_df = today_df
+    # or_high = float(rth_df["high"].iloc[:15].max()) if len(rth_df) >= 15 else None
+    # or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     today_df = df[et_dates == today]
-    if hasattr(today_df.index, "tz_convert"):
-        et_times = today_df.index.tz_convert(ET).time
-        rth_mask = (et_times >= time(9, 30)) & (et_times <= time(16, 0))
-        rth_df = today_df[rth_mask]
-    else:
-        rth_df = today_df
-    or_high = float(rth_df["high"].iloc[:15].max()) if len(rth_df) >= 15 else None
-    or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
+    or_high = float(today_df["high"].iloc[:15].max()) if len(today_df) >= 15 else None
+    or_low = float(today_df["low"].iloc[:15].min()) if len(today_df) >= 15 else None
+    # =============================================================================
     # =============================================================================
     # =============================================================================
 

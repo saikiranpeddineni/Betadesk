@@ -360,7 +360,19 @@ def test_news_breakout_pmh_guard_and_expansion():
 
 def test_risk_manager_ai_size_multiplier():
     clock = MarketClock(always_open=True)
-    cfg = RiskConfig(risk_per_trade_pct=1.0, max_dollar_risk=1000.0)
+    # =============================================================================
+    # [MODIFIED 2026-11-06]: Explicitly Enable AI Size Multiplier for Unit Test Contract
+    # ORIGINAL INTENT: Tested sizing without explicitly setting enable_ai_size_multiplier=True.
+    # REASON FOR CHANGE: enable_ai_size_multiplier defaults to False in production/backtests for full size parity.
+    # Passing enable_ai_size_multiplier=True here explicitly tests the multiplier feature.
+    # SAFE ROLLBACK: Previous line preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # cfg = RiskConfig(risk_per_trade_pct=1.0, max_dollar_risk=1000.0)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    cfg = RiskConfig(risk_per_trade_pct=1.0, max_dollar_risk=1000.0, enable_ai_size_multiplier=True)
+    # =============================================================================
     rm = RiskManager(cfg, clock)
     ctx = AccountContext(
         equity=100000.0,

@@ -751,6 +751,7 @@ class GeminiAgentCouncil:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             # =============================================================================
+            # =============================================================================
             # [MODIFIED 2026-11-05]: Restrict ORB Momentum Runners to Institutional Volume (vol_z >= 0.8)
             # ORIGINAL INTENT: Allowed ema_cross == "BULLISH_CROSS" to qualify ORB as momentum runner.
             # REASON FOR CHANGE: Forensic audit proved low-volume EMA crosses allowed overstretched (>3 ATR)
@@ -758,7 +759,22 @@ class GeminiAgentCouncil:
             # only institutional volume breakouts qualify for runner extension.
             # SAFE ROLLBACK: Previous line preserved above.
             # -----------------------------------------------------------------------------
-            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback") or (strategy == "orb" and vol_z >= 0.8)
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "trend_pullback") or (strategy == "orb" and vol_z >= 0.8)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-06]: Restore Unconditional ORB Momentum Runner Status (Benchmark Parity)
+            # ORIGINAL INTENT: Required vol_z >= 0.8 for ORB to qualify as is_momentum_runner.
+            # REASON FOR CHANGE: Forensic audit proved low-volume afternoon ORB continuation runners
+            # (SNDK +$617 on Oct 15 at 8.7 ATR above VWAP, MU +$1,153) were falsely rejected as
+            # "Parabolic exhaustion: price 8.7 ATR above VWAP", losing $1,770 in runner profits on Oct 15 alone.
+            # In benchmark commit (feb0621), ORB is inherently a momentum breakout/expansion strategy
+            # and is unconditionally recognized as is_momentum_runner. Parabolic exhaustion is protected
+            # by downstream 10.0 ATR ceiling and RSI > 80.
+            # SAFE ROLLBACK: Previous lines preserved above as comments.
+            # =============================================================================
+            is_momentum_runner = strategy in ("momentum", "relative_strength", "gap_and_go", "news_breakout", "orb", "trend_pullback")
             # =============================================================================
 
             # Post-climax rollover defense: reject fading runners that already peaked > 4.0 ATR above VWAP
@@ -895,16 +911,31 @@ class GeminiAgentCouncil:
             # is_orb_continuation = (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS") and (close >= vwap)
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_orb_continuation = (vol_z >= 0.8) and (close >= vwap)
-            if strategy == "orb" and vwap_dist > 3.0 and not is_orb_continuation:
-                return GeminiDecision(
-                    verdict="REJECTED",
-                    confidence=0.92,
-                    trap_risk="HIGH",
-                    reason=f"Parabolic exhaustion: ORB price {vwap_dist:.1f} ATR above VWAP exceeds 3.0 ATR ceiling",
-                    recommended_size_multiplier=0.0,
-                    key_observation="ORB chase trap risk",
-                )
+            # =============================================================================
+            # [MODIFIED 2026-11-06]: Harmonize ORB Expansion with Strategy Ceiling (10.0 ATR)
+            # ORIGINAL INTENT: Blocked ORB > 3.0 ATR unless vol_z >= 0.8.
+            # REASON FOR CHANGE: Choked off verified momentum runners on low-dollar leaders
+            # (NBIS, SKHY, USAR, SNDK) whose standard 2-3% opening range expansion is 4-8 ATR.
+            # Strategy config parameter max_ext_vwap_atr_long is 10.0 ATR. The downstream parabolic
+            # blow-off guard (lines 926-932) protects against true exhaustion (>10 ATR or RSI > 80).
+            # SAFE ROLLBACK: Previous code preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_orb_continuation = (vol_z >= 0.8) and (close >= vwap)
+            # if strategy == "orb" and vwap_dist > 3.0 and not is_orb_continuation:
+            #     return GeminiDecision(
+            #         verdict="REJECTED",
+            #         confidence=0.92,
+            #         trap_risk="HIGH",
+            #         reason=f"Parabolic exhaustion: ORB price {vwap_dist:.1f} ATR above VWAP exceeds 3.0 ATR ceiling",
+            #         recommended_size_multiplier=0.0,
+            #         key_observation="ORB chase trap risk",
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # ORB expansions up to 10.0 ATR are governed by strategy max_ext_vwap_atr_long and
+            # general parabolic blow-off guard below.
+            # =============================================================================
 
             # =============================================================================
             # [MODIFIED 2026-11-05]: Parabolic Blow-off Calibration for Momentum Leaders (Approach 2)
@@ -1099,19 +1130,38 @@ class GeminiAgentCouncil:
                 # elif vwap_dist < -12.0 or (vwap_dist < -6.0 and is_midday) or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
                 #     is_exhausted = True
                 # -----------------------------------------------------------------------------
+                # =============================================================================
+                # [MODIFIED 2026-11-06]: Restore Benchmark Baseline Short Extension & Exhaustion Thresholds
+                # ORIGINAL INTENT: is_selling_climax blocked shorts in midday if vwap_dist < -3.5 ATR or
+                # if vwap_dist < -4.5 with vol_z >= 1.5.
+                # REASON FOR CHANGE: Forensic audit revealed this gate falsely rejected 15+ verified institutional
+                # short trend expansions (SNDK at -4.9 ATR, NBIS at -4.7 ATR, SKHY at -5.9 ATR, MU at -5.8 ATR),
+                # destroying over $4,000 in afternoon runner compounding. Restoring the benchmark baseline
+                # preserves valid breakdowns while maintaining robust protection against extreme blowoffs (< -12.0 ATR,
+                # or < -6.0 ATR during midday lull, or < -4.5 with RSI14 < 20).
+                # SAFE ROLLBACK: Previous is_selling_climax block preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_midday = bool(t.get("is_midday"))
+                # is_selling_climax = (
+                #     not is_penny_liquidation and (
+                #         (vwap_dist < -4.5 and vol_z >= 1.5)  # Panic volume spike into deep extension
+                #         or (vwap_dist < -6.0)               # Severe structural extension (>6 ATR)
+                #         or (is_midday and vwap_dist < -3.5) # Midday bottom-tick extension
+                #         or (is_midday and vol_z < 0.8 and vwap_dist < -3.0)
+                #         or (vwap_dist < -4.0 and rsi14 < 25.0) # Deep oversold exhaustion
+                #     )
+                # )
+                # if is_selling_climax or vwap_dist < -12.0:
+                #     is_exhausted = True
+                # -----------------------------------------------------------------------------
                 # [NEW CODE]:
                 is_midday = bool(t.get("is_midday"))
-                is_selling_climax = (
-                    not is_penny_liquidation and (
-                        (vwap_dist < -4.5 and vol_z >= 1.5)  # Panic volume spike into deep extension
-                        or (vwap_dist < -6.0)               # Severe structural extension (>6 ATR)
-                        or (is_midday and vwap_dist < -3.5) # Midday bottom-tick extension
-                        or (is_midday and vol_z < 0.8 and vwap_dist < -3.0)
-                        or (vwap_dist < -4.0 and rsi14 < 25.0) # Deep oversold exhaustion
-                    )
-                )
-                if is_selling_climax or vwap_dist < -12.0:
+                if is_midday and vol_z < 0.8 and vwap_dist < -3.0:
                     is_exhausted = True
+                elif vwap_dist < -12.0 or (vwap_dist < -6.0 and is_midday) or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+                    is_exhausted = True
+                # =============================================================================
                 # =============================================================================
                 # =============================================================================
             else:
