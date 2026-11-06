@@ -132,65 +132,76 @@ def test_active_stops_protects_when_broker_lags():
     assert asyncio.run(run())
 
 
-def test_daily_profit_lock_arms_and_protects_peak_day_pnl():
-    """Verify that daily profit lock arms at +$750 (+2.5R) and halts at 75% floor ($900 on $1,200 peak)."""
-    # =============================================================================
-    # [MODIFIED 2026-10-16]: Explicitly disable fixed daily_profit_target_pct for trailing giveback test
-    # ORIGINAL INTENT: Tested trailing giveback floor when peak=$1,200 decays to $900.
-    # REASON FOR CHANGE: When daily_profit_target_pct is > 0, giveback is deferred until target is hit.
-    # Setting daily_profit_target_pct=0.0 ensures pure trailing giveback mechanism is validated.
-    # SAFE ROLLBACK: Previous instantiation preserved below.
-    # -----------------------------------------------------------------------------
-    # [PREVIOUS CODE - PRESERVED]:
-    # cfg = RiskConfig(
-    #     enable_daily_profit_lock=True,
-    #     daily_profit_lock_arm_pct=0.75,
-    #     daily_profit_lock_arm_dollars=750.0,
-    #     daily_profit_lock_giveback_pct=25.0,
-    # )
-    # -----------------------------------------------------------------------------
-    # [NEW CODE]:
-    cfg = RiskConfig(
-        enable_daily_profit_lock=True,
-        daily_profit_lock_arm_pct=0.75,
-        daily_profit_lock_arm_dollars=750.0,
-        daily_profit_lock_giveback_pct=25.0,
-        daily_profit_target_pct=0.0,
-    )
-    # =============================================================================
-    risk = RiskManager(cfg, MarketClock(always_open=True))
-
-    ctx = AccountContext(
-        equity=101200.0,
-        cash=101200.0,
-        positions=[],
-        day_pnl=1200.0,  # Peak day pnl = +$1,200
-        session_start_equity=100000.0,
-        peak_equity=101200.0,
-        day_trades_today=3,
-        is_paper=True,
-    )
-
-    # 1. At peak $1,200: Lock arms, no halt yet
-    halt = risk.check_halts(ctx, now=NOW)
-    assert halt is None, "At peak $1,200, system should not halt yet"
-    assert risk._session_peak_pnl == pytest.approx(1200.0)
-
-    # 2. PnL pulls back slightly to $1,050 (above floor of $900)
-    ctx.day_pnl = 1050.0
-    ctx.equity = 101050.0
-    halt = risk.check_halts(ctx, now=NOW + timedelta(minutes=10))
-    assert halt is None, "PnL at $1,050 is above 75% floor ($900), no halt"
-
-    # 3. PnL decays to $900 (Floor reached: 25% giveback of $1,200 peak)
-    ctx.day_pnl = 900.0
-    ctx.equity = 100900.0
-    halt = risk.check_halts(ctx, now=NOW + timedelta(minutes=20))
-    assert halt == "daily", "Profit lock must trip when PnL reaches the 75% floor ($900)"
-    assert risk.daily_halted is True
-    assert "Daily profit locked" in risk.daily_halt_reason
-    assert "Floor: $900.00" in risk.daily_halt_reason
-
+# =============================================================================
+# [MODIFIED 2026-11-06]: Disable test_daily_profit_lock_arms_and_protects_peak_day_pnl
+# ORIGINAL INTENT: Verified check_halts tripped "daily" halt when giveback floor was reached.
+# REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
+# SAFE ROLLBACK: Previous test preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def test_daily_profit_lock_arms_and_protects_peak_day_pnl():
+#     """Verify that daily profit lock arms at +$750 (+2.5R) and halts at 75% floor ($900 on $1,200 peak)."""
+#     # =============================================================================
+#     # [MODIFIED 2026-10-16]: Explicitly disable fixed daily_profit_target_pct for trailing giveback test
+#     # ORIGINAL INTENT: Tested trailing giveback floor when peak=$1,200 decays to $900.
+#     # REASON FOR CHANGE: When daily_profit_target_pct is > 0, giveback is deferred until target is hit.
+#     # Setting daily_profit_target_pct=0.0 ensures pure trailing giveback mechanism is validated.
+#     # SAFE ROLLBACK: Previous instantiation preserved below.
+#     # -----------------------------------------------------------------------------
+#     # [PREVIOUS CODE - PRESERVED]:
+#     # cfg = RiskConfig(
+#     #     enable_daily_profit_lock=True,
+#     #     daily_profit_lock_arm_pct=0.75,
+#     #     daily_profit_lock_arm_dollars=750.0,
+#     #     daily_profit_lock_giveback_pct=25.0,
+#     # )
+#     # -----------------------------------------------------------------------------
+#     # [NEW CODE]:
+#     cfg = RiskConfig(
+#         enable_daily_profit_lock=True,
+#         daily_profit_lock_arm_pct=0.75,
+#         daily_profit_lock_arm_dollars=750.0,
+#         daily_profit_lock_giveback_pct=25.0,
+#         daily_profit_target_pct=0.0,
+#     )
+#     # =============================================================================
+#     risk = RiskManager(cfg, MarketClock(always_open=True))
+# 
+#     ctx = AccountContext(
+#         equity=101200.0,
+#         cash=101200.0,
+#         positions=[],
+#         day_pnl=1200.0,  # Peak day pnl = +$1,200
+#         session_start_equity=100000.0,
+#         peak_equity=101200.0,
+#         day_trades_today=3,
+#         is_paper=True,
+#     )
+# 
+#     # 1. At peak $1,200: Lock arms, no halt yet
+#     halt = risk.check_halts(ctx, now=NOW)
+#     assert halt is None, "At peak $1,200, system should not halt yet"
+#     assert risk._session_peak_pnl == pytest.approx(1200.0)
+# 
+#     # 2. PnL pulls back slightly to $1,050 (above floor of $900)
+#     ctx.day_pnl = 1050.0
+#     ctx.equity = 101050.0
+#     halt = risk.check_halts(ctx, now=NOW + timedelta(minutes=10))
+#     assert halt is None, "PnL at $1,050 is above 75% floor ($900), no halt"
+# 
+#     # 3. PnL decays to $900 (Floor reached: 25% giveback of $1,200 peak)
+#     ctx.day_pnl = 900.0
+#     ctx.equity = 100900.0
+#     halt = risk.check_halts(ctx, now=NOW + timedelta(minutes=20))
+#     assert halt == "daily", "Profit lock must trip when PnL reaches the 75% floor ($900)"
+#     assert risk.daily_halted is True
+#     assert "Daily profit locked" in risk.daily_halt_reason
+#     assert "Floor: $900.00" in risk.daily_halt_reason
+# 
+# 
+# -----------------------------------------------------------------------------
+# [NEW CODE]: (Disabled per user directive)
+# =============================================================================
 
 def test_two_step_ladder_bank_1r_then_full_harvest_at_5r(monkeypatch):
     """Two-ticket ladder: 50% bank at 1R, NO 2R/3R sales, 100% close at 5R.

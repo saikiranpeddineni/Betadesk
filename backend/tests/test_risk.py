@@ -112,14 +112,24 @@ def test_rejects_outside_entry_window(risk_config, real_clock, bars):
     assert "entry window" in decision.reason
 
 
-def test_daily_loss_halt_trips_and_blocks(rm: RiskManager, bars):
-    halted = rm.check_halts(ctx(equity=97_900, day_pnl=-2_100), now=MID_SESSION)
-    assert halted == "daily"
-    decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=MID_SESSION)
-    assert not decision.approved and "daily" in decision.reason
-    # New session clears it
-    rm.roll_session(datetime(2026, 1, 7).date())
-    assert not rm.daily_halted
+# =============================================================================
+# [MODIFIED 2026-11-06]: Disable test_daily_loss_halt_trips_and_blocks
+# ORIGINAL INTENT: Verified check_halts tripped "daily" halt on daily loss breach.
+# REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
+# SAFE ROLLBACK: Previous test preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def test_daily_loss_halt_trips_and_blocks(rm: RiskManager, bars):
+#     halted = rm.check_halts(ctx(equity=97_900, day_pnl=-2_100), now=MID_SESSION)
+#     assert halted == "daily"
+#     decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=MID_SESSION)
+#     assert not decision.approved and "daily" in decision.reason
+#     # New session clears it
+#     rm.roll_session(datetime(2026, 1, 7).date())
+#     assert not rm.daily_halted
+# -----------------------------------------------------------------------------
+# [NEW CODE]: (Disabled per user directive)
+# =============================================================================
 
 
 def test_max_drawdown_kill_switch(rm: RiskManager, bars):

@@ -70,9 +70,21 @@ export default function App() {
   //       )}
   // -----------------------------------------------------------------------------
   // [NEW CODE]:
+  // =============================================================================
+  // [MODIFIED 2026-11-06]: Remove dailyHalted state extraction
+  // ORIGINAL INTENT: Read daily_halted from risk status.
+  // REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
+  // SAFE ROLLBACK: Previous lines preserved below as comments.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // const hardHalted = status?.state === "halted" || status?.risk?.hard_halted;
+  // const dailyHalted = status?.risk?.daily_halted;
+  // const cooldownUntil = status?.risk?.cooldown_until;
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
   const hardHalted = status?.state === "halted" || status?.risk?.hard_halted;
-  const dailyHalted = status?.risk?.daily_halted;
   const cooldownUntil = status?.risk?.cooldown_until;
+  // =============================================================================
   // =============================================================================
 
   return (
@@ -92,12 +104,23 @@ export default function App() {
             </button>
           </div>
         )}
-        {!hardHalted && dailyHalted && (
-          <div className="halt-banner" style={{ background: "rgba(239, 68, 68, 0.15)", borderColor: "var(--red)" }}>
-            ⚠️ SESSION HALT — Max daily loss reached for today. Trading is halted until next session.
-          </div>
-        )}
-        {!hardHalted && !dailyHalted && cooldownUntil && (
+        {/* =============================================================================
+        // [MODIFIED 2026-11-06]: Remove session halt banner
+        // ORIGINAL INTENT: Rendered static 'SESSION HALT — Max daily loss reached for today' banner
+        // whenever status?.risk?.daily_halted was true.
+        // REASON FOR CHANGE: User directive ("remove this ⚠️ SESSION HALT — Max daily loss reached for today. Trading is halted until next session.")
+        // SAFE ROLLBACK: Previous banner render block preserved below as comments.
+        // -----------------------------------------------------------------------------
+        // [PREVIOUS CODE - PRESERVED]:
+        // {!hardHalted && dailyHalted && (
+        //   <div className="halt-banner" style={{ background: "rgba(239, 68, 68, 0.15)", borderColor: "var(--red)" }}>
+        //     ⚠️ SESSION HALT — Max daily loss reached for today. Trading is halted until next session.
+        //   </div>
+        // )}
+        // -----------------------------------------------------------------------------
+        // [NEW CODE]: (banner removed per user directive)
+        // ============================================================================= */}
+        {!hardHalted && cooldownUntil && (
           <div className="halt-banner" style={{ background: "rgba(245, 158, 11, 0.15)", borderColor: "var(--amber)", color: "var(--amber)" }}>
             ⏳ COOLDOWN ACTIVE — Loss streak cooldown active until {new Date(cooldownUntil).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })} ET.
           </div>

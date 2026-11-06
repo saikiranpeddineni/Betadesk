@@ -1615,36 +1615,27 @@ class TradingEngine:
                 "Kill switch tripped", self.risk.hard_halt_reason, severity="danger"
             )
             self.publish("status", self.status())
-        elif halt == "daily":
-            # =============================================================================
-            # [MODIFIED 2026-10-07]: Daily Profit Lock Flatten Reason & Severity
-            # ORIGINAL INTENT: Hardcoded reason="daily loss halt" and severity="danger".
-            # REASON FOR CHANGE: When the daily profit lock trips, flattening is a capital-preserving
-            # profit victory (locking >= 75% of peak green day), not a loss catastrophe.
-            # SAFE ROLLBACK: Original code preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # await self.broker.flatten_all(reason="daily loss halt")
-            # await self._drain_fills(now)
-            # positions = await self.broker.positions()
-            # self.insights.on_risk_event(
-            #     "Daily loss limit hit",
-            #     f"Trading paused until the next session (day P&L {ctx.day_pnl:+,.2f}).",
-            #     severity="danger",
-            # )
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            reason = getattr(self.risk, "daily_halt_reason", "") or "daily loss halt"
-            await self.broker.flatten_all(reason=reason)
-            await self._drain_fills(now)
-            positions = await self.broker.positions()
-            is_profit_lock = "profit" in reason.lower()
-            self.insights.on_risk_event(
-                "Daily profit locked" if is_profit_lock else "Daily loss limit hit",
-                f"Preserving gains: {reason}." if is_profit_lock else f"Trading paused until the next session (day P&L {ctx.day_pnl:+,.2f}).",
-                severity="warning" if is_profit_lock else "danger",
-            )
-            # =============================================================================
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Remove daily halt branch in _on_tick
+        # ORIGINAL INTENT: Flattened all positions when halt == "daily".
+        # REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
+        # SAFE ROLLBACK: Previous halt == "daily" branch preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # elif halt == "daily":
+        #     reason = getattr(self.risk, "daily_halt_reason", "") or "daily loss halt"
+        #     await self.broker.flatten_all(reason=reason)
+        #     await self._drain_fills(now)
+        #     positions = await self.broker.positions()
+        #     is_profit_lock = "profit" in reason.lower()
+        #     self.insights.on_risk_event(
+        #         "Daily profit locked" if is_profit_lock else "Daily loss limit hit",
+        #         f"Preserving gains: {reason}." if is_profit_lock else f"Trading paused until the next session (day P&L {ctx.day_pnl:+,.2f}).",
+        #         severity="warning" if is_profit_lock else "danger",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]: (daily halt flatten branch disabled per user directive)
+        # =============================================================================
 
         # 4. end-of-day flatten
         if (
@@ -1698,12 +1689,27 @@ class TradingEngine:
         # )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-06]: Remove daily_halted restriction from can_trade
+        # ORIGINAL INTENT: Blocked strategy evaluation when self.risk.daily_halted was true.
+        # REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
+        # SAFE ROLLBACK: Previous can_trade definition preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # allow_pm = bool(getattr(getattr(self, "settings", None), "enable_premarket_trading", False))
+        # can_trade = (
+        #     self.state == EngineState.RUNNING
+        #     and not self.risk.daily_halted
+        #     and (self.clock.is_open(now, allow_premarket=allow_pm) or self.mode == "demo")
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         allow_pm = bool(getattr(getattr(self, "settings", None), "enable_premarket_trading", False))
         can_trade = (
             self.state == EngineState.RUNNING
-            and not self.risk.daily_halted
             and (self.clock.is_open(now, allow_premarket=allow_pm) or self.mode == "demo")
         )
+        # =============================================================================
         # =============================================================================
         if can_trade and new_closed:
             pos_by_symbol = {p.symbol.upper(): p for p in positions}
@@ -5868,12 +5874,37 @@ class TradingEngine:
         await self._drain_fills(utcnow())
         await self._publish_positions()
 
+    # =============================================================================
+    # [MODIFIED 2026-11-06]: Support resetting daily session halt in reset_halt()
+    # ORIGINAL INTENT: Only called self.risk.reset_hard_halt(), leaving daily_halted permanently stuck for the session.
+    # REASON FOR CHANGE: When user resets halt, also reset daily session halt and persist cleared risk state.
+    # SAFE ROLLBACK: Previous reset_halt preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def reset_halt(self) -> None:
+    #     if self.risk is not None:
+    #         self.risk.reset_hard_halt()
+    #     if self.state == EngineState.HALTED:
+    #         self.state = EngineState.STOPPED
+    #     self.publish("status", self.status())
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def reset_halt(self) -> None:
         if self.risk is not None:
             self.risk.reset_hard_halt()
+            curr_pnl = 0.0
+            if getattr(self, "portfolio", None) is not None and getattr(self, "broker", None) is not None:
+                try:
+                    curr_pnl = float(getattr(self.portfolio, "current_day_pnl", 0.0) or 0.0)
+                except Exception:
+                    curr_pnl = 0.0
+            self.risk.reset_daily_halt(current_day_pnl=curr_pnl)
+            if hasattr(self.risk, "get_risk_state"):
+                self.db.set_setting("risk_state", self.risk.get_risk_state(), mode=self.mode)
         if self.state == EngineState.HALTED:
             self.state = EngineState.STOPPED
         self.publish("status", self.status())
+    # ==============================================================================
 
     async def set_watchlist(self, symbols: list[str]) -> list[str]:
         cleaned = sorted({s.strip().upper() for s in symbols if s.strip()})
