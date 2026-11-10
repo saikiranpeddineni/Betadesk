@@ -261,6 +261,33 @@ Scope: Implement true FIFO lot-matching in offline reconciliation to eliminate p
   EXPECT: 66 passed
   EVIDENCE: All 66 risk, cooldown, stop ratchet, scanner, and strategy test cases passed with zero errors.
 
+# Gates: 5-Session Midday Bleed Remediation & Profit Maximization Calibration (/unlazy)
+
+OWNS: backend/app/core/engine.py, backend/app/presets/active_settings.json, backend/app/risk/manager.py, data/alphadesk.db, scratch/verify_midday_bleed_remediation.py, GATES.md
+
+Scope: Calibrate ORB entry cutoff time to 11:00 AM ET and enable block_lunch=True to eliminate midday false breakout churn, re-enable RiskManager trailing profit lock to secure peak intraday gains, synchronize runtime database, and verify complete test suite non-regression.
+
+- [x] R1: Engine and preset calibration verified with ORB entry cutoff at 11:00 AM ET and block_lunch=True.
+  CHECK: .venv\Scripts\python.exe scratch/verify_midday_bleed_remediation.py
+  EXPECT: ALL REMEDIATION VERIFICATION CHECKS PASSED: 100% COMPLETE
+  EVIDENCE: Verified ORB cutoff calibrated to 11:00 AM ET and lunch chop block active across engine and active_settings.json.
+
+- [x] R2: Runtime SQLite database (data/alphadesk.db) verified synchronized with 11:00 AM cutoff and block_lunch.
+  CHECK: .venv\Scripts\python.exe scratch/verify_midday_bleed_remediation.py
+  EXPECT: ALL REMEDIATION VERIFICATION CHECKS PASSED: 100% COMPLETE
+  EVIDENCE: Verified strategies and paper:strategies in alphadesk.db synchronized to 11:00 AM cutoff and block_lunch=True.
+
+- [x] R3: RiskManager universal trailing profit lock verified to arm and halt session on excessive giveback.
+  CHECK: .venv\Scripts\python.exe scratch/verify_midday_bleed_remediation.py
+  EXPECT: ALL REMEDIATION VERIFICATION CHECKS PASSED: 100% COMPLETE
+  EVIDENCE: Verified trailing floor triggers daily halt at $1,625 when peak profit was $2,500, protecting banked capital.
+
+- [x] R4: Complete regression test suite passes with 100% success and zero regressions.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_risk.py backend/tests/test_panic_exit_and_cooldown_fixes.py backend/tests/test_stop_ratchet_and_scanner_fixes.py backend/tests/test_peak_preservation.py backend/tests/test_strategies.py backend/tests/test_strategy_upgrades.py backend/tests/test_penny_stocks_and_afternoon_activity.py
+  EXPECT: 83 passed
+  EVIDENCE: All 83 unit and regression test cases across risk, cooldowns, ratchets, strategies, and peak preservation passed with zero errors.
+
+
 
 
 
