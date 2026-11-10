@@ -854,11 +854,41 @@ class OpeningRangeBreakout(Strategy):
         # if now_time > effective_cutoff:
         #     return None
         # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # cutoff_str = self.params.get("entry_cutoff_time", "14:45")
+        # effective_cutoff = time.fromisoformat(cutoff_str) if cutoff_str else time(14, 45)
+        # if now_time > effective_cutoff:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [MODIFIED 2026-11-10]: Regime-Adaptive Midday Chop Defense & Lunch Block in ORB
+        # ORIGINAL INTENT: Evaluated cutoff strictly against entry_cutoff_time with no lunch block.
+        # In low-liquidity/choppy regimes (Nov 4-10), post-11:00 AM breakout entries bled -$3,386.73.
+        # REASON FOR CHANGE: Block midday lunch dead-zone (11:45-12:45 ET) when block_lunch=True,
+        # and in Regime.RANGE/VOLATILE terminate entries at effective_cutoff (11:00 AM ET default).
+        # Permit trend continuation extensions up to 13:30 ET ONLY when ticker and SPY are in
+        # confirmed institutional directional trend alignment (preserving +$1.9k-$2.4k on Oct 14).
+        # SAFE ROLLBACK: Previous lines preserved above as comments.
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        cutoff_str = self.params.get("entry_cutoff_time", "14:45")
-        effective_cutoff = time.fromisoformat(cutoff_str) if cutoff_str else time(14, 45)
-        if now_time > effective_cutoff:
+        if self.params.get("block_lunch", False) and time(11, 45) <= now_time < time(12, 45):
             return None
+
+        cutoff_str = self.params.get("entry_cutoff_time", "11:00")
+        effective_cutoff = time.fromisoformat(cutoff_str) if cutoff_str else time(11, 0)
+        if now_time > effective_cutoff:
+            allow_continuation = False
+            if self.params.get("regime_adaptive_continuation", True) and now_time <= time(13, 30):
+                spy_reg = getattr(ctx, "spy_regime", None)
+                spy_bias = getattr(ctx, "spy_vwap_bias", None)
+                ticker_reg = ctx.regime
+
+                if ticker_reg == Regime.TREND_DOWN and spy_reg == Regime.TREND_DOWN and spy_bias != "above":
+                    allow_continuation = True
+                elif ticker_reg == Regime.TREND_UP and spy_reg == Regime.TREND_UP and spy_bias != "below":
+                    allow_continuation = True
+
+            if not allow_continuation:
+                return None
         # =============================================================================
         # =============================================================================
 

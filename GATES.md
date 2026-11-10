@@ -287,6 +287,12 @@ Scope: Calibrate ORB entry cutoff time to 11:00 AM ET and enable block_lunch=Tru
   EXPECT: 83 passed
   EVIDENCE: All 83 unit and regression test cases across risk, cooldowns, ratchets, strategies, and peak preservation passed with zero errors.
 
+- [x] R5: OpeningRangeBreakout strategy verified with native Regime-Adaptive Continuation & Lunch Chop Block.
+  CHECK: .venv\Scripts\python.exe -m pytest backend/tests/test_penny_stocks_and_afternoon_activity.py -v
+  EXPECT: 10 passed
+  EVIDENCE: Verified native block_lunch (11:45-12:45 ET) and macro trend continuation (allowing extensions up to 13:30 ET only under SPY directional trend alignment) in ORB strategy, confirmed 10/10 tests passing.
+
+
 
 
 
