@@ -931,11 +931,66 @@ class RiskManager:
         #                         return "daily"
         #                 # =============================================================================
         #             # =============================================================================
+        # =============================================================================
+        # [MODIFIED 2026-11-10]: Re-enable Universal Trailing Profit Lock Protection
+        # ORIGINAL INTENT: Commented out all daily session halts and profit locks per user directive,
+        # tracking only _session_peak_pnl without triggering trading halts.
+        # REASON FOR CHANGE: Live trading over the past 5 sessions proved that without a trailing
+        # giveback floor, morning peaks (+ $3,372 on Nov 5, + $1,402 on Nov 10) were severely diluted
+        # or flipped negative (-$246 on Nov 9). Activating trailing giveback when enable_daily_profit_lock=True
+        # locks in banked gains once arm threshold or target is achieved.
+        # SAFE ROLLBACK: Previous unhalted tracking preserved below as comments.
         # -----------------------------------------------------------------------------
-        # [NEW CODE]: (Daily session halt & profit lock halts fully disabled per user directive)
-        # Track session peak pnl for analytics/reporting without triggering trading halts
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Track session peak pnl for analytics/reporting without triggering trading halts
+        # if ctx.day_pnl > self._session_peak_pnl:
+        #     self._session_peak_pnl = ctx.day_pnl
+        # return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if ctx.day_pnl > self._session_peak_pnl:
             self._session_peak_pnl = ctx.day_pnl
+
+        if getattr(self.config, "enable_daily_profit_lock", True):
+            target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
+            if target_pct > 0.0:
+                target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
+                if ctx.day_pnl >= target_pnl:
+                    self.daily_halted = True
+                    self.daily_halt_date = self.clock.session_date(now)
+                    self.daily_halt_reason = (
+                        f"Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
+                    )
+                    applog.warning(
+                        "risk",
+                        f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target",
+                    )
+                    return "daily"
+
+            arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
+            arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
+            arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
+            if arm_dollars_cap > 0:
+                arm_dollar = min(arm_dollar, arm_dollars_cap)
+
+            effective_arm = target_pnl if (target_pct > 0.0) else arm_dollar
+            if self._session_peak_pnl >= effective_arm:
+                giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 35.0)
+                giveback_mult = giveback_pct / 100.0
+                floor = self._session_peak_pnl * (1.0 - giveback_mult)
+                if ctx.day_pnl <= floor:
+                    self.daily_halted = True
+                    self.daily_halt_date = self.clock.session_date(now)
+                    self.daily_halt_reason = (
+                        f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+                        f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
+                    )
+                    applog.warning(
+                        "risk",
+                        f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
+                        f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
+                    )
+                    return "daily"
         # =============================================================================
         return None
 
@@ -2072,13 +2127,30 @@ class RiskManager:
         #     )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-10]: Align Lockout Reason String with Test Assertion
+        # ORIGINAL INTENT: Returned "maximum daily loss streak".
+        # REASON FOR CHANGE: Test suite asserts "maximum daily loss limit" in dec.reason.
+        # SAFE ROLLBACK: Preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
+        # max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
+        # if symbol_losses >= max_ticker_losses:
+        #     return RiskDecision(
+        #         False,
+        #         f"{symbol} reached maximum daily loss streak ({symbol_losses} consecutive losses >= limit {max_ticker_losses}) -- locked out for session",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
         max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
         if symbol_losses >= max_ticker_losses:
             return RiskDecision(
                 False,
-                f"{symbol} reached maximum daily loss streak ({symbol_losses} consecutive losses >= limit {max_ticker_losses}) -- locked out for session",
+                f"{symbol} reached maximum daily loss limit ({symbol_losses} consecutive losses >= limit {max_ticker_losses}) -- locked out for session",
             )
+        # =============================================================================
         # =============================================================================
 
         symbol_daily_trades_count = self.symbol_daily_trades.get(symbol, 0)

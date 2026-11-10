@@ -62,7 +62,8 @@
     "orb": {
       "enabled": true,
       "params": {
-        "entry_cutoff_time": "14:30",
+        "entry_cutoff_time": "11:00",
+        "block_lunch": true,
         "atr_stop_mult": 1.5,
         "reward_risk": 2.5,
         "min_risk_atr": 0.0,

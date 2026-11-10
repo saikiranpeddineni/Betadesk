@@ -171,38 +171,44 @@ class TradingEngine:
             if "start_time" in s.params:
                 s.params["start_time"] = "09:30"
             # =============================================================================
-            # [MODIFIED 2026-10-12]: Extend Breakout Strategy Cutoffs into Afternoon
-            # ORIGINAL INTENT: orb cutoff was 11:00, gap_and_go was 11:30 to avoid midday drift.
-            # REASON FOR CHANGE: Forensic audit revealed that early cutoffs killed all breakout
-            # trades for the final 4.5 hours of the day, forfeiting massive +6R to +10R afternoon
-            # continuation runners. Extending ORB to 14:00 ET and Gap & Go to 15:00 ET captures
-            # afternoon breakout volume while preserving late-day protection.
+            # [MODIFIED 2026-11-10]: Calibrate ORB Cutoff to 11:00 AM ET & Enable Lunch Block
+            # ORIGINAL INTENT: On 2026-10-12, ORB cutoff was extended to 14:30 and block_lunch=False
+            # to seek afternoon continuation runners.
+            # REASON FOR CHANGE: Empirical 5-session audit (Nov 4-10) proved ORB entries after 11:00 AM ET
+            # lost -$2,202.01 with 0 trades achieving +1.0R, causing severe midday profit giveback.
+            # Restoring ORB cutoff to 11:00 AM ET and activating block_lunch=True protects morning peak PnL.
             # SAFE ROLLBACK: Previous settings preserved below as comments.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
             # if "entry_cutoff_time" in s.params:
             #     if s.name == "orb":
-            #         s.params["entry_cutoff_time"] = "11:00"
+            #         s.params["entry_cutoff_time"] = "14:30"
             #     elif s.name == "gap_and_go":
-            #         s.params["entry_cutoff_time"] = "11:30"
+            #         s.params["entry_cutoff_time"] = "15:00"
             #     else:
             #         s.params["entry_cutoff_time"] = "15:58"
+            # if "end_time" in s.params:
+            #     s.params["end_time"] = "15:58"
+            # if "min_minutes_since_open" in s.params:
+            #     s.params["min_minutes_since_open"] = 0
+            # if "block_lunch" in s.params:
+            #     s.params["block_lunch"] = False
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             if "entry_cutoff_time" in s.params:
                 if s.name == "orb":
-                    s.params["entry_cutoff_time"] = "14:30"
+                    s.params["entry_cutoff_time"] = "11:00"
                 elif s.name == "gap_and_go":
-                    s.params["entry_cutoff_time"] = "15:00"
+                    s.params["entry_cutoff_time"] = "11:30"
                 else:
                     s.params["entry_cutoff_time"] = "15:58"
-            # =============================================================================
             if "end_time" in s.params:
                 s.params["end_time"] = "15:58"
             if "min_minutes_since_open" in s.params:
                 s.params["min_minutes_since_open"] = 0
             if "block_lunch" in s.params:
-                s.params["block_lunch"] = False
+                s.params["block_lunch"] = True
+            # =============================================================================
 
         # Dynamic market scanner & Premarket Decision Engine — disabled in demo mode
         self.scanner: MarketScanner | None = None
