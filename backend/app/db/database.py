@@ -216,18 +216,91 @@ class Database:
             )
             s.commit()
 
+    # =============================================================================
+    # [MODIFIED 2026-11-12]: Safe Backtest History Retrieval with Payload Fallbacks
+    # ORIGINAL INTENT: Unconditionally unpacked json.loads(r.summary).
+    # REASON FOR CHANGE: If summary lacked symbols or days (or contained malformed JSON),
+    # frontend crashed with TypeError: Cannot read properties of undefined (reading 'join'),
+    # causing backtest history modal to black out and unmount.
+    # SAFE ROLLBACK: Previous list_backtests implementation preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def list_backtests(self, limit: int = 50) -> list[dict]:
+    #     with self._session() as s:
+    #         stmt = select(BacktestRow).order_by(BacktestRow.created_at.desc()).limit(limit)
+    #         return [
+    #             {"id": r.id, "created_at": r.created_at.isoformat(), **json.loads(r.summary)}
+    #             for r in s.scalars(stmt)
+    #         ]
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def list_backtests(self, limit: int = 50) -> list[dict]:
         with self._session() as s:
             stmt = select(BacktestRow).order_by(BacktestRow.created_at.desc()).limit(limit)
-            return [
-                {"id": r.id, "created_at": r.created_at.isoformat(), **json.loads(r.summary)}
-                for r in s.scalars(stmt)
-            ]
+            out: list[dict] = []
+            for r in s.scalars(stmt):
+                try:
+                    summary_dict = json.loads(r.summary) if r.summary else {}
+                except Exception:
+                    summary_dict = {}
 
+                # Guarantee symbols is always a list of strings
+                symbols = summary_dict.get("symbols")
+                if not symbols:
+                    try:
+                        p = json.loads(r.payload) if r.payload else {}
+                        params = p.get("params", {})
+                        raw_syms = params.get("symbols") or p.get("symbols") or []
+                        symbols = list(raw_syms) if isinstance(raw_syms, (list, tuple, set)) else []
+                        if not summary_dict.get("days"):
+                            summary_dict["days"] = params.get("days") or p.get("days")
+                    except Exception:
+                        symbols = []
+
+                if not isinstance(symbols, list):
+                    symbols = [str(symbols)] if symbols else []
+
+                summary_dict["symbols"] = symbols
+                out.append({"id": r.id, "created_at": r.created_at.isoformat(), **summary_dict})
+            return out
+    # =============================================================================
+
+    # =============================================================================
+    # [MODIFIED 2026-11-12]: Safe Backtest Run Retrieval with Structural Field Defaults
+    # ORIGINAL INTENT: Unconditionally returned json.loads(row.payload).
+    # REASON FOR CHANGE: Historical or script-generated runs in backtest_runs may omit
+    # equity_curve, warnings, trades, or metrics, triggering frontend TypeError and UI blackout on View click.
+    # SAFE ROLLBACK: Previous get_backtest implementation preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def get_backtest(self, run_id: str) -> dict | None:
+    #     with self._session() as s:
+    #         row = s.get(BacktestRow, run_id)
+    #         return json.loads(row.payload) if row else None
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def get_backtest(self, run_id: str) -> dict | None:
         with self._session() as s:
             row = s.get(BacktestRow, run_id)
-            return json.loads(row.payload) if row else None
+            if not row or not row.payload:
+                return None
+            try:
+                data = json.loads(row.payload)
+            except Exception:
+                return None
+            if not isinstance(data, dict):
+                return None
+            # Structural guarantees for frontend BacktestResult schema
+            if "equity_curve" not in data or data["equity_curve"] is None:
+                data["equity_curve"] = []
+            if "warnings" not in data or data["warnings"] is None:
+                data["warnings"] = []
+            if "trades" not in data or data["trades"] is None:
+                data["trades"] = []
+            if "metrics" not in data or data["metrics"] is None:
+                data["metrics"] = {}
+            return data
+    # =============================================================================
 
     # ---- settings ----
 

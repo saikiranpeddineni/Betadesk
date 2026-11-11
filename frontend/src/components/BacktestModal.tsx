@@ -408,7 +408,8 @@ export function BacktestModal(props: { onClose: () => void }) {
           <div style={{ marginTop: 14 }}>
             <div className="metric-grid">
               {METRIC_LABELS.map(([key, label, colorize]) => {
-                const v = result.metrics[key];
+                const metrics = result.metrics || {};
+                const v = metrics[key];
                 const cls = colorize && typeof v === "number" ? (v >= 0 ? "pos" : "neg") : "";
                 return (
                   <div className="metric-card" key={key}>
@@ -419,9 +420,9 @@ export function BacktestModal(props: { onClose: () => void }) {
               })}
             </div>
             <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "6px 4px" }}>
-              <EquityChart curve={result.equity_curve} height={180} />
+              <EquityChart curve={result.equity_curve || []} height={180} />
             </div>
-            {result.warnings.length > 0 && (
+            {Array.isArray(result.warnings) && result.warnings.length > 0 && (
               <div className="muted" style={{ marginTop: 8, fontSize: 11 }}>
                 {result.warnings.map((w, i) => (
                   <div key={i}>⚠ {w}</div>
@@ -438,22 +439,22 @@ export function BacktestModal(props: { onClose: () => void }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {result.trades.map((t) => (
-                    <tr key={t.id}>
+                  {(result.trades || []).map((t, idx) => (
+                    <tr key={t.id || `${t.symbol}-${t.entry_at}-${idx}`}>
                       <td className="num faint" style={{ whiteSpace: "nowrap" }}>{fmtDateTime(t.entry_at)}</td>
                       <td className="num faint" style={{ whiteSpace: "nowrap" }}>{fmtDateTime(t.exit_at)}</td>
                       <td><b>{t.symbol}</b></td>
                       <td><span className={`side-tag ${t.side}`}>{t.side}</span></td>
                       <td className="r num">{t.qty}</td>
-                      <td className="r num">{t.entry_price.toFixed(2)}</td>
-                      <td className="r num">{t.exit_price.toFixed(2)}</td>
-                      <td className={`r num ${t.pnl >= 0 ? "pos" : "neg"}`}>{t.pnl.toFixed(2)}</td>
-                      <td className="r num">{t.r_multiple?.toFixed(1) ?? "—"}</td>
+                      <td className="r num">{typeof t.entry_price === "number" ? t.entry_price.toFixed(2) : (t.entry_price ?? "—")}</td>
+                      <td className="r num">{typeof t.exit_price === "number" ? t.exit_price.toFixed(2) : (t.exit_price ?? "—")}</td>
+                      <td className={`r num ${typeof t.pnl === "number" && t.pnl >= 0 ? "pos" : "neg"}`}>{typeof t.pnl === "number" ? t.pnl.toFixed(2) : (t.pnl ?? "—")}</td>
+                      <td className="r num">{typeof t.r_multiple === "number" ? t.r_multiple.toFixed(1) : (t.r_multiple ?? "—")}</td>
                       <td className="muted">{t.strategy}</td>
                       <td className="muted">{t.exit_reason}</td>
                     </tr>
                   ))}
-                  {result.trades.length === 0 && (
+                  {(!result.trades || result.trades.length === 0) && (
                     <tr><td colSpan={11} className="muted">No trades in this run</td></tr>
                   )}
                 </tbody>
@@ -501,40 +502,59 @@ export function BacktestModal(props: { onClose: () => void }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {history.map((h) => (
-                    <tr key={h.id}>
-                      <td className="muted" style={{ width: historyColWidths[0], overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {fmtDateTime(h.created_at)}
-                      </td>
-                      <td
-                        style={{ width: historyColWidths[1], overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                        title={h.symbols.join(", ")}
-                      >
-                        {h.symbols.join(", ")}
-                      </td>
-                      <td style={{ width: historyColWidths[2], textAlign: "center" }}>
-                        {h.days ?? "—"}
-                      </td>
-                      <td
-                        className={`r num ${h.total_return_pct != null ? (h.total_return_pct >= 0 ? "pos" : "neg") : ""}`}
-                        style={{ width: historyColWidths[3], textAlign: "right", paddingRight: "12px" }}
-                      >
-                        {h.total_return_pct != null ? `${h.total_return_pct >= 0 ? "+" : ""}${h.total_return_pct.toFixed(2)}%` : "—"}
-                      </td>
-                      <td className="r num" style={{ width: historyColWidths[4], textAlign: "right", paddingRight: "12px" }}>
-                        {h.max_drawdown_pct != null ? `${h.max_drawdown_pct.toFixed(2)}%` : "—"}
-                      </td>
-                      <td className="r num" style={{ width: historyColWidths[5], textAlign: "right", paddingRight: "12px" }}>
-                        {h.total_trades ?? 0}
-                      </td>
-                      <td className="r num" style={{ width: historyColWidths[6], textAlign: "right", paddingRight: "12px" }}>
-                        {h.win_rate != null ? `${h.win_rate.toFixed(1)}%` : "—"}
-                      </td>
-                      <td className="r" style={{ width: historyColWidths[7], textAlign: "center" }}>
-                        <button className="btn sm ghost" onClick={() => loadRun(h.id)}>View</button>
-                      </td>
-                    </tr>
-                  ))}
+                  {history.map((h) => {
+                    const symbolsList = Array.isArray(h.symbols)
+                      ? h.symbols
+                      : typeof h.symbols === "string"
+                      ? (h.symbols as string).split(",").map((s) => s.trim()).filter(Boolean)
+                      : [];
+                    const symbolsStr = symbolsList.join(", ");
+                    const retPct = typeof h.total_return_pct === "number" && !isNaN(h.total_return_pct)
+                      ? `${h.total_return_pct >= 0 ? "+" : ""}${h.total_return_pct.toFixed(2)}%`
+                      : "—";
+                    const maxDd = typeof h.max_drawdown_pct === "number" && !isNaN(h.max_drawdown_pct)
+                      ? `${h.max_drawdown_pct.toFixed(2)}%`
+                      : "—";
+                    const winRate = typeof h.win_rate === "number" && !isNaN(h.win_rate)
+                      ? `${h.win_rate.toFixed(1)}%`
+                      : "—";
+                    const totalTrades = typeof h.total_trades === "number" ? h.total_trades : 0;
+
+                    return (
+                      <tr key={h.id}>
+                        <td className="muted" style={{ width: historyColWidths[0], overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {fmtDateTime(h.created_at)}
+                        </td>
+                        <td
+                          style={{ width: historyColWidths[1], overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                          title={symbolsStr}
+                        >
+                          {symbolsStr || "—"}
+                        </td>
+                        <td style={{ width: historyColWidths[2], textAlign: "center" }}>
+                          {h.days ?? "—"}
+                        </td>
+                        <td
+                          className={`r num ${typeof h.total_return_pct === "number" ? (h.total_return_pct >= 0 ? "pos" : "neg") : ""}`}
+                          style={{ width: historyColWidths[3], textAlign: "right", paddingRight: "12px" }}
+                        >
+                          {retPct}
+                        </td>
+                        <td className="r num" style={{ width: historyColWidths[4], textAlign: "right", paddingRight: "12px" }}>
+                          {maxDd}
+                        </td>
+                        <td className="r num" style={{ width: historyColWidths[5], textAlign: "right", paddingRight: "12px" }}>
+                          {totalTrades}
+                        </td>
+                        <td className="r num" style={{ width: historyColWidths[6], textAlign: "right", paddingRight: "12px" }}>
+                          {winRate}
+                        </td>
+                        <td className="r" style={{ width: historyColWidths[7], textAlign: "center" }}>
+                          <button className="btn sm ghost" onClick={() => loadRun(h.id)}>View</button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}

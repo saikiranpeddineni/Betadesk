@@ -40,29 +40,75 @@ export const fmtCompact = (v: number | null | undefined): string => {
   return num.format(v);
 };
 
+// =============================================================================
+// [MODIFIED 2026-11-12]: Safe Time and DateTime Formatting with RangeError Guard
+// ORIGINAL INTENT: Unconditionally passed iso to new Date(iso).toLocale*String.
+// REASON FOR CHANGE: If an invalid or unparseable date string is passed, new Date(iso).toLocale*String
+// throws RangeError: Invalid time value, causing unhandled React rendering crashes and screen blackout.
+// SAFE ROLLBACK: Previous fmtTime and fmtDateTime implementations preserved below as comments.
+// -----------------------------------------------------------------------------
+// [PREVIOUS CODE - PRESERVED]:
+// export const fmtTime = (iso: string | null | undefined): string => {
+//   if (!iso) return "—";
+//   const d = new Date(iso);
+//   return d.toLocaleTimeString("en-US", {
+//     hour12: false,
+//     hour: "2-digit",
+//     minute: "2-digit",
+//     second: "2-digit",
+//   });
+// };
+// 
+// export const fmtDateTime = (iso: string | null | undefined): string => {
+//   if (!iso) return "—";
+//   const d = new Date(iso);
+//   return d.toLocaleString("en-US", {
+//     timeZone: "America/New_York",
+//     month: "short",
+//     day: "numeric",
+//     hour12: false,
+//     hour: "2-digit",
+//     minute: "2-digit",
+//   }) + " ET";
+// };
+// -----------------------------------------------------------------------------
+// [NEW CODE]:
 export const fmtTime = (iso: string | null | undefined): string => {
   if (!iso) return "—";
-  const d = new Date(iso);
-  return d.toLocaleTimeString("en-US", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    return d.toLocaleTimeString("en-US", {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return String(iso);
+  }
 };
 
 export const fmtDateTime = (iso: string | null | undefined): string => {
   if (!iso) return "—";
-  const d = new Date(iso);
-  return d.toLocaleString("en-US", {
-    timeZone: "America/New_York",
-    month: "short",
-    day: "numeric",
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-  }) + " ET";
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    return (
+      d.toLocaleString("en-US", {
+        timeZone: "America/New_York",
+        month: "short",
+        day: "numeric",
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+      }) + " ET"
+    );
+  } catch {
+    return String(iso);
+  }
 };
+// =============================================================================
 
 export const pnlClass = (v: number | null | undefined): string =>
   v == null ? "" : v >= 0 ? "pos" : "neg";

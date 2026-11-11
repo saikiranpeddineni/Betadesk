@@ -50,19 +50,49 @@ export function EquityChart(props: { curve: [string, number][]; height?: number 
     };
   }, []);
 
+  // =============================================================================
+  // [MODIFIED 2026-11-12]: Safe Equity Curve Iteration and Parsing
+  // ORIGINAL INTENT: Assumed props.curve was an instantiated array of [ts, eq] pairs.
+  // REASON FOR CHANGE: If props.curve is undefined, null, or contains invalid timestamps,
+  // the for...of loop throws TypeError: props.curve is not iterable, crashing the React component tree.
+  // SAFE ROLLBACK: Previous useEffect preserved below as comment.
+  // -----------------------------------------------------------------------------
+  // [PREVIOUS CODE - PRESERVED]:
+  // useEffect(() => {
+  //   if (!seriesRef.current) return;
+  //   const seen = new Set<number>();
+  //   const data = [];
+  //   for (const [ts, eq] of props.curve) {
+  //     const t = Math.floor(new Date(ts).getTime() / 1000);
+  //     if (seen.has(t)) continue;
+  //     seen.add(t);
+  //     data.push({ time: t as UTCTimestamp, value: eq });
+  //   }
+  //   seriesRef.current.setData(data);
+  //   chartRef.current?.timeScale().fitContent();
+  // }, [props.curve]);
+  // -----------------------------------------------------------------------------
+  // [NEW CODE]:
   useEffect(() => {
     if (!seriesRef.current) return;
     const seen = new Set<number>();
     const data = [];
-    for (const [ts, eq] of props.curve) {
+    const curve = Array.isArray(props.curve) ? props.curve : [];
+    for (const item of curve) {
+      if (!Array.isArray(item) || item.length < 2) continue;
+      const [ts, eq] = item;
+      if (!ts) continue;
       const t = Math.floor(new Date(ts).getTime() / 1000);
-      if (seen.has(t)) continue;
+      if (isNaN(t) || seen.has(t)) continue;
       seen.add(t);
-      data.push({ time: t as UTCTimestamp, value: eq });
+      data.push({ time: t as UTCTimestamp, value: typeof eq === "number" ? eq : 0 });
     }
     seriesRef.current.setData(data);
-    chartRef.current?.timeScale().fitContent();
+    if (data.length > 0) {
+      chartRef.current?.timeScale().fitContent();
+    }
   }, [props.curve]);
+  // =============================================================================
 
   return <div ref={containerRef} style={{ height: props.height ?? 110, flexShrink: 0 }} />;
 }
