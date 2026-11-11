@@ -256,13 +256,32 @@ export function Watchlist() {
         })}
       </div>
       <div className="watch-add">
+        {/* =============================================================================
+        // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+        // ORIGINAL INTENT: Watchlist symbol input lacked id/name attributes.
+        // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+        // SAFE ROLLBACK: Previous element preserved below.
+        // -----------------------------------------------------------------------------
+        // [PREVIOUS CODE - PRESERVED]:
+        // <input
+        //   type="text"
+        //   placeholder="Add symbol(s)… (e.g. AAPL, TSLA)"
+        //   value={draft}
+        //   onChange={(e) => setDraft(e.target.value)}
+        //   onKeyDown={(e) => e.key === "Enter" && addSymbol()}
+        // />
+        // -----------------------------------------------------------------------------
+        // [NEW CODE]: */}
         <input
+          id="watchlist-add-symbol-input"
+          name="addSymbolDraft"
           type="text"
           placeholder="Add symbol(s)… (e.g. AAPL, TSLA)"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && addSymbol()}
         />
+        {/* ============================================================================= */}
         <button className="btn sm" onClick={addSymbol} title="Add symbol(s)">+</button>
       </div>
     </div>

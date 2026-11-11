@@ -142,14 +142,33 @@ export function SettingsModal(props: { onClose: () => void }) {
         <div className="form-grid">
           {FIELDS.map((f) => (
             <div className="field" key={f.key}>
-              <label>{f.label}</label>
+              <label htmlFor={`setting-${f.key}`}>{f.label}</label>
+              {/* =============================================================================
+              // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+              // ORIGINAL INTENT: Risk settings input lacked id/name attributes.
+              // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+              // SAFE ROLLBACK: Previous element preserved below.
+              // -----------------------------------------------------------------------------
+              // [PREVIOUS CODE - PRESERVED]:
+              // <input
+              //   type="number"
+              //   className="num"
+              //   step={f.step ?? 1}
+              //   value={draft[f.key] ?? ""}
+              //   onChange={(e) => setDraft({ ...draft, [f.key]: e.target.value })}
+              // />
+              // -----------------------------------------------------------------------------
+              // [NEW CODE]: */}
               <input
+                id={`setting-${f.key}`}
+                name={f.key}
                 type="number"
                 className="num"
                 step={f.step ?? 1}
                 value={draft[f.key] ?? ""}
                 onChange={(e) => setDraft({ ...draft, [f.key]: e.target.value })}
               />
+              {/* ============================================================================= */}
               <span className="hint">{f.hint}</span>
             </div>
           ))}
@@ -176,8 +195,25 @@ export function SettingsModal(props: { onClose: () => void }) {
           </div>
           <div className="form-grid" style={{ marginTop: 8 }}>
             <div className="field">
-              <label>Gemini Model</label>
+              <label htmlFor="settings-gemini-model-select">Gemini Model</label>
+              {/* =============================================================================
+              // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+              // ORIGINAL INTENT: Gemini model select, mandate select, and incubation input lacked id/name attributes.
+              // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+              // SAFE ROLLBACK: Previous elements preserved below.
+              // -----------------------------------------------------------------------------
+              // [PREVIOUS CODE - PRESERVED]:
+              // <select
+              //   value={geminiModel}
+              //   onChange={(e) => setGeminiModel(e.target.value)}
+              //   disabled={!geminiEnabled}
+              //   ...
+              // >
+              // -----------------------------------------------------------------------------
+              // [NEW CODE]: */}
               <select
+                id="settings-gemini-model-select"
+                name="geminiModel"
                 value={geminiModel}
                 onChange={(e) => setGeminiModel(e.target.value)}
                 disabled={!geminiEnabled}
@@ -193,13 +229,25 @@ export function SettingsModal(props: { onClose: () => void }) {
                 <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Ultra Low Latency)</option>
                 <option value="gemini-pro-latest">gemini-pro-latest (Deep Macro Reasoning)</option>
               </select>
+              {/* ============================================================================= */}
               <span className="hint">
                 API Key: {geminiHasKey ? "Configured in .env" : "Not set (using deterministic institutional fallback)"}
               </span>
             </div>
             <div className="field">
-              <label>Direction Mandate</label>
+              <label htmlFor="settings-direction-mandate-select">Direction Mandate</label>
+              {/* =============================================================================
+              // [PREVIOUS CODE - PRESERVED]:
+              // <select
+              //   value={allowShorts ? "both" : "long_only"}
+              //   onChange={(e) => setAllowShorts(e.target.value === "both")}
+              //   ...
+              // >
+              // -----------------------------------------------------------------------------
+              // [NEW CODE]: */}
               <select
+                id="settings-direction-mandate-select"
+                name="directionMandate"
                 value={allowShorts ? "both" : "long_only"}
                 onChange={(e) => setAllowShorts(e.target.value === "both")}
                 style={{
@@ -213,13 +261,29 @@ export function SettingsModal(props: { onClose: () => void }) {
                 <option value="long_only">Long-Only (Prohibit shorting to eliminate squeeze losses)</option>
                 <option value="both">Long and Short</option>
               </select>
+              {/* ============================================================================= */}
               <span className="hint">
                 Focuses 100% of capital on upside momentum breakout runners.
               </span>
             </div>
             <div className="field">
-              <label>Incubation Holding Window (Minutes)</label>
+              <label htmlFor="settings-incubation-window-input">Incubation Holding Window (Minutes)</label>
+              {/* =============================================================================
+              // [PREVIOUS CODE - PRESERVED]:
+              // <input
+              //   type="number"
+              //   min="0"
+              //   max="120"
+              //   step="1"
+              //   value={incubationMinutes}
+              //   onChange={(e) => setIncubationMinutes(Number(e.target.value))}
+              //   ...
+              // />
+              // -----------------------------------------------------------------------------
+              // [NEW CODE]: */}
               <input
+                id="settings-incubation-window-input"
+                name="incubationMinutes"
                 type="number"
                 min="0"
                 max="120"
@@ -234,6 +298,7 @@ export function SettingsModal(props: { onClose: () => void }) {
                   color: "var(--text)",
                 }}
               />
+              {/* ============================================================================= */}
               <span className="hint">
                 Minimum time before allowing indicator exits (default 15m). Eliminates premature panic exits.
               </span>

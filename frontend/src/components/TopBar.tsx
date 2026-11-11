@@ -144,12 +144,30 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
           <span className="value num">{account ? `${account.drawdown_pct.toFixed(1)}%` : "—"}</span>
         </div>
 
+        {/* =============================================================================
+        // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+        // ORIGINAL INTENT: select lacked id/name attributes, causing console accessibility issues.
+        // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+        // SAFE ROLLBACK: Previous element preserved below.
+        // -----------------------------------------------------------------------------
+        // [PREVIOUS CODE - PRESERVED]:
+        // <select
+        //   value={currentMode}
+        //   disabled={running || busy}
+        //   onChange={(e) => setMode(e.target.value)}
+        //   title="Trading mode"
+        // >
+        // -----------------------------------------------------------------------------
+        // [NEW CODE]: */}
         <select
+          id="topbar-trading-mode-select"
+          name="tradingMode"
           value={currentMode}
           disabled={running || busy}
           onChange={(e) => setMode(e.target.value)}
           title="Trading mode"
         >
+        {/* ============================================================================= */}
           <option value="demo">Demo (offline)</option>
           <option value="paper">Paper</option>
           <option value="live" disabled={!status?.live_trading_enabled}>
@@ -175,7 +193,27 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
               Orders will be placed with real money through your broker.
             </p>
             <p className="muted">Type <b className="mono">LIVE</b> to confirm.</p>
+            {/* =============================================================================
+            // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+            // ORIGINAL INTENT: Live confirmation input lacked id/name attributes.
+            // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+            // SAFE ROLLBACK: Previous element preserved below.
+            // -----------------------------------------------------------------------------
+            // [PREVIOUS CODE - PRESERVED]:
+            // <input
+            //   type="text"
+            //   className="mono"
+            //   value={confirmText}
+            //   onChange={(e) => setConfirmText(e.target.value)}
+            //   placeholder="LIVE"
+            //   style={{ width: "100%" }}
+            //   autoFocus
+            // />
+            // -----------------------------------------------------------------------------
+            // [NEW CODE]: */}
             <input
+              id="topbar-live-confirm-input"
+              name="confirmText"
               type="text"
               className="mono"
               value={confirmText}
@@ -184,6 +222,7 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
               style={{ width: "100%" }}
               autoFocus
             />
+            {/* ============================================================================= */}
           </div>
           <div className="modal-foot">
             <button className="btn ghost" onClick={() => setLiveConfirm(false)}>Cancel</button>

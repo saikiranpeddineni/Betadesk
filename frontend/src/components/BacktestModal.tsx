@@ -262,7 +262,24 @@ export function BacktestModal(props: { onClose: () => void }) {
                   {sym}
                 </button>
               ))}
+              {/* =============================================================================
+              // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+              // ORIGINAL INTENT: Backtest symbol input lacked id/name attributes.
+              // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+              // SAFE ROLLBACK: Previous element preserved below.
+              // -----------------------------------------------------------------------------
+              // [PREVIOUS CODE - PRESERVED]:
+              // <input
+              //   type="text"
+              //   placeholder="Add symbol…"
+              //   value={draftSymbol}
+              //   ...
+              // />
+              // -----------------------------------------------------------------------------
+              // [NEW CODE]: */}
               <input
+                id="backtest-draft-symbol-input"
+                name="draftSymbol"
                 type="text"
                 placeholder="Add symbol…"
                 value={draftSymbol}
@@ -282,19 +299,42 @@ export function BacktestModal(props: { onClose: () => void }) {
                 }}
                 style={{ width: 300, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: 4, background: "var(--bg)", color: "var(--fg)" }}
               />
+              {/* ============================================================================= */}
             </div>
           </div>
           <div className="field">
-            <label>Mode</label>
-            <select className="num" value={rangeMode} onChange={(e) => setRangeMode(e.target.value as any)}>
+            <label htmlFor="backtest-range-mode-select">Mode</label>
+            {/* =============================================================================
+            // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+            // ORIGINAL INTENT: Backtest inputs lacked id/name attributes.
+            // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+            // SAFE ROLLBACK: Previous element preserved below.
+            // -----------------------------------------------------------------------------
+            // [PREVIOUS CODE - PRESERVED]:
+            // <select className="num" value={rangeMode} onChange={(e) => setRangeMode(e.target.value as any)}>
+            //   <option value="days">Lookback (days)</option>
+            //   <option value="dates">Date Range</option>
+            // </select>
+            // -----------------------------------------------------------------------------
+            // [NEW CODE]: */}
+            <select
+              id="backtest-range-mode-select"
+              name="rangeMode"
+              className="num"
+              value={rangeMode}
+              onChange={(e) => setRangeMode(e.target.value as any)}
+            >
               <option value="days">Lookback (days)</option>
               <option value="dates">Date Range</option>
             </select>
+            {/* ============================================================================= */}
           </div>
           {rangeMode === "days" ? (
             <div className="field">
-              <label>Lookback (days)</label>
+              <label htmlFor="backtest-days-input">Lookback (days)</label>
               <input
+                id="backtest-days-input"
+                name="lookbackDays"
                 type="number" className="num" min={1} max={90} value={days}
                 onChange={(e) => setDays(Number(e.target.value))}
               />
@@ -303,18 +343,36 @@ export function BacktestModal(props: { onClose: () => void }) {
           ) : (
             <div className="field row" style={{ gap: 8 }}>
               <div style={{ flex: 1 }}>
-                <label>Start Date</label>
-                <input type="date" className="num" style={{ width: "100%" }} value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+                <label htmlFor="backtest-start-date-input">Start Date</label>
+                <input
+                  id="backtest-start-date-input"
+                  name="startDate"
+                  type="date"
+                  className="num"
+                  style={{ width: "100%" }}
+                  value={startDate}
+                  onChange={(e) => setStartDate(e.target.value)}
+                />
               </div>
               <div style={{ flex: 1 }}>
-                <label>End Date</label>
-                <input type="date" className="num" style={{ width: "100%" }} value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+                <label htmlFor="backtest-end-date-input">End Date</label>
+                <input
+                  id="backtest-end-date-input"
+                  name="endDate"
+                  type="date"
+                  className="num"
+                  style={{ width: "100%" }}
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                />
               </div>
             </div>
           )}
           <div className="field">
-            <label>Starting cash</label>
+            <label htmlFor="backtest-cash-input">Starting cash</label>
             <input
+              id="backtest-cash-input"
+              name="startingCash"
               type="number" className="num" min={1000} step={1000} value={cash}
               onChange={(e) => setCash(Number(e.target.value))}
             />

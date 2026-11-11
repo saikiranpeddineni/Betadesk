@@ -217,24 +217,70 @@ function OrdersTable() {
     <div>
       <div className="order-form">
         <div className="field">
-          <label>Symbol</label>
+          <label htmlFor="order-symbol-input">Symbol</label>
+          {/* =============================================================================
+          // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+          // ORIGINAL INTENT: Order inputs lacked id/name attributes.
+          // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+          // SAFE ROLLBACK: Previous element preserved below.
+          // -----------------------------------------------------------------------------
+          // [PREVIOUS CODE - PRESERVED]:
+          // <input
+          //   type="text"
+          //   placeholder={selectedSymbol}
+          //   value={symbol}
+          //   onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+          // />
+          // -----------------------------------------------------------------------------
+          // [NEW CODE]: */}
           <input
+            id="order-symbol-input"
+            name="orderSymbol"
             type="text"
             placeholder={selectedSymbol}
             value={symbol}
             onChange={(e) => setSymbol(e.target.value.toUpperCase())}
           />
+          {/* ============================================================================= */}
         </div>
         <div className="field">
-          <label>Side</label>
-          <select value={side} onChange={(e) => setSide(e.target.value as "buy" | "sell")}>
+          <label htmlFor="order-side-select">Side</label>
+          {/* =============================================================================
+          // [PREVIOUS CODE - PRESERVED]:
+          // <select value={side} onChange={(e) => setSide(e.target.value as "buy" | "sell")}>
+          //   <option value="buy">Buy</option>
+          //   <option value="sell">Sell</option>
+          // </select>
+          // -----------------------------------------------------------------------------
+          // [NEW CODE]: */}
+          <select
+            id="order-side-select"
+            name="orderSide"
+            value={side}
+            onChange={(e) => setSide(e.target.value as "buy" | "sell")}
+          >
             <option value="buy">Buy</option>
             <option value="sell">Sell</option>
           </select>
+          {/* ============================================================================= */}
         </div>
         <div className="field">
-          <label>Qty</label>
-          <input type="number" className="num" min={1} value={qty} onChange={(e) => setQty(e.target.value)} />
+          <label htmlFor="order-qty-input">Qty</label>
+          {/* =============================================================================
+          // [PREVIOUS CODE - PRESERVED]:
+          // <input type="number" className="num" min={1} value={qty} onChange={(e) => setQty(e.target.value)} />
+          // -----------------------------------------------------------------------------
+          // [NEW CODE]: */}
+          <input
+            id="order-qty-input"
+            name="orderQty"
+            type="number"
+            className="num"
+            min={1}
+            value={qty}
+            onChange={(e) => setQty(e.target.value)}
+          />
+          {/* ============================================================================= */}
         </div>
         <button className={`btn ${side === "buy" ? "success" : "danger"}`} onClick={place} disabled={!running || submitting}>
           {submitting ? "Submitting…" : running ? `${side === "buy" ? "Buy" : "Sell"} market` : "Engine stopped"}
@@ -397,7 +443,26 @@ function TradesTable() {
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
           <span>Rows per page:</span>
+          {/* =============================================================================
+          // [MODIFIED 2026-11-11]: Add id and name attributes for accessibility & DOM compliance
+          // ORIGINAL INTENT: Page size select lacked id/name attributes.
+          // REASON FOR CHANGE: Form fields must have id or name attributes to satisfy browser accessibility audits.
+          // SAFE ROLLBACK: Previous element preserved below.
+          // -----------------------------------------------------------------------------
+          // [PREVIOUS CODE - PRESERVED]:
+          // <select
+          //   value={pageSize}
+          //   onChange={(e) => {
+          //     setPageSize(Number(e.target.value));
+          //     setPage(1);
+          //   }}
+          //   style={{ ... }}
+          // >
+          // -----------------------------------------------------------------------------
+          // [NEW CODE]: */}
           <select
+            id="trades-pagesize-select"
+            name="tradesPageSize"
             value={pageSize}
             onChange={(e) => {
               setPageSize(Number(e.target.value));
@@ -412,6 +477,7 @@ function TradesTable() {
               fontSize: "11px",
             }}
           >
+          {/* ============================================================================= */}
             <option value={15}>15</option>
             <option value={25}>25</option>
             <option value={50}>50</option>
