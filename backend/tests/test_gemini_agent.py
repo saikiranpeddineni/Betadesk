@@ -631,4 +631,101 @@ def test_gemini_catalyst_opening_window_exemption():
     assert "inside blocked entry window" in d3.reason
 
 
+# =============================================================================
+# [ADDED 2026-11-11]: Test Deterministic Gate Bridge & Timeout Fallback
+# ORIGINAL INTENT: Engine calls _deterministic_gate or _deterministic_evaluate_entry
+# during API latency spikes and timeouts.
+# REASON FOR CHANGE: Regression protection for 'GeminiAgentCouncil' object has no
+# attribute '_deterministic_gate' tick failure.
+# =============================================================================
+def test_deterministic_gate_bridge_signatures(sample_df):
+    """Verify that _deterministic_gate functions cleanly across all parameter signatures."""
+    council = GeminiAgentCouncil(enabled=True)
+    sig = Signal(
+        symbol="ORCL",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.85,
+        strategy="orb",
+        reason="ORB breakout",
+        stop_loss=170.0,
+        take_profit=180.0,
+    )
+
+    # Signature 1: Engine fallback order (sig, df, symbol, spy_regime, spy_vwap_bias, prior_ticker_loss)
+    dec1 = council._deterministic_gate(
+        sig,
+        sample_df,
+        "ORCL",
+        "BULL_TREND",
+        "ABOVE_VWAP",
+        0.0,
+    )
+    assert dec1 is not None
+    assert isinstance(dec1, GeminiDecision)
+    assert dec1.verdict in ("APPROVED", "REJECTED", "DERISK")
+
+    # Signature 2: Inverted order (sig, symbol, df, account_equity, ...)
+    dec2 = council._deterministic_gate(
+        sig,
+        "ORCL",
+        sample_df,
+        account_equity=100_000.0,
+    )
+    assert dec2 is not None
+    assert isinstance(dec2, GeminiDecision)
+
+    # Direct call to _deterministic_evaluate_entry with default optional arguments
+    dec3 = council._deterministic_evaluate_entry(
+        sig,
+        "ORCL",
+        sample_df,
+    )
+    assert dec3 is not None
+    assert isinstance(dec3, GeminiDecision)
+
+
+@pytest.mark.asyncio
+async def test_engine_gemini_timeout_fallback_resilience(sample_df):
+    """Verify that if evaluate_entry times out (3.5s bounded), deterministic fallback succeeds without AttributeError."""
+    council = GeminiAgentCouncil(api_key="mock_key", enabled=True)
+    sig = Signal(
+        symbol="ORCL",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.85,
+        strategy="orb",
+        reason="ORB breakout",
+        stop_loss=170.0,
+        take_profit=180.0,
+    )
+
+    async def _mock_slow_evaluate(*args, **kwargs):
+        await asyncio.sleep(5.0)
+        return GeminiDecision("APPROVED", 0.9, "LOW", "LLM approved", 1.0)
+
+    council.evaluate_entry = _mock_slow_evaluate
+
+    ai_dec = None
+    try:
+        ai_dec = await asyncio.wait_for(
+            council.evaluate_entry(sig, "ORCL", sample_df),
+            timeout=0.1,
+        )
+    except (asyncio.TimeoutError, Exception):
+        # Mirroring engine.py fallback logic
+        ai_dec = council._deterministic_evaluate_entry(
+            signal=sig,
+            symbol="ORCL",
+            df=sample_df,
+            account_equity=100_000.0,
+            spy_regime="BULL_TREND",
+            spy_vwap_bias="ABOVE_VWAP",
+            prior_ticker_loss=0.0,
+        )
+
+    assert ai_dec is not None
+    assert isinstance(ai_dec, GeminiDecision)
+    assert ai_dec.verdict in ("APPROVED", "REJECTED", "DERISK")
+
+
+
 

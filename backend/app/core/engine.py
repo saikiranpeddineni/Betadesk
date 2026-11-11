@@ -3461,14 +3461,32 @@ class TradingEngine:
                     )
                 except (asyncio.TimeoutError, Exception) as exc:
                     applog.warning("engine", f"Gemini evaluation timed out/failed on {symbol} ({exc}) -- engaging deterministic quant council")
-                    ai_dec = gemini_council._deterministic_gate(
-                        sig,
-                        df,
-                        symbol,
-                        getattr(ctx, "spy_regime", None),
-                        getattr(ctx, "spy_vwap_bias", None),
-                        abs(loss_info["total_loss"]) if loss_info else 0.0,
-                    )
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # ai_dec = gemini_council._deterministic_gate(
+                    #     sig,
+                    #     df,
+                    #     symbol,
+                    #     getattr(ctx, "spy_regime", None),
+                    #     getattr(ctx, "spy_vwap_bias", None),
+                    #     abs(loss_info["total_loss"]) if loss_info else 0.0,
+                    # )
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    try:
+                        ai_dec = gemini_council._deterministic_evaluate_entry(
+                            signal=sig,
+                            symbol=symbol,
+                            df=df,
+                            account_equity=ctx.equity if ctx else 100_000.0,
+                            spy_regime=getattr(ctx, "spy_regime", None),
+                            spy_vwap_bias=getattr(ctx, "spy_vwap_bias", None),
+                            prior_ticker_loss=abs(loss_info["total_loss"]) if loss_info else 0.0,
+                        )
+                    except Exception as fallback_exc:
+                        applog.error("engine", f"Deterministic quant council evaluation error on {symbol} ({fallback_exc}) -- fail-safe approving")
+                        from app.ai.gemini_agent import GeminiDecision
+                        ai_dec = GeminiDecision("APPROVED", 0.75, "LOW", f"Deterministic fail-safe approved ({fallback_exc})", 1.0)
                 # =============================================================================
                 # =============================================================================
                 # [MODIFIED 2026-10-27]: Guard Gemini Council insight publishing & warning logs behind self.silent

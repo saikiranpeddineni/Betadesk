@@ -421,16 +421,78 @@ class GeminiAgentCouncil:
                 signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
             )
 
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Add _deterministic_gate Bridge and Default Parameter Values
+    # ORIGINAL INTENT: _deterministic_evaluate_entry had strict positional parameters without defaults,
+    # and no _deterministic_gate alias existed on GeminiAgentCouncil.
+    # REASON FOR CHANGE: TradingEngine and external callers invoke _deterministic_gate or call
+    # _deterministic_evaluate_entry with optional arguments. Adding the bridge and default parameters
+    # prevents AttributeError and positional mismatch crashes when Gemini AI calls time out.
+    # SAFE ROLLBACK: Previous method signature preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def _deterministic_evaluate_entry(
+    #     self,
+    #     signal: Signal,
+    #     symbol: str,
+    #     df: pd.DataFrame,
+    #     account_equity: float,
+    #     spy_regime: str | None,
+    #     spy_vwap_bias: str | None,
+    #     prior_ticker_loss: float,
+    # ) -> GeminiDecision:
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def _deterministic_gate(
+        self,
+        signal: Signal,
+        df: pd.DataFrame | str | None = None,
+        symbol: str | pd.DataFrame | None = None,
+        spy_regime: str | None = None,
+        spy_vwap_bias: str | None = None,
+        prior_ticker_loss: float = 0.0,
+        account_equity: float = 100_000.0,
+        **kwargs: Any,
+    ) -> GeminiDecision:
+        """Deterministic quantitative gatekeeper fallback bridge.
+
+        Supports flexible calling signatures:
+        - (signal, df, symbol, spy_regime, spy_vwap_bias, prior_ticker_loss)
+        - (signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss)
+        """
+        resolved_symbol: str
+        resolved_df: pd.DataFrame
+        if isinstance(df, str):
+            resolved_symbol = df
+            resolved_df = symbol if isinstance(symbol, pd.DataFrame) else pd.DataFrame()
+        elif isinstance(symbol, str):
+            resolved_symbol = symbol
+            resolved_df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+        else:
+            resolved_symbol = str(getattr(signal, "symbol", ""))
+            resolved_df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+
+        return self._deterministic_evaluate_entry(
+            signal=signal,
+            symbol=resolved_symbol,
+            df=resolved_df,
+            account_equity=account_equity,
+            spy_regime=spy_regime,
+            spy_vwap_bias=spy_vwap_bias,
+            prior_ticker_loss=prior_ticker_loss,
+        )
+
     def _deterministic_evaluate_entry(
         self,
         signal: Signal,
         symbol: str,
         df: pd.DataFrame,
-        account_equity: float,
-        spy_regime: str | None,
-        spy_vwap_bias: str | None,
-        prior_ticker_loss: float,
+        account_equity: float = 100_000.0,
+        spy_regime: str | None = None,
+        spy_vwap_bias: str | None = None,
+        prior_ticker_loss: float = 0.0,
     ) -> GeminiDecision:
+    # =============================================================================
         """Deterministic institutional quantitative trap detection and conviction sizing."""
         if df.empty:
             return GeminiDecision("APPROVED", 0.75, "LOW", "No bar history to evaluate; fail-safe approved", 1.0)
