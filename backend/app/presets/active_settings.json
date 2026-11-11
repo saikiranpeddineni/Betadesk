@@ -166,28 +166,28 @@
       }
     },
     "gap_and_go": {
-      "enabled": false,
+      "enabled": true,
       "params": {
         "min_gap_pct": 2.0,
-        "vol_z_min": 2.0,
-        "max_ext_vwap_atr": 2.0,
-        "max_dist_high_atr": 0.0,
+        "vol_z_min": 1.0,
+        "max_ext_vwap_atr": 4.5,
+        "max_dist_high_atr": 1.25,
         "use_premarket_levels": true,
         "start_time": "09:30",
-        "end_time": "15:58",
-        "reward_risk": 3.0,
+        "end_time": "10:45",
+        "reward_risk": 2.5,
         "use_daily_drift_filter": true
       }
     },
     "bear_momentum": {
-      "enabled": false,
+      "enabled": true,
       "params": {
         "rsi_min": 50.0,
         "rsi_max": 78.0,
         "vol_z_min": 0.0,
         "atr_stop_mult": 2.5,
         "reward_risk": 1.8,
-        "entry_cutoff_time": "15:58"
+        "entry_cutoff_time": "14:30"
       }
     }
   },

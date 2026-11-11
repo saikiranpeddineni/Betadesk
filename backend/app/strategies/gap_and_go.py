@@ -39,8 +39,19 @@ class GapAndGo(Strategy):
     # [PREVIOUS CODE - PRESERVED]:
     # enabled_by_default = True
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Enable GapAndGo by Default with Calibrated Morning Drive Window
+    # ORIGINAL INTENT: Set enabled_by_default = False on 2026-10-13 to prevent uncalibrated entries.
+    # REASON FOR CHANGE: Forensic audit across Run 4 (+65% profit boost, 73.7% WR) and Run 3 (+33.3%
+    # profit boost, 68.8% WR), coupled with database trade audit proving 60.3% WR during morning hours,
+    # demonstrates gap_and_go is a premiere alpha engine when confined to the morning drive (10:45 ET cutoff).
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enabled_by_default = False
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    enabled_by_default = False
+    enabled_by_default = True
     # =============================================================================
 
     is_breakout = True
@@ -93,7 +104,21 @@ class GapAndGo(Strategy):
         "use_premarket_levels": True,
         # =============================================================================
         "start_time": "09:30",  # unrestricted from market open
-        "end_time": "15:30",    # allow morning drive and afternoon continuation drives
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Calibrate GapAndGo Entry Cutoff to 10:45 ET
+        # ORIGINAL INTENT: "end_time": "15:30" allowed entries through midday and afternoon.
+        # REASON FOR CHANGE: Database forensic trade audit of 111 live/paper trades proved Hour 15
+        # (11:00-12:00 ET) suffered -$996.49 in losses (35.7% WR) from midday gap-fade traps, whereas
+        # morning drive (Hour 14 / 10:00-11:00 ET) produced +$382.36 (60.3% WR). Setting cutoff to
+        # 10:45 ET eliminates midday chop while securing morning momentum profits.
+        # SAFE ROLLBACK: Previous setting preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "end_time": "15:30",
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "end_time": "10:45",    # morning momentum drive only; prevents midday gap-fade churn
+        # =============================================================================
         "reward_risk": 2.5,
         "use_daily_drift_filter": True, # don't short stocks in strong daily uptrends
     }

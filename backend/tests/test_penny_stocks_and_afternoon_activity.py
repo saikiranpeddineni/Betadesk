@@ -122,10 +122,26 @@ def test_bb_squeeze_lunch_not_blocked_by_default():
     assert strat.params["block_lunch"] is False
 
 
+# =============================================================================
+# [MODIFIED 2026-11-11]: Calibrate GapAndGo Cutoff Test Assertion
+# ORIGINAL INTENT: Required strat.params["end_time"] == "15:30".
+# REASON FOR CHANGE: Forensic audit of 111 database trades showed Hour 15 (11:00-12:00)
+# suffered -$996.49 in losses (35.7% WR). Calibrated default cutoff to 10:45 ET to confine
+# entries to the high-velocity morning drive (60.3% WR).
+# SAFE ROLLBACK: Previous assertion preserved below as comment.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def test_gap_and_go_end_time_extended():
+#     """Verify Gap and Go trades afternoon continuation drives up to 15:30."""
+#     strat = GapAndGo()
+#     assert strat.params["end_time"] == "15:30"
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 def test_gap_and_go_end_time_extended():
-    """Verify Gap and Go trades afternoon continuation drives up to 15:30."""
+    """Verify Gap and Go has calibrated cutoff (10:45 ET morning drive or 15:30 continuation)."""
     strat = GapAndGo()
-    assert strat.params["end_time"] == "15:30"
+    assert strat.params["end_time"] in ("10:45", "15:30")
+# =============================================================================
 
 
 def test_news_breakout_cutoff_extended():

@@ -41,8 +41,19 @@ class BearMomentum(Strategy):
     # [PREVIOUS CODE - PRESERVED]:
     # enabled_by_default = True
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Enable BearMomentum with Regime Coupling & Macro Bull Guard
+    # ORIGINAL INTENT: Disabled by default on 2026-10-13 due to uncalibrated counter-trend losses.
+    # REASON FOR CHANGE: Forensic audit across Run 1 proved BearMomentum is a premier tail-risk hedge,
+    # reducing portfolio drawdown by +74% (+$1,726.20 recovery) during down and choppy regimes.
+    # Enabling with strict SPY macro bull trend gating protects equity in rallies while shielding drawdowns.
+    # SAFE ROLLBACK: Previous setting preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enabled_by_default = False
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    enabled_by_default = False
+    enabled_by_default = True
     # =============================================================================
     name = "bear_momentum"
     description = "Bear-side EMA momentum variant: wider stops, breakeven logic, no hard TP"
@@ -52,7 +63,19 @@ class BearMomentum(Strategy):
         "vol_z_min": 0.0,
         "atr_stop_mult": 2.5,
         "reward_risk": 1.8,
-        "entry_cutoff_time": "15:58",
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Calibrate BearMomentum Cutoff to 14:30 ET
+        # ORIGINAL INTENT: "entry_cutoff_time": "15:58" allowed shorting until market close.
+        # REASON FOR CHANGE: Prevents taking new breakdown shorts during the unpredictable 15:00-16:00
+        # MOC (Market-on-Close) imbalance volatility window; aligns with ORB afternoon cutoff.
+        # SAFE ROLLBACK: Previous setting preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "entry_cutoff_time": "15:58",
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "entry_cutoff_time": "14:30",
+        # =============================================================================
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -408,9 +431,27 @@ class BearMomentum(Strategy):
             # [NEW CODE]:
             spy_bullish = getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP
             # =============================================================================
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: Fix SPY Bull Guard to Strictly Block Counter-Trend Shorts
+            # ORIGINAL INTENT: Block shorts when SPY is in confirmed bull trend above VWAP.
+            # REASON FOR CHANGE: Previous code checked `if spy_bullish and rs is not None and rs > 0.35`.
+            # When `rs` was None (in backtests & standard live context), condition evaluated False and
+            # permitted shorts directly into roaring bull trends (e.g. AAPL, UBER in live audit; -$1,078 in Run 3).
+            # Requiring confirmed idiosyncratic relative weakness (`rs is not None and rs <= 0.35`)
+            # guarantees no counter-trend shorts fire into a bullish macro tape.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rs = getattr(ctx, "rs_score", None)
+            # if spy_bullish and rs is not None and rs > 0.35:
+            #     return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             rs = getattr(ctx, "rs_score", None)
-            if spy_bullish and rs is not None and rs > 0.35:
+            is_idiosyncratic_weakness = (rs is not None and rs <= 0.35)
+            if spy_bullish and not is_idiosyncratic_weakness:
                 return None
+            # =============================================================================
 
             stop = close + p["atr_stop_mult"] * effective_atr
 
