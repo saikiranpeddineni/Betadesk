@@ -412,12 +412,31 @@ class MarketScanner:
             return []
 
         # Return cached result if still fresh
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Screener Cache Date Freshness Verification
+        # ORIGINAL INTENT: Checked (now - self._screener_cache_time) < self._SCREENER_TTL only.
+        # REASON FOR CHANGE: Cross-session runs spanning calendar dates could potentially serve
+        # stale yesterday movers if cache was not flushed at midnight. Verifying cache date matches
+        # as_of date guarantees intraday freshness.
+        # SAFE ROLLBACK: Previous cache check preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if (
+        #     self._screener_cache is not None
+        #     and self._screener_cache_time is not None
+        #     and (now - self._screener_cache_time) < self._SCREENER_TTL
+        # ):
+        #     return self._screener_cache
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if (
             self._screener_cache is not None
             and self._screener_cache_time is not None
             and (now - self._screener_cache_time) < self._SCREENER_TTL
+            and self._screener_cache_time.date() == as_of.date()
         ):
             return self._screener_cache
+        # =============================================================================
 
         provider = self.data.provider
         client   = getattr(provider, "_client", None)

@@ -86,3 +86,31 @@ def test_regime_detection_classes():
 
     warmup, _ = detect_regime(enrich(make_bars(30)))
     assert warmup == Regime.RANGE
+
+# =============================================================================
+# [ADDED 2026-11-11]: Test 3-Class Probability Normalization & Inversion Prevention
+# ORIGINAL INTENT: Verify that high downside collapse probability does not inflate
+# ENTER_LONG scores and properly rewards ENTER_SHORT.
+# REASON FOR CHANGE: Regression protection for P0 mathematical scoring fix.
+# =============================================================================
+def test_score_action_three_class_inversion_prevented(tmp_path):
+    from unittest.mock import MagicMock
+
+    from app.ai.features import FEATURE_COLUMNS
+    from app.core.domain import SignalAction
+
+    model = SignalModel(tmp_path / "models")
+    mock_clf = MagicMock()
+    mock_clf.classes_ = np.array([-1, 0, 1])
+    # Case: Severe downside breakdown: 80% down, 5% chop, 15% upside
+    mock_clf.predict_proba.return_value = np.array([[0.80, 0.05, 0.15]])
+    model._model = mock_clf
+
+    dummy_features = pd.Series(1.0, index=FEATURE_COLUMNS)
+    score_long = model.score_action(dummy_features, SignalAction.ENTER_LONG)
+    score_short = model.score_action(dummy_features, SignalAction.ENTER_SHORT)
+
+    # In previous flawed logic: score_long was 0.15 / (0.15 + 0.05) = 0.75 (inflated buy)
+    # Under corrected logic: score_long is 0.15, score_short is 0.80
+    assert abs(score_long - 0.15) < 1e-6
+    assert abs(score_short - 0.80) < 1e-6

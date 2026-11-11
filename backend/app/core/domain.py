@@ -164,8 +164,22 @@ class Position(BaseModel):
     # [NEW CODE]:
     initial_risk: float | None = None
     # =============================================================================
+    # [MODIFIED 2026-11-11]: Add partial_exit_hit field to Position (R1)
+    # ORIGINAL INTENT: Position tracked initial_risk, stop_loss, and quantities without an
+    # explicit flag indicating whether a partial exit / bank rung had already been executed.
+    # REASON FOR CHANGE: Expose partial_exit_hit so that trades with executed partial banks
+    # are recognized as runners by _protect_open_winners and granted 1.5R breathing room.
+    # SAFE ROLLBACK: Previous lines preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # strategy: str = "manual"
+    # opened_at: datetime = Field(default_factory=utcnow)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    partial_exit_hit: bool = False
     strategy: str = "manual"
     opened_at: datetime = Field(default_factory=utcnow)
+    # =============================================================================
 
     @property
     def side(self) -> str:

@@ -61,6 +61,19 @@ class RiskConfig(BaseModel):
     min_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to $200 in production/paper config to prevent single/double-digit churn)")
     max_position_pct: float = Field(35.0, ge=0.01, le=500.0)
     max_open_positions: int = Field(4, ge=1, le=10000)
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Strategy Expectancy Risk Multipliers Configuration
+    # ORIGINAL INTENT: Sizing was uniform across all strategies.
+    # REASON FOR CHANGE: Expose configurable strategy risk multipliers to channel capital to proven edges.
+    # SAFE ROLLBACK: Set enable_strategy_risk_multipliers to False (default).
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enable_strategy_risk_multipliers: bool = Field(False, description="When True, scales position risk by empirical strategy edge")
+    strategy_risk_multipliers: dict[str, float] = Field(
+        default_factory=lambda: {"news_breakout": 1.25, "bear_momentum": 1.15, "orb": 0.85, "rsi2_reversion": 0.85},
+        description="Strategy risk scale factors based on empirical win rate and expectancy",
+    )
+    # =============================================================================
     max_daily_loss_pct: float = Field(1.5, ge=0.01, le=100.0)
     max_drawdown_pct: float = Field(20.0, ge=0.01, le=100.0)
 
@@ -665,10 +678,26 @@ class Settings(BaseSettings):
     # bot_be_arm_r: float = Field(1.20, validation_alias="BOT_BE_ARM_R")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Calibrate bot_be_arm_r default to 1.35 (R1)
+    # ORIGINAL INTENT: bot_be_arm_r was defaulted to 1.0, prematurely clipping winning trades
+    # at breakeven before reaching 2R-5R targets.
+    # REASON FOR CHANGE: Calibrate bot_be_arm_r default to 1.35 (within 1.25R-1.50R range)
+    # to provide necessary breathing room for runners on ordinary intraday pullbacks.
+    # SAFE ROLLBACK: Previous lines preserved below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # bot_green_floor_r: float = Field(0.0, validation_alias="BOT_GREEN_FLOOR_R")
+    # bot_ladder_arm_r: float = Field(2.0, validation_alias="BOT_LADDER_ARM_R")
+    # bot_ladder_buffer_r: float = Field(1.0, validation_alias="BOT_LADDER_BUFFER_R")
+    # bot_be_arm_r: float = Field(1.0, validation_alias="BOT_BE_ARM_R")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     bot_green_floor_r: float = Field(0.0, validation_alias="BOT_GREEN_FLOOR_R")
     bot_ladder_arm_r: float = Field(2.0, validation_alias="BOT_LADDER_ARM_R")
     bot_ladder_buffer_r: float = Field(1.0, validation_alias="BOT_LADDER_BUFFER_R")
-    bot_be_arm_r: float = Field(1.0, validation_alias="BOT_BE_ARM_R")
+    bot_be_arm_r: float = Field(1.35, validation_alias="BOT_BE_ARM_R")
+    # =============================================================================
     # =============================================================================
     bot_time_stop_min: float = Field(0.0, validation_alias="BOT_TIME_STOP_MIN")
     bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")

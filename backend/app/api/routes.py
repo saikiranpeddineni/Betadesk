@@ -455,6 +455,27 @@ async def train_model(body: TrainBody, request: Request) -> dict:
 #     strategies: dict[str, dict] | None = None
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+# =============================================================================
+# [MODIFIED 2026-11-11]: Default disable_scanner to True in BacktestBody
+# ORIGINAL INTENT: disable_scanner: bool = False in BacktestBody.
+# REASON FOR CHANGE: Match BacktestParams default to prevent candidate pool injection freeze.
+# SAFE ROLLBACK: Preserved below as comment.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# class BacktestBody(BaseModel):
+#     symbols: list[str]
+#     days: int | None = Field(default=None, ge=1, le=90)
+#     start_date: str | None = None
+#     end_date: str | None = None
+#     start: str | None = None
+#     end: str | None = None
+#     starting_cash: float = Field(default=100_000.0, gt=0)
+#     use_ml_gate: bool = True
+#     disable_scanner: bool = False
+#     strategies: dict[str, dict] | None = None
+#     risk: dict | None = None
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 class BacktestBody(BaseModel):
     symbols: list[str]
     days: int | None = Field(default=None, ge=1, le=90)
@@ -464,9 +485,10 @@ class BacktestBody(BaseModel):
     end: str | None = None
     starting_cash: float = Field(default=100_000.0, gt=0)
     use_ml_gate: bool = True
-    disable_scanner: bool = False
+    disable_scanner: bool = True
     strategies: dict[str, dict] | None = None
     risk: dict | None = None
+# =============================================================================
 # =============================================================================
 
 

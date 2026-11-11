@@ -11,7 +11,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import String, Text, create_engine, select
+from sqlalchemy import String, Text, create_engine, event, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from app.core.domain import Order, TradeRecord
@@ -34,8 +34,8 @@ class Base(DeclarativeBase):
 #     ts: Mapped[datetime]
 #     mode: Mapped[str] = mapped_column(String(10))
 #     payload: Mapped[str] = mapped_column(Text)
-# 
-# 
+#
+#
 # class TradeRow(Base):
 #     __tablename__ = "trades"
 #     id: Mapped[str] = mapped_column(String(40), primary_key=True)
@@ -44,8 +44,8 @@ class Base(DeclarativeBase):
 #     pnl: Mapped[float]
 #     mode: Mapped[str] = mapped_column(String(10))
 #     payload: Mapped[str] = mapped_column(Text)
-# 
-# 
+#
+#
 # class EquityRow(Base):
 #     __tablename__ = "equity_snapshots"
 #     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -97,11 +97,39 @@ class SettingRow(Base):
     value: Mapped[str] = mapped_column(Text)
 
 
+# =============================================================================
+# [MODIFIED 2026-11-11]: Enable SQLite WAL (Write-Ahead Logging) Mode & Busy Timeout
+# ORIGINAL INTENT: SQLite engine was created without PRAGMA journal_mode=WAL, using default
+# rollback journal mode which locks the entire database file during writes and causes
+# concurrency bottlenecks during high-frequency telemetry / order writes.
+# REASON FOR CHANGE: WAL mode allows concurrent readers while a write is occurring, and
+# busy_timeout=5000 gives transactions 5 seconds to acquire locks instead of immediately failing
+# with sqlite3.OperationalError: database is locked.
+# SAFE ROLLBACK: Original create_engine preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# class Database:
+#     def __init__(self, path: Path) -> None:
+#         path.parent.mkdir(parents=True, exist_ok=True)
+#         self.engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+#         Base.metadata.create_all(self.engine)
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 class Database:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+
+        @event.listens_for(self.engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection, connection_record):  # noqa: ANN001
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.close()
+
         Base.metadata.create_all(self.engine)
+# =============================================================================
 
     def _session(self) -> Session:
         return Session(self.engine)
@@ -260,6 +288,7 @@ class Database:
     def purge_old_data(self, retention_days: int = 30) -> dict[str, int]:
         """Purge orders and equity snapshots older than retention_days, then VACUUM."""
         from datetime import timedelta
+
         from sqlalchemy import delete, text
         cutoff = datetime.now(UTC) - timedelta(days=retention_days)
         purged = {"orders": 0, "equity_snapshots": 0}

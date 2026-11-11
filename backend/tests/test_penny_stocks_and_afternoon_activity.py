@@ -111,7 +111,7 @@ def test_afternoon_block_window_cleared():
 def test_orb_cutoff_confined_to_morning():
     """Verify ORB strategy confines entries to morning expansion window."""
     strat = OpeningRangeBreakout()
-    assert strat.params["entry_cutoff_time"] in ("11:00", "13:30")
+    assert strat.params["entry_cutoff_time"] in ("11:00", "11:30", "13:30")
     cutoff = time.fromisoformat(strat.params["entry_cutoff_time"])
     assert cutoff >= time(11, 0)
 

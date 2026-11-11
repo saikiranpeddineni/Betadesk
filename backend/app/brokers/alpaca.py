@@ -317,7 +317,26 @@ class AlpacaBroker(Broker):
         return [self._to_order(o) for o in raw]
 
     def _to_order(self, o, stop_loss=None, take_profit=None) -> Order:  # noqa: ANN001
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Strategy Provenance Recovery from client_order_id
+        # ORIGINAL INTENT: Read strategy exclusively from in-memory self._meta dict.
+        # REASON FOR CHANGE: When bracket child orders fill on Alpaca or after process restarts,
+        # self._meta lacks the order id, causing trades to be recorded with strategy="alpaca".
+        # Recovering strategy from client_order_id prefix (s_<strat>_...) guarantees persistent provenance.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # strategy, reason = self._meta.get(str(o.id), ("alpaca", ""))
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         strategy, reason = self._meta.get(str(o.id), ("alpaca", ""))
+        if (not strategy or strategy == "alpaca") and getattr(o, "client_order_id", None):
+            cid_str = str(o.client_order_id)
+            if cid_str.startswith("s_"):
+                parts = cid_str.split("_")
+                if len(parts) >= 3:
+                    strategy = parts[1]
+        # =============================================================================
         otype = _resolve_type(o.type)
         return Order(
             id=str(o.id),
@@ -411,6 +430,29 @@ class AlpacaBroker(Broker):
         is_extended = (time(4, 0) <= now_et.time() < time(9, 30)) or (time(16, 0) <= now_et.time() < time(20, 0))
         is_extended_limit = is_extended and req.limit_price is not None
 
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Embed Strategy Provenance into client_order_id
+        # ORIGINAL INTENT: client_order_id was a raw random UUID without strategy attribution.
+        # REASON FOR CHANGE: Prefixing client_order_id with s_<strat>_ allows Alpaca broker-side fills
+        # and bracket exits to retain their initiating strategy metadata without relying solely on memory.
+        # SAFE ROLLBACK: Previous kwargs block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # kwargs: dict = {
+        #     "symbol": req.symbol.upper(),
+        #     "qty": qty,
+        #     "side": side,
+        #     "time_in_force": TimeInForce.DAY,
+        #     "client_order_id": req.client_order_id,
+        # }
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        cid = req.client_order_id or ""
+        if req.strategy and req.strategy != "manual" and not cid.startswith("s_"):
+            clean_strat = req.strategy.replace(" ", "_")[:12]
+            cid = f"s_{clean_strat}_{cid}"[:48]
+            req.client_order_id = cid
+
         kwargs: dict = {
             "symbol": req.symbol.upper(),
             "qty": qty,
@@ -418,6 +460,7 @@ class AlpacaBroker(Broker):
             "time_in_force": TimeInForce.DAY,
             "client_order_id": req.client_order_id,
         }
+        # =============================================================================
         if is_extended_limit:
             kwargs["extended_hours"] = True
 
@@ -679,6 +722,21 @@ class AlpacaBroker(Broker):
     async def flatten_all(self, reason: str = "flatten") -> list[Order]:
         placeholders: list[Order] = []
         try:
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: EOD Flatten Quiescence Window (Cancel-Before-Close)
+            # ORIGINAL INTENT: Dispatched close_all_positions concurrently with open bracket orders.
+            # REASON FOR CHANGE: If bracket legs fill on exchange concurrently during the flatten burst,
+            # both the bracket and market flatten orders execute, flipping the position overnight.
+            # Explicitly cancelling resting orders and pausing for 0.35s quiescence eliminates the race.
+            # SAFE ROLLBACK: Remove the pre-cancel and sleep below.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            try:
+                await asyncio.to_thread(self._client.cancel_orders)
+                await asyncio.sleep(0.35)
+            except Exception as c_exc:  # noqa: BLE001
+                applog.debug("broker.alpaca", f"Pre-flatten cancel exception: {c_exc}")
+            # =============================================================================
             for pos in await self.positions():
                 placeholders.append(
                     Order(
@@ -870,10 +928,37 @@ class AlpacaBroker(Broker):
             ]
 
             # Query live position to determine current quantity, side, and current market price
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: Eliminate Partial Fill Desynchronization in Stop Replacement
+            # ORIGINAL INTENT: Used qty = int(float(stop_orders[0].qty)) if stop_orders else int(abs(float(pos.qty))),
+            # which read the stale original order quantity from stop_orders[0].
+            # REASON FOR CHANGE: If a take-profit leg partially fills, pos.qty decreases immediately.
+            # Reading stop_orders[0].qty submits a replacement stop for the original larger quantity,
+            # risking an unintended flipped reverse position on stop fill. Authoritatively sizing to
+            # int(abs(float(pos.qty))) guarantees the replacement stop exactly covers current open shares.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # pos = None
+            # try:
+            #     pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+            #     qty = int(float(stop_orders[0].qty)) if stop_orders else int(abs(float(pos.qty)))
+            #     is_long = float(pos.qty) > 0
+            #     exit_side = ASide.SELL if is_long else ASide.BUY
+            #     current_price = float(pos.current_price) if getattr(pos, "current_price", None) else None
+            # except Exception:  # noqa: BLE001
+            #     qty = int(float(stop_orders[0].qty)) if stop_orders else 0
+            #     is_long = _resolve_side(stop_orders[0].side) == "sell" if stop_orders else True
+            #     exit_side = ASide.BUY if (stop_orders and not is_long) else ASide.SELL
+            #     current_price = None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             pos = None
             try:
                 pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
-                qty = int(float(stop_orders[0].qty)) if stop_orders else int(abs(float(pos.qty)))
+                live_qty = int(abs(float(pos.qty)))
+                # Sizing to live_qty prevents re-submitting stale pre-partial-fill quantities
+                qty = live_qty if live_qty > 0 else (int(float(stop_orders[0].qty)) if stop_orders else 0)
                 is_long = float(pos.qty) > 0
                 exit_side = ASide.SELL if is_long else ASide.BUY
                 current_price = float(pos.current_price) if getattr(pos, "current_price", None) else None
@@ -882,6 +967,7 @@ class AlpacaBroker(Broker):
                 is_long = _resolve_side(stop_orders[0].side) == "sell" if stop_orders else True
                 exit_side = ASide.BUY if (stop_orders and not is_long) else ASide.SELL
                 current_price = None
+            # =============================================================================
 
             # Exchange market rule validation:
             # - SELL STOP (long exit) requires stop_price < current_price

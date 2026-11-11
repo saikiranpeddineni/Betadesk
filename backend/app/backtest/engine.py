@@ -35,7 +35,22 @@ class BacktestParams(BaseModel):
     starting_cash: float = 100_000.0
     slippage_bps: float = 2.0
     use_ml_gate: bool = True
-    disable_scanner: bool = False
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Default disable_scanner to True to Prevent Un-Scoped Candidate Pool Freeze
+    # ORIGINAL INTENT: disable_scanner defaulted to False, which unconditionally injected
+    # all 66 tickers from CANDIDATE_POOL across 5 days (411k bars), causing backtests and test suites
+    # to freeze for 15-25 minutes in synchronous Python loops.
+    # REASON FOR CHANGE: Defaulting to True ensures fast, focused, and predictable backtests on
+    # requested symbols in ~30s, while still allowing explicit disable_scanner=False when full universe
+    # simulation is desired.
+    # SAFE ROLLBACK: Previous default preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # disable_scanner: bool = False
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    disable_scanner: bool = True
+    # =============================================================================
     strategies: dict[str, dict] | None = None
     risk: RiskConfig | None = None
     # Scanner anchors (the user's configured watchlist); defaults to `symbols`.

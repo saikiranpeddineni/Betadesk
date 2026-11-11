@@ -246,3 +246,71 @@ def test_risk_config_fully_customizable():
     assert cfg.max_open_positions == 9
     assert cfg.max_daily_loss_pct == 4.0
     assert cfg.max_drawdown_pct == 45
+
+
+def test_offline_spy_fallback_sideways_chop():
+    """Verify DynamicMarketRegimeEngine defaults to SIDEWAYS_CHOP when SPY data is absent."""
+    import pandas as pd
+
+    from app.ai.regime import DynamicMarketRegimeEngine
+    from app.core.domain import Regime
+
+    engine = DynamicMarketRegimeEngine()
+    empty_spy = pd.DataFrame()
+    watchlist_regimes = {"AAPL": Regime.RANGE, "MSFT": Regime.RANGE, "NVDA": Regime.RANGE}
+
+    regime, meta = engine.detect_macro_market_condition(empty_spy, watchlist_regimes)
+    assert regime == "SIDEWAYS_CHOP"
+    assert "defensive SIDEWAYS_CHOP" in meta.get("reason", "")
+
+
+def test_strategy_expectancy_risk_weighting(risk_config, open_clock):
+    """Verify news_breakout receives higher risk allocation than orb for the same stop distance."""
+    from app.core.domain import Signal, SignalAction
+    from app.indicators.ta import enrich
+    from app.risk.manager import AccountContext, RiskManager
+    from tests.conftest import MID_SESSION, make_bars
+
+    risk_config.enable_strategy_risk_multipliers = True
+    risk_config.strategy_risk_multipliers = {"news_breakout": 1.25, "orb": 0.85}
+    rm = RiskManager(risk_config, open_clock)
+    bars = enrich(make_bars(120, price=100.0))
+
+    price = float(bars["close"].iloc[-1])
+    stop = price - 5.0
+
+    sig_news = Signal(
+        symbol="AAPL",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.8,
+        strategy="news_breakout",
+        price=price,
+        stop_loss=stop,
+    )
+    sig_orb = Signal(
+        symbol="AAPL",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.8,
+        strategy="orb",
+        price=price,
+        stop_loss=stop,
+    )
+
+    act_ctx = AccountContext(
+        equity=100_000.0,
+        cash=100_000.0,
+        positions=[],
+        day_pnl=0.0,
+        session_start_equity=100_000.0,
+        peak_equity=100_000.0,
+        day_trades_today=0,
+        is_paper=True,
+    )
+
+    dec_news = rm.evaluate_entry(sig_news, act_ctx, bars, now=MID_SESSION)
+    dec_orb = rm.evaluate_entry(sig_orb, act_ctx, bars, now=MID_SESSION)
+
+    assert dec_news.approved and dec_orb.approved
+    # news_breakout has 1.25x edge multiplier, orb has 0.85x
+    assert dec_news.order.qty > dec_orb.order.qty
+    assert dec_news.order.qty == pytest.approx(int(dec_orb.order.qty * (1.25 / 0.85)), abs=3)

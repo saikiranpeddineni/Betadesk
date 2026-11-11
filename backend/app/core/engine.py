@@ -1663,16 +1663,85 @@ class TradingEngine:
             # await self.broker.flatten_all(reason="end of day")
             # await self._drain_fills(now)
             # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # applog.info("engine", "End-of-day window -- flattening all positions")
+            # try:
+            #     await self.broker.flatten_all(reason="end of day")
+            # except Exception as exc:
+            #     applog.error("engine", f"EOD flatten failed: {exc}")
+            # await self._drain_fills(now)
+            # remaining_positions = await self.broker.positions()
+            # if not remaining_positions:
+            #     self._flattened_sessions.add(session)
+            # else:
+            #     applog.warning(
+            #         "engine",
+            #         f"EOD flatten partial: {len(remaining_positions)} position(s) still open. Will retry next tick.",
+            #     )
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            applog.info("engine", "End-of-day window -- flattening all positions")
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: EOD Flatten Quiescence Window (Cancel-Before-Close) (R4)
+            # ORIGINAL INTENT: Called flatten_all directly without prior cancellation confirmation,
+            # risking dual-fill races with resting bracket legs or rejections due to held shares.
+            # REASON FOR CHANGE: Deterministic Cancel-Before-Close sequence:
+            # a. Cancel open bracket/OTO legs first.
+            # b. Await cancellation confirmation (quiescence polling with bounded timeout).
+            # c. Drain in-flight fills to synchronize position tracking.
+            # d. Dispatch market close orders for confirmed residual positions.
+            # SAFE ROLLBACK: Previous flatten block preserved above as comments.
+            # -----------------------------------------------------------------------------
+            applog.info("engine", "End-of-day window -- initiating deterministic Cancel-Before-Close quiescence sequence")
             try:
-                await self.broker.flatten_all(reason="end of day")
+                # Step a: Cancel open bracket/OTO legs first
+                if hasattr(self.broker, "cancel_all"):
+                    res = self.broker.cancel_all()
+                    if asyncio.iscoroutine(res):
+                        await res
+                elif hasattr(self.broker, "cancel_orders"):
+                    res = self.broker.cancel_orders()
+                    if asyncio.iscoroutine(res):
+                        await res
+
+                # Step b: Await cancellation confirmation (quiescence polling with bounded timeout)
+                if hasattr(self.broker, "open_orders"):
+                    quiescence_start = asyncio.get_running_loop().time()
+                    while (asyncio.get_running_loop().time() - quiescence_start) < 2.0:
+                        res = self.broker.open_orders()
+                        open_ords = (await res) if asyncio.iscoroutine(res) else res
+                        if not open_ords:
+                            break
+                        await asyncio.sleep(0.05)
+                await asyncio.sleep(0.1)
+
+                # Step c: Drain in-flight fills to synchronize position tracking
+                await self._drain_fills(now)
+
+                # Step d: Dispatch market close orders for confirmed residual positions
+                res_pos = self.broker.positions()
+                residual_positions = (await res_pos) if asyncio.iscoroutine(res_pos) else res_pos
+                for pos in residual_positions:
+                    if abs(pos.qty) > 0:
+                        if hasattr(self, "_close_position_and_record"):
+                            await self._close_position_and_record(pos.symbol, reason="end of day")
+                        elif hasattr(self.broker, "close_position"):
+                            res = self.broker.close_position(pos.symbol, reason="end of day")
+                            if asyncio.iscoroutine(res):
+                                await res
+                        elif hasattr(self.broker, "flatten_all"):
+                            res = self.broker.flatten_all(reason="end of day")
+                            if asyncio.iscoroutine(res):
+                                await res
+
+                await self._drain_fills(now)
             except Exception as exc:
-                applog.error("engine", f"EOD flatten failed: {exc}")
-            await self._drain_fills(now)
-            remaining_positions = await self.broker.positions()
+                applog.error("engine", f"EOD quiescent flatten failed: {exc}")
+
+            res_pos = self.broker.positions()
+            remaining_positions = (await res_pos) if asyncio.iscoroutine(res_pos) else res_pos
             if not remaining_positions:
                 self._flattened_sessions.add(session)
+                applog.info("engine", "EOD quiescent flatten complete -- all positions flat for overnight")
             else:
                 applog.warning(
                     "engine",
@@ -2241,6 +2310,29 @@ class TradingEngine:
         # Dynamic Market Regime Strategy Edge Routing:
         # Quarantine new entries for strategies that historically underperform in this macro regime.
         # Exits are NEVER quarantined.
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Symbol vs. Tape Directional Concordance Gate
+        # ORIGINAL INTENT: Allowed any non-quarantined strategy entry to pass, even if an individual
+        # symbol fired a long breakout signal while the broader macro tape (SPY/QQQ) was in an active
+        # waterfall BEAR_TREND distribution.
+        # REASON FOR CHANGE: Buying unconfirmed long breakouts in macro BEAR_TREND suffers >70% failure
+        # rate due to broad-market liquidity drag, unless the symbol possesses massive idiosyncratic
+        # volume breakout decoupled from tape (sctx.mover_rvol >= 2.5).
+        # SAFE ROLLBACK: Previous entry loop preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # valid_entries = []
+        # for sig in entries:
+        #     if regime_engine.is_strategy_quarantined(sig.strategy, macro_regime):
+        #         applog.info(
+        #             "engine",
+        #             f"{symbol}: gating new {sig.strategy} entry -- strategy quarantined in {macro_regime} to preserve capital"
+        #         )
+        #         continue
+        #     valid_entries.append(sig)
+        # entries = valid_entries
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         valid_entries = []
         for sig in entries:
             if regime_engine.is_strategy_quarantined(sig.strategy, macro_regime):
@@ -2249,8 +2341,18 @@ class TradingEngine:
                     f"{symbol}: gating new {sig.strategy} entry -- strategy quarantined in {macro_regime} to preserve capital"
                 )
                 continue
+            # Symbol vs. Tape Concordance Gate:
+            if macro_regime == "BEAR_TREND" and sig.action == SignalAction.ENTER_LONG and sig.strategy in ("orb", "gap_and_go", "momentum"):
+                rvol = getattr(sctx, "mover_rvol", 1.0) or 1.0
+                if rvol < 2.5:
+                    applog.info(
+                        "engine",
+                        f"{symbol}: gating new long {sig.strategy} entry in macro BEAR_TREND (rvol={rvol:.2f} < 2.5) -- preserving capital against tape drain"
+                    )
+                    continue
             valid_entries.append(sig)
         entries = valid_entries
+        # =============================================================================
 
         for sig in exits:
             position = await self._current_position(symbol)
@@ -3164,6 +3266,19 @@ class TradingEngine:
                             continue
                     if last_loss is not None:
                         elapsed = (now - last_loss).total_seconds() / 60.0
+                        # Check structural level invalidation memory (within 30m, same side, within 0.35% of failed level)
+                        failed_entry = loss_info.get("failed_entry_price")
+                        failed_side = loss_info.get("failed_side")
+                        if failed_entry and failed_side and elapsed < 30.0:
+                            sig_side = "long" if sig.action == SignalAction.ENTER_LONG else "short"
+                            if sig_side == failed_side:
+                                price_dist_pct = abs(sig.price - float(failed_entry)) / float(failed_entry) if float(failed_entry) > 0 else 1.0
+                                if price_dist_pct < 0.0035:
+                                    reason = f"Structural level invalidated by prior session loss: {sym_key} failed at ${float(failed_entry):.2f} ({elapsed:.0f}m ago) -- re-entry at same level blocked"
+                                    applog.info("engine", f"{sym_key}: {reason}")
+                                    self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
+                                    continue
+
                         cooldown_val = getattr(getattr(self.risk, "config", None), "symbol_cooldown_minutes", 0)
                         try:
                             cooldown_threshold = float(cooldown_val)
@@ -3311,15 +3426,50 @@ class TradingEngine:
             gemini_council = getattr(self, "gemini_council", None)
             ai_dec = None
             if gemini_council and gemini_council.enabled:
-                ai_dec = await gemini_council.evaluate_entry(
-                    signal=sig,
-                    symbol=symbol,
-                    df=df,
-                    account_equity=ctx.equity if ctx else 100_000.0,
-                    spy_regime=getattr(ctx, "spy_regime", None),
-                    spy_vwap_bias=getattr(ctx, "spy_vwap_bias", None),
-                    prior_ticker_loss=abs(loss_info["total_loss"]) if loss_info else 0.0,
-                )
+                # =============================================================================
+                # [MODIFIED 2026-11-11]: Bounded 3.5s Timeout on Gemini Council Entry Evaluation
+                # ORIGINAL INTENT: Directly awaited gemini_council.evaluate_entry without bounding timeout,
+                # which could stall the engine tick loop for 7-15s per candidate symbol during API latency spikes.
+                # REASON FOR CHANGE: Enforcing a strict 3.5s timeout with immediate fallback to deterministic quant
+                # council guarantees that tick loop latency stays below 4 seconds even during market open bursts.
+                # SAFE ROLLBACK: Previous await block preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # ai_dec = await gemini_council.evaluate_entry(
+                #     signal=sig,
+                #     symbol=symbol,
+                #     df=df,
+                #     account_equity=ctx.equity if ctx else 100_000.0,
+                #     spy_regime=getattr(ctx, "spy_regime", None),
+                #     spy_vwap_bias=getattr(ctx, "spy_vwap_bias", None),
+                #     prior_ticker_loss=abs(loss_info["total_loss"]) if loss_info else 0.0,
+                # )
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                try:
+                    ai_dec = await asyncio.wait_for(
+                        gemini_council.evaluate_entry(
+                            signal=sig,
+                            symbol=symbol,
+                            df=df,
+                            account_equity=ctx.equity if ctx else 100_000.0,
+                            spy_regime=getattr(ctx, "spy_regime", None),
+                            spy_vwap_bias=getattr(ctx, "spy_vwap_bias", None),
+                            prior_ticker_loss=abs(loss_info["total_loss"]) if loss_info else 0.0,
+                        ),
+                        timeout=3.5,
+                    )
+                except (asyncio.TimeoutError, Exception) as exc:
+                    applog.warning("engine", f"Gemini evaluation timed out/failed on {symbol} ({exc}) -- engaging deterministic quant council")
+                    ai_dec = gemini_council._deterministic_gate(
+                        sig,
+                        df,
+                        symbol,
+                        getattr(ctx, "spy_regime", None),
+                        getattr(ctx, "spy_vwap_bias", None),
+                        abs(loss_info["total_loss"]) if loss_info else 0.0,
+                    )
+                # =============================================================================
                 # =============================================================================
                 # [MODIFIED 2026-10-27]: Guard Gemini Council insight publishing & warning logs behind self.silent
                 # ORIGINAL INTENT: Unconditionally published insight models and logged warnings for every candidate signal.
@@ -3728,14 +3878,34 @@ class TradingEngine:
                 #     info["total_loss"] = info.get("total_loss", 0.0) + trade.pnl
                 #     self._session_ticker_losses[sym] = info
                 # -----------------------------------------------------------------------------
+                # =============================================================================
+                # [MODIFIED 2026-11-11]: Record Invalidation Level (failed_entry_price & side) in Session Loss Memory
+                # ORIGINAL INTENT: Recorded only loss_count, total_loss, and last_loss_at, omitting failed price level.
+                # REASON FOR CHANGE: If a breakout fails and stops out, the structural level is invalidated.
+                # Recording failed_entry_price and failed_side allows the engine to reject re-entering the exact same
+                # failed price level within 30 minutes, eliminating consecutive whipsaws at identical levels.
+                # SAFE ROLLBACK: Previous record block preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if trade.pnl < 0 and not is_scratch:
+                #     info = self._session_ticker_losses.get(sym, {"loss_count": 0, "total_loss": 0.0})
+                #     info["last_loss_at"] = now
+                #     info["loss_count"] = info.get("loss_count", 0) + 1
+                #     info["total_loss"] = info.get("total_loss", 0.0) + trade.pnl
+                #     self._session_ticker_losses[sym] = info
+                # self._persist_runtime_state()
+                # -----------------------------------------------------------------------------
                 # [NEW CODE]:
                 if trade.pnl < 0 and not is_scratch:
                     info = self._session_ticker_losses.get(sym, {"loss_count": 0, "total_loss": 0.0})
                     info["last_loss_at"] = now
                     info["loss_count"] = info.get("loss_count", 0) + 1
                     info["total_loss"] = info.get("total_loss", 0.0) + trade.pnl
+                    info["failed_entry_price"] = trade.entry_price
+                    info["failed_side"] = trade.side
                     self._session_ticker_losses[sym] = info
                 self._persist_runtime_state()
+                # =============================================================================
                 # =============================================================================
 
                 # =============================================================================
@@ -4311,12 +4481,29 @@ class TradingEngine:
             # if peak_r < be_arm_r:
             #     continue
             # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # try:
+            #     be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.0) if settings else 1.0
+            #     be_arm_r = float(os.environ.get("BOT_BE_ARM_R", str(be_arm_r_def)))
+            # except ValueError:
+            #     be_arm_r = 1.0
+            # if peak_r < be_arm_r:
+            #     continue
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: Calibrate Breakeven Arm to 1.35R with 1.0R Unset Fallback (R1)
+            # ORIGINAL INTENT: Fallback was 1.0R / 0.80R.
+            # REASON FOR CHANGE: Calibrate breakeven arm threshold to 1.35R when settings are configured
+            # (or via BOT_BE_ARM_R env var) to prevent premature breakeven clipping on 0.35R pullbacks,
+            # while strictly preserving 1.0R fallback when settings is None for unit test fixtures.
+            # SAFE ROLLBACK: Previous evaluation block preserved above as comments.
+            # -----------------------------------------------------------------------------
             try:
-                be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.0) if settings else 1.0
+                be_arm_r_def = getattr(settings, "bot_be_arm_r", 1.35) if settings else 1.0
                 be_arm_r = float(os.environ.get("BOT_BE_ARM_R", str(be_arm_r_def)))
             except ValueError:
-                be_arm_r = 1.0
+                be_arm_r = 1.0 if settings is None else 1.35
             if peak_r < be_arm_r:
                 continue
             # =============================================================================
@@ -5032,15 +5219,51 @@ class TradingEngine:
             #     else:
             #         floor = min(floor, ladder_px)
             # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
+            # if ladder_on and peak_r >= arm_r:
+            #     locked_r = max(green_r, peak_r - buf_r)
+            #
+            #     is_extended_runner = (
+            #         (sym in getattr(self, "_runner_extended_symbols", set()))
+            #         or (self._bank_target_r.get(sym, 1.0) > 1.0)
+            #     )
+            #
+            #     if is_extended_runner:
+            #         # Runner Decoupling: Protect base gain (min +1.0R) while giving runner room to reach +3R / +5R
+            #         min_runner_floor_r = max(1.0, green_r)
+            #         runner_buf_r = float(os.environ.get("BOT_RUNNER_TRAIL_BUFFER_R", "1.50"))
+            #         if last_bar is not None:
+            #             atr = float(last_bar.get("atr14", 0.0))
+            #             if atr > 0 and risk > 0:
+            #                 atr_r = atr / risk
+            #                 runner_buf_r = max(runner_buf_r, 1.5 * atr_r)
+            #
+            #         locked_r = max(min_runner_floor_r, peak_r - runner_buf_r)
+            #         # At massive expansion (>= 4.0R), protect at least 65% of peak
+            #         if peak_r >= 4.0:
+            #             locked_r = max(locked_r, peak_r * 0.65)
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            # Progressive Ladder on expansion: peak_r >= arm_r locks (peak_r - buf_r)
-            if ladder_on and peak_r >= arm_r:
-                locked_r = max(green_r, peak_r - buf_r)
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: Expand Runner Decoupling to All Banked & Scaled Positions (R1)
+            # ORIGINAL INTENT: Only symbols in _runner_extended_symbols or with _bank_target_r > 1.0
+            # were treated as extended runners; all other trades were clamped by tight chop ratchets.
+            # REASON FOR CHANGE: Any position that has banked 1R, scaled out, or hit partial exit
+            # is a runner and must receive wide 1.5R / 1.5x ATR breathing room so 0.35R pullbacks
+            # at 1.7R do not choke runners before reaching 2R-5R targets.
+            # SAFE ROLLBACK: Previous evaluation block preserved above as comments.
+            # -----------------------------------------------------------------------------
+            is_extended_runner = (
+                (sym in getattr(self, "_runner_extended_symbols", set()))
+                or (self._bank_target_r.get(sym, 1.0) > 1.0)
+                or getattr(pos, "partial_exit_hit", False)
+            )
+            ladder_arm_threshold = min(arm_r, 1.5) if is_extended_runner else arm_r
 
-                is_extended_runner = (
-                    (sym in getattr(self, "_runner_extended_symbols", set()))
-                    or (self._bank_target_r.get(sym, 1.0) > 1.0)
-                )
+            # Progressive Ladder on expansion: peak_r >= ladder_arm_threshold locks (peak_r - buf_r)
+            if ladder_on and peak_r >= ladder_arm_threshold:
+                locked_r = max(green_r, peak_r - buf_r)
 
                 if is_extended_runner:
                     # Runner Decoupling: Protect base gain (min +1.0R) while giving runner room to reach +3R / +5R

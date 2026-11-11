@@ -150,16 +150,41 @@ class SignalModel:
                     return 1.0 - p_up
                 return 0.0
 
-            # New 3-class model logic
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: Fix 3-Class Scoring Inversion & Normalize Across All Outcomes
+            # ORIGINAL INTENT: 3-class probability normalization calculated p_success / (p_success + p_fail)
+            # using only class 1 and class 0 for longs, omitting class -1 (severe downside move).
+            # REASON FOR CHANGE: When downside breakdown probability p(-1) spiked (e.g. 0.80) and chop p(0)
+            # collapsed (0.05), a tiny upside probability p(1)=0.15 produced an inflated score 0.15/0.20=75%,
+            # paradoxically triggering high-confidence long buys directly into market dumps.
+            # Normalizing across all outcomes (p_success + p_fail + p_opposite = 1.0) guarantees that high
+            # adverse directional probabilities penalize rather than inflate the action score.
+            # SAFE ROLLBACK: The original code is preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # New 3-class model logic
+            # if action == SignalAction.ENTER_LONG:
+            #     p_success = float(probas[classes.index(1)]) if 1 in classes else 0.0
+            #     p_fail = float(probas[classes.index(0)]) if 0 in classes else 1.0
+            #     return p_success / (p_success + p_fail) if (p_success + p_fail) > 0 else 0.0
+            # elif action == SignalAction.ENTER_SHORT:
+            #     p_success = float(probas[classes.index(-1)]) if -1 in classes else 0.0
+            #     p_fail = float(probas[classes.index(0)]) if 0 in classes else 1.0
+            #     return p_success / (p_success + p_fail) if (p_success + p_fail) > 0 else 0.0
+            # return 0.0
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            total_prob = sum(float(probas[i]) for i in range(len(classes)))
+            if total_prob <= 0.0:
+                return 0.0
             if action == SignalAction.ENTER_LONG:
                 p_success = float(probas[classes.index(1)]) if 1 in classes else 0.0
-                p_fail = float(probas[classes.index(0)]) if 0 in classes else 1.0
-                return p_success / (p_success + p_fail) if (p_success + p_fail) > 0 else 0.0
+                return p_success / total_prob
             elif action == SignalAction.ENTER_SHORT:
                 p_success = float(probas[classes.index(-1)]) if -1 in classes else 0.0
-                p_fail = float(probas[classes.index(0)]) if 0 in classes else 1.0
-                return p_success / (p_success + p_fail) if (p_success + p_fail) > 0 else 0.0
+                return p_success / total_prob
             return 0.0
+            # =============================================================================
 
         return self._heuristic_score(features, action)
 

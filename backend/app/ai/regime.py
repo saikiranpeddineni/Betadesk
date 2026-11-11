@@ -180,8 +180,22 @@ def detect_regime(df: pd.DataFrame, prev_regime: Regime | None = None) -> tuple[
     details["bear_signals"] = bear_signals
 
     # Classification Thresholds
-    enter_thresh = 3
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Reduced Transition Lag Exiting Volatile Crash Regime
+    # ORIGINAL INTENT: Required enter_thresh = 3 uniformly, causing 3-5 bar lag when exiting
+    # high-volatility crash regimes into new recovery trends.
+    # REASON FOR CHANGE: When volatility contracts (vol_percentile < 0.70) after a panic spike,
+    # enter_thresh is reduced to 2 to eliminate hysteresis lag while maintaining stability.
+    # SAFE ROLLBACK: Previous enter_thresh = 3 preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enter_thresh = 3
+    # sustain_thresh = 2
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enter_thresh = 2 if prev_regime == Regime.VOLATILE and vol_percentile < 0.70 else 3
     sustain_thresh = 2
+    # =============================================================================
 
     if prev_regime == Regime.TREND_UP:
         if bull_signals >= sustain_thresh and bear_signals == 0:
@@ -304,6 +318,26 @@ class DynamicMarketRegimeEngine:
         bull_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.TREND_UP) / total_watchlist
         bear_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.TREND_DOWN) / total_watchlist
 
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Defensive SIDEWAYS_CHOP Fallback for Missing SPY Tape
+        # ORIGINAL INTENT: Returned "HIGH_VOLATILITY" with "operating in balanced expansion mode" when SPY was missing.
+        # REASON FOR CHANGE: When SPY data is missing or sparse (e.g. offline backtests or single-symbol runs),
+        # HIGH_VOLATILITY triggers aggressive breakout participation without broad-market index confirmation.
+        # Defaulting to SIDEWAYS_CHOP enforces disciplined defensive execution and mean-reversion posture.
+        # SAFE ROLLBACK: Previous fallback block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if spy_df.empty or len(spy_df) == 0:
+        #     # If SPY data is unavailable, derive condition directly from watchlist breadth rather than hard shutdown
+        #     if vol_count >= 0.35:
+        #         return "HIGH_VOLATILITY", {"reason": "Watchlist volatility breadth >= 35%"}
+        #     if bull_pct >= 0.50:
+        #         return "BULL_TREND", {"reason": "Watchlist bullish breadth >= 50%"}
+        #     if bear_pct >= 0.50:
+        #         return "BEAR_TREND", {"reason": "Watchlist bearish breadth >= 50%"}
+        #     return "HIGH_VOLATILITY", {"reason": "Offline SPY data; operating in balanced expansion mode"}
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if spy_df.empty or len(spy_df) == 0:
             # If SPY data is unavailable, derive condition directly from watchlist breadth rather than hard shutdown
             if vol_count >= 0.35:
@@ -312,7 +346,8 @@ class DynamicMarketRegimeEngine:
                 return "BULL_TREND", {"reason": "Watchlist bullish breadth >= 50%"}
             if bear_pct >= 0.50:
                 return "BEAR_TREND", {"reason": "Watchlist bearish breadth >= 50%"}
-            return "HIGH_VOLATILITY", {"reason": "Offline SPY data; operating in balanced expansion mode"}
+            return "SIDEWAYS_CHOP", {"reason": "Offline SPY data; operating in defensive SIDEWAYS_CHOP mode"}
+        # =============================================================================
 
         last = spy_df.iloc[-1]
         close = float(last["close"])

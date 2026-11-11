@@ -133,7 +133,24 @@ class SignalPipeline:
                 )
                 continue
             ml = self.model.score_action(features, sig.action)
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: Warmup Signal Confirmation Guard
+            # ORIGINAL INTENT: During warmup before indicator stabilization, SignalModel.score_action
+            # defaults to 0.5 uncalibrated prior, allowing low-confidence signals to slip through.
+            # REASON FOR CHANGE: Require signal confidence >= 0.65 when ML features are None (warmup).
+            # SAFE ROLLBACK: Previous lines preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # sig.ml_probability = round(ml, 4)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if features is None and sig.confidence < 0.65:
+                rejected.append(
+                    (sig, f"warmup uncalibrated ML (features None); confidence {sig.confidence:.2f} below warmup floor 0.65")
+                )
+                continue
             sig.ml_probability = round(ml, 4)
+            # =============================================================================
             sig.score = round(sig.confidence * weight * ml, 4)
             threshold = self._effective_threshold(sig.strategy)
             if threshold > 0.0 and ml < threshold:

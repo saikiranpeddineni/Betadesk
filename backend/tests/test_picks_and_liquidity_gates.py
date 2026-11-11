@@ -15,7 +15,51 @@ from app.strategies.rsi_reversion import Rsi2Reversion
 NOW = datetime(2026, 9, 15, 15, 0, tzinfo=UTC)
 
 
-def _make_bars(n=40, base_px=100.0, volume=10_000.0, atr=1.0, vwap=100.0):
+# =============================================================================
+# [MODIFIED 2026-11-11]: Dynamically Default vwap to base_px in _make_bars
+# ORIGINAL INTENT: vwap defaulted to static 100.0.
+# REASON FOR CHANGE: When base_px is 10.0 or 50.0, static vwap=100.0 triggered
+# 'opening noise veto: long price below VWAP (10.00 < 100.00)' before reaching
+# liquidity floor and volume participation cap assertions.
+# SAFE ROLLBACK: Preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# # =============================================================================
+# [MODIFIED 2026-11-11]: Dynamically default vwap to base_px in _make_bars
+# ORIGINAL INTENT: Hardcoded vwap=100.0, causing sub-$100 stocks ($10 ASST, $50 CRWD)
+# to fail opening noise VWAP check when tests run between 09:30 and 09:45 ET.
+# REASON FOR CHANGE: Ensure VWAP tracks base_px by default so test bars reflect realistic pricing.
+# SAFE ROLLBACK: Preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def _make_bars(n=40, base_px=100.0, volume=10_000.0, atr=1.0, vwap=100.0):
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+def _make_bars(n=40, base_px=100.0, volume=10_000.0, atr=1.0, vwap=None):
+    if vwap is None:
+        vwap = base_px
+# =============================================================================
+#     idx = pd.date_range(start="2026-09-15 14:00", periods=n, freq="1min", tz="UTC")
+#     df = pd.DataFrame(
+#         {
+#             "open": [base_px] * n,
+#             "high": [base_px + 0.5] * n,
+#             "low": [base_px - 0.5] * n,
+#             "close": [base_px] * n,
+#             "volume": [volume] * n,
+#             "vwap": [vwap] * n,
+#             "atr14": [atr] * n,
+#             "rsi2": [4.0] * n,
+#             "ema20": [base_px + 0.1] * n,
+#             "ema50": [base_px - 0.2] * n,
+#         },
+#         index=idx,
+#     )
+#     return df
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+def _make_bars(n=40, base_px=100.0, volume=10_000.0, atr=1.0, vwap=None):
+    vwap_val = base_px if vwap is None else vwap
     idx = pd.date_range(start="2026-09-15 14:00", periods=n, freq="1min", tz="UTC")
     df = pd.DataFrame(
         {
@@ -24,7 +68,7 @@ def _make_bars(n=40, base_px=100.0, volume=10_000.0, atr=1.0, vwap=100.0):
             "low": [base_px - 0.5] * n,
             "close": [base_px] * n,
             "volume": [volume] * n,
-            "vwap": [vwap] * n,
+            "vwap": [vwap_val] * n,
             "atr14": [atr] * n,
             "rsi2": [4.0] * n,
             "ema20": [base_px + 0.1] * n,
@@ -33,6 +77,7 @@ def _make_bars(n=40, base_px=100.0, volume=10_000.0, atr=1.0, vwap=100.0):
         index=idx,
     )
     return df
+# =============================================================================
 
 
 def test_live_mover_illiquid_volume_rejected():
