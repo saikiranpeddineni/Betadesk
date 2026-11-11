@@ -729,3 +729,33 @@ async def test_engine_gemini_timeout_fallback_resilience(sample_df):
 
 
 
+
+def test_deterministic_gate_inverted_positional_and_scalar_sanitization(sample_df):
+    """Verify that _deterministic_gate and _deterministic_evaluate_entry gracefully sanitize scalar types.
+    
+    Prevents TypeError: type str doesn't define __round__ method when 7-positional arguments are passed.
+    """
+    council = GeminiAgentCouncil(enabled=True)
+    sig = Signal(
+        symbol="ORCL",
+        action=SignalAction.ENTER_LONG,
+        confidence=0.85,
+        strategy="orb",
+        reason="ORB breakout",
+        stop_loss=170.0,
+        take_profit=180.0,
+    )
+
+    # 1. Inverted 7-argument positional convention (sig, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss)
+    dec1 = council._deterministic_gate(sig, "ORCL", sample_df, 100_000.0, "BULL_TREND", "ABOVE_VWAP", 0.0)
+    assert dec1 is not None
+    assert isinstance(dec1, GeminiDecision)
+    assert dec1.verdict in ("APPROVED", "REJECTED", "DERISK")
+
+    # 2. Defensive type sanitization with non-numeric strings in numeric slots
+    dec2 = council._deterministic_evaluate_entry(
+        sig, "ORCL", sample_df, "bad_equity", "BULL_TREND", "ABOVE_VWAP", "bad_loss"
+    )
+    assert dec2 is not None
+    assert isinstance(dec2, GeminiDecision)
+    assert dec2.verdict in ("APPROVED", "REJECTED", "DERISK")

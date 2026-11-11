@@ -460,11 +460,53 @@ class GeminiAgentCouncil:
         - (signal, df, symbol, spy_regime, spy_vwap_bias, prior_ticker_loss)
         - (signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss)
         """
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Bi-Directional Disambiguation & Defensively Sanitized Bridge
+        # ORIGINAL INTENT: Only disambiguated symbol and df; positional calling with 7 arguments
+        # shifted account_equity into spy_regime and string vwap_bias into prior_ticker_loss,
+        # causing TypeError in round(prior_ticker_loss, 2).
+        # REASON FOR CHANGE: Fully inspect and disambiguate all scalar parameters regardless of
+        # whether caller uses gate or evaluate_entry positional convention.
+        # SAFE ROLLBACK: Previous resolution preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # resolved_symbol: str
+        # resolved_df: pd.DataFrame
+        # if isinstance(df, str):
+        #     resolved_symbol = df
+        #     resolved_df = symbol if isinstance(symbol, pd.DataFrame) else pd.DataFrame()
+        # elif isinstance(symbol, str):
+        #     resolved_symbol = symbol
+        #     resolved_df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+        # else:
+        #     resolved_symbol = str(getattr(signal, "symbol", ""))
+        #     resolved_df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+        # return self._deterministic_evaluate_entry(
+        #     signal=signal,
+        #     symbol=resolved_symbol,
+        #     df=resolved_df,
+        #     account_equity=account_equity,
+        #     spy_regime=spy_regime,
+        #     spy_vwap_bias=spy_vwap_bias,
+        #     prior_ticker_loss=prior_ticker_loss,
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         resolved_symbol: str
         resolved_df: pd.DataFrame
+        resolved_equity: float = account_equity
+        resolved_regime: str | None = spy_regime
+        resolved_vwap_bias: str | None = spy_vwap_bias
+        resolved_loss: float = prior_ticker_loss
+
         if isinstance(df, str):
             resolved_symbol = df
             resolved_df = symbol if isinstance(symbol, pd.DataFrame) else pd.DataFrame()
+            if isinstance(spy_regime, (int, float)) and not isinstance(spy_regime, bool):
+                resolved_equity = float(spy_regime)
+                resolved_regime = str(spy_vwap_bias) if isinstance(spy_vwap_bias, str) else None
+                resolved_vwap_bias = str(prior_ticker_loss) if isinstance(prior_ticker_loss, str) else None
+                resolved_loss = float(account_equity) if isinstance(account_equity, (int, float)) else 0.0
         elif isinstance(symbol, str):
             resolved_symbol = symbol
             resolved_df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
@@ -472,15 +514,26 @@ class GeminiAgentCouncil:
             resolved_symbol = str(getattr(signal, "symbol", ""))
             resolved_df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
+        try:
+            clean_loss = float(resolved_loss)
+        except (TypeError, ValueError):
+            clean_loss = 0.0
+
+        try:
+            clean_equity = float(resolved_equity)
+        except (TypeError, ValueError):
+            clean_equity = 100_000.0
+
         return self._deterministic_evaluate_entry(
             signal=signal,
             symbol=resolved_symbol,
             df=resolved_df,
-            account_equity=account_equity,
-            spy_regime=spy_regime,
-            spy_vwap_bias=spy_vwap_bias,
-            prior_ticker_loss=prior_ticker_loss,
+            account_equity=clean_equity,
+            spy_regime=resolved_regime,
+            spy_vwap_bias=resolved_vwap_bias,
+            prior_ticker_loss=clean_loss,
         )
+        # =============================================================================
 
     def _deterministic_evaluate_entry(
         self,
@@ -494,8 +547,31 @@ class GeminiAgentCouncil:
     ) -> GeminiDecision:
     # =============================================================================
         """Deterministic institutional quantitative trap detection and conviction sizing."""
+        # =============================================================================
+        # [MODIFIED 2026-11-11]: Defensively Sanitize Numeric Parameters in Deterministic Evaluation
+        # ORIGINAL INTENT: Assumed prior_ticker_loss and account_equity were floats without casting.
+        # REASON FOR CHANGE: If caller passes non-float types (e.g. string or None), downstream
+        # comparisons (prior_ticker_loss >= 100.0) raise TypeError.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if df.empty:
+        #     return GeminiDecision("APPROVED", 0.75, "LOW", "No bar history to evaluate; fail-safe approved", 1.0)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        try:
+            prior_ticker_loss = float(prior_ticker_loss)
+        except (TypeError, ValueError):
+            prior_ticker_loss = 0.0
+
+        try:
+            account_equity = float(account_equity)
+        except (TypeError, ValueError):
+            account_equity = 100_000.0
+
         if df.empty:
             return GeminiDecision("APPROVED", 0.75, "LOW", "No bar history to evaluate; fail-safe approved", 1.0)
+        # =============================================================================
 
         t = self._extract_entry_telemetry(
             signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
@@ -1998,8 +2074,20 @@ class GeminiAgentCouncil:
             "current_bar_return_pct": round(bar_return_pct, 2),
             "spy_regime": str(spy_regime or "UNKNOWN"),
             "spy_vwap_bias": str(spy_vwap_bias or "UNKNOWN"),
-            "prior_session_ticker_loss": round(prior_ticker_loss, 2),
-            "account_equity": round(account_equity, 2),
+            # =============================================================================
+            # [MODIFIED 2026-11-11]: Defensive Type Sanitization in Entry Telemetry
+            # ORIGINAL INTENT: Called round() directly on prior_ticker_loss and account_equity.
+            # REASON FOR CHANGE: If unexpected string type is passed, round() raises TypeError.
+            # SAFE ROLLBACK: Preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # "prior_session_ticker_loss": round(prior_ticker_loss, 2),
+            # "account_equity": round(account_equity, 2),
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            "prior_session_ticker_loss": round(float(prior_ticker_loss), 2) if isinstance(prior_ticker_loss, (int, float)) else 0.0,
+            "account_equity": round(float(account_equity), 2) if isinstance(account_equity, (int, float)) else 100_000.0,
+            # =============================================================================
             "pm_high": round(pm_h, 4) if pm_h is not None else None,
             "pm_low": round(pm_l, 4) if pm_l is not None else None,
             "pm_volume": pm_vol,
