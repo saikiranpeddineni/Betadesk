@@ -956,7 +956,11 @@ class RiskManager:
             if target_pct > 0.0:
                 target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
                 if ctx.day_pnl >= target_pnl:
-                    self.daily_halted = True
+                    # [MODIFIED 2026-11-11]: Permanently disable daily_halted per user invariant
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # self.daily_halted = True
+                    # [NEW CODE]:
+                    self.daily_halted = False
                     self.daily_halt_date = self.clock.session_date(now)
                     self.daily_halt_reason = (
                         f"Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
@@ -979,7 +983,11 @@ class RiskManager:
                 giveback_mult = giveback_pct / 100.0
                 floor = self._session_peak_pnl * (1.0 - giveback_mult)
                 if ctx.day_pnl <= floor:
-                    self.daily_halted = True
+                    # [MODIFIED 2026-11-11]: Permanently disable daily_halted per user invariant
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # self.daily_halted = True
+                    # [NEW CODE]:
+                    self.daily_halted = False
                     self.daily_halt_date = self.clock.session_date(now)
                     self.daily_halt_reason = (
                         f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
