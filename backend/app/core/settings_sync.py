@@ -31,8 +31,25 @@ def get_preset_path() -> Path:
 
 def export_active_preset(db: Database, mode: str, path: Path | None = None) -> dict[str, Any]:
     """Export active risk, strategy, and watchlist configurations from DB to a JSON file."""
+    # =============================================================================
+    # [MODIFIED 2026-11-12]: Bypass Preset Export in Demo Mode (Prevent Test Preset Corruption)
+    # ORIGINAL INTENT: Unconditionally exported DB configurations into active_settings.json regardless of mode.
+    # REASON FOR CHANGE: Demo mode is strictly for offline unit tests and simulation. Calling
+    # update_risk_config/update_strategy during unit tests overwrote the version-controlled
+    # active_settings.json with empty/dummy test parameters, corrupting the repository preset.
+    # SAFE ROLLBACK: Remove the mode == 'demo' guard below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # target_path = path or get_preset_path()
+    # target_path.parent.mkdir(parents=True, exist_ok=True)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    if mode == "demo":
+        return {}
+
     target_path = path or get_preset_path()
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    # =============================================================================
 
     risk_cfg = db.get_setting("risk_config", mode=mode)
     strategies = db.get_setting("strategies", mode=mode)

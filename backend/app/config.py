@@ -365,9 +365,19 @@ class RiskConfig(BaseModel):
     # [PREVIOUS CODE - PRESERVED]:
     # max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Max entries in the same direction per 5m rolling window")
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Calibrate max_unresolved_directional_losses from 2 to 3 (Option 2 Recommended Approach)
+    # ORIGINAL INTENT: max_unresolved_directional_losses: int = Field(2, ...)
+    # REASON FOR CHANGE: Cap of 2 prematurely choked entry flow when 2 uncorrelated positions had mild drawdowns.
+    # Raising to 3 aligns with RiskManager default and recovers high-expectancy trade throughput.
+    # SAFE ROLLBACK: Previous setting preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_unresolved_directional_losses: int = Field(2, ge=1, le=20, description="Max open positions in same direction in drawdown before new entries in that direction are blocked")
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Max entries in the same direction per 5m rolling window")
-    max_unresolved_directional_losses: int = Field(2, ge=1, le=20, description="Max open positions in same direction in drawdown before new entries in that direction are blocked")
+    max_unresolved_directional_losses: int = Field(3, ge=1, le=20, description="Max open positions in same direction in drawdown before new entries in that direction are blocked")
     # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-20]: Strategy Specialization: ORB Breakout Excluded Symbols
@@ -828,9 +838,18 @@ class Settings(BaseSettings):
     # [PREVIOUS CODE - PRESERVED]:
     # max_correlated_entries_per_window: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_CORRELATED_ENTRIES_PER_WINDOW", "BOT_MAX_CORRELATED_ENTRIES"))
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-11]: Calibrate max_unresolved_directional_losses from 2 to 3 (Option 2 Recommended Approach)
+    # ORIGINAL INTENT: max_unresolved_directional_losses: int = Field(2, ...)
+    # REASON FOR CHANGE: Match RiskConfig calibration to 3.
+    # SAFE ROLLBACK: Previous setting preserved below as comment.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_unresolved_directional_losses: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_UNRESOLVED_DIRECTIONAL_LOSSES", "BOT_MAX_UNRESOLVED_LOSSES"))
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     max_correlated_entries_per_window: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_CORRELATED_ENTRIES_PER_WINDOW", "BOT_MAX_CORRELATED_ENTRIES"))
-    max_unresolved_directional_losses: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_UNRESOLVED_DIRECTIONAL_LOSSES", "BOT_MAX_UNRESOLVED_LOSSES"))
+    max_unresolved_directional_losses: int = Field(3, ge=1, le=20, validation_alias=AliasChoices("MAX_UNRESOLVED_DIRECTIONAL_LOSSES", "BOT_MAX_UNRESOLVED_LOSSES"))
     # =============================================================================
 
     # Storage
@@ -959,9 +978,19 @@ class Settings(BaseSettings):
             min_avg_dollar_volume=self.min_avg_dollar_volume,
             bot_incubation_minutes=self.bot_incubation_minutes,
             max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
-            max_unresolved_directional_losses=getattr(self, "max_unresolved_directional_losses", 2),
-            reject_sub_floor_stops=self.reject_sub_floor_stops,
             # =============================================================================
+            # [MODIFIED 2026-11-11]: Update max_unresolved_directional_losses fallback to 3
+            # ORIGINAL INTENT: max_unresolved_directional_losses=getattr(self, "max_unresolved_directional_losses", 2),
+            # REASON FOR CHANGE: Match RiskConfig and Settings default of 3.
+            # SAFE ROLLBACK: Previous line preserved below as comment.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # max_unresolved_directional_losses=getattr(self, "max_unresolved_directional_losses", 2),
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            max_unresolved_directional_losses=getattr(self, "max_unresolved_directional_losses", 3),
+            # =============================================================================
+            reject_sub_floor_stops=self.reject_sub_floor_stops,
         )
 
 

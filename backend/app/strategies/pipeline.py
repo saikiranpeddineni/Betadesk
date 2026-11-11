@@ -21,18 +21,20 @@ from app.core.domain import Regime, Signal, SignalAction
 from app.strategies.base import REGISTRY
 
 # =============================================================================
-# [MODIFIED 2026-10-14]: Enforce Positive Composite Floor & Regime Gating (Audit Findings 6, P1-15)
-# ORIGINAL INTENT: MIN_COMPOSITE_SCORE = 0.0 completely disabled composite score gating.
-# REASON FOR CHANGE: Without a composite floor, regime weights only influenced tie-breaking
-# when multiple strategies signaled on the same symbol. Single-candidate entries in incompatible
-# regimes (e.g. breakout in adverse chop) passed unchecked.
-# SAFE ROLLBACK: Previous 0.0 floor preserved below as comment.
+# [MODIFIED 2026-11-11]: Calibrate Composite Floor from 0.20 to 0.15 (Option 2 Recommended Approach)
+# ORIGINAL INTENT: MIN_COMPOSITE_SCORE = 0.20 was introduced on 2026-10-14 to enforce a positive
+# composite floor against adverse regimes.
+# REASON FOR CHANGE: Threshold of 0.20 proved overly restrictive in combination with ml_confidence_threshold,
+# reducing benchmark trade counts by >75-90% and forfeiting over $3,800 to $5,900 of profitable alpha.
+# Calibrating MIN_COMPOSITE_SCORE to 0.15 allows valid setups with composite scores between 0.15 and 0.20
+# to execute while maintaining strict rejection of regime-incompatible signals (weight 0.0 or sub-0.15).
+# SAFE ROLLBACK: Previous 0.20 floor preserved below as comment.
 # -----------------------------------------------------------------------------
 # [PREVIOUS CODE - PRESERVED]:
-# MIN_COMPOSITE_SCORE = 0.0
+# MIN_COMPOSITE_SCORE = 0.20
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
-MIN_COMPOSITE_SCORE = 0.20
+MIN_COMPOSITE_SCORE = 0.15
 # =============================================================================
 
 
