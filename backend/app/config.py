@@ -722,8 +722,19 @@ class Settings(BaseSettings):
     # defaults (0.0 / False) so settings, validation, and .env stay in one contract.
     # SAFE ROLLBACK: Delete the two lines; engine falls back to the same defaults.
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-17]: Add bot_tight_ladder Settings Producer for High-Alpha Ratchet
+    # ORIGINAL INTENT: BOT_BE_CUSHION_R / BOT_TIGHT_LADDER were read from os.environ only.
+    # REASON FOR CHANGE: Give both keys validated Settings producers with behavior-neutral
+    # defaults (0.0 / False) so settings, validation, and .env stay in one unified contract.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # bot_be_cushion_r: float = Field(0.0, validation_alias="BOT_BE_CUSHION_R")
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     bot_be_cushion_r: float = Field(0.0, validation_alias="BOT_BE_CUSHION_R")
+    bot_tight_ladder: bool = Field(False, validation_alias="BOT_TIGHT_LADDER")
     # =============================================================================
     # [MODIFIED 2026-10-27]: Restore Active Partial Banking (min_bank_profit_usd = 0.0)
     # ORIGINAL INTENT: Setting min_bank_profit_usd = 100.0 on 2026-10-22 aimed to prevent micro-slicing.
