@@ -5284,8 +5284,24 @@ class TradingEngine:
                 locked_r = max(green_r, peak_r - buf_r)
 
                 if is_extended_runner:
-                    # Runner Decoupling: Protect base gain (min +1.0R) while giving runner room to reach +3R / +5R
-                    min_runner_floor_r = max(1.0, green_r)
+                    # =============================================================================
+                    # [MODIFIED 2026-11-18]: Extended Runner Early Breathing Room (R1/R4 High Alpha)
+                    # ORIGINAL INTENT: min_runner_floor_r = max(1.0, green_r) unconditionally clamped
+                    # the stop floor to at least +1.0R when peak_r >= ladder_arm_threshold (1.20R-1.50R),
+                    # giving runners only 0.20R-0.40R breathing room and prematurely clipping them on
+                    # normal intraday consolidation (e.g. MU on Nov 17).
+                    # REASON FOR CHANGE: Allow extended runners full 1.50R / 1.5x ATR trailing buffer below
+                    # +2.0R by anchoring early base protection to breakeven/green_r, only locking in the
+                    # +1.0R baseline once peak_r >= 2.0R. This enables runners to ride through pullbacks
+                    # and capture huge multi-R expansions (+3R to +5R).
+                    # SAFE ROLLBACK: Previous line preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # min_runner_floor_r = max(1.0, green_r)
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    min_runner_floor_r = max(1.0, green_r) if peak_r >= 2.0 else green_r
+                    # =============================================================================
                     runner_buf_r = float(os.environ.get("BOT_RUNNER_TRAIL_BUFFER_R", "1.50"))
                     if last_bar is not None:
                         atr = float(last_bar.get("atr14", 0.0))
