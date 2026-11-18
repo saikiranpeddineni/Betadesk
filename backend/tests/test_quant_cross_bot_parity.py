@@ -228,3 +228,14 @@ def test_vwap_reversion_alphabot_filters_prevent_falling_knife_and_runaway_train
     sig_pass = strat.on_bar(ctx, "PLTR", df)
     assert sig_pass is not None, "Healthy stabilized range conditions must generate signal"
     assert sig_pass.action == SignalAction.ENTER_LONG
+
+def test_bb_squeeze_alphabot_compression_parity():
+    """Verify bb_squeeze defaults match AlphaBot high-margin institutional compression standards."""
+    from app.strategies.bb_squeeze import BollingerBandSqueeze
+    strat = BollingerBandSqueeze()
+    params = strat.default_params
+    assert params["width_percentile_threshold"] == 0.15, "Must enforce 15th percentile extreme coil"
+    assert params["vol_z_min"] == 1.0, "Must enforce institutional volume expansion z >= 1.0"
+    assert params["reward_risk"] == 2.5, "Must target 2.5R high-margin expansion"
+    assert params["min_minutes_since_open"] == 15, "Must allow 15m opening range establishment"
+

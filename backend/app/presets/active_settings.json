@@ -144,15 +144,15 @@
       }
     },
     "bb_squeeze": {
-      "enabled": false,
+      "enabled": true,
       "params": {
         "width_percentile_lookback": 100,
         "width_percentile_threshold": 0.15,
         "vol_z_min": 1.0,
         "atr_stop_mult": 2.0,
-        "reward_risk": 3.0,
+        "reward_risk": 2.5,
         "use_trend_filter": true,
-        "min_minutes_since_open": 0,
+        "min_minutes_since_open": 15,
         "block_lunch": false,
         "max_ext_vwap_atr": 2.5,
         "event_window_bars": 3

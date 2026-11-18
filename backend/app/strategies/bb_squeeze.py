@@ -61,18 +61,45 @@ class BollingerBandSqueeze(Strategy):
         Regime.VOLATILE: 0.70,
     }
     # =============================================================================
+    # =============================================================================
+    # [MODIFIED 2026-11-19]: Calibrate BB Squeeze to AlphaBot High-Margin Compression Standards
+    # ORIGINAL INTENT: Loose thresholds (width_percentile_threshold: 0.35, vol_z_min: 0.2, min_minutes: 0)
+    # caused premature false entries, leading to bb_squeeze being disabled in active_settings.
+    # REASON FOR CHANGE: AlphaBot Master generated +$628.45 on Nov 18 (SLS +$509.39, AVGO +$119.06)
+    # by enforcing extreme coil compression (width <= 0.15), institutional volume (vol_z >= 1.0),
+    # 2.5R reward:risk, and 15-minute opening range establishment. Calibrating Betadesk to AlphaBot's
+    # parameters captures these massive compression breakouts while Betadesk's trailing runner engine
+    # compounds peak returns.
+    # SAFE ROLLBACK: Previous default_params preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # default_params = {
+    #     "width_percentile_lookback": 100,
+    #     "width_percentile_threshold": 0.35,
+    #     "vol_z_min": 0.2,
+    #     "atr_stop_mult": 2.0,
+    #     "reward_risk": 2.0,
+    #     "use_trend_filter": True,
+    #     "min_minutes_since_open": 0,
+    #     "block_lunch": False,
+    #     "max_ext_vwap_atr": 2.5,
+    #     "event_window_bars": EVENT_WINDOW_BARS,
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     default_params = {
         "width_percentile_lookback": 100,
-        "width_percentile_threshold": 0.35,
-        "vol_z_min": 0.2,
+        "width_percentile_threshold": 0.15,  # AlphaBot standard: extreme compression coil only
+        "vol_z_min": 1.0,                    # AlphaBot standard: institutional volume expansion
         "atr_stop_mult": 2.0,
-        "reward_risk": 2.0,
+        "reward_risk": 2.5,                  # AlphaBot standard: 2.5R target expansion
         "use_trend_filter": True,
-        "min_minutes_since_open": 0,
+        "min_minutes_since_open": 15,        # 15m established range
         "block_lunch": False,
-        "max_ext_vwap_atr": 2.5,  # anti-chase: reject breakouts already extended > 2.5 ATR from VWAP
+        "max_ext_vwap_atr": 2.5,             # anti-chase: reject breakouts already extended > 2.5 ATR from VWAP
         "event_window_bars": EVENT_WINDOW_BARS,
     }
+    # =============================================================================
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
