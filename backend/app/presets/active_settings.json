@@ -56,7 +56,8 @@
     "max_correlated_entries_per_window": 2,
     "max_unresolved_directional_losses": 2,
     "orb_excluded_symbols": [],
-    "symbol_max_daily_trades": 4
+    "symbol_max_daily_trades": 4,
+    "max_correlated_sector_positions": 2
   },
   "strategies": {
     "orb": {
@@ -108,7 +109,7 @@
       "params": {
         "start_time": "09:50",
         "atr_stop_mult": 1.0,
-        "min_target_atr": 1.5,
+        "min_target_atr": 0.5,
         "skip_volatile_regime": true,
         "require_stabilization": true,
         "max_entry_vol_z": 6.0
@@ -127,7 +128,7 @@
       }
     },
     "rsi2_reversion": {
-      "enabled": true,
+      "enabled": false,
       "params": {
         "rsi2_entry": 5.0,
         "rsi2_exit": 75.0,

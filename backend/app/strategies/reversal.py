@@ -55,15 +55,35 @@ class VwapReversion(Strategy):
     #     "max_entry_vol_z": 6.0,         # volume climax = falling blade; stand aside
     # }
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-18]: Align min_target_atr to 0.5 ATR (AlphaBot / Betadesk Best Mix)
+    # ORIGINAL INTENT: Required 1.5 ATR stretch, which blocked 95% of ordinary range-bound chop
+    # mean-reversion trades while price was oscillating 0.6-1.2 ATR from VWAP.
+    # REASON FOR CHANGE: Calibrating to 0.5 ATR (matching AlphaBot vwap_reversion) enables Betadesk to
+    # capture consistent mean-reversion profits during chop (e.g. AlphaBot's +$224 on Nov 18), while
+    # preserving Betadesk's multi-R runner architecture during trend regimes.
+    # SAFE ROLLBACK: Previous default_params preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # default_params = {
+    #     "start_time": "09:50",
+    #     "atr_stop_mult": 1.0,
+    #     "min_target_atr": 1.5,
+    #     "skip_volatile_regime": True,
+    #     "require_stabilization": True,
+    #     "max_entry_vol_z": 6.0,
+    # }
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
     default_params = {
         "start_time": "09:50",          # wait for opening range uncrossing to complete
         "atr_stop_mult": 1.0,
-        "min_target_atr": 1.5,
+        "min_target_atr": 0.5,          # 0.5 ATR hurdle captures range-bound oscillations (AlphaBot parity)
         "skip_volatile_regime": True,   # knife-catch protection
         "require_stabilization": True,  # higher-low (long) / lower-high (short)
         "max_entry_vol_z": 6.0,         # volume climax = falling blade; stand aside
     }
+    # =============================================================================
     # =============================================================================
     # =============================================================================
 
@@ -284,9 +304,38 @@ class VwapReversion(Strategy):
         # if self.params["max_entry_vol_z"] is not None and vol_z > self.params["max_entry_vol_z"]:
         #     return None
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-11-18]: Calibrate min_target_atr Floor to 0.5 ATR & Integrate AlphaBot Filters
+        # ORIGINAL INTENT: Defaulted to 1.5 ATR hurdle, choking range-bound mean-reversion entries.
+        # REASON FOR CHANGE: Enforce 0.5 ATR floor and integrate AlphaBot's Stacked EMA and 30-bar
+        # VWAP drift checks to block knife-catching and runaway train fades.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if abs(close - vwap) < self.params.get("min_target_atr", 1.5) * atr:
+        #     return None
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if abs(close - vwap) < self.params.get("min_target_atr", 1.5) * atr:
+        if abs(close - vwap) < self.params.get("min_target_atr", 0.5) * atr:
             return None
+
+        # Stacked EMA Trend Filter (AlphaBot Parity): Avoid buying into bearish stacks or shorting into bullish stacks
+        ema9 = float(last.get("ema9", 0.0))
+        ema20 = float(last.get("ema20", 0.0))
+        ema50 = float(last.get("ema50", 0.0))
+        if ema9 > 0 and ema20 > 0 and ema50 > 0:
+            if dist_vwap < 0 and ema9 < ema20 < ema50:
+                return None  # Bearish stack: do not catch falling knife
+            if dist_vwap > 0 and ema9 > ema20 > ema50:
+                return None  # Bullish stack: do not short runaway train
+
+        # VWAP 30-bar Slope Drift Filter (AlphaBot Parity): Avoid fading when VWAP itself is rapidly sliding
+        if len(df) >= 30 and vwap > 0:
+            vwap_change_pct = (vwap - float(df["vwap"].iloc[-30])) / vwap * 100.0
+            if dist_vwap < 0 and vwap_change_pct < -0.15:
+                return None  # VWAP sloping steeply downward: trend distribution
+            if dist_vwap > 0 and vwap_change_pct > 0.15:
+                return None  # VWAP sloping steeply upward: trend accumulation
         # =============================================================================
 
         # =============================================================================

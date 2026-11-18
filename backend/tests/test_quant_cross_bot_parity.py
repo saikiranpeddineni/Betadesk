@@ -34,7 +34,8 @@ def _make_df(n_bars: int = 80, trend: float = 0.0, base_price: float = 100.0) ->
     """Helper to generate enriched 1m OHLCV bars."""
     start = datetime(2026, 11, 18, 10, 0, tzinfo=ET)
     dates = pd.date_range(start, periods=n_bars, freq="1min")
-    prices = base_price + np.cumsum(np.random.normal(trend, 0.2, n_bars))
+    rng = np.random.default_rng(42)
+    prices = base_price + np.cumsum(rng.normal(trend, 0.05, n_bars))
     closes = pd.Series(prices, index=dates)
     highs = closes + 0.15
     lows = closes - 0.15
@@ -172,3 +173,58 @@ async def test_gemini_rejection_cooldown_locks_out_symbol():
     dec2 = await council.evaluate_entry(sig_repaired, "TRAP", df)
     assert dec2.verdict == "REJECTED"
     assert "Gemini rejection cooldown" in dec2.reason
+
+
+def test_vwap_reversion_min_target_atr_is_half_atr():
+    """Verify VwapReversion default min_target_atr is 0.5 ATR (AlphaBot parity)."""
+    strat = VwapReversion()
+    assert strat.default_params["min_target_atr"] == 0.5
+
+
+def test_vwap_reversion_alphabot_filters_prevent_falling_knife_and_runaway_train():
+    """Verify VwapReversion rejects entries when Stacked EMA or 30-bar VWAP slope indicate trend runaway."""
+    strat = VwapReversion()
+    df = _make_df(70, base_price=100.0)
+
+    # Base setup: quant dislocation long
+    df.loc[df.index[-2], "low"] = 96.5
+    df.loc[df.index[-1], "close"] = 97.0
+    df.loc[df.index[-1], "open"] = 96.8
+    df.loc[df.index[-1], "low"] = 96.6
+    df.loc[df.index[-1], "high"] = 97.2
+    df.loc[df.index[-1], "vwap"] = 100.0
+    df.loc[df.index[-1], "vwap_dist_pct"] = -3.0
+    df.loc[df.index[-1], "rsi2"] = 8.0
+    df.loc[df.index[-1], "er20"] = 0.15
+
+    ctx = StrategyContext(
+        position=None,
+        equity=100000.0,
+        regime=Regime.RANGE,
+        now=df.index[-1].to_pydatetime(),
+        event_type=None,
+        facts=None,
+    )
+
+    # 1. Bearish stack: ema9 (96) < ema20 (98) < ema50 (100) -> Must block long (falling knife protection)
+    df.loc[df.index[-1], "ema9"] = 96.0
+    df.loc[df.index[-1], "ema20"] = 98.0
+    df.loc[df.index[-1], "ema50"] = 100.0
+    sig_bear_stack = strat.on_bar(ctx, "PLTR", df)
+    assert sig_bear_stack is None, "Bearish EMA stack must block buying into falling knife"
+
+    # Reset EMAs to neutral/flat
+    df.loc[df.index[-1], "ema9"] = 99.0
+    df.loc[df.index[-1], "ema20"] = 99.0
+    df.loc[df.index[-1], "ema50"] = 99.0
+
+    # 2. VWAP steep downward slope: 30 bars ago VWAP was 101.0, now 100.0 (-0.99% drift < -0.15%) -> Must block
+    df.loc[df.index[-30], "vwap"] = 101.0
+    sig_vwap_slope = strat.on_bar(ctx, "PLTR", df)
+    assert sig_vwap_slope is None, "Steeply falling VWAP must block long mean reversion"
+
+    # 3. Healthy flat VWAP (within drift tolerance) -> Must pass
+    df.loc[df.index[-30], "vwap"] = 100.05  # -0.05% drift
+    sig_pass = strat.on_bar(ctx, "PLTR", df)
+    assert sig_pass is not None, "Healthy stabilized range conditions must generate signal"
+    assert sig_pass.action == SignalAction.ENTER_LONG

@@ -31,10 +31,10 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
   CHECK: npm run build --prefix frontend
   EXPECT: built in
 
-- [x] G6: Cross-Bot Parity & Chop Defense: VwapReversion range trigger, zero trend-fade, Sector Correlation Guard, Gemini Rejection Cooldown, and Rsi2Reversion deactivation.
+- [x] G6: Cross-Bot Parity & Chop Defense: VwapReversion range trigger, 0.5 ATR hurdle, Stacked EMA & VWAP slope filters, zero trend-fade, Sector Correlation Guard, Gemini Rejection Cooldown, and Rsi2Reversion deactivation.
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_quant_cross_bot_parity.py -q
-  EXPECT: 5 passed
+  EXPECT: 7 passed
 
 - [x] G7: Full repository backend test suite passes across all test modules with zero regressions.
   CHECK: .venv\Scripts\pytest.exe backend/tests/ -q
-  EXPECT: 331 passed
+  EXPECT: 333 passed
