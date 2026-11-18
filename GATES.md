@@ -8,7 +8,8 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 (3) M1 Engine Hardening and runner decoupling;
 (4) Operational Invariants (zero active daily_halted in engine or risk manager);
 (5) Frontend TypeScript/Vite compilation;
-(6) Full 321-test repository test suite with zero regressions.
+(6) Cross-Bot Parity & Chop Defense (VwapReversion dual-mode range trigger, sector correlation guard, rejection cooldown);
+(7) Full test suite across all test modules with zero regressions.
 
 - [x] G1: 4-Tier Opaque-Box E2E Suite validates R1-R7 interface contracts and scenarios.
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_e2e_opaque_suite.py -q
@@ -30,6 +31,10 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
   CHECK: npm run build --prefix frontend
   EXPECT: built in
 
-- [x] G6: Full repository backend test suite passes across all 23 test modules with zero regressions.
+- [x] G6: Cross-Bot Parity & Chop Defense: VwapReversion range trigger, zero trend-fade, Sector Correlation Guard, Gemini Rejection Cooldown, and Rsi2Reversion deactivation.
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_quant_cross_bot_parity.py -q
+  EXPECT: 5 passed
+
+- [x] G7: Full repository backend test suite passes across all test modules with zero regressions.
   CHECK: .venv\Scripts\pytest.exe backend/tests/ -q
-  EXPECT: 321 passed
+  EXPECT: 331 passed

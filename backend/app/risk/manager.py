@@ -1653,6 +1653,28 @@ class RiskManager:
             )
         # =============================================================================
 
+        # =============================================================================
+        # [ADDED 2026-11-18]: Sector Correlation Guard (Trader-Risk / Trader-Budget)
+        # ORIGINAL INTENT: Allowed unrestricted concurrent positions in the same sector ETF cluster.
+        # REASON FOR CHANGE: On 2026-11-18, Betadesk entered 4 concurrent tech/semiconductor shorts
+        # (XLK, AMAT, MRVL, TQQQ) between 09:45 and 09:51 ET. When the tech sector bounced at 09:53 ET,
+        # all 4 were stopped out within 75 seconds (-$938.38). Enforcing max_correlated_sector_positions
+        # (default 2) eliminates correlated sector wipeouts while preserving diversified multi-sector capacity.
+        # SAFE ROLLBACK: Set max_correlated_sector_positions = 99 to disable.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        from app.risk.sector_map import get_sector_etf
+        sig_sector = get_sector_etf(symbol)
+        if sig_sector:
+            max_sector_pos = getattr(cfg, "max_correlated_sector_positions", 2)
+            same_sector_count = sum(1 for p in ctx.positions if get_sector_etf(p.symbol) == sig_sector)
+            if same_sector_count >= max_sector_pos:
+                return RiskDecision(
+                    False,
+                    f"sector correlation limit reached: {sig_sector} already has {same_sector_count} open positions (max {max_sector_pos})",
+                )
+        # =============================================================================
+
         # 3b. Daily trade cap — hard ceiling regardless of capital remaining
         if ctx.day_trades_today >= cfg.max_daily_trades:
             return RiskDecision(False, f"daily trade cap ({cfg.max_daily_trades}) reached")

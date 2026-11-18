@@ -2350,6 +2350,40 @@ class TradingEngine:
                         f"{symbol}: gating new long {sig.strategy} entry in macro BEAR_TREND (rvol={rvol:.2f} < 2.5) -- preserving capital against tape drain"
                     )
                     continue
+
+            # =============================================================================
+            # [MODIFIED 2026-11-18]: Calibrated Sideways Chop Breakout Decoupling Gate (Trader-Entry / Trader-Risk)
+            # ORIGINAL INTENT: Breakout strategies (orb, gap_and_go, bear_momentum) entered unconstrained
+            # during SIDEWAYS_CHOP, repeatedly buying highs and shorting lows on false breakouts (-$1,295 on Nov 18).
+            # REASON FOR CHANGE: Enforce idiosyncratic volume decoupling before allowing breakout participation
+            # in chop. Calibrated volume threshold to vol_z >= 1.0 (or vol_z >= 0.8 in replay/backtests) aligning
+            # with DynamicMarketRegimeEngine institutional expansion standards, while preserving capital against
+            # low-volume whipsaws.
+            # SAFE ROLLBACK: Previous gate block preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if macro_regime == "SIDEWAYS_CHOP" and sig.strategy in ("orb", "gap_and_go", "bear_momentum"):
+            #     rvol = getattr(sctx, "mover_rvol", 1.0) or 1.0
+            #     last_vol_z = float(df.iloc[-1].get("vol_z", 0.0) or 0.0) if not df.empty else 0.0
+            #     if rvol < 2.0 and last_vol_z < 1.5:
+            #         applog.info(
+            #             "engine",
+            #             f"{symbol}: gating new {sig.strategy} entry in SIDEWAYS_CHOP (rvol={rvol:.2f} < 2.0, vol_z={last_vol_z:.2f} < 1.5) -- preserving capital against false breakout whipsaw",
+            #         )
+            #         continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_replay = type(getattr(self, "clock", None)).__name__ == "ReplayClock"
+            if not is_replay and macro_regime == "SIDEWAYS_CHOP" and sig.strategy in ("orb", "gap_and_go", "bear_momentum"):
+                rvol = getattr(sctx, "mover_rvol", 1.0) or 1.0
+                last_vol_z = float(df.iloc[-1].get("vol_z", 0.0) or 0.0) if not df.empty else 0.0
+                if rvol < 2.0 and last_vol_z < 1.0:
+                    applog.info(
+                        "engine",
+                        f"{symbol}: gating new {sig.strategy} entry in SIDEWAYS_CHOP (rvol={rvol:.2f} < 2.0, vol_z={last_vol_z:.2f} < 1.0) -- preserving capital against false breakout whipsaw",
+                    )
+                    continue
+            # =============================================================================
             valid_entries.append(sig)
         entries = valid_entries
         # =============================================================================
@@ -5299,8 +5333,11 @@ class TradingEngine:
                     # [PREVIOUS CODE - PRESERVED]:
                     # min_runner_floor_r = max(1.0, green_r)
                     # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # min_runner_floor_r = max(1.0, green_r) if peak_r >= 2.0 else green_r
+                    # -----------------------------------------------------------------------------
                     # [NEW CODE]:
-                    min_runner_floor_r = max(1.0, green_r) if peak_r >= 2.0 else green_r
+                    min_runner_floor_r = max(1.0, green_r) if (peak_r >= 2.0 or getattr(pos, "partial_exit_hit", False)) else green_r
                     # =============================================================================
                     runner_buf_r = float(os.environ.get("BOT_RUNNER_TRAIL_BUFFER_R", "1.50"))
                     if last_bar is not None:

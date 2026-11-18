@@ -1,0 +1,174 @@
+"""Tests for Cross-Bot Parity & Chop Defense Enhancements (/unlazy /day-trader-skill /trader-skill).
+
+Validates:
+1. VwapReversion dual-mode event & quantitative trigger in Regime.RANGE.
+2. VwapReversion strict zero-weight in TREND_UP and TREND_DOWN (no trend-fading).
+3. Sector Correlation Guard (max 2 positions per sector ETF cluster).
+4. Gemini Agent Symbol Rejection Cooldown (15-minute lockout).
+5. Rsi2Reversion disabled by default to eliminate high-frequency churn.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.ai.gemini_agent import GeminiAgentCouncil, GeminiDecision
+from app.core.clock import MarketClock
+from app.core.domain import OrderSide, Position, Regime, Signal, SignalAction
+from app.risk.manager import AccountContext, RiskConfig, RiskManager
+from app.risk.sector_map import get_sector_etf
+from app.strategies.base import REGISTRY, StrategyContext
+from app.strategies.reversal import VwapReversion
+from app.strategies.rsi_reversion import Rsi2Reversion
+
+ET = ZoneInfo("America/New_York")
+UTC = timezone.utc
+
+
+def _make_df(n_bars: int = 80, trend: float = 0.0, base_price: float = 100.0) -> pd.DataFrame:
+    """Helper to generate enriched 1m OHLCV bars."""
+    start = datetime(2026, 11, 18, 10, 0, tzinfo=ET)
+    dates = pd.date_range(start, periods=n_bars, freq="1min")
+    prices = base_price + np.cumsum(np.random.normal(trend, 0.2, n_bars))
+    closes = pd.Series(prices, index=dates)
+    highs = closes + 0.15
+    lows = closes - 0.15
+    opens = closes.shift(1).fillna(closes.iloc[0])
+    volumes = pd.Series(50000.0, index=dates)
+
+    cum_vol = volumes.cumsum()
+    cum_pv = (closes * volumes).cumsum()
+    vwap = cum_pv / cum_vol
+    vwap_dist_pct = (closes / vwap - 1.0) * 100.0
+
+    df = pd.DataFrame(
+        {
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": volumes,
+            "vwap": vwap,
+            "vwap_dist_pct": vwap_dist_pct,
+            "atr14": 0.50,
+            "er20": 0.15,  # Non-trending tape
+            "rsi2": 50.0,
+            "vol_z": 0.2,
+            "ema9": vwap,
+            "ema20": vwap,
+            "ema50": vwap,
+        },
+        index=dates,
+    )
+    return df
+
+
+def test_rsi2_reversion_disabled_by_default():
+    """Verify rsi2_reversion has enabled_by_default = False to eliminate high-frequency bleed."""
+    assert getattr(Rsi2Reversion, "enabled_by_default", True) is False
+
+
+def test_vwap_reversion_regime_weights_zero_on_trends():
+    """Verify VwapReversion strictly zeroes weights in TREND_UP and TREND_DOWN to prevent trend-fading."""
+    weights = VwapReversion.regime_weights
+    assert weights[Regime.TREND_UP] == 0.0
+    assert weights[Regime.TREND_DOWN] == 0.0
+    assert weights[Regime.RANGE] >= 1.30
+
+
+def test_vwap_reversion_triggers_on_quant_dislocation_in_range():
+    """Verify VwapReversion triggers on quantitative Z-score + RSI2 exhaustion in Regime.RANGE."""
+    strat = VwapReversion()
+    df = _make_df(70, base_price=100.0)
+
+    df.loc[df.index[-2], "low"] = 96.5
+    df.loc[df.index[-1], "close"] = 97.0
+    df.loc[df.index[-1], "open"] = 96.8
+    df.loc[df.index[-1], "low"] = 96.6
+    df.loc[df.index[-1], "high"] = 97.2
+    df.loc[df.index[-1], "vwap"] = 100.0
+    df.loc[df.index[-1], "vwap_dist_pct"] = -3.0
+    df.loc[df.index[-1], "rsi2"] = 8.0
+    df.loc[df.index[-1], "er20"] = 0.15
+
+    ctx = StrategyContext(
+        position=None,
+        equity=100000.0,
+        regime=Regime.RANGE,
+        now=df.index[-1].to_pydatetime(),
+        event_type=None,
+        facts=None,
+    )
+
+    sig = strat.on_bar(ctx, "PLTR", df)
+    assert sig is not None, "Quantitative VWAP dislocation must fire in Regime.RANGE without requiring event_type"
+    assert sig.action == SignalAction.ENTER_LONG
+    assert sig.take_profit == 100.0
+
+
+def test_sector_correlation_guard_enforces_max_positions():
+    """Verify RiskManager rejects entry when max_correlated_sector_positions is reached."""
+    cfg = RiskConfig(max_correlated_sector_positions=2, max_open_positions=10)
+    clock = MarketClock()
+    rm = RiskManager(cfg, clock)
+
+    # Two existing semiconductor positions (SOXX cluster)
+    pos1 = Position(symbol="NVDA", qty=10, avg_entry_price=120.0, market_price=120.0)
+    pos2 = Position(symbol="AMD", qty=15, avg_entry_price=150.0, market_price=150.0)
+
+    # Context with 2 SOXX positions open
+    ctx = AccountContext(
+        equity=100_000.0,
+        cash=80_000.0,
+        positions=[pos1, pos2],
+        day_pnl=0.0,
+        session_start_equity=100_000.0,
+        peak_equity=100_000.0,
+        day_trades_today=2,
+    )
+
+    df = _make_df(40, base_price=80.0)
+    # 15:30 UTC is 10:30 ET (regular market hours)
+    now_dt = datetime(2026, 11, 18, 15, 30, tzinfo=UTC)
+
+    # 1. Candidate 3 in same SOXX sector (AMAT) -> Must be rejected
+    sig_amat = Signal(symbol="AMAT", action=SignalAction.ENTER_SHORT, confidence=0.75, price=80.0, stop_loss=80.80, strategy="orb")
+    dec_amat = rm.evaluate_entry(sig_amat, ctx, df, now=now_dt)
+    assert dec_amat.approved is False
+    assert "sector correlation limit reached: SOXX" in dec_amat.reason
+
+    # 2. Candidate in different sector (CAT -> XLI) -> Must pass
+    sig_cat = Signal(symbol="CAT", action=SignalAction.ENTER_SHORT, confidence=0.75, price=80.0, stop_loss=80.80, strategy="orb")
+    dec_cat = rm.evaluate_entry(sig_cat, ctx, df, now=now_dt)
+    assert dec_cat.approved is True, f"Distinct sector entry should be approved, got: {dec_cat.reason}"
+
+
+@pytest.mark.asyncio
+async def test_gemini_rejection_cooldown_locks_out_symbol():
+    """Verify that a rejected symbol is placed on 15-minute cooldown and immediately blocked."""
+    council = GeminiAgentCouncil(api_key=None, enabled=True)
+
+    # Micro-stop below 0.40% triggers deterministic micro-stop rejection
+    sig = Signal(symbol="TRAP", action=SignalAction.ENTER_LONG, confidence=0.70, price=100.0, stop_loss=99.85, strategy="orb")
+    df = _make_df(40, base_price=100.0)
+    df.loc[df.index[-1], "close"] = 100.0
+
+    # 1. First evaluation: Deterministic council rejects for micro-stop fragility
+    dec1 = await council.evaluate_entry(sig, "TRAP", df)
+    assert dec1.verdict == "REJECTED"
+    assert "Micro-stop fragility" in dec1.reason or "too narrow" in dec1.reason
+
+    # Verify TRAP is recorded on rejection cooldown
+    assert "TRAP" in council._symbol_rejection_cooldown
+    assert council._symbol_rejection_cooldown["TRAP"] > 0
+
+    # 2. Immediate re-evaluation: Must be rejected on cooldown in 0.00s
+    sig_repaired = Signal(symbol="TRAP", action=SignalAction.ENTER_LONG, confidence=0.70, price=100.0, stop_loss=99.0, strategy="orb")
+    dec2 = await council.evaluate_entry(sig_repaired, "TRAP", df)
+    assert dec2.verdict == "REJECTED"
+    assert "Gemini rejection cooldown" in dec2.reason

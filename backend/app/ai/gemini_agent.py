@@ -110,6 +110,16 @@ class GeminiAgentCouncil:
         self._model_cooldown: dict[str, float] = {}
         self._last_circuit_log_ts: float = 0.0
         # =============================================================================
+        # [ADDED 2026-11-18]: Symbol Rejection Cooldown (Trader-Risk / Gemini Agent)
+        # ORIGINAL INTENT: No symbol-level rejection cooldown existed; symbols rejected by Gemini
+        # or deterministic quant safety invariants could re-trigger 2-3 minutes later.
+        # REASON FOR CHANGE: Enforce 15-minute cooldown on rejected symbols to eliminate repeat entry churn.
+        # SAFE ROLLBACK: Remove _symbol_rejection_cooldown.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self._symbol_rejection_cooldown: dict[str, float] = {}
+        # =============================================================================
+        # =============================================================================
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -305,11 +315,51 @@ class GeminiAgentCouncil:
                 recommended_size_multiplier=1.0,
             )
 
+        # =============================================================================
+        # [MODIFIED 2026-11-18]: Bar-Timestamp Aware Symbol Rejection Cooldown Check
+        # ORIGINAL INTENT: Re-evaluated rejected symbols on every incoming tick.
+        # REASON FOR CHANGE: Enforce 15-minute lockout on rejected symbols to eliminate repeat entry churn.
+        # Uses bar-timestamp (df.index[-1].timestamp()) so cooldowns advance accurately in both live market
+        # time and historical backtest replays (preventing 25-second replays from locking out 5 days).
+        # SAFE ROLLBACK: Previous wall-clock implementation preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # sym_upper = symbol.upper()
+        # now_ts = time.time()
+        # cooldown_expiry = self._symbol_rejection_cooldown.get(sym_upper, 0.0)
+        # if now_ts < cooldown_expiry:
+        #     remaining_s = int(cooldown_expiry - now_ts)
+        #     return GeminiDecision(
+        #         verdict="REJECTED",
+        #         confidence=0.85,
+        #         trap_risk="HIGH",
+        #         reason=f"{sym_upper} on Gemini rejection cooldown ({remaining_s}s remaining) -- avoiding re-entry on rejected setup",
+        #         recommended_size_multiplier=0.0,
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        sym_upper = symbol.upper()
+        now_ts = df.index[-1].timestamp() if (df is not None and not df.empty and hasattr(df.index[-1], "timestamp")) else time.time()
+        cooldown_expiry = self._symbol_rejection_cooldown.get(sym_upper, 0.0)
+        if now_ts < cooldown_expiry:
+            remaining_s = int(cooldown_expiry - now_ts)
+            return GeminiDecision(
+                verdict="REJECTED",
+                confidence=0.85,
+                trap_risk="HIGH",
+                reason=f"{sym_upper} on Gemini rejection cooldown ({remaining_s}s remaining) -- avoiding re-entry on rejected setup",
+                recommended_size_multiplier=0.0,
+            )
+        # =============================================================================
+
         # If no Gemini API key configured, use deterministic local quant council directly
         if not self.api_key:
-            return self._deterministic_evaluate_entry(
+            dec = self._deterministic_evaluate_entry(
                 signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
             )
+            if dec.verdict == "REJECTED":
+                self._symbol_rejection_cooldown[sym_upper] = now_ts + 900.0
+            return dec
 
         try:
             # Extract technical telemetry from dataframe
@@ -524,7 +574,7 @@ class GeminiAgentCouncil:
         except (TypeError, ValueError):
             clean_equity = 100_000.0
 
-        return self._deterministic_evaluate_entry(
+        res = self._deterministic_evaluate_entry(
             signal=signal,
             symbol=resolved_symbol,
             df=resolved_df,
@@ -533,6 +583,10 @@ class GeminiAgentCouncil:
             spy_vwap_bias=resolved_vwap_bias,
             prior_ticker_loss=clean_loss,
         )
+        if res.verdict == "REJECTED":
+            now_ts = resolved_df.index[-1].timestamp() if (resolved_df is not None and not resolved_df.empty and hasattr(resolved_df.index[-1], "timestamp")) else time.time()
+            self._symbol_rejection_cooldown[resolved_symbol.upper()] = now_ts + 900.0
+        return res
         # =============================================================================
 
     def _deterministic_evaluate_entry(

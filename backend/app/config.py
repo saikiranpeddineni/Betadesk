@@ -62,6 +62,15 @@ class RiskConfig(BaseModel):
     max_position_pct: float = Field(35.0, ge=0.01, le=500.0)
     max_open_positions: int = Field(4, ge=1, le=10000)
     # =============================================================================
+    # [ADDED 2026-11-18]: Sector Correlation Guard Capacity Limit (Trader-Risk)
+    # ORIGINAL INTENT: No sector capacity ceiling existed; allowed unlimited concurrent trades in same sector.
+    # REASON FOR CHANGE: Enforces max 2 concurrent positions per sector ETF cluster to prevent correlated wipeouts.
+    # SAFE ROLLBACK: Set max_correlated_sector_positions = 99 to disable.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    max_correlated_sector_positions: int = Field(2, ge=1, le=100, description="Max concurrent open positions in the same sector ETF cluster")
+    # =============================================================================
+    # =============================================================================
     # [MODIFIED 2026-11-11]: Strategy Expectancy Risk Multipliers Configuration
     # ORIGINAL INTENT: Sizing was uniform across all strategies.
     # REASON FOR CHANGE: Expose configurable strategy risk multipliers to channel capital to proven edges.

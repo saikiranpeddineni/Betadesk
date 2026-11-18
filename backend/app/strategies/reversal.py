@@ -85,12 +85,31 @@ class VwapReversion(Strategy):
     # =============================================================================
 
     from app.core.domain import Regime
+    # =============================================================================
+    # [MODIFIED 2026-11-18]: Strict Zero-Tolerance for Fading Active Trends (AlphaBot Lesson)
+    # ORIGINAL INTENT: Allowed 0.40 weight in TREND_UP and TREND_DOWN for extreme exhaustion fades.
+    # REASON FOR CHANGE: Forensic audit across 66 sessions proved fading runaway trends caused catastrophic
+    # drawdowns in AlphaBot (-$15,183 on SOXX on Nov 06, -$1,161 on Nov 17). Setting weights to 0.0 in
+    # TREND_UP and TREND_DOWN guarantees Betadesk NEVER steps in front of runaway freight trains,
+    # while boosting weight to 1.40 in Regime.RANGE to dominate range-bound oscillation profits.
+    # SAFE ROLLBACK: Previous regime_weights preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # regime_weights: dict[Regime, float] = {
+    #     Regime.TREND_UP: 0.40,
+    #     Regime.TREND_DOWN: 0.40,
+    #     Regime.RANGE: 1.30,
+    #     Regime.VOLATILE: 0.50,
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     regime_weights: dict[Regime, float] = {
-        Regime.TREND_UP: 0.40,    # Permit extreme exhaustion fades
-        Regime.TREND_DOWN: 0.40,  # Permit extreme exhaustion fades
-        Regime.RANGE: 1.30,      # Mean reversion thrives in range-bound chop
-        Regime.VOLATILE: 0.50,   # Selective in volatile market conditions
+        Regime.TREND_UP: 0.0,     # Zero weight: NEVER fade trend-up market
+        Regime.TREND_DOWN: 0.0,   # Zero weight: NEVER fade trend-down market
+        Regime.RANGE: 1.40,       # Primary sweet spot: mean reversion thrives in range chop
+        Regime.VOLATILE: 0.0,     # Zero weight: Stand aside during volatile shocks
     }
+    # =============================================================================
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
@@ -102,8 +121,22 @@ class VwapReversion(Strategy):
         self._traded.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
-        if df.empty or ctx.event_type is None or ctx.facts is None:
+        # =============================================================================
+        # [MODIFIED 2026-11-18]: Support Dual Event & Quantitative VWAP Reversion Trigger
+        # ORIGINAL INTENT: Required ctx.event_type and ctx.facts to be non-None, blocking execution
+        # when event detector did not emit a classified EventType.
+        # REASON FOR CHANGE: Allow standalone quantitative VWAP mean-reversion (Z-score + RSI2)
+        # to evaluate even if external event classification is absent.
+        # SAFE ROLLBACK: Original check preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if df.empty or ctx.event_type is None or ctx.facts is None:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if df.empty:
             return None
+        # =============================================================================
 
         last = df.iloc[-1]
         close = float(last["close"])
@@ -162,21 +195,38 @@ class VwapReversion(Strategy):
         # --- Entry Logic ---
 
         # =============================================================================
-        # [MODIFIED 2026-10-16]: Gate Reversal Strategy Against Trending Regimes
-        # ORIGINAL INTENT: Entered reversals on EventType.REVERSAL regardless of trend regime.
-        # REASON FOR CHANGE: Counter-trend fades into directional momentum thrusts (Regime.TREND_UP /
-        # Regime.TREND_DOWN) lost 6 out of 6 trades (-$1,287.65). Mean reversion edge exists
-        # exclusively in Regime.RANGE.
-        # SAFE ROLLBACK: Previous lines preserved below.
+        # [MODIFIED 2026-11-18]: Dual-Mode Event & Quantitative VWAP Reversion Trigger (AlphaBot Edge)
+        # ORIGINAL INTENT: Only process REVERSAL events (if ctx.event_type != EventType.REVERSAL: return None).
+        # REASON FOR CHANGE: AlphaBot Master captured +$224.77 on Nov 18 using mathematical VWAP Z-score
+        # and RSI(2) exhaustion without requiring external EventType.REVERSAL classification.
+        # Permitting either confirmed EventType.REVERSAL OR quantitative Z-score >= 2.0 with RSI(2)
+        # exhaustion unlocks high-expectancy range-bound mean-reversion trades across chop days.
+        # SAFE ROLLBACK: Previous strict event_type check preserved below as comments.
         # -----------------------------------------------------------------------------
         # [PREVIOUS CODE - PRESERVED]:
-        # # Only process REVERSAL events
         # if ctx.event_type != EventType.REVERSAL:
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        # Only process REVERSAL events
-        if ctx.event_type != EventType.REVERSAL:
+        has_reversal_event = (ctx.event_type == EventType.REVERSAL)
+        # Quantitative Z-score check
+        from app.indicators.ta import rolling_zscore
+        has_quant_setup = False
+        z_val = 0.0
+        if len(df) >= 60 and "vwap_dist_pct" in df.columns:
+            z_series = rolling_zscore(df["vwap_dist_pct"], 60)
+            if not z_series.empty and pd.notna(z_series.iloc[-1]):
+                z_val = float(z_series.iloc[-1])
+                rsi2_val = float(last.get("rsi2", 50.0))
+                er_val = float(last.get("er20", 0.0))
+                # Trigger when stretched >= 2.0 sigma with RSI2 confirmation in non-trending tape (er20 <= 0.32)
+                if er_val <= 0.32:
+                    if z_val <= -2.0 and rsi2_val <= 15.0 and close < float(last.get("vwap", close)):
+                        has_quant_setup = True
+                    elif z_val >= 2.0 and rsi2_val >= 85.0 and close > float(last.get("vwap", close)):
+                        has_quant_setup = True
+
+        if not (has_reversal_event or has_quant_setup):
             return None
         # =============================================================================
         # [MODIFIED 2026-10-30]: Strict Regime.RANGE Confinement for VwapReversion
@@ -214,7 +264,7 @@ class VwapReversion(Strategy):
 
         atr = float(last.get("atr14", close * 0.01))
         vwap = float(last.get("vwap", close))
-        dist_vwap = ctx.facts.distance_from_vwap_pct
+        dist_vwap = ctx.facts.distance_from_vwap_pct if ctx.facts is not None else ((close / vwap - 1.0) * 100.0 if vwap else 0.0)
 
         # =============================================================================
         # [MODIFIED 2026-10-13]: Restore 51cb247 Standard min_target_atr (0.5 ATR) Floor

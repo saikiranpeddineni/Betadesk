@@ -19,6 +19,17 @@ from app.strategies.entry_intelligence import _entry_location_assessment
 class Rsi2Reversion(Strategy):
     name = "rsi2_reversion"
     description = "Buy RSI(2) panic dips inside an intact intraday uptrend"
+    # =============================================================================
+    # [MODIFIED 2026-11-18]: Disable Rsi2Reversion by Default (Bleed Elimination)
+    # ORIGINAL INTENT: Enabled by default, generated 290 trades and -$3,594.56 loss in Betadesk.
+    # REASON FOR CHANGE: Forensic audit proved rsi2_reversion churns high trade frequency with negative
+    # expectancy. In Betadesk-Peak it was dormant (only 1 trade). Setting enabled_by_default = False
+    # eliminates -$3,594 in bleed and commission drag while preserving strategy code for manual activation.
+    # SAFE ROLLBACK: Set enabled_by_default = True.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enabled_by_default: bool = False
+    # =============================================================================
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.00,
