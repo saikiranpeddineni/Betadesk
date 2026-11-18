@@ -239,3 +239,46 @@ def test_bb_squeeze_alphabot_compression_parity():
     assert params["reward_risk"] == 2.5, "Must target 2.5R high-margin expansion"
     assert params["min_minutes_since_open"] == 15, "Must allow 15m opening range establishment"
 
+def test_bb_squeeze_alphabot_safeguards_and_profit_floor():
+    """Verify bb_squeeze enforces penny stock floor, anti-falling knife, and 3.5% profit target floor."""
+    from app.strategies.bb_squeeze import BollingerBandSqueeze
+    from tests.test_strategy_upgrades import _squeeze_seq
+
+    strat = BollingerBandSqueeze(params={"width_percentile_threshold": 0.95})
+    df = _squeeze_seq()
+    now_dt = datetime(2026, 1, 6, 16, 0, tzinfo=UTC)
+
+    # 1. Normal sequence: length 129 emits long signal with >= 3.5% target floor
+    ctx = StrategyContext(position=None, equity=100_000.0, regime=Regime.RANGE, now=now_dt)
+    sig1 = strat.on_bar(ctx, "SLS", df.iloc[:128])
+    assert sig1 is None, "First breakout bar only sets event"
+
+    sig2 = strat.on_bar(ctx, "SLS", df.iloc[:129])
+    assert sig2 is not None and sig2.action == SignalAction.ENTER_LONG
+    # Verify profit target floor >= 3.5%
+    entry_p = float(df.iloc[-1]["close"])
+    assert sig2.scale_out_target >= round(entry_p * 1.035, 4)
+
+    # 2. Penny stock rejection (< $5.0)
+    strat.reset()
+    df_penny = df.copy()
+    df_penny["close"] = df_penny["close"] * 0.03  # $3.00 stock
+    df_penny["open"] = df_penny["open"] * 0.03
+    df_penny["high"] = df_penny["high"] * 0.03
+    df_penny["low"] = df_penny["low"] * 0.03
+    df_penny["vwap"] = df_penny["vwap"] * 0.03
+    df_penny["bb_upper"] = df_penny["bb_upper"] * 0.03
+    df_penny["bb_lower"] = df_penny["bb_lower"] * 0.03
+    df_penny["bb_mid"] = df_penny["bb_mid"] * 0.03
+    strat.on_bar(ctx, "PENNY", df_penny.iloc[:128])
+    sig_penny = strat.on_bar(ctx, "PENNY", df_penny.iloc[:129])
+    assert sig_penny is None, "Penny stock (< $5.0) must be rejected by bb_squeeze"
+
+    # 3. Anti-falling knife rejection (close < VWAP)
+    strat.reset()
+    df_falling = df.copy()
+    df_falling.loc[df_falling.index[-1], "vwap"] = 105.0  # VWAP far above price
+    strat.on_bar(ctx, "FALL", df.iloc[:128])
+    sig_falling = strat.on_bar(ctx, "FALL", df_falling.iloc[:129])
+    assert sig_falling is None, "Breakout below VWAP must be blocked as a falling knife"
+

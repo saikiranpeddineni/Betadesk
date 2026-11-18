@@ -93,6 +93,10 @@ class BollingerBandSqueeze(Strategy):
         "vol_z_min": 1.0,                    # AlphaBot standard: institutional volume expansion
         "atr_stop_mult": 2.0,
         "reward_risk": 2.5,                  # AlphaBot standard: 2.5R target expansion
+        "min_profit_pct": 0.035,             # AlphaBot standard: 3.5% minimum profit target floor
+        "breakout_buffer_atr": 0.2,          # AlphaBot standard: 0.2 ATR buffer against wick fakeouts
+        "min_target_atr": 0.5,               # AlphaBot standard: economic gate (target >= 0.5 ATR)
+        "min_price": 5.0,                    # AlphaBot standard: reject microcaps/penny stocks
         "use_trend_filter": True,
         "min_minutes_since_open": 15,        # 15m established range
         "block_lunch": False,
@@ -251,19 +255,70 @@ class BollingerBandSqueeze(Strategy):
         pct_rank = width_series.rolling(lb_eff + 1).rank(pct=True)
         squeeze_recent = bool((pct_rank.iloc[-5:] <= p["width_percentile_threshold"] + 0.01).any())
 
+        # =============================================================================
+        # [MODIFIED 2026-11-19]: Breakout Buffer ATR (0.2 ATR) to Kill Head-Fake Wick Tags (AlphaBot Parity)
+        # ORIGINAL INTENT: Raw crossing over bb_upper/bb_lower fired on single-cent wick tags.
+        # REASON FOR CHANGE: AlphaBot Master requires close to clear bb_upper + 0.2*ATR to eliminate false wick touches.
+        # SAFE ROLLBACK: Set breakout_buffer_atr = 0.0 in params.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if squeeze_recent:
+        #     crossed_up = prev["close"] <= prev["bb_upper"] and close > last["bb_upper"]
+        #     crossed_down = prev["close"] >= prev["bb_lower"] and close < last["bb_lower"]
+        #     if crossed_up and vol_z >= p["vol_z_min"]:
+        #         self._set_event(symbol, "long", current_ts, None)
+        #     if crossed_down and vol_z >= p["vol_z_min"]:
+        #         self._set_event(symbol, "short", current_ts, None)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        buf_atr = float(p.get("breakout_buffer_atr", 0.2)) * atr
         if squeeze_recent:
-            crossed_up = prev["close"] <= prev["bb_upper"] and close > last["bb_upper"]
-            crossed_down = prev["close"] >= prev["bb_lower"] and close < last["bb_lower"]
+            crossed_up = prev["close"] <= (prev["bb_upper"] + buf_atr) and close > (last["bb_upper"] + buf_atr)
+            crossed_down = prev["close"] >= (prev["bb_lower"] - buf_atr) and close < (last["bb_lower"] - buf_atr)
             if crossed_up and vol_z >= p["vol_z_min"]:
                 self._set_event(symbol, "long", current_ts, None)
             if crossed_down and vol_z >= p["vol_z_min"]:
                 self._set_event(symbol, "short", current_ts, None)
+        # =============================================================================
 
         confirmed_long = self._check_and_consume_event(symbol, "long", current_ts, window)
         confirmed_short = self._check_and_consume_event(symbol, "short", current_ts, window)
 
         if not confirmed_long and not confirmed_short:
             return None
+
+        # =============================================================================
+        # [MODIFIED 2026-11-19]: Penny Stock Filter & Anti-Counter-Trend Protection (AlphaBot Parity)
+        # ORIGINAL INTENT: Squeeze entries lacked price floor and session open / VWAP alignment.
+        # REASON FOR CHANGE: AlphaBot audit proved buying squeezes below VWAP or session open results
+        # in severe drawdowns (falling knife). Enforce: price >= $5.0, long >= VWAP & open, short <= VWAP & open.
+        # SAFE ROLLBACK: Remove price and session open checks.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if close < float(p.get("min_price", 5.0)):
+            return None
+
+        vwap_px = float(last.get("vwap", 0.0))
+        session_open = float(df["open"].iloc[0]) if ("open" in df.columns and len(df) > 0) else None
+        is_gainer = getattr(ctx, "mover_bias", None) == "gainer" or getattr(ctx, "is_gainer", False)
+        is_loser = getattr(ctx, "mover_bias", None) == "loser" or getattr(ctx, "is_loser", False)
+
+        if confirmed_long:
+            if vwap_px > 0 and close < vwap_px:
+                return None
+            if session_open is not None and close < session_open:
+                return None
+            if is_loser:
+                return None
+
+        if confirmed_short:
+            if vwap_px > 0 and close > vwap_px:
+                return None
+            if session_open is not None and close > session_open:
+                return None
+            if is_gainer:
+                return None
+        # =============================================================================
 
         # Institutional Macro Alignment: Never confirm long squeeze breakout when SPY is in confirmed downtrend below VWAP
         if confirmed_long and getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
@@ -316,11 +371,63 @@ class BollingerBandSqueeze(Strategy):
 
         confidence = min(0.85, 0.55 + 0.08 * max(0.0, vol_z))
 
+        # =============================================================================
+        # [MODIFIED 2026-11-19]: High-Margin Profit Floor (>= 3.5%) & Economic Gate (AlphaBot Parity)
+        # ORIGINAL INTENT: scale_out_target was strictly 2.0R/2.5R without percentage floor or economic gate.
+        # REASON FOR CHANGE: AlphaBot enforces a minimum profit margin floor (min_profit_pct: 0.035) so targets
+        # yield >= 3.5% gain, plus min_target_atr: 0.5 to prevent uneconomic churn on sub-ATR spreads.
+        # SAFE ROLLBACK: Original signal emission preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if confirmed_long:
+        #     is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.BUY, max_stretch_atr=3.5)
+        #     if not is_sound:
+        #         return None
+        #     stop = close - p["atr_stop_mult"] * atr
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_LONG,
+        #         confidence=confidence,
+        #         strategy=self.name,
+        #         reason=f"BB Squeeze breakout up confirmed (vol z {vol_z:.1f})",
+        #         price=close,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close + p["reward_risk"] * (close - stop), 4),
+        #         trail_stop_dist=round(close - stop, 4),
+        #     )
+        #
+        # if confirmed_short:
+        #     is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.SELL, max_stretch_atr=3.5)
+        #     if not is_sound:
+        #         return None
+        #     stop = close + p["atr_stop_mult"] * atr
+        #     return Signal(
+        #         symbol=symbol,
+        #         action=SignalAction.ENTER_SHORT,
+        #         confidence=confidence,
+        #         strategy=self.name,
+        #         reason=f"BB Squeeze breakout down confirmed (vol z {vol_z:.1f})",
+        #         price=close,
+        #         stop_loss=round(stop, 4),
+        #         scale_out_target=round(close - p["reward_risk"] * (stop - close), 4),
+        #         trail_stop_dist=round(stop - close, 4),
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if confirmed_long:
             is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.BUY, max_stretch_atr=3.5)
             if not is_sound:
                 return None
             stop = close - p["atr_stop_mult"] * atr
+            rr = float(p.get("reward_risk", 2.5))
+            min_profit_pct = float(p.get("min_profit_pct", 0.035))
+            calc_target = close + rr * (close - stop)
+            target = max(calc_target, close * (1.0 + min_profit_pct))
+
+            min_t_atr = float(p.get("min_target_atr", 0.5))
+            if min_t_atr > 0 and (target - close) < min_t_atr * atr:
+                return None
+
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -329,7 +436,7 @@ class BollingerBandSqueeze(Strategy):
                 reason=f"BB Squeeze breakout up confirmed (vol z {vol_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
-                scale_out_target=round(close + p["reward_risk"] * (close - stop), 4),
+                scale_out_target=round(target, 4),
                 trail_stop_dist=round(close - stop, 4),
             )
 
@@ -338,6 +445,15 @@ class BollingerBandSqueeze(Strategy):
             if not is_sound:
                 return None
             stop = close + p["atr_stop_mult"] * atr
+            rr = float(p.get("reward_risk", 2.5))
+            min_profit_pct = float(p.get("min_profit_pct", 0.035))
+            calc_target = close - rr * (stop - close)
+            target = min(calc_target, close * (1.0 - min_profit_pct))
+
+            min_t_atr = float(p.get("min_target_atr", 0.5))
+            if min_t_atr > 0 and (close - target) < min_t_atr * atr:
+                return None
+
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
@@ -346,8 +462,9 @@ class BollingerBandSqueeze(Strategy):
                 reason=f"BB Squeeze breakout down confirmed (vol z {vol_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
-                scale_out_target=round(close - p["reward_risk"] * (stop - close), 4),
+                scale_out_target=round(target, 4),
                 trail_stop_dist=round(stop - close, 4),
             )
+        # =============================================================================
 
         return None

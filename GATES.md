@@ -9,7 +9,8 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 (4) Operational Invariants (zero active daily_halted in engine or risk manager);
 (5) Frontend TypeScript/Vite compilation;
 (6) Cross-Bot Parity & Chop Defense (VwapReversion dual-mode range trigger, sector correlation guard, rejection cooldown);
-(7) Full test suite across all test modules with zero regressions.
+(7) Full test suite across all test modules with zero regressions;
+(8) AlphaBot Institutional BB Squeeze Parity (0.15 percentile coil, 1.0 vol_z, 0.2 ATR buffer, $5 price floor, anti-falling knife, 3.5% minimum profit floor, 0.5 ATR economic gate).
 
 - [x] G1: 4-Tier Opaque-Box E2E Suite validates R1-R7 interface contracts and scenarios.
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_e2e_opaque_suite.py -q
@@ -33,8 +34,12 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 
 - [x] G6: Cross-Bot Parity & Chop Defense: VwapReversion range trigger, 0.5 ATR hurdle, Stacked EMA & VWAP slope filters, zero trend-fade, Sector Correlation Guard, Gemini Rejection Cooldown, and Rsi2Reversion deactivation.
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_quant_cross_bot_parity.py -q
-  EXPECT: 7 passed
+  EXPECT: 9 passed
 
 - [x] G7: Full repository backend test suite passes across all test modules with zero regressions.
   CHECK: .venv\Scripts\pytest.exe backend/tests/ -q
-  EXPECT: 333 passed
+  EXPECT: 335 passed
+
+- [x] G8: AlphaBot bb_squeeze parity with 15th percentile coil, institutional volume expansion, 0.2 ATR buffer, $5 price floor, anti-falling knife, and 3.5% profit target floor.
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_quant_cross_bot_parity.py -k "bb_squeeze" -q
+  EXPECT: 2 passed

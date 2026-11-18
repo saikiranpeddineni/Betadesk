@@ -1,7 +1,7 @@
 {
-  "_comment": "Version-controlled preset. Synthesized Best of All 3 (Alpha-Bot + Betadesk + Peak).",
+  "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
   "version": "1.0",
-  "updated_at": "2026-11-02T18:30:00.000000+00:00",
+  "updated_at": "2026-11-18T20:22:28.539504+00:00",
   "mode": "paper",
   "risk_config": {
     "entry_order_type": "market",
@@ -155,7 +155,11 @@
         "min_minutes_since_open": 15,
         "block_lunch": false,
         "max_ext_vwap_atr": 2.5,
-        "event_window_bars": 3
+        "event_window_bars": 3,
+        "min_profit_pct": 0.035,
+        "breakout_buffer_atr": 0.2,
+        "min_target_atr": 0.5,
+        "min_price": 5.0
       }
     },
     "relative_strength": {
