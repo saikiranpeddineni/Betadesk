@@ -222,12 +222,22 @@ class OpeningRangeBreakout(Strategy):
 
         # -----------------------------------------------------------------------------
 
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "skip_midday_chop": False,             # Allow genuine breakouts throughout the session
+        # "avoid_counter_trend_regime": False,   # Direction governed by ticker technical setup per benchmark baseline
+        # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-11-18]: Enable avoid_counter_trend_regime to Shield Against Bear Market Long Traps
+        # ORIGINAL INTENT: avoid_counter_trend_regime was defaulted to False.
+        # REASON FOR CHANGE: Buying long breakouts into a broad market downtrend (SPY below VWAP)
+        # caused 8 consecutive losses (-$1,344) on Nov 17. Enabling macro concordance by default
+        # protects against headwind trades while idiosyncratic volume exemptions permit true runners.
+        # SAFE ROLLBACK: Set avoid_counter_trend_regime: False.
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
-
         "skip_midday_chop": False,             # Allow genuine breakouts throughout the session
-
-        "avoid_counter_trend_regime": False,   # Direction governed by ticker technical setup per benchmark baseline
-
+        "avoid_counter_trend_regime": True,    # Concordance with broad market tape (SPY VWAP / regime)
         # =============================================================================
 
     }
@@ -2400,22 +2410,37 @@ class OpeningRangeBreakout(Strategy):
 
             # -----------------------------------------------------------------------------
 
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", False):
+            #     if ctx.regime == Regime.TREND_DOWN:
+            #         return None
+            #     is_idiosyncratic_breakout = (close > vwap + 0.8 * atr) if vwap else False
+            #     if not is_idiosyncratic_breakout:
+            #         if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
+            #             return None
+            # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-18]: Fast Morning Macro Alignment & Volume Idiosyncratic Exemption
+            # ORIGINAL INTENT: Evaluated is_idiosyncratic_breakout via close > vwap + 0.8 * atr,
+            # which was satisfied by almost all breakouts, bypassing the SPY filter.
+            # REASON FOR CHANGE: Require true volume catalyst (rvol >= 2.0 or PM vol >= 25k or gap >= 3%)
+            # to override macro downtrend, and check (spy_vwap_bias == "below" or spy_regime == TREND_DOWN)
+            # without 60-bar lag to stop long traps (GE, DIS, MCD, AVGO, GM, GILD).
+            # SAFE ROLLBACK: Previous lines preserved above.
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-
-            if self.params.get("avoid_counter_trend_regime", False):
-
+            if self.params.get("avoid_counter_trend_regime", True):
                 if ctx.regime == Regime.TREND_DOWN:
-
                     return None
-
-                is_idiosyncratic_breakout = (close > vwap + 0.8 * atr) if vwap else False
-
+                is_idiosyncratic_breakout = (
+                    getattr(ctx, "mover_rvol", 1.0) >= 2.0
+                    or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
+                    or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
+                )
                 if not is_idiosyncratic_breakout:
-
-                    if getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN and getattr(ctx, "spy_vwap_bias", None) == "below":
-
+                    if getattr(ctx, "spy_vwap_bias", None) == "below" or getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
                         return None
-
             # =============================================================================
 
             # =============================================================================
@@ -3098,24 +3123,35 @@ class OpeningRangeBreakout(Strategy):
 
             # -----------------------------------------------------------------------------
 
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", False):
+            #     if ctx.regime == Regime.TREND_UP:
+            #         return None
+            #     is_idiosyncratic_breakdown = (close < vwap - 0.5 * atr) if vwap else False
+            #     if not is_idiosyncratic_breakdown:
+            #         if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+            #             return None
+            # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-18]: Fast Morning Macro Alignment & Volume Idiosyncratic Exemption for Shorts
+            # ORIGINAL INTENT: Required close < vwap - 0.5 * atr for idiosyncratic breakdown.
+            # REASON FOR CHANGE: Symmetrically align with longs: require verified relative volume (rvol >= 2.0
+            # or PM vol >= 25k or gap >= 3%) to short into a bullish broad market tape.
+            # SAFE ROLLBACK: Previous lines preserved above.
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-
-            if self.params.get("avoid_counter_trend_regime", False):
-
+            if self.params.get("avoid_counter_trend_regime", True):
                 if ctx.regime == Regime.TREND_UP:
-
                     return None
-
-                # Block shorts if broader market (SPY) is bullish UNLESS ticker is in strong idiosyncratic breakdown
-
-                is_idiosyncratic_breakdown = (close < vwap - 0.5 * atr) if vwap else False
-
+                is_idiosyncratic_breakdown = (
+                    getattr(ctx, "mover_rvol", 1.0) >= 2.0
+                    or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
+                    or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
+                )
                 if not is_idiosyncratic_breakdown:
-
                     if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
-
                         return None
-
             # =============================================================================
 
             # =============================================================================

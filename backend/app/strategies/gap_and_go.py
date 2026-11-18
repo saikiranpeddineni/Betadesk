@@ -230,12 +230,31 @@ class GapAndGo(Strategy):
             if is_gap_up and close_px < ctx.daily_sma20 * 0.95:
                 return None  # buying into a dead daily downtrend
 
-        # Institutional Macro Alignment: Never buy long gap continuations when SPY is in confirmed downtrend below VWAP
-        if is_gap_up and getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
+        # =============================================================================
+        # [MODIFIED 2026-11-18]: Fast Morning Macro Alignment for Gap Continuations
+        # ORIGINAL INTENT: Required both spy_vwap_bias == "below" AND spy_regime == Regime.TREND_DOWN.
+        # REASON FOR CHANGE: In the first 60 minutes (< 60 bars), detect_regime returns Regime.RANGE,
+        # so requiring TREND_DOWN blinded gap_and_go during the critical 09:30-10:30 opening drive,
+        # leading to false long entries (MARA -$132, SNAP -$250) while SPY was plunging below VWAP.
+        # Intraday SPY VWAP bias provides immediate, non-lagging protection from bar 1.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # Institutional Macro Alignment: Never buy long gap continuations when SPY is in confirmed downtrend below VWAP
+        # if is_gap_up and getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
+        #     return None
+        # # Never short gap-downs when SPY is in confirmed uptrend above VWAP (short squeeze danger)
+        # if is_gap_down and getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+        #     return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # Institutional Macro Alignment: Never buy long gap continuations when SPY is below VWAP
+        if is_gap_up and (getattr(ctx, "spy_vwap_bias", None) == "below" or getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN):
             return None
-        # Never short gap-downs when SPY is in confirmed uptrend above VWAP (short squeeze danger)
-        if is_gap_down and getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+        # Never short gap-downs when SPY is above VWAP (short squeeze danger)
+        if is_gap_down and (getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP):
             return None
+        # =============================================================================
 
         # Bidirectional Anti-chase: skip gap-DOWN shorts stretched far below VWAP
         # (shorting an exhausted flush) and gap-UP longs stretched far above VWAP

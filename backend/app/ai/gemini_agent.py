@@ -1122,9 +1122,32 @@ class GeminiAgentCouncil:
         # =============================================================================
         # =============================================================================
 
+        # =============================================================================
+        # [MODIFIED 2026-11-18]: Case-Insensitive SPY Bias & Trend Alignment
+        # ORIGINAL INTENT: Checked t.get("spy_vwap_bias") == "BELOW_VWAP", which failed
+        # because engine passes lowercase "below" / "above", leaving the trap check bypassed.
+        # REASON FOR CHANGE: Support lowercase "below", "below_vwap", and "TREND_DOWN" suffix.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 1B. COUNTER-TREND FALLING KNIFE (Mean Reversion into Market Downtrend)
+        # if side == "LONG" and strategy in ("rsi2_reversion", "vwap_reversion"):
+        #     if t.get("spy_vwap_bias") == "BELOW_VWAP" or t.get("spy_regime") == "TREND_DOWN":
+        #         return GeminiDecision(
+        #             verdict="REJECTED",
+        #             confidence=0.95,
+        #             trap_risk="HIGH",
+        #             reason=f"Counter-trend trap: long {strategy} attempted while SPY is in a downtrend below VWAP",
+        #             recommended_size_multiplier=0.0,
+        #             key_observation="Macro downtrend liquidation risk",
+        #         )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # 1B. COUNTER-TREND FALLING KNIFE (Mean Reversion into Market Downtrend)
         if side == "LONG" and strategy in ("rsi2_reversion", "vwap_reversion"):
-            if t.get("spy_vwap_bias") == "BELOW_VWAP" or t.get("spy_regime") == "TREND_DOWN":
+            spy_bias_val = str(t.get("spy_vwap_bias") or "").lower()
+            spy_reg_val = str(t.get("spy_regime") or "").upper()
+            if spy_bias_val in ("below", "below_vwap") or "TREND_DOWN" in spy_reg_val:
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.95,
@@ -1133,6 +1156,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Macro downtrend liquidation risk",
                 )
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-13]: Exempt Mean-Reversion (vwap_reversion) from Trend Bear Trap Rejection
@@ -1294,11 +1318,32 @@ class GeminiAgentCouncil:
                 #     is_exhausted = True
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
+                # =============================================================================
+                # [MODIFIED 2026-11-18]: Hard Short Oversold Climax Exhaustion Floor
+                # ORIGINAL INTENT: Required vwap_dist < -12.0 or -6.0 in midday.
+                # REASON FOR CHANGE: When Gemini API times out, deterministic fallback approved
+                # shorts extended -7.25 ATR (HUT -$270) and -8.1 ATR (ASTS -$114). Enforce hard
+                # -6.0 ATR floor anytime, -5.0 ATR in midday, and -4.0 ATR with RSI < 20.
+                # SAFE ROLLBACK: Previous lines preserved below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # is_midday = bool(t.get("is_midday"))
+                # if is_midday and vol_z < 0.8 and vwap_dist < -3.0:
+                #     is_exhausted = True
+                # elif vwap_dist < -12.0 or (vwap_dist < -6.0 and is_midday) or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+                #     is_exhausted = True
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
                 is_midday = bool(t.get("is_midday"))
                 if is_midday and vol_z < 0.8 and vwap_dist < -3.0:
                     is_exhausted = True
-                elif vwap_dist < -12.0 or (vwap_dist < -6.0 and is_midday) or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
+                elif is_midday and vwap_dist < -5.0:
                     is_exhausted = True
+                elif vwap_dist < -6.0:
+                    is_exhausted = True
+                elif vwap_dist < -4.0 and rsi14 < 20.0 and not is_penny_liquidation:
+                    is_exhausted = True
+                # =============================================================================
                 # =============================================================================
                 # =============================================================================
                 # =============================================================================
@@ -1471,8 +1516,44 @@ class GeminiAgentCouncil:
                 key_observation="Ticker quarantine protection",
             )
 
+        # =============================================================================
+        # [MODIFIED 2026-11-18]: Strict Rejection for Long Breakouts in Macro Downtrends
+        # ORIGINAL INTENT: Only derisked longs to 0.5x when SPY in trend_down.
+        # REASON FOR CHANGE: Forensic audit showed 8 out of 9 longs lost money (-$1,344) when SPY
+        # was below VWAP, because taking 0.5x on false breakouts still incurred full stopouts.
+        # Long breakouts (ORB, gap_and_go, momentum) into a red tape are strictly REJECTED unless
+        # high institutional relative volume (vol_z >= 2.0 or PM vol >= 25k) confirms genuine catalyst.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # 6. MACRO SPY DOWNTREND HEADWIND
+        # if side == "LONG" and str(spy_regime).lower() in ("regime.trend_down", "trend_down") and strategy not in ("relative_strength", "rsi2_reversion"):
+        #     return GeminiDecision(
+        #         verdict="DERISK",
+        #         confidence=0.70,
+        #         trap_risk="LOW",
+        #         reason="Macro SPY downtrend headwind: scaling long position to 0.5x",
+        #         recommended_size_multiplier=0.5,
+        #         key_observation="Broad market divergence",
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         # 6. MACRO SPY DOWNTREND HEADWIND
-        if side == "LONG" and str(spy_regime).lower() in ("regime.trend_down", "trend_down") and strategy not in ("relative_strength", "rsi2_reversion"):
+        spy_bias_str = str(spy_vwap_bias or t.get("spy_vwap_bias") or "").lower()
+        spy_reg_str = str(spy_regime or t.get("spy_regime") or "").lower()
+        is_market_bearish = spy_bias_str in ("below", "below_vwap") or "trend_down" in spy_reg_str
+        if side == "LONG" and is_market_bearish and strategy in ("orb", "gap_and_go", "momentum"):
+            is_idiosyncratic_catalyst = (vol_z >= 2.0 or float(t.get("pm_volume", 0.0) or 0.0) >= 25000.0)
+            if not is_idiosyncratic_catalyst:
+                return GeminiDecision(
+                    verdict="REJECTED",
+                    confidence=0.92,
+                    trap_risk="HIGH",
+                    reason=f"Macro SPY downtrend headwind: long {strategy} rejected while broad market is below VWAP / trending down",
+                    recommended_size_multiplier=0.0,
+                    key_observation="Macro broad market divergence trap",
+                )
+        elif side == "LONG" and is_market_bearish and strategy not in ("relative_strength", "rsi2_reversion"):
             return GeminiDecision(
                 verdict="DERISK",
                 confidence=0.70,
@@ -1481,6 +1562,7 @@ class GeminiAgentCouncil:
                 recommended_size_multiplier=0.5,
                 key_observation="Broad market divergence",
             )
+        # =============================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: High Conviction Premarket Breakout & Institutional Alignment
@@ -2007,6 +2089,35 @@ class GeminiAgentCouncil:
         #     "account_equity": round(account_equity, 2),
         # }
         # -----------------------------------------------------------------------------
+        # =============================================================================
+        # [MODIFIED 2026-11-18]: Robust Timezone Conversion for Midday Chop Detection
+        # ORIGINAL INTENT: Tested hasattr(last_ts, "tz_convert"), which threw TypeError on tz-naive
+        # timestamps, causing silent catch and permanently setting is_midday = False.
+        # REASON FOR CHANGE: Parse with pd.to_datetime and tz_localize('UTC') if naive, guaranteeing
+        # accurate Eastern Time extraction across live Alpaca feeds, replay, and SQLite bars.
+        # SAFE ROLLBACK: Previous lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # is_midday = False
+        # if not df.empty:
+        #     last_ts = df.index[-1]
+        #     try:
+        #         import pytz
+        #         from datetime import time as dt_time
+        #         ET_TZ = pytz.timezone("US/Eastern")
+        #         if hasattr(last_ts, "tz_convert"):
+        #             ts_et = last_ts.tz_convert(ET_TZ).time()
+        #         elif hasattr(last_ts, "astimezone"):
+        #             ts_et = last_ts.astimezone(ET_TZ).time()
+        #         elif hasattr(last_ts, "time"):
+        #             ts_et = last_ts.time()
+        #         else:
+        #             ts_et = None
+        #         if ts_et is not None:
+        #             is_midday = (dt_time(11, 30) <= ts_et <= dt_time(13, 30))
+        #     except Exception:
+        #         pass
+        # -----------------------------------------------------------------------------
         # [NEW CODE]:
         is_midday = False
         if not df.empty:
@@ -2015,18 +2126,20 @@ class GeminiAgentCouncil:
                 import pytz
                 from datetime import time as dt_time
                 ET_TZ = pytz.timezone("US/Eastern")
-                if hasattr(last_ts, "tz_convert"):
-                    ts_et = last_ts.tz_convert(ET_TZ).time()
-                elif hasattr(last_ts, "astimezone"):
-                    ts_et = last_ts.astimezone(ET_TZ).time()
-                elif hasattr(last_ts, "time"):
-                    ts_et = last_ts.time()
+                ts_dt = pd.to_datetime(last_ts)
+                if hasattr(ts_dt, "tz") and ts_dt.tz is not None:
+                    ts_et = ts_dt.tz_convert(ET_TZ).time()
+                elif hasattr(ts_dt, "tz_localize"):
+                    ts_et = ts_dt.tz_localize("UTC").tz_convert(ET_TZ).time()
+                elif hasattr(ts_dt, "time"):
+                    ts_et = ts_dt.time()
                 else:
                     ts_et = None
                 if ts_et is not None:
                     is_midday = (dt_time(11, 30) <= ts_et <= dt_time(13, 30))
             except Exception:
                 pass
+        # =============================================================================
 
         from app.indicators.ta import extract_premarket_levels
         pm_info = extract_premarket_levels(df)

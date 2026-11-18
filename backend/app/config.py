@@ -746,8 +746,19 @@ class Settings(BaseSettings):
     # [PREVIOUS CODE - PRESERVED]:
     # min_bank_profit_usd: float = Field(100.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
     # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # min_bank_profit_usd: float = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-18]: Restore $100 Floor on Partial Scale-Outs to Eliminate Commission Churn
+    # ORIGINAL INTENT: Setting min_bank_profit_usd = 0.0 allowed micro-slices under $50, incurring
+    # high commission drag and halving runner position sizes before large multi-R expansions.
+    # REASON FOR CHANGE: Enforce $100 profit floor on 1R/0.75R partial scale-outs so trades under $100
+    # hold full 100% position with breakeven protection, eliminating crumb trades and commission churn.
+    # SAFE ROLLBACK: Set min_bank_profit_usd = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD").
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    min_bank_profit_usd: float = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    min_bank_profit_usd: float = Field(100.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
     # =============================================================================
 
     # Paper simulator
