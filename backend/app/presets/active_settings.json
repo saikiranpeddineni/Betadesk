@@ -88,7 +88,9 @@
         "require_vwap_alignment": true,
         "max_rejection_wick_ratio": 0.0,
         "skip_midday_chop": true,
-        "avoid_counter_trend_regime": true
+        "avoid_counter_trend_regime": true,
+        "allow_idiosyncratic_noon_breakouts": true,
+        "noon_min_vol_z": 1.2
       }
     },
     "news_breakout": {

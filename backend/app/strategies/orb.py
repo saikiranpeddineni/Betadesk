@@ -236,8 +236,17 @@ class OpeningRangeBreakout(Strategy):
         # SAFE ROLLBACK: Set avoid_counter_trend_regime: False.
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-19]: Option 2 — Volume-Confirmed Idiosyncratic Noon Breakouts
+        # ORIGINAL INTENT: Parameters lacked explicit knobs for idiosyncratic volume noon exemptions.
+        # REASON FOR CHANGE: Expose allow_idiosyncratic_noon_breakouts and noon_min_vol_z.
+        # SAFE ROLLBACK: Remove the two parameters below.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         "skip_midday_chop": False,             # Allow genuine breakouts throughout the session
         "avoid_counter_trend_regime": True,    # Concordance with broad market tape (SPY VWAP / regime)
+        "allow_idiosyncratic_noon_breakouts": True,  # Allow high-volume idiosyncratic runners during noon
+        "noon_min_vol_z": 1.2,                 # Minimum volume z-score to qualify for noon exemption
         # =============================================================================
 
     }
@@ -1766,43 +1775,69 @@ class OpeningRangeBreakout(Strategy):
 
         # [NEW CODE]:
 
+        # =============================================================================
+        # [MODIFIED 2026-11-19]: Option 2 — Volume-Confirmed Idiosyncratic Noon Breakouts
+        # ORIGINAL INTENT: block_lunch unconditionally blocked 11:45-12:45, and post-11:00 entries
+        # required SPY to be in confirmed TREND_UP/TREND_DOWN, blocking high-volume noon movers (PLTD, GLD, NVD)
+        # when SPY was in sideways chop.
+        # REASON FOR CHANGE: Enable Option 2 (Volume-Confirmed Idiosyncratic Noon Breakouts). When a stock
+        # exhibits genuine idiosyncratic volume (vol_z >= 1.2 or mover_bias), it bypasses the blanket
+        # lunch lockout and allows continuation up to 13:30 ET. Low-volume chop (vol_z < 1.2) remains
+        # strictly blocked, preserving 100% protection against lunch whipsaws.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if self.params.get("block_lunch", False) and time(11, 45) <= now_time < time(12, 45):
+        #     return None
+        #
+        # cutoff_str = self.params.get("entry_cutoff_time", "11:00")
+        # effective_cutoff = time.fromisoformat(cutoff_str) if cutoff_str else time(11, 0)
+        # if now_time > effective_cutoff:
+        #     allow_continuation = False
+        #     if self.params.get("regime_adaptive_continuation", True) and now_time <= time(13, 30):
+        #         spy_reg = getattr(ctx, "spy_regime", None)
+        #         spy_bias = getattr(ctx, "spy_vwap_bias", None)
+        #         ticker_reg = ctx.regime
+        #
+        #         if ticker_reg == Regime.TREND_DOWN and spy_reg == Regime.TREND_DOWN and spy_bias != "above":
+        #             allow_continuation = True
+        #         elif ticker_reg == Regime.TREND_UP and spy_reg == Regime.TREND_UP and spy_bias != "below":
+        #             allow_continuation = True
+        #
+        #     if not allow_continuation:
+        #         return None
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        curr_vol_z = float(getattr(ctx.facts, "volume_z", 0.0) or (df["vol_z"].iloc[-1] if "vol_z" in df.columns and not pd.isna(df["vol_z"].iloc[-1]) else 0.0) or 0.0)
+        noon_vol_floor = float(self.params.get("noon_min_vol_z", 1.2))
+        is_idiosyncratic_mover = (curr_vol_z >= noon_vol_floor) or (getattr(ctx, "mover_bias", None) is not None)
+        allow_idiosyncratic = bool(self.params.get("allow_idiosyncratic_noon_breakouts", True))
+
+        # Block lunch doldrums (11:45 - 12:45 ET) unless idiosyncratic volume confirms the breakout
         if self.params.get("block_lunch", False) and time(11, 45) <= now_time < time(12, 45):
-
-            return None
-
-
+            if not (allow_idiosyncratic and is_idiosyncratic_mover):
+                return None
 
         cutoff_str = self.params.get("entry_cutoff_time", "11:00")
-
         effective_cutoff = time.fromisoformat(cutoff_str) if cutoff_str else time(11, 0)
-
         if now_time > effective_cutoff:
-
             allow_continuation = False
-
             if self.params.get("regime_adaptive_continuation", True) and now_time <= time(13, 30):
-
                 spy_reg = getattr(ctx, "spy_regime", None)
-
                 spy_bias = getattr(ctx, "spy_vwap_bias", None)
-
                 ticker_reg = ctx.regime
 
-
-
                 if ticker_reg == Regime.TREND_DOWN and spy_reg == Regime.TREND_DOWN and spy_bias != "above":
-
                     allow_continuation = True
-
                 elif ticker_reg == Regime.TREND_UP and spy_reg == Regime.TREND_UP and spy_bias != "below":
-
                     allow_continuation = True
-
-
+                elif allow_idiosyncratic and is_idiosyncratic_mover:
+                    # High-volume idiosyncratic leader moving independently of macro SPY chop
+                    allow_continuation = True
 
             if not allow_continuation:
-
                 return None
+        # =============================================================================
 
         # =============================================================================
 

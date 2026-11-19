@@ -38,7 +38,7 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 
 - [x] G7: Full repository backend test suite passes across all test modules with zero regressions.
   CHECK: .venv\Scripts\pytest.exe backend/tests/ -q
-  EXPECT: 338 passed
+  EXPECT: 340 passed
 
 - [x] G8: AlphaBot bb_squeeze parity with 15th percentile coil, institutional volume expansion, 0.2 ATR buffer, $5 price floor, anti-falling knife, and 3.5% profit target floor.
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_quant_cross_bot_parity.py -k "bb_squeeze" -q
@@ -47,3 +47,7 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 - [x] G9: AlphaBot PullbackRearm continuation parity (3-bar digestion, EMA9 volume reclaim, 0.5 ATR economic gate) and inverse ETF universe expansion (NVD, MSTZ, PLTD, SPCX, CRWV, PATH, GDX).
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_pullback_rearm_parity.py -q
   EXPECT: 3 passed
+
+- [x] G10: Option 2 Volume-Confirmed Idiosyncratic Noon Breakouts (vol_z >= 1.2 or mover_bias bypasses lunch block up to 13:30 ET, while low-volume chop remains strictly blocked).
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_orb_noon_option2.py -q
+  EXPECT: 2 passed
