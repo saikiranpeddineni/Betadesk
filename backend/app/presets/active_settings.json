@@ -65,7 +65,8 @@
     "premarket_max_spread_pct": 0.75,
     "max_correlated_entries_per_window": 2,
     "max_unresolved_directional_losses": 2,
-    "orb_excluded_symbols": []
+    "orb_excluded_symbols": [],
+    "enable_pullback_rearm": true
   },
   "strategies": {
     "orb": {
@@ -201,6 +202,21 @@
         "atr_stop_mult": 2.5,
         "reward_risk": 1.8,
         "entry_cutoff_time": "14:30"
+      }
+    },
+    "pullback_rearm": {
+      "enabled": true,
+      "params": {
+        "rearm_lookback_bars": 30,
+        "rearm_vol_z_min": 1.0,
+        "min_pullback_bars": 3,
+        "atr_stop_mult": 2.0,
+        "reward_risk": 2.0,
+        "trailing_stop_atr_mult": 1.5,
+        "min_minutes_since_open": 15,
+        "max_entries_per_day": 1,
+        "min_target_atr": 0.5,
+        "enable_pullback_rearm": true
       }
     }
   },

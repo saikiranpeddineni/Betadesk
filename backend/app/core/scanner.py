@@ -77,6 +77,42 @@ class ScannerOutcome(Enum):
 # }
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+# =============================================================================
+# [MODIFIED 2026-11-19]: Integrate Inverse Single-Stock ETFs, High-Beta Runners, and Macro ETFs
+# ORIGINAL INTENT: SYMBOL_POOL covered standard mega-cap, semis, cloud, financials, penny runners, and base ETFs.
+# REASON FOR CHANGE: Alpha-Bot Master captured massive winning trades today on inverse single-stock ETFs
+# (NVD +$1,403.19, MSTZ +$313.58, PLTD +$121.69) and high-beta breakdown movers (CRWV +$354.80, PATH +$384.98,
+# SPCX +$424.58, ARM +$129.71, GDX +$173.79). Expanding SYMBOL_POOL ensures Betadesk captures these exact high-alpha setups.
+# SAFE ROLLBACK: Previous SYMBOL_POOL definition preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# SYMBOL_POOL: dict[str, list[str]] = {
+#     "mega_cap": [
+#         "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO",
+#     ],
+#     "semis": [
+#         "AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL",
+#     ],
+#     "cloud_ai": [
+#         "CRM", "NOW", "SNOW", "PLTR", "CRWD", "PANW", "NET", "DDOG",
+#     ],
+#     "financials": [
+#         "GS", "MS", "JPM", "COIN", "HOOD", "PYPL",
+#     ],
+#     "high_beta": [
+#         "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP",
+#     ],
+#     "penny_runners": [
+#         "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
+#         "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
+#         "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB", "XRTX",
+#     ],
+#     "etfs": [
+#         "SPY", "QQQ", "XLK", "TQQQ",
+#     ],
+# }
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 SYMBOL_POOL: dict[str, list[str]] = {
     "mega_cap": [
         "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO",
@@ -91,33 +127,21 @@ SYMBOL_POOL: dict[str, list[str]] = {
         "GS", "MS", "JPM", "COIN", "HOOD", "PYPL",
     ],
     "high_beta": [
-        "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP",
+        "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP", "CRWV", "PATH", "ARM",
     ],
-    # =============================================================================
-    # [MODIFIED 2026-10-12]: Add XRTX to penny_runners Pool
-    # ORIGINAL INTENT: Curated list of active penny runners for snapshot scanner polling.
-    # REASON FOR CHANGE: User request to trade XRTX (+25.5% gap at $1.77). Adding to
-    # penny_runners ensures the snapshot scanner polls XRTX every 5 minutes.
-    # SAFE ROLLBACK: Previous list preserved below as comments.
-    # -----------------------------------------------------------------------------
-    # [PREVIOUS CODE - PRESERVED]:
-    # "penny_runners": [
-    #     "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
-    #     "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
-    #     "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB",
-    # ],
-    # -----------------------------------------------------------------------------
-    # [NEW CODE]:
+    "inverse_etfs": [
+        "NVD", "MSTZ", "PLTD", "SPCX",
+    ],
     "penny_runners": [
         "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
         "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
         "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB", "XRTX",
     ],
-    # =============================================================================
     "etfs": [
-        "SPY", "QQQ", "XLK", "TQQQ",
+        "SPY", "QQQ", "XLK", "TQQQ", "DIA", "IWM", "GDX", "GLD",
     ],
 }
+# =============================================================================
 # =============================================================================
 
 # Optional broader opportunity set, activated via BOT_EXTRA_POOL=1.
@@ -319,6 +343,36 @@ _MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0
 # ]
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+# =============================================================================
+# [MODIFIED 2026-11-19]: Add Inverse ETFs, High-Beta Movers, and Macro ETFs to Fallback Universe
+# ORIGINAL INTENT: FALLBACK_UNIVERSE covered large-caps and selected penny stocks.
+# REASON FOR CHANGE: Add Alpha-Bot Master's top performing inverse ETFs (NVD, MSTZ, PLTD, SPCX),
+# high-beta runners (CRWV, PATH, ARM), and key macro ETFs (GDX, GLD, DIA, IWM) so snapshot scanner
+# can rank and discover them even when paid screener endpoints are unavailable.
+# SAFE ROLLBACK: Previous FALLBACK_UNIVERSE preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# FALLBACK_UNIVERSE: list[str] = [
+#     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
+#     "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
+#     "NET", "DDOG", "ZS", "CRWD", "PANW", "SHOP", "SQ", "PYPL", "COIN", "MSTR",
+#     "HOOD", "SOFI", "UPST", "LCID", "RIVN", "NIO", "BABA", "JD", "PDD", "SE",
+#     "MELI", "ABNB", "UBER", "DASH", "LYFT", "SNAP", "PINS", "RBLX", "U", "ROKU",
+#     "SPOT", "NFLX", "DIS", "WBD", "PARA", "T", "VZ", "TMUS", "BA", "LMT",
+#     "GE", "F", "GM", "RBLX", "JPM", "BAC", "WFC", "C", "GS", "MS",
+#     "SCHW", "BLK", "XOM", "CVX", "COP", "SLB", "OXY", "DVN", "PFE", "MRK",
+#     "JNJ", "UNH", "ABBV", "LLY", "BNTX", "MRNA", "REGN", "VRTX", "WMT", "COST",
+#     "TGT", "HD", "LOW", "NKE", "LULU", "SBUX", "MCD", "CMG", "KO", "PEP",
+#     "PG", "CL", "KMB", "CAT", "DE", "HON", "UPS", "FDX", "DAL", "UAL",
+#     "AAL", "LUV", "MAR", "HLN", "V", "MA", "ABT", "TMO", "DHR", "AMGN",
+#     "GILD", "BIIB", "ILMN", "SMCI", "DELL", "HPQ", "IBM", "CSCO", "ACN",
+#     "ANET", "FTNT", "OKTA", "TWLO", "PATH", "AI", "IONQ", "RGTI", "QBTS", "LUNR",
+#     "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
+#     "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "PNNY", "SNDL", "TLRY",
+#     "NVAX", "KOSS", "BB",
+# ]
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 FALLBACK_UNIVERSE: list[str] = [
     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
     "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
@@ -336,8 +390,9 @@ FALLBACK_UNIVERSE: list[str] = [
     "ANET", "FTNT", "OKTA", "TWLO", "PATH", "AI", "IONQ", "RGTI", "QBTS", "LUNR",
     "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
     "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "PNNY", "SNDL", "TLRY",
-    "NVAX", "KOSS", "BB",
+    "NVAX", "KOSS", "BB", "ARM", "CRWV", "NVD", "MSTZ", "PLTD", "SPCX", "GDX", "GLD", "DIA", "IWM",
 ]
+# =============================================================================
 # =============================================================================
 
 FALLBACK_UNIVERSE = sorted(set(FALLBACK_UNIVERSE))
