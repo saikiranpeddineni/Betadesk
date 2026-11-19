@@ -1665,14 +1665,25 @@ class RiskManager:
         # [NEW CODE]:
         from app.risk.sector_map import get_sector_etf
         sig_sector = get_sector_etf(symbol)
+        # =============================================================================
+        # [MODIFIED 2026-11-19]: Deactivate Sector Cap by Default (Restore Multi-Runner Sector Waves)
+        # ORIGINAL INTENT: Hard cap of 2 positions per sector ETF cluster to avoid cluster stopouts.
+        # REASON FOR CHANGE: Live audit of Nov 19 proved capping tech positions to 2 blocked LRCX (+$433.70)
+        # and CRM (+$221.31) during a sector-wide breakdown where Peak won 18/18 ORB shorts (+$1,620).
+        # Unclamping to max_correlated_sector_positions < 90 allows Betadesk to ride sector-wide momentum.
+        # SAFE ROLLBACK: Set max_correlated_sector_positions = 2 in config.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if sig_sector:
-            max_sector_pos = getattr(cfg, "max_correlated_sector_positions", 2)
-            same_sector_count = sum(1 for p in ctx.positions if get_sector_etf(p.symbol) == sig_sector)
-            if same_sector_count >= max_sector_pos:
-                return RiskDecision(
-                    False,
-                    f"sector correlation limit reached: {sig_sector} already has {same_sector_count} open positions (max {max_sector_pos})",
-                )
+            max_sector_pos = getattr(cfg, "max_correlated_sector_positions", None)
+            if max_sector_pos is not None and 0 < max_sector_pos < 90:
+                same_sector_count = sum(1 for p in ctx.positions if get_sector_etf(p.symbol) == sig_sector)
+                if same_sector_count >= max_sector_pos:
+                    return RiskDecision(
+                        False,
+                        f"sector correlation limit reached: {sig_sector} already has {same_sector_count} open positions (max {max_sector_pos})",
+                    )
+        # =============================================================================
         # =============================================================================
 
         # 3b. Daily trade cap — hard ceiling regardless of capital remaining

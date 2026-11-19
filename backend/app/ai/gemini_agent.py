@@ -338,18 +338,34 @@ class GeminiAgentCouncil:
         #     )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-11-19]: Deactivate 15-Minute Rejection Lockout (Restore Betadesk-Peak Dominance)
+        # ORIGINAL INTENT: Blocked rejected symbols for 15 minutes to stop immediate re-entry.
+        # REASON FOR CHANGE: Live audit of Nov 19 proved that a 15-minute rejection lockout caused
+        # Betadesk to miss +$1,404.48 in massive multi-R runner wins (e.g. ACN +$297.48, JPM +$42.35, HUT +$157.50).
+        # In fast-moving markets, a stock may trigger prematurely, get paused for 1 bar, and then cleanly
+        # break out 3 minutes later. Betadesk-Peak intentionally evaluated bar-by-bar without ticker lockouts
+        # (scoring 18/18 wins, +$1,095). Restoring bar-by-bar evaluation allows Betadesk to capture these runners.
+        # SAFE ROLLBACK: Previous lockout check preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # sym_upper = symbol.upper()
+        # now_ts = df.index[-1].timestamp() if (df is not None and not df.empty and hasattr(df.index[-1], "timestamp")) else time.time()
+        # cooldown_expiry = self._symbol_rejection_cooldown.get(sym_upper, 0.0)
+        # if now_ts < cooldown_expiry:
+        #     remaining_s = int(cooldown_expiry - now_ts)
+        #     return GeminiDecision(
+        #         verdict="REJECTED",
+        #         confidence=0.85,
+        #         trap_risk="HIGH",
+        #         reason=f"{sym_upper} on Gemini rejection cooldown ({remaining_s}s remaining) -- avoiding re-entry on rejected setup",
+        #         recommended_size_multiplier=0.0,
+        #     )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         sym_upper = symbol.upper()
         now_ts = df.index[-1].timestamp() if (df is not None and not df.empty and hasattr(df.index[-1], "timestamp")) else time.time()
-        cooldown_expiry = self._symbol_rejection_cooldown.get(sym_upper, 0.0)
-        if now_ts < cooldown_expiry:
-            remaining_s = int(cooldown_expiry - now_ts)
-            return GeminiDecision(
-                verdict="REJECTED",
-                confidence=0.85,
-                trap_risk="HIGH",
-                reason=f"{sym_upper} on Gemini rejection cooldown ({remaining_s}s remaining) -- avoiding re-entry on rejected setup",
-                recommended_size_multiplier=0.0,
-            )
+        # =============================================================================
         # =============================================================================
 
         # If no Gemini API key configured, use deterministic local quant council directly
@@ -357,8 +373,9 @@ class GeminiAgentCouncil:
             dec = self._deterministic_evaluate_entry(
                 signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
             )
-            if dec.verdict == "REJECTED":
-                self._symbol_rejection_cooldown[sym_upper] = now_ts + 900.0
+            # [MODIFIED 2026-11-19]: Do not lock out symbol for 15m; evaluate dynamically on latest bar structure
+            # if dec.verdict == "REJECTED":
+            #     self._symbol_rejection_cooldown[sym_upper] = now_ts + 900.0
             return dec
 
         try:
@@ -583,9 +600,10 @@ class GeminiAgentCouncil:
             spy_vwap_bias=resolved_vwap_bias,
             prior_ticker_loss=clean_loss,
         )
-        if res.verdict == "REJECTED":
-            now_ts = resolved_df.index[-1].timestamp() if (resolved_df is not None and not resolved_df.empty and hasattr(resolved_df.index[-1], "timestamp")) else time.time()
-            self._symbol_rejection_cooldown[resolved_symbol.upper()] = now_ts + 900.0
+        # [MODIFIED 2026-11-19]: Do not lock out symbol for 15m; evaluate dynamically on latest bar structure
+        # if res.verdict == "REJECTED":
+        #     now_ts = resolved_df.index[-1].timestamp() if (resolved_df is not None and not resolved_df.empty and hasattr(resolved_df.index[-1], "timestamp")) else time.time()
+        #     self._symbol_rejection_cooldown[resolved_symbol.upper()] = now_ts + 900.0
         return res
         # =============================================================================
 

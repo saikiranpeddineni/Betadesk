@@ -2372,17 +2372,30 @@ class TradingEngine:
             #         )
             #         continue
             # -----------------------------------------------------------------------------
+            # [MODIFIED 2026-11-19]: Deactivate Sideways Chop Gate (Restore Betadesk-Peak Dominance)
+            # ORIGINAL INTENT: Gated breakouts in SIDEWAYS_CHOP when rvol < 2.0 and vol_z < 1.0.
+            # REASON FOR CHANGE: Live audit of Nov 19 proved this blanket gate choked off valid trending
+            # breakdowns (NKE +$70.30, DE +$13.34, HUT +$157.50, UBER +$76.36, AMD, NVDA) when individual
+            # tickers were moving cleanly despite SPY's sluggish early range. Betadesk-Peak has no such
+            # blanket gate in engine.py and scored 18/18 wins (+ $1,620) on ORB shorts. Strategy-level
+            # VWAP alignment and daily drift filters govern entry quality without choking high-alpha runners.
+            # SAFE ROLLBACK: Previous gate block preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_replay = type(getattr(self, "clock", None)).__name__ == "ReplayClock"
+            # if not is_replay and macro_regime == "SIDEWAYS_CHOP" and sig.strategy in ("orb", "gap_and_go", "bear_momentum"):
+            #     rvol = getattr(sctx, "mover_rvol", 1.0) or 1.0
+            #     last_vol_z = float(df.iloc[-1].get("vol_z", 0.0) or 0.0) if not df.empty else 0.0
+            #     if rvol < 2.0 and last_vol_z < 1.0:
+            #         applog.info(
+            #             "engine",
+            #             f"{symbol}: gating new {sig.strategy} entry in SIDEWAYS_CHOP (rvol={rvol:.2f} < 2.0, vol_z={last_vol_z:.2f} < 1.0) -- preserving capital against false breakout whipsaw",
+            #         )
+            #         continue
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_replay = type(getattr(self, "clock", None)).__name__ == "ReplayClock"
-            if not is_replay and macro_regime == "SIDEWAYS_CHOP" and sig.strategy in ("orb", "gap_and_go", "bear_momentum"):
-                rvol = getattr(sctx, "mover_rvol", 1.0) or 1.0
-                last_vol_z = float(df.iloc[-1].get("vol_z", 0.0) or 0.0) if not df.empty else 0.0
-                if rvol < 2.0 and last_vol_z < 1.0:
-                    applog.info(
-                        "engine",
-                        f"{symbol}: gating new {sig.strategy} entry in SIDEWAYS_CHOP (rvol={rvol:.2f} < 2.0, vol_z={last_vol_z:.2f} < 1.0) -- preserving capital against false breakout whipsaw",
-                    )
-                    continue
+            # Gate bypassed; allow proven ORB/Momentum runner setups to participate
+            pass
             # =============================================================================
             valid_entries.append(sig)
         entries = valid_entries

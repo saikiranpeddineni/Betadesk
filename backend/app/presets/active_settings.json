@@ -1,7 +1,7 @@
 {
   "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
   "version": "1.0",
-  "updated_at": "2026-11-18T20:22:28.539504+00:00",
+  "updated_at": "2026-11-19T13:57:07.577185+00:00",
   "mode": "paper",
   "risk_config": {
     "entry_order_type": "market",
@@ -10,6 +10,14 @@
     "min_dollar_risk": 50.0,
     "max_position_pct": 25.0,
     "max_open_positions": 20,
+    "max_correlated_sector_positions": 99,
+    "enable_strategy_risk_multipliers": false,
+    "strategy_risk_multipliers": {
+      "news_breakout": 1.25,
+      "bear_momentum": 1.15,
+      "orb": 0.85,
+      "rsi2_reversion": 0.85
+    },
     "max_daily_loss_pct": 4.0,
     "max_drawdown_pct": 15.0,
     "consecutive_loss_limit": 30,
@@ -18,6 +26,7 @@
     "symbol_win_cooldown_minutes": 0,
     "symbol_cooldown_escalation": false,
     "symbol_max_daily_losses": 2,
+    "symbol_max_daily_trades": 4,
     "symbol_quarantine_minutes": 60,
     "strategy_consecutive_loss_limit": 4,
     "strategy_cooldown_minutes": 20,
@@ -47,6 +56,7 @@
     "daily_profit_target_pct": 2.5,
     "ml_confidence_threshold": 0.0,
     "enable_ai_agent_gate": true,
+    "enable_ai_size_multiplier": false,
     "allow_short_trades": true,
     "bot_incubation_minutes": 10.0,
     "enable_premarket_analysis": true,
@@ -55,9 +65,7 @@
     "premarket_max_spread_pct": 0.75,
     "max_correlated_entries_per_window": 2,
     "max_unresolved_directional_losses": 2,
-    "orb_excluded_symbols": [],
-    "symbol_max_daily_trades": 4,
-    "max_correlated_sector_positions": 2
+    "orb_excluded_symbols": []
   },
   "strategies": {
     "orb": {
@@ -109,7 +117,7 @@
       "params": {
         "start_time": "09:50",
         "atr_stop_mult": 1.0,
-        "min_target_atr": 0.5,
+        "min_target_atr": 1.5,
         "skip_volatile_regime": true,
         "require_stabilization": true,
         "max_entry_vol_z": 6.0

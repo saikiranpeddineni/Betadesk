@@ -150,8 +150,8 @@ def test_sector_correlation_guard_enforces_max_positions():
 
 
 @pytest.mark.asyncio
-async def test_gemini_rejection_cooldown_locks_out_symbol():
-    """Verify that a rejected symbol is placed on 15-minute cooldown and immediately blocked."""
+async def test_gemini_dynamic_bar_evaluation_restores_peak_runners():
+    """Verify that symbols are evaluated dynamically on bar merit without artificial 15m lockouts (Peak parity)."""
     council = GeminiAgentCouncil(api_key=None, enabled=True)
 
     # Micro-stop below 0.40% triggers deterministic micro-stop rejection
@@ -164,21 +164,16 @@ async def test_gemini_rejection_cooldown_locks_out_symbol():
     assert dec1.verdict == "REJECTED"
     assert "Micro-stop fragility" in dec1.reason or "too narrow" in dec1.reason
 
-    # Verify TRAP is recorded on rejection cooldown
-    assert "TRAP" in council._symbol_rejection_cooldown
-    assert council._symbol_rejection_cooldown["TRAP"] > 0
-
-    # 2. Immediate re-evaluation: Must be rejected on cooldown in 0.00s
+    # 2. Immediate re-evaluation with repaired, sound stop: Must be dynamically approved (not locked out for 15m)
     sig_repaired = Signal(symbol="TRAP", action=SignalAction.ENTER_LONG, confidence=0.70, price=100.0, stop_loss=99.0, strategy="orb")
     dec2 = await council.evaluate_entry(sig_repaired, "TRAP", df)
-    assert dec2.verdict == "REJECTED"
-    assert "Gemini rejection cooldown" in dec2.reason
+    assert dec2.verdict == "APPROVED", "Dynamic bar evaluation must approve valid setup without 15m lockout (Peak parity)"
 
 
-def test_vwap_reversion_min_target_atr_is_half_atr():
-    """Verify VwapReversion default min_target_atr is 0.5 ATR (AlphaBot parity)."""
+def test_vwap_reversion_min_target_atr_is_one_and_half_atr():
+    """Verify VwapReversion default min_target_atr is 1.5 ATR (Betadesk-Peak defense standard)."""
     strat = VwapReversion()
-    assert strat.default_params["min_target_atr"] == 0.5
+    assert strat.default_params["min_target_atr"] == 1.5
 
 
 def test_vwap_reversion_alphabot_filters_prevent_falling_knife_and_runaway_train():

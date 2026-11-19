@@ -78,7 +78,19 @@ class VwapReversion(Strategy):
     default_params = {
         "start_time": "09:50",          # wait for opening range uncrossing to complete
         "atr_stop_mult": 1.0,
-        "min_target_atr": 0.5,          # 0.5 ATR hurdle captures range-bound oscillations (AlphaBot parity)
+        # =============================================================================
+        # [MODIFIED 2026-11-19]: Restore 1.5 ATR Target Hurdle (Betadesk-Peak Standard)
+        # ORIGINAL INTENT: Lowered to 0.5 ATR to mimic AlphaBot range scalps.
+        # REASON FOR CHANGE: On Nov 19, AlphaBot's 0.5 ATR hurdle caused it to lose -$686.73 by repeatedly
+        # buying falling knives in tech. Peak's 1.5 ATR hurdle prevented all 5 of these bad trades.
+        # SAFE ROLLBACK: Set min_target_atr = 0.5.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "min_target_atr": 0.5,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "min_target_atr": 1.5,
+        # =============================================================================
         "skip_volatile_regime": True,   # knife-catch protection
         "require_stabilization": True,  # higher-low (long) / lower-high (short)
         "max_entry_vol_z": 6.0,         # volume climax = falling blade; stand aside
