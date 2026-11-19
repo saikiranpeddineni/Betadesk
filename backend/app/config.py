@@ -298,7 +298,19 @@ class RiskConfig(BaseModel):
     enable_ticker_derisking: bool = Field(False)
 
     # --- Profit Lock ---
-    enable_daily_profit_lock: bool = Field(True)
+    # =============================================================================
+    # [MODIFIED 2026-11-20]: Default Profit Lock to False and Uncap Daily Profit Target
+    # ORIGINAL INTENT: enable_daily_profit_lock=True, daily_profit_target_pct=2.0 halted at $2,050.
+    # REASON FOR CHANGE: User directive: "dont lock Risk Gate Status DAILY TARGET LOCK Triggered ...
+    # let the bot make 3k or 5k or 10k in a day". Setting target to 0.0 removes hard profit cap.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # enable_daily_profit_lock: bool = Field(True)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enable_daily_profit_lock: bool = Field(False)
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-07]: Calibrate Daily Profit Lock Arm to +2.5R ($750 / 0.75%) & 25% Giveback
     # ORIGINAL INTENT: daily_profit_lock_arm_pct=2.0% required $2,000 on a $100k account,
@@ -328,7 +340,15 @@ class RiskConfig(BaseModel):
     # (daily_profit_target_pct was not defined on RiskConfig)
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    daily_profit_target_pct: float = Field(2.0, ge=0.0, description="Target daily net profit % to bank and halt trading for the day")
+    # =============================================================================
+    # [MODIFIED 2026-11-20]: Uncap daily_profit_target_pct default to 0.0
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # daily_profit_target_pct: float = Field(2.0, ge=0.0, description="Target daily net profit % to bank and halt trading for the day")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    daily_profit_target_pct: float = Field(0.0, ge=0.0, description="Target daily net profit % (0.0 = uncapped)")
+    # =============================================================================
     # =============================================================================
     # =============================================================================
 
@@ -650,7 +670,7 @@ class Settings(BaseSettings):
     flatten_minutes_before_close: int = Field(3, validation_alias="FLATTEN_MINUTES_BEFORE_CLOSE")
     enable_macro_spy_gate: bool = Field(False, validation_alias="ENABLE_MACRO_SPY_GATE")
     enable_ticker_derisking: bool = Field(False, validation_alias="ENABLE_TICKER_DERISKING")
-    enable_daily_profit_lock: bool = Field(True, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
+    enable_daily_profit_lock: bool = Field(False, validation_alias="ENABLE_DAILY_PROFIT_LOCK")
     # =============================================================================
     # [MODIFIED 2026-10-07]: Settings Daily Profit Lock Parity
     # ORIGINAL INTENT: daily_profit_lock_arm_pct=2.0, daily_profit_lock_giveback_pct=35.0.
@@ -675,7 +695,7 @@ class Settings(BaseSettings):
     # (daily_profit_target_pct was not defined on Settings)
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    daily_profit_target_pct: float = Field(2.0, ge=0.0, validation_alias="DAILY_PROFIT_TARGET_PCT")
+    daily_profit_target_pct: float = Field(0.0, ge=0.0, validation_alias="DAILY_PROFIT_TARGET_PCT")
     # =============================================================================
     # =============================================================================
 

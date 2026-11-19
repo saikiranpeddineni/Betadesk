@@ -951,25 +951,43 @@ class RiskManager:
         if ctx.day_pnl > self._session_peak_pnl:
             self._session_peak_pnl = ctx.day_pnl
 
-        if getattr(self.config, "enable_daily_profit_lock", True):
+        # =============================================================================
+        # [MODIFIED 2026-11-20]: Uncap Daily Profit Target to Allow Multi-Thousand Dollar Sessions
+        # ORIGINAL INTENT: When ctx.day_pnl >= target_pnl ($2,050.00), returned "daily" to halt trading.
+        # REASON FOR CHANGE: User directive: "dont lock Risk Gate Status DAILY TARGET LOCK Triggered
+        # Banked > $2,050.00, capital safely guarded. let the bot make 3k or 5k or 10k in a day".
+        # Capping profit at $2,050 arbitrarily cut off winners and prevented capturing afternoon runners.
+        # Banked profits continue to run freely; milestone is logged without terminating trading.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if getattr(self.config, "enable_daily_profit_lock", True):
+        #     target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
+        #     if target_pct > 0.0:
+        #         target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
+        #         if ctx.day_pnl >= target_pnl:
+        #             self.daily_halted = False
+        #             self.daily_halt_date = self.clock.session_date(now)
+        #             self.daily_halt_reason = (
+        #                 f"Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
+        #             )
+        #             applog.warning(
+        #                 "risk",
+        #                 f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target",
+        #             )
+        #             return "daily"
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if getattr(self.config, "enable_daily_profit_lock", False):
             target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
             if target_pct > 0.0:
                 target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
                 if ctx.day_pnl >= target_pnl:
-                    # [MODIFIED 2026-11-11]: Permanently disable daily_halted per user invariant
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # self.daily_halted = True
-                    # [NEW CODE]:
-                    self.daily_halted = False
-                    self.daily_halt_date = self.clock.session_date(now)
-                    self.daily_halt_reason = (
-                        f"Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
-                    )
-                    applog.warning(
+                    applog.info(
                         "risk",
-                        f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target",
+                        f"DAILY TARGET MILESTONE: Session banked ${ctx.day_pnl:,.2f} (Milestone: ${target_pnl:,.2f}) -- letting winners run uncapped",
                     )
-                    return "daily"
+        # =============================================================================
 
             arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
             arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
