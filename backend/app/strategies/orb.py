@@ -2498,7 +2498,7 @@ class OpeningRangeBreakout(Strategy):
                     getattr(ctx, "mover_rvol", 1.0) >= 2.0
                     or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
                     or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
-                    or curr_vol_z >= 1.2
+                    or (curr_vol_z >= 1.2 and abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 1.0)
                 )
                 if not is_idiosyncratic_breakout:
                     if getattr(ctx, "spy_vwap_bias", None) == "below" or getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
@@ -3233,7 +3233,7 @@ class OpeningRangeBreakout(Strategy):
                     getattr(ctx, "mover_rvol", 1.0) >= 2.0
                     or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
                     or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
-                    or curr_vol_z >= 1.2
+                    or (curr_vol_z >= 1.2 and abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 1.0)
                 )
                 if not is_idiosyncratic_breakdown:
                     if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:

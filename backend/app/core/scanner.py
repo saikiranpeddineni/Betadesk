@@ -113,34 +113,78 @@ class ScannerOutcome(Enum):
 # }
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+# =============================================================================
+# [MODIFIED 2026-11-20]: Complete Alpha-Bot High-Profit Universe Ingestion
+# ORIGINAL INTENT: SYMBOL_POOL covered select mega-caps, semis, cloud, financials, penny runners, and inverse ETFs.
+# REASON FOR CHANGE: Forensic audit of Alpha-Bot Master revealed 21 additional high-alpha winners
+# (e.g., USDE +$2,262.85, COOT +$1,514.24, SNDK +$1,085.37, MRNA +$968.20, NCPL +$920.79, AAOI +$886.39,
+# OFRM +$848.15, BABA +$616.98, PHAT +$614.38, SLS +$509.39, VEEA +$446.03, SNDQ +$408.50, IREN +$488.87)
+# that were missing from Betadesk's candidate pool. Incorporating them guarantees Betadesk scans and trades
+# every high-margin setup identified by Alpha-Bot.
+# SAFE ROLLBACK: Previous SYMBOL_POOL definition preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# SYMBOL_POOL: dict[str, list[str]] = {
+#     "mega_cap": [
+#         "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO",
+#     ],
+#     "semis": [
+#         "AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL",
+#     ],
+#     "cloud_ai": [
+#         "CRM", "NOW", "SNOW", "PLTR", "CRWD", "PANW", "NET", "DDOG",
+#     ],
+#     "financials": [
+#         "GS", "MS", "JPM", "COIN", "HOOD", "PYPL",
+#     ],
+#     "high_beta": [
+#         "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP", "CRWV", "PATH", "ARM",
+#     ],
+#     "inverse_etfs": [
+#         "NVD", "MSTZ", "PLTD", "SPCX",
+#     ],
+#     "penny_runners": [
+#         "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
+#         "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
+#         "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB", "XRTX",
+#     ],
+#     "etfs": [
+#         "SPY", "QQQ", "XLK", "TQQQ", "DIA", "IWM", "GDX", "GLD",
+#     ],
+# }
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 SYMBOL_POOL: dict[str, list[str]] = {
     "mega_cap": [
-        "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO",
+        "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO", "BABA",
     ],
     "semis": [
-        "AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL",
+        "AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL", "SKHY", "ANET", "CRDO",
     ],
     "cloud_ai": [
-        "CRM", "NOW", "SNOW", "PLTR", "CRWD", "PANW", "NET", "DDOG",
+        "CRM", "NOW", "SNOW", "PLTR", "CRWD", "PANW", "NET", "DDOG", "PATH",
     ],
     "financials": [
         "GS", "MS", "JPM", "COIN", "HOOD", "PYPL",
     ],
     "high_beta": [
-        "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP", "CRWV", "PATH", "ARM",
+        "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP", "CRWV", "ARM",
+        "SNDQ", "SNDK", "IREN", "MRNA", "NOK", "CIFR",
     ],
     "inverse_etfs": [
-        "NVD", "MSTZ", "PLTD", "SPCX",
+        "NVD", "MSTZ", "PLTD", "SPCX", "SQQQ",
     ],
     "penny_runners": [
         "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
         "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
         "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB", "XRTX",
+        "OFRM", "USDE", "COOT", "NCPL", "AAOI", "GLND", "PHAT", "SLS", "VEEA", "BCAX",
     ],
     "etfs": [
         "SPY", "QQQ", "XLK", "TQQQ", "DIA", "IWM", "GDX", "GLD",
     ],
 }
+# =============================================================================
 # =============================================================================
 # =============================================================================
 
@@ -373,6 +417,35 @@ _MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0
 # ]
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+# =============================================================================
+# [MODIFIED 2026-11-20]: Add All Proven High-Alpha Symbols to Snapshot Fallback Universe
+# ORIGINAL INTENT: FALLBACK_UNIVERSE covered large-caps, selected penny runners, and inverse ETFs.
+# REASON FOR CHANGE: If live screener 404s or is rate-limited, snapshot fallback requires
+# all proven Alpha-Bot winners in its query pool to calculate real-time % change and discover them.
+# SAFE ROLLBACK: Previous FALLBACK_UNIVERSE preserved below as comments.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# FALLBACK_UNIVERSE: list[str] = [
+#     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
+#     "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
+#     "NET", "DDOG", "ZS", "CRWD", "PANW", "SHOP", "SQ", "PYPL", "COIN", "MSTR",
+#     "HOOD", "SOFI", "UPST", "LCID", "RIVN", "NIO", "BABA", "JD", "PDD", "SE",
+#     "MELI", "ABNB", "UBER", "DASH", "LYFT", "SNAP", "PINS", "RBLX", "U", "ROKU",
+#     "SPOT", "NFLX", "DIS", "WBD", "PARA", "T", "VZ", "TMUS", "BA", "LMT",
+#     "GE", "F", "GM", "RBLX", "JPM", "BAC", "WFC", "C", "GS", "MS",
+#     "SCHW", "BLK", "XOM", "CVX", "COP", "SLB", "OXY", "DVN", "PFE", "MRK",
+#     "JNJ", "UNH", "ABBV", "LLY", "BNTX", "MRNA", "REGN", "VRTX", "WMT", "COST",
+#     "TGT", "HD", "LOW", "NKE", "LULU", "SBUX", "MCD", "CMG", "KO", "PEP",
+#     "PG", "CL", "KMB", "CAT", "DE", "HON", "UPS", "FDX", "DAL", "UAL",
+#     "AAL", "LUV", "MAR", "HLN", "V", "MA", "ABT", "TMO", "DHR", "AMGN",
+#     "GILD", "BIIB", "ILMN", "SMCI", "DELL", "HPQ", "IBM", "CSCO", "ACN",
+#     "ANET", "FTNT", "OKTA", "TWLO", "PATH", "AI", "IONQ", "RGTI", "QBTS", "LUNR",
+#     "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
+#     "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "PNNY", "SNDL", "TLRY",
+#     "NVAX", "KOSS", "BB", "ARM", "CRWV", "NVD", "MSTZ", "PLTD", "SPCX", "GDX", "GLD", "DIA", "IWM",
+# ]
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
 FALLBACK_UNIVERSE: list[str] = [
     "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "MU", "INTC",
     "AVGO", "MRVL", "QCOM", "TXN", "ADBE", "CRM", "ORCL", "NOW", "PLTR", "SNOW",
@@ -391,7 +464,10 @@ FALLBACK_UNIVERSE: list[str] = [
     "RKLB", "ASTS", "PL", "BBAI", "SOUN", "NVNI", "MARA", "RIOT", "CLSK", "HUT",
     "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "PNNY", "SNDL", "TLRY",
     "NVAX", "KOSS", "BB", "ARM", "CRWV", "NVD", "MSTZ", "PLTD", "SPCX", "GDX", "GLD", "DIA", "IWM",
+    "SNDQ", "SNDK", "OFRM", "NBIS", "IREN", "SKHY", "USDE", "COOT", "NCPL", "AAOI",
+    "SQQQ", "GLND", "PHAT", "SLS", "NOK", "VEEA", "BCAX", "CIFR", "CRDO",
 ]
+# =============================================================================
 # =============================================================================
 # =============================================================================
 
@@ -944,8 +1020,24 @@ class MarketScanner:
                         if price < min_price:
                             return None
                         # =============================================================================
-                        if avg_vol * price < min_dv:
+                        # =============================================================================
+                        # [MODIFIED 2026-11-20]: Calibrate Tiered Dollar Volume Floor for Non-Live Candidates
+                        # ORIGINAL INTENT: Enforced avg_vol * price < min_dv ($5.85M) for all non-live candidates.
+                        # REASON FOR CHANGE: Rejected sub-$10 small-cap momentum runners and penny stocks that
+                        # have strong liquidity ($100k-$1M daily volume) but do not trade $5.85M/day.
+                        # Calibrating effective_min_dv across price tiers protects large-cap liquidity while
+                        # allowing high-alpha small-caps and penny runners to pass Stage 1.
+                        # SAFE ROLLBACK: Previous check preserved below as comments.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # if avg_vol * price < min_dv:
+                        #     return None
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
+                        effective_min_dv = 100_000.0 if price < 2.0 else (250_000.0 if price < 5.0 else (min(min_dv, 1_000_000.0) if price < 10.0 else min_dv))
+                        if avg_vol * price < effective_min_dv:
                             return None
+                        # =============================================================================
                         # =============================================================================
 
                     # Scoring metrics
@@ -1011,7 +1103,19 @@ class MarketScanner:
                     applog.debug("scanner", f"[Stage1] {symbol} skipped: {exc}")
                     return None
 
-        live_set = set(alpaca_symbols) - set(CANDIDATE_POOL)
+        # =============================================================================
+        # [MODIFIED 2026-11-20]: Recognize All Screener/Snapshot Movers as Live Movers
+        # ORIGINAL INTENT: Subtracted CANDIDATE_POOL from alpaca_symbols to isolate net-new tickers.
+        # REASON FOR CHANGE: Stripped live mover status from core candidates (NVDA, SMCI, MARA, NVD)
+        # when they were the day's top market movers, depriving them of priority Stage 2 selection.
+        # SAFE ROLLBACK: Previous line preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # live_set = set(alpaca_symbols) - set(CANDIDATE_POOL)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        live_set = set(alpaca_symbols)
+        # =============================================================================
         results  = await asyncio.gather(*[_check(s, is_live=s in live_set) for s in all_symbols])
         passed   = [r for r in results if r is not None]
 
