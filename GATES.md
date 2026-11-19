@@ -8,7 +8,7 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 (3) M1 Engine Hardening and runner decoupling;
 (4) Operational Invariants (zero active daily_halted in engine or risk manager);
 (5) Frontend TypeScript/Vite compilation;
-(6) Cross-Bot Parity & Chop Defense (VwapReversion dual-mode range trigger, sector correlation guard, rejection cooldown);
+(6) Cross-Bot Parity & Peak Runner Restoration (VwapReversion range trigger, 1.5 ATR defense hurdle, dynamic bar evaluation, unconstrained sector capacity, Rsi2Reversion deactivation);
 (7) Full test suite across all test modules with zero regressions;
 (8) AlphaBot Institutional BB Squeeze Parity (0.15 percentile coil, 1.0 vol_z, 0.2 ATR buffer, $5 price floor, anti-falling knife, 3.5% minimum profit floor, 0.5 ATR economic gate).
 
@@ -32,7 +32,7 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
   CHECK: npm run build --prefix frontend
   EXPECT: built in
 
-- [x] G6: Cross-Bot Parity & Chop Defense: VwapReversion range trigger, 0.5 ATR hurdle, Stacked EMA & VWAP slope filters, zero trend-fade, Sector Correlation Guard, Gemini Rejection Cooldown, and Rsi2Reversion deactivation.
+- [x] G6: Cross-Bot Parity & Peak Runner Restoration: VwapReversion range trigger, 1.5 ATR defense hurdle, dynamic bar evaluation, unconstrained sector capacity, and Rsi2Reversion deactivation.
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_quant_cross_bot_parity.py -q
   EXPECT: 9 passed
 
