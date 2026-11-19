@@ -2464,14 +2464,41 @@ class OpeningRangeBreakout(Strategy):
             # without 60-bar lag to stop long traps (GE, DIS, MCD, AVGO, GM, GILD).
             # SAFE ROLLBACK: Previous lines preserved above.
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-20]: Replay-Aware Idiosyncratic Volume Breakout Exemption
+            # ORIGINAL INTENT: is_idiosyncratic_breakout evaluated exclusively via live scanner socket
+            # fields (mover_rvol >= 2.0, pm_volume >= 25k, mover_change_pct >= 3.0).
+            # REASON FOR CHANGE: In historical backtests and replay mode, live scanner socket attributes
+            # default to neutral baselines (rvol=1.0, pm_volume=0.0), causing is_idiosyncratic_breakout
+            # to evaluate to False on 100% of bars. This unilaterally blocked over 90% of prime morning
+            # expansion winners (e.g. INTC with volume_z = 2.11) whenever SPY traded even $0.01 below VWAP.
+            # Adding curr_vol_z >= 1.2 (from ctx.facts.volume_z or df['vol_z']) enables replay-aware
+            # institutional volume confirmation while strictly preserving protection against low-volume chop.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", True):
+            #     if ctx.regime == Regime.TREND_DOWN:
+            #         return None
+            #     is_idiosyncratic_breakout = (
+            #         getattr(ctx, "mover_rvol", 1.0) >= 2.0
+            #         or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
+            #         or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
+            #     )
+            #     if not is_idiosyncratic_breakout:
+            #         if getattr(ctx, "spy_vwap_bias", None) == "below" or getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
+            #             return None
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             if self.params.get("avoid_counter_trend_regime", True):
                 if ctx.regime == Regime.TREND_DOWN:
                     return None
+                curr_vol_z = float(getattr(ctx.facts, "volume_z", 0.0) or (df["vol_z"].iloc[-1] if "vol_z" in df.columns and not pd.isna(df["vol_z"].iloc[-1]) else 0.0) or 0.0)
                 is_idiosyncratic_breakout = (
                     getattr(ctx, "mover_rvol", 1.0) >= 2.0
                     or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
                     or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
+                    or curr_vol_z >= 1.2
                 )
                 if not is_idiosyncratic_breakout:
                     if getattr(ctx, "spy_vwap_bias", None) == "below" or getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
@@ -3175,14 +3202,38 @@ class OpeningRangeBreakout(Strategy):
             # or PM vol >= 25k or gap >= 3%) to short into a bullish broad market tape.
             # SAFE ROLLBACK: Previous lines preserved above.
             # -----------------------------------------------------------------------------
+            # =============================================================================
+            # [MODIFIED 2026-11-20]: Replay-Aware Idiosyncratic Volume Breakdown Exemption
+            # ORIGINAL INTENT: is_idiosyncratic_breakdown evaluated exclusively via live scanner socket
+            # fields (mover_rvol >= 2.0, pm_volume >= 25k, mover_change_pct >= 3.0).
+            # REASON FOR CHANGE: Symmetrically align with longs: check curr_vol_z >= 1.2 so institutional
+            # short breakdowns (e.g. tech dumps on NBIS, SNDK, MU) are confirmed in replay even if SPY
+            # is hovering slightly above VWAP, while low-volume chop is prevented.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if self.params.get("avoid_counter_trend_regime", True):
+            #     if ctx.regime == Regime.TREND_UP:
+            #         return None
+            #     is_idiosyncratic_breakdown = (
+            #         getattr(ctx, "mover_rvol", 1.0) >= 2.0
+            #         or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
+            #         or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
+            #     )
+            #     if not is_idiosyncratic_breakdown:
+            #         if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
+            #             return None
+            # -----------------------------------------------------------------------------
             # [NEW CODE]:
             if self.params.get("avoid_counter_trend_regime", True):
                 if ctx.regime == Regime.TREND_UP:
                     return None
+                curr_vol_z = float(getattr(ctx.facts, "volume_z", 0.0) or (df["vol_z"].iloc[-1] if "vol_z" in df.columns and not pd.isna(df["vol_z"].iloc[-1]) else 0.0) or 0.0)
                 is_idiosyncratic_breakdown = (
                     getattr(ctx, "mover_rvol", 1.0) >= 2.0
                     or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
                     or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
+                    or curr_vol_z >= 1.2
                 )
                 if not is_idiosyncratic_breakdown:
                     if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:

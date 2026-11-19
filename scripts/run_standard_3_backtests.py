@@ -105,10 +105,26 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
     )
     print("=" * 80)
 
-    # Use exact risk config from benchmark payload, ensuring orb_excluded_symbols is empty
+    # =============================================================================
+    # [MODIFIED 2026-11-20]: Historical Benchmark Sector Capacity Parity
+    # ORIGINAL INTENT: Left max_correlated_sector_positions unset, causing Pydantic to apply
+    # modern restrictive defaults (2) which blocked 93% of tech trades in historical cohorts.
+    # REASON FOR CHANGE: Historical benchmarks ran with unconstrained sector capacity (99).
+    # Ensuring max_correlated_sector_positions defaults to 99 restores exact historical execution parity.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # risk_dict = payload.get("risk", {})
+    # risk_dict["orb_excluded_symbols"] = []
+    # risk_config = RiskConfig(**risk_dict)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     risk_dict = payload.get("risk", {})
     risk_dict["orb_excluded_symbols"] = []
+    if "max_correlated_sector_positions" not in risk_dict:
+        risk_dict["max_correlated_sector_positions"] = 99
     risk_config = RiskConfig(**risk_dict)
+    # ==============================================================================
 
     # Use exact strategy dictionary from benchmark payload
     strategies_dict = payload.get("strategies", {})

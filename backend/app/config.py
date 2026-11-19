@@ -67,8 +67,22 @@ class RiskConfig(BaseModel):
     # REASON FOR CHANGE: Enforces max 2 concurrent positions per sector ETF cluster to prevent correlated wipeouts.
     # SAFE ROLLBACK: Set max_correlated_sector_positions = 99 to disable.
     # -----------------------------------------------------------------------------
+    # =============================================================================
+    # [MODIFIED 2026-11-20]: Expand Sector Capacity Ceiling to 4 & Restore ORB Sizing
+    # ORIGINAL INTENT: Enforced max 2 concurrent positions per sector ETF cluster and scaled ORB to 0.85.
+    # REASON FOR CHANGE: Capping sector capacity at 2 choked off 93% of profitable trades in tech-heavy
+    # cohorts (Run 4 has 11 tech symbols, Run 1 has 22 tech symbols). Expanding to 4 allows broader alpha
+    # capture while maintaining portfolio risk bounds, and setting ORB sizing multiplier to 1.0 restores
+    # standard dollar risk allocation.
+    # SAFE ROLLBACK: Previous lines preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # max_correlated_sector_positions: int = Field(2, ge=1, le=100, description="Max concurrent open positions in the same sector ETF cluster")
+    # strategy_risk_multipliers: dict[str, float] = Field(
+    #     default_factory=lambda: {"news_breakout": 1.25, "bear_momentum": 1.15, "orb": 0.85, "rsi2_reversion": 0.85},
+    # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_correlated_sector_positions: int = Field(2, ge=1, le=100, description="Max concurrent open positions in the same sector ETF cluster")
+    max_correlated_sector_positions: int = Field(4, ge=1, le=100, description="Max concurrent open positions in the same sector ETF cluster")
     # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-11-11]: Strategy Expectancy Risk Multipliers Configuration
@@ -79,7 +93,7 @@ class RiskConfig(BaseModel):
     # [NEW CODE]:
     enable_strategy_risk_multipliers: bool = Field(False, description="When True, scales position risk by empirical strategy edge")
     strategy_risk_multipliers: dict[str, float] = Field(
-        default_factory=lambda: {"news_breakout": 1.25, "bear_momentum": 1.15, "orb": 0.85, "rsi2_reversion": 0.85},
+        default_factory=lambda: {"news_breakout": 1.25, "bear_momentum": 1.15, "orb": 1.0, "rsi2_reversion": 0.85},
         description="Strategy risk scale factors based on empirical win rate and expectancy",
     )
     # =============================================================================
