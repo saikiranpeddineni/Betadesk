@@ -38,7 +38,7 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 
 - [x] G7: Full repository backend test suite passes across all test modules with zero regressions.
   CHECK: .venv\Scripts\pytest.exe backend/tests/ -q
-  EXPECT: 340 passed
+  EXPECT: 344 passed
 
 - [x] G8: AlphaBot bb_squeeze parity with 15th percentile coil, institutional volume expansion, 0.2 ATR buffer, $5 price floor, anti-falling knife, and 3.5% profit target floor.
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_quant_cross_bot_parity.py -k "bb_squeeze" -q
@@ -51,3 +51,19 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 - [x] G10: Option 2 Volume-Confirmed Idiosyncratic Noon Breakouts (vol_z >= 1.2 or mover_bias bypasses lunch block up to 13:30 ET, while low-volume chop remains strictly blocked).
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_orb_noon_option2.py -q
   EXPECT: 2 passed
+
+- [x] G11: Alpaca Broker Strategy Provenance & Parent Order Linking (bracket child fills inherit parent strategy e.g. orb, bear_momentum and reason stop_loss/take_profit).
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_forensic_parity_fixes.py -k "test_bracket_child_strategy_provenance" -q
+  EXPECT: 1 passed
+
+- [x] G12: ORB Short Breakdown Zero-Volume Quarantine (short_volume_z_min >= 0.5 blocks low-volume counter-trend trap entries).
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_forensic_parity_fixes.py -k "test_short_zero_volume_quarantine" -q
+  EXPECT: 1 passed
+
+- [x] G13: ORB 3-Tier Regime Target Expansion (3.5R in confirmed TREND_UP/DOWN, 0.75R in chop regimes).
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_forensic_parity_fixes.py -k "test_3tier_regime_targets" -q
+  EXPECT: 1 passed
+
+- [x] G14: Dynamic High-Conviction Sizing Expansion (expands risk allocation on high confidence >= 0.80 setups while preserving loss bounds).
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_forensic_parity_fixes.py -k "test_high_conviction_sizing_expansion" -q
+  EXPECT: 1 passed

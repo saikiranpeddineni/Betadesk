@@ -363,6 +363,15 @@ class RiskConfig(BaseModel):
     # -----------------------------------------------------------------------------
     enable_ai_size_multiplier: bool = Field(False, description="Enable Gemini AI size multiplier")
     # =============================================================================
+    # [MODIFIED 2026-11-24]: Dynamic Conviction Sizing Flag
+    # ORIGINAL INTENT: Field was omitted, preventing explicit toggle.
+    # REASON FOR CHANGE: Allows enabling dynamic sizing scale for high-confidence setups (>= 0.80).
+    # SAFE ROLLBACK: Remove the field below.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enable_conviction_sizing: bool = Field(False, description="Enable dynamic sizing scale on high-confidence setups")
+    # =============================================================================
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-07]: Enable short trades per explicit user directive
     # ORIGINAL INTENT: Set to False (Long-Only) to block asymmetric short squeeze losses.
@@ -812,9 +821,23 @@ class Settings(BaseSettings):
     # Engine
     poll_interval_sec: float = Field(5.0, validation_alias="POLL_INTERVAL_SEC")
     demo_bar_seconds: float = Field(5.0, validation_alias="DEMO_BAR_SECONDS")
+    # =============================================================================
+    # [MODIFIED 2026-11-24]: Synchronize Default Watchlist with Alpha-Bot High-Profit Universe
+    # ORIGINAL INTENT: Contained only 8 mega-cap tickers.
+    # REASON FOR CHANGE: Forensic audit revealed Alpha-Bot captured $1,671 on crypto miner basket
+    # (MARA, RIOT, CORZ, WULF, HUT) and top movers (PLTR, ARM, BABA, AVGO, AMZN) which were absent from Betadesk defaults.
+    # SAFE ROLLBACK: Previous line preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # default_watchlist: str = Field(
+    #     "SPY,QQQ,AAPL,NVDA,TSLA,MSFT,AMD,META", validation_alias="DEFAULT_WATCHLIST"
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     default_watchlist: str = Field(
-        "SPY,QQQ,AAPL,NVDA,TSLA,MSFT,AMD,META", validation_alias="DEFAULT_WATCHLIST"
+        "SPY,QQQ,AAPL,NVDA,TSLA,MSFT,AMD,META,AMZN,AVGO,BABA,PLTR,ARM,MARA,RIOT,CORZ,WULF,HUT", validation_alias="DEFAULT_WATCHLIST"
     )
+    # =============================================================================
     scanner_refresh_minutes: int = Field(5, validation_alias="SCANNER_REFRESH_MINUTES")
     # Live top-mover injection into the watchlist. Disable for closer
     # backtest/live parity (backtests never see screener-driven symbols).

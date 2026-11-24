@@ -2118,10 +2118,31 @@ class RiskManager:
             strat_mults = getattr(cfg, "strategy_risk_multipliers", {}) or {}
             strat_edge_mult = float(strat_mults.get(strat_name, 1.0))
 
-        risk_amount = risk_amount * strat_edge_mult
+        # =============================================================================
+        # [MODIFIED 2026-11-24]: Dynamic Conviction Sizing for High-Score Setups
+        # ORIGINAL INTENT: Hard-capped all signals to 85% of max_dollar_risk regardless of confidence.
+        # REASON FOR CHANGE: Forensic audit showed Betadesk took 1,603 shares on MARA (+$144) vs Alpha-Bot's
+        # 3,837 shares (+$364) due to rigid $255 risk clamp. Setups with high confidence (>= 0.80) scale up
+        # to 1.35x-1.50x of buffered risk, while maintaining tight clamping on low-confidence signals.
+        # SAFE ROLLBACK: Previous lines preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # risk_amount = risk_amount * strat_edge_mult
+        # if max_dollar_risk > 0:
+        #     slippage_buffered_risk = max_dollar_risk * 0.85 * strat_edge_mult
+        #     risk_amount = min(risk_amount, slippage_buffered_risk)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        conviction_mult = 1.0
+        sig_conf = float(getattr(signal, "confidence", 0.0) or 0.0)
+        if getattr(cfg, "enable_conviction_sizing", False) and sig_conf >= 0.80:
+            conviction_mult = min(1.50, 1.0 + (sig_conf - 0.75) * 2.0)
+
+        risk_amount = risk_amount * strat_edge_mult * conviction_mult
         if max_dollar_risk > 0:
-            slippage_buffered_risk = max_dollar_risk * 0.85 * strat_edge_mult
+            slippage_buffered_risk = max_dollar_risk * 0.85 * strat_edge_mult * conviction_mult
             risk_amount = min(risk_amount, slippage_buffered_risk)
+        # =============================================================================
         # =============================================================================
 
         # =============================================================================

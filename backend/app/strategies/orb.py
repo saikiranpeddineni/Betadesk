@@ -248,6 +248,17 @@ class OpeningRangeBreakout(Strategy):
         "allow_idiosyncratic_noon_breakouts": True,  # Allow high-volume idiosyncratic runners during noon
         "noon_min_vol_z": 1.2,                 # Minimum volume z-score to qualify for noon exemption
         # =============================================================================
+        # [MODIFIED 2026-11-24]: 3-Tier Regime Targets & Short Volume Floor
+        # ORIGINAL INTENT: Static 2.5R target capped trend-day expansions; missing short volume floor allowed zero-vol traps.
+        # REASON FOR CHANGE: Align with Alpha-Bot institutional architecture: expand targets to 3.5R in confirmed trends,
+        # secure 0.75R in chop regimes, and require short_volume_z_min >= 0.5 to eliminate low-volume squeeze traps.
+        # SAFE ROLLBACK: Remove the three parameters below.
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "short_volume_z_min": 0.5,             # Minimum volume z-score required for short breakouts
+        "chop_reward_risk": 0.75,              # 2-tier take-profit: 0.75R in chop regimes
+        "trending_reward_risk": 3.5,           # 3-tier take-profit: 3.5R in confirmed trend regimes
+        # =============================================================================
 
     }
 
@@ -2821,11 +2832,32 @@ class OpeningRangeBreakout(Strategy):
 
             # [NEW CODE]:
 
-            rr_mult = self.params.get("reward_risk", 2.5)
+            # =============================================================================
+            # [MODIFIED 2026-11-24]: 3-Tier Regime Target Expansion for ORB Longs
+            # ORIGINAL INTENT: Flat 2.5R capped runners prematurely on trend days.
+            # REASON FOR CHANGE: In confirmed TREND_UP tape, 3.5R target captures institutional expansions (+70% avg win),
+            # while 0.75R in RANGE/VOLATILE secures fast bank before mean-reverting chop.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rr_mult = self.params.get("reward_risk", 2.5)
+            # macro_target_dist = rr_mult * risk
+            # self._targets[symbol] = close + macro_target_dist
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            is_trending = (ctx.regime == Regime.TREND_UP)
+            if is_chop:
+                rr_mult = float(self.params.get("chop_reward_risk", 0.75))
+            elif is_trending:
+                rr_mult = float(self.params.get("trending_reward_risk", 3.5))
+            else:
+                rr_mult = float(self.params.get("reward_risk", 2.5))
 
             macro_target_dist = rr_mult * risk
 
             self._targets[symbol] = close + macro_target_dist
+            # =============================================================================
 
             # =============================================================================
 
@@ -3238,6 +3270,19 @@ class OpeningRangeBreakout(Strategy):
                 if not is_idiosyncratic_breakdown:
                     if getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
                         return None
+                # =============================================================================
+                # [MODIFIED 2026-11-24]: Short Volume Floor Protection
+                # ORIGINAL INTENT: Evaluated macro tape without requiring a baseline short volume floor.
+                # REASON FOR CHANGE: Forensic audit of Nov 18 proved low-volume shorts (vol_z 0.0 - 0.2)
+                # on AMAT, MRVL, XLK, UNH suffered -$1,794 in squeeze losses. Requiring short_volume_z_min
+                # ensures institutional volume participation before entering short breakdowns.
+                # SAFE ROLLBACK: Remove short_vol_floor check below.
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                short_vol_floor = float(self.params.get("short_volume_z_min", 0.5))
+                if short_vol_floor > 0 and curr_vol_z < short_vol_floor and not is_idiosyncratic_breakdown:
+                    return None
+                # =============================================================================
             # =============================================================================
 
             # =============================================================================
@@ -3598,11 +3643,32 @@ class OpeningRangeBreakout(Strategy):
 
             # [NEW CODE]:
 
-            rr_mult = self.params.get("reward_risk", 2.5)
+            # =============================================================================
+            # [MODIFIED 2026-11-24]: 3-Tier Regime Target Expansion for ORB Shorts
+            # ORIGINAL INTENT: Flat 2.5R capped short runners prematurely on heavy breakdown days.
+            # REASON FOR CHANGE: In confirmed TREND_DOWN tape (e.g. crypto miner dump on Nov 24),
+            # 3.5R captures deep institutional liquidation, while 0.75R in chop secures fast profit.
+            # SAFE ROLLBACK: Previous lines preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # rr_mult = self.params.get("reward_risk", 2.5)
+            # macro_target_dist = rr_mult * risk
+            # self._targets[symbol] = close - macro_target_dist
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            is_trending = (ctx.regime == Regime.TREND_DOWN)
+            if is_chop:
+                rr_mult = float(self.params.get("chop_reward_risk", 0.75))
+            elif is_trending:
+                rr_mult = float(self.params.get("trending_reward_risk", 3.5))
+            else:
+                rr_mult = float(self.params.get("reward_risk", 2.5))
 
             macro_target_dist = rr_mult * risk
 
             self._targets[symbol] = close - macro_target_dist
+            # =============================================================================
 
             # =============================================================================
 
