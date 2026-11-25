@@ -154,12 +154,23 @@ class ScannerOutcome(Enum):
 # }
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+# =============================================================================
+# [MODIFIED 2026-11-25]: Expand SYMBOL_POOL with Crypto Miners, Inverse Semis, & High-Alpha Movers
+# ORIGINAL INTENT: SYMBOL_POOL omitted CORZ, RIOT, WULF, SOXS, KLAC, TXN, RBLX, DLTR, GRRR, NBIZ, BEZ.
+# REASON FOR CHANGE: Ensure dynamic MarketScanner evaluates full crypto-miner cluster, inverse semi
+# ETFs, and active movers in both live fallback and historical backtest replays.
+# SAFE ROLLBACK: Previous SYMBOL_POOL entries preserved below as comments:
+# semis: ["AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL", "SKHY", "ANET", "CRDO"]
+# high_beta: ["MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP", "CRWV", "ARM", "SNDQ", "SNDK", "IREN", "MRNA", "NOK", "CIFR"]
+# inverse_etfs: ["NVD", "MSTZ", "PLTD", "SPCX", "SQQQ"]
+# penny_runners: [..., "OFRM", "USDE", "COOT", "NCPL", "AAOI", "GLND", "PHAT", "SLS", "VEEA", "BCAX"]
+# -----------------------------------------------------------------------------
 SYMBOL_POOL: dict[str, list[str]] = {
     "mega_cap": [
         "AAPL", "MSFT", "NVDA", "AMZN", "META", "TSLA", "GOOGL", "AVGO", "BABA",
     ],
     "semis": [
-        "AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL", "SKHY", "ANET", "CRDO",
+        "AMD", "MU", "QCOM", "INTC", "AMAT", "LRCX", "SMCI", "MRVL", "SKHY", "ANET", "CRDO", "KLAC", "TXN",
     ],
     "cloud_ai": [
         "CRM", "NOW", "SNOW", "PLTR", "CRWD", "PANW", "NET", "DDOG", "PATH",
@@ -169,16 +180,16 @@ SYMBOL_POOL: dict[str, list[str]] = {
     ],
     "high_beta": [
         "MARA", "RIVN", "SOFI", "HIMS", "NBIS", "UBER", "SHOP", "CRWV", "ARM",
-        "SNDQ", "SNDK", "IREN", "MRNA", "NOK", "CIFR",
+        "SNDQ", "SNDK", "IREN", "MRNA", "NOK", "CIFR", "CORZ", "RIOT", "WULF", "RBLX", "DLTR", "NBIZ",
     ],
     "inverse_etfs": [
-        "NVD", "MSTZ", "PLTD", "SPCX", "SQQQ",
+        "NVD", "MSTZ", "PLTD", "SPCX", "SQQQ", "SOXS",
     ],
     "penny_runners": [
         "DNA", "AGBK", "OLOX", "JAGX", "APUS", "NAUT", "ALEC", "LUNR",
         "QBTS", "RGTI", "SOUN", "BBAI", "CLSK", "HUT", "PL", "ASTS",
         "SNDL", "TLRY", "PNNY", "NVAX", "KOSS", "BB", "XRTX",
-        "OFRM", "USDE", "COOT", "NCPL", "AAOI", "GLND", "PHAT", "SLS", "VEEA", "BCAX",
+        "OFRM", "USDE", "COOT", "NCPL", "AAOI", "GLND", "PHAT", "SLS", "VEEA", "BCAX", "BEZ", "GRRR",
     ],
     "etfs": [
         "SPY", "QQQ", "XLK", "TQQQ", "DIA", "IWM", "GDX", "GLD",
