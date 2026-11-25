@@ -2697,14 +2697,50 @@ class TradingEngine:
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
                     is_vwap_cross_exit = ("close < vwap" in (sig.reason or "").lower()) or ("close > vwap" in (sig.reason or "").lower())
-                    if cur_r < 0.20 and not is_vwap_cross_exit:
+                    # =============================================================================
+                    # [MODIFIED 2026-11-25]: Alpha-Bot Anti-Panic Consolidation Guard
+                    # ORIGINAL INTENT: Exempted is_vwap_cross_exit unconditionally and capped
+                    # consolidation protection at cur_r < 0.20 with a 0.35 ATR cushion.
+                    # REASON FOR CHANGE: Alpha-Bot Master has ZERO VWAP/EMA cross panic exits.
+                    # When enable_anti_panic_mode is True, protect up to cur_r < 0.50 and prevent
+                    # is_vwap_cross_exit from panic-dumping intact trades unless cur_r <= -0.35.
+                    # SAFE ROLLBACK: Set enable_anti_panic_mode=False; previous line preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if cur_r < 0.20 and not is_vwap_cross_exit:
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    anti_panic_mode = bool(
+                        getattr(getattr(self, "risk_config", None), "enable_anti_panic_mode", False)
+                        or getattr(getattr(self, "settings", None), "enable_anti_panic_mode", False)
+                    )
+                    guard_r_cap = 0.50 if anti_panic_mode else 0.20
+                    allow_vwap_dump = (cur_r <= -0.35) if anti_panic_mode else True
+                    if cur_r < guard_r_cap and (not is_vwap_cross_exit or not allow_vwap_dump):
+                    # =============================================================================
                         last_row = df.iloc[-1] if df is not None and not df.empty else None
                         if last_row is not None:
                             vwap_val = float(last_row.get("vwap", 0.0))
                             atr_val = float(last_row.get("atr14", 0.0))
                             market_px = position.market_price or float(last_row.get("close", 0.0))
                             dir_mult = 1.0 if position.qty > 0 else -1.0
-                            cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
+                            # =============================================================================
+                            # [MODIFIED 2026-11-25]: Anti-Panic 1.0 ATR Consolidation Cushion
+                            # ORIGINAL INTENT: cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
+                            # REASON FOR CHANGE: Restore 1.0 ATR (min 0.8%) consolidation cushion when
+                            # enable_anti_panic_mode is True so normal opening/midday consolidation
+                            # around VWAP never triggers a panic exit while stop_loss is intact.
+                            # SAFE ROLLBACK: Previous line preserved below as comments.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
+                            if anti_panic_mode:
+                                cushion = max(1.0 * atr_val if atr_val > 0 else 0.0, market_px * 0.008)
+                            else:
+                                cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
+                            # =============================================================================
 
                             holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                                               (dir_mult < 0 and market_px <= (vwap_val + cushion))
                             stop_intact = True
@@ -4633,7 +4669,20 @@ class TradingEngine:
             # SAFE ROLLBACK: Preserved below.
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 5.0))
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Align has_unhit_rung with bot_scale_out_target_r
+            # ORIGINAL INTENT: Hardcoded (1.0, 5.0) for has_unhit_rung.
+            # REASON FOR CHANGE: Use bot_scale_out_target_r (2.0R on Settings, 1.0R fallback)
+            # so _last_harvest_eval_r is not prematurely triggered at +1.0R when scaling at +2.0R.
+            # SAFE ROLLBACK: Previous line preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (1.0, 5.0))
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            _first_rung_eval = float(os.environ.get("BOT_SCALE_OUT_TARGET_R", str(getattr(settings, "bot_scale_out_target_r", 1.0) if settings else 1.0)))
+            has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (_first_rung_eval, 5.0))
+            # =============================================================================
             # =============================================================================
             # [MODIFIED 2026-11-05]: Guard lot.strategy against NoneType
             # ORIGINAL INTENT: Accessed lot.strategy directly without checking if lot is None.
@@ -4712,7 +4761,21 @@ class TradingEngine:
                     # SAFE ROLLBACK: Preserved below.
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
-                    for r_val in (1.0, 5.0):
+                    # =============================================================================
+                    # [MODIFIED 2026-11-25]: Alpha-Bot Scale-Out Target (+2.0R Default on Settings)
+                    # ORIGINAL INTENT: Hardcoded first partial rung at 1.0R, cutting winners in half
+                    # right at +1.0R instead of letting full size ride to +2.0R like Alpha-Bot Master.
+                    # REASON FOR CHANGE: Use bot_scale_out_target_r (2.0R on Settings, 1.0R fallback for
+                    # legacy mock settings) so 100% of shares ride through +1.0R..+2.0R expansion.
+                    # SAFE ROLLBACK: Set BOT_SCALE_OUT_TARGET_R=1.0; previous lines preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # for r_val in (1.0, 5.0):
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    first_rung_r = float(os.environ.get("BOT_SCALE_OUT_TARGET_R", str(getattr(settings, "bot_scale_out_target_r", 1.0) if settings else 1.0)))
+                    for r_val in (first_rung_r, 5.0):
+                    # =============================================================================
                         if peak_r >= r_val:
                             sym_rungs.add(r_val)
                     # =============================================================================
@@ -4924,17 +4987,31 @@ class TradingEngine:
                     # SAFE ROLLBACK: Set r_val loop to (1.0, 5.0).
                     # -----------------------------------------------------------------------------
                     target_rung = None
-                    for r_val in (1.0, 5.0):
+                    # =============================================================================
+                    # [MODIFIED 2026-11-25]: Alpha-Bot Scale-Out Target (+2.0R Default on Settings)
+                    # ORIGINAL INTENT: Hardcoded first partial rung at 1.0R, cutting winners in half
+                    # right at +1.0R instead of letting full size ride to +2.0R like Alpha-Bot Master.
+                    # REASON FOR CHANGE: Use bot_scale_out_target_r (2.0R on Settings, 1.0R fallback for
+                    # legacy mock settings) so 100% of shares ride through +1.0R..+2.0R expansion.
+                    # SAFE ROLLBACK: Set BOT_SCALE_OUT_TARGET_R=1.0; previous lines preserved below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # for r_val in (1.0, 5.0):
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    first_rung_r = float(os.environ.get("BOT_SCALE_OUT_TARGET_R", str(getattr(settings, "bot_scale_out_target_r", 1.0) if settings else 1.0)))
+                    for r_val in (first_rung_r, 5.0):
+                    # =============================================================================
                         if peak_r >= r_val and r_val not in sym_rungs:
                             target_rung = r_val
                             break
 
                     if target_rung is not None:
-                        if target_rung == 1.0 and pos_qty < 2:
+                        if target_rung == first_rung_r and pos_qty < 2:
                             sym_rungs.add(target_rung)
                             bank_qty = 0.0
                             self._persist_runtime_state()
-                        elif target_rung == 1.0:
+                        elif target_rung == first_rung_r:
                             half_qty = float(int(pos_qty // 2))
                             unrealized_profit_per_share = (pos.market_price - pos.avg_entry_price) if pos.qty > 0 else (pos.avg_entry_price - pos.market_price)
                             expected_bank_profit = half_qty * unrealized_profit_per_share
@@ -4950,7 +5027,7 @@ class TradingEngine:
                                 self._persist_runtime_state()
                             else:
                                 bank_qty = half_qty
-                                rung_desc = "1R Bank (50%)"
+                                rung_desc = f"{first_rung_r:g}R Bank (50%)"
                         # =============================================================================
                         else:  # 5.0R: take profit ALL — peak harvest, no decoration stub
                             order_5r = await self._close_position_and_record(sym, reason=f"5R Peak Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})")
@@ -5324,7 +5401,30 @@ class TradingEngine:
                 or (self._bank_target_r.get(sym, 1.0) > 1.0)
                 or getattr(pos, "partial_exit_hit", False)
             )
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Universal Runner Breathing Room in Anti-Panic Mode
+            # ORIGINAL INTENT: Only _runner_extended_symbols, _bank_target_r > 1.0, or
+            # partial_exit_hit received 1.5x ATR breathing room; other runners hit chop ratchets.
+            # REASON FOR CHANGE: In enable_anti_panic_mode, all runner_strategies receive wide
+            # 1.5x ATR trailing breathing room once peak_r >= 1.50R so normal pullbacks don't choke winners.
+            # SAFE ROLLBACK: Set enable_anti_panic_mode=False; previous code preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # ladder_arm_threshold = min(arm_r, 1.5) if is_extended_runner else arm_r
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            _anti_panic = bool(
+                getattr(getattr(self, "risk_config", None), "enable_anti_panic_mode", False)
+                or getattr(settings, "enable_anti_panic_mode", False)
+            )
+            _lot_obj = self.portfolio._lots.get(sym) if hasattr(self, "portfolio") and hasattr(self.portfolio, "_lots") else None
+            _lot_strat = getattr(_lot_obj, "strategy", "") if _lot_obj is not None else ""
+            if _anti_panic and _lot_strat in (
+                "momentum", "news_breakout", "orb", "gap_and_go", "trend_pullback", "relative_strength", "bb_squeeze"
+            ):
+                is_extended_runner = True
             ladder_arm_threshold = min(arm_r, 1.5) if is_extended_runner else arm_r
+            # =============================================================================
 
             # Progressive Ladder on expansion: peak_r >= ladder_arm_threshold locks (peak_r - buf_r)
             if ladder_on and peak_r >= ladder_arm_threshold:
@@ -5681,7 +5781,30 @@ class TradingEngine:
 
             # 1. Institutional Dead-Money check:
             is_dead_money = False
-            if age_min >= 10.0 and peak_r < 0.20 and lot.strategy in ("momentum", "orb", "gap_and_go", "rsi2_reversion"):
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Anti-Panic Dead-Money Threshold (Alpha-Bot DOA Parity)
+            # ORIGINAL INTENT: Cut momentum/orb/gap_and_go/rsi2_reversion after 10m if peak_r < 0.20
+            # and price dipped across VWAP, even at -0.05R with structural stop intact.
+            # REASON FOR CHANGE: Alpha-Bot Master has ZERO 10m VWAP cuts; its DOA stagnation cut
+            # requires >= 15m, peak_r < 0.30, and cur_r <= -0.45R. In enable_anti_panic_mode,
+            # apply Alpha-Bot's DOA threshold so consolidating trades are not panic-dumped.
+            # SAFE ROLLBACK: Set enable_anti_panic_mode=False; previous line preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if age_min >= 10.0 and peak_r < 0.20 and lot.strategy in ("momentum", "orb", "gap_and_go", "rsi2_reversion"):
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            _anti_panic_ts = bool(
+                getattr(getattr(self, "risk_config", None), "enable_anti_panic_mode", False)
+                or getattr(getattr(self, "settings", None), "enable_anti_panic_mode", False)
+            )
+            _dm_triggered = (
+                (age_min >= 15.0 and peak_r < 0.30 and cur_r <= -0.45)
+                if _anti_panic_ts
+                else (age_min >= 10.0 and peak_r < 0.20)
+            )
+            if _dm_triggered and lot.strategy in ("momentum", "orb", "gap_and_go", "rsi2_reversion"):
+            # =============================================================================
                 vwap = None
                 if bars_df is not None and not bars_df.empty:
                     vwap = float(bars_df.iloc[-1].get("vwap", 0.0))
@@ -5732,7 +5855,21 @@ class TradingEngine:
             # 2. Hard Structural Invalidation Ceiling:
             # If trade has exceeded the maximum holding window without reaching proof_r,
             # execute a mechanical structural cut. Quantitative risk limit cannot be vetoed by LLM.
-            if age_min >= hard_max_minutes and peak_r < proof_r:
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Anti-Panic Guard on Hard Structural Time Cut
+            # ORIGINAL INTENT: Closed any non-runner at hard_max_minutes if peak_r < proof_r,
+            # even when green (+0.05R to +0.40R) and consolidating above its protective stop.
+            # REASON FOR CHANGE: Alpha-Bot Master has NO mechanical intraday time-stop cutout
+            # on green/flat consolidating trades. In enable_anti_panic_mode, only execute the
+            # structural time cut if cur_r <= -0.35R.
+            # SAFE ROLLBACK: Set enable_anti_panic_mode=False; previous line preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if age_min >= hard_max_minutes and peak_r < proof_r:
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if age_min >= hard_max_minutes and peak_r < proof_r and (not _anti_panic_ts or cur_r <= -0.35):
+            # =============================================================================
                 reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
                 applog.info("engine", f"{sym}: {reason}")
                 await self._close_position_and_record(sym, reason=reason)
@@ -5816,7 +5953,20 @@ class TradingEngine:
                 # =============================================================================
 
             # 4. Standard structural cut (when Gemini council is disabled / offline):
-            if age_min >= req_minutes and peak_r < proof_r:
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Anti-Panic Guard on Fallback Structural Time Cut
+            # ORIGINAL INTENT: Mechanically closed non-runners at req_minutes if peak_r < proof_r
+            # when Gemini council was disabled/offline, even if green or consolidating.
+            # REASON FOR CHANGE: Consistent with enable_anti_panic_mode, never panic-cut green or
+            # flat consolidating trades (cur_r > -0.35R) via mechanical time stop.
+            # SAFE ROLLBACK: Set enable_anti_panic_mode=False; previous line preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if age_min >= req_minutes and peak_r < proof_r:
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if age_min >= req_minutes and peak_r < proof_r and (not _anti_panic_ts or cur_r <= -0.35):
+            # =============================================================================
                 reason = f"Structural Invalidation Cut ({age_min:.0f}m without {proof_r:.1f}R follow-through)"
                 applog.info("engine", f"{sym}: {reason}")
                 # =============================================================================

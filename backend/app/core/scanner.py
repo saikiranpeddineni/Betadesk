@@ -629,7 +629,20 @@ class MarketScanner:
             # SAFE ROLLBACK: Remove the continuous discovery merge block below.
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if _os.environ.get("BOT_FULL_DISCOVERY") == "1":
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Enable Full-Universe Discovery by Default in Live Mode
+            # ORIGINAL INTENT: Gated _full_discovery_movers() behind BOT_FULL_DISCOVERY == "1".
+            # REASON FOR CHANGE: Alpha-Bot Master always runs broad US-equity discovery in live mode
+            # when the broker provider supports asset discovery. Requiring an explicit env flag caused
+            # Betadesk to miss surprise daily movers (USDE, COOT, NCPL, OFRM) when screener 404s.
+            # SAFE ROLLBACK: Set BOT_FULL_DISCOVERY=0 in environment to disable.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if _os.environ.get("BOT_FULL_DISCOVERY") == "1":
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if _os.environ.get("BOT_FULL_DISCOVERY", "1") != "0":
+            # =============================================================================
                 discovered = await self._full_discovery_movers()
                 if discovered:
                     existing_syms = {m["symbol"] for m in movers}
@@ -650,7 +663,20 @@ class MarketScanner:
             self._screener_cache_time = now
             return movers
         except Exception as exc:
-            if _os.environ.get("BOT_FULL_DISCOVERY") == "1":
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Enable Full-Universe Discovery by Default in Live Mode
+            # ORIGINAL INTENT: Gated _full_discovery_movers() behind BOT_FULL_DISCOVERY == "1".
+            # REASON FOR CHANGE: Alpha-Bot Master always runs broad US-equity discovery in live mode
+            # when the broker provider supports asset discovery. Requiring an explicit env flag caused
+            # Betadesk to miss surprise daily movers (USDE, COOT, NCPL, OFRM) when screener 404s.
+            # SAFE ROLLBACK: Set BOT_FULL_DISCOVERY=0 in environment to disable.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if _os.environ.get("BOT_FULL_DISCOVERY") == "1":
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if _os.environ.get("BOT_FULL_DISCOVERY", "1") != "0":
+            # =============================================================================
                 discovered = await self._full_discovery_movers()
                 if discovered:
                     return discovered
@@ -760,8 +786,25 @@ class MarketScanner:
                 ts = ts.replace(tzinfo=UTC)
             if (now_ts - ts).total_seconds() > _DISCOVERY_STALE_SEC:
                 continue  # halted / dead feed
-            if pc < _DISCOVERY_MIN_PREV_CLOSE or px <= 0:
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Filter Illiquid Ticks in Full-Universe Discovery
+            # ORIGINAL INTENT: Only checked pc < _DISCOVERY_MIN_PREV_CLOSE or px <= 0.
+            # REASON FOR CHANGE: Ultra-illiquid micro-ticks could crowd out the top 20 gainers/losers
+            # slots before Stage 1 dollar-volume filtering. Enforcing _MIN_PRICE and $100k daily
+            # dollar volume (when daily_bar is available) ensures top slots go to real liquid movers.
+            # SAFE ROLLBACK: Previous check preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if pc < _DISCOVERY_MIN_PREV_CLOSE or px <= 0:
+            #     continue
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if pc < _DISCOVERY_MIN_PREV_CLOSE or px < _MIN_PRICE:
                 continue
+            dbar = getattr(q, "daily_bar", None)
+            if dbar is not None and float(getattr(dbar, "volume", 0.0) or 0.0) * px < 100_000.0:
+                continue
+            # =============================================================================
             chg = (px / pc - 1.0) * 100.0
             if abs(chg) < _MOVER_THRESHOLD_PCT:
                 continue
@@ -916,12 +959,42 @@ class MarketScanner:
             async with sem:
                 try:
                     cache_key = (symbol, now_et.date())
-                    if cache_key in self._daily_cache:
-                        df = self._daily_cache[cache_key]
-                    else:
-                        df = await self.data.history(symbol, "1Day", start, day_end, prefer_cache=True)
+                    # =============================================================================
+                    # [MODIFIED 2026-11-25]: 15-Minute Intraday Refresh TTL on _daily_cache
+                    # ORIGINAL INTENT: Cached 1Day bars for the entire session (keyed only by date),
+                    # freezing 09:30 AM volume/price for all subsequent midday scans.
+                    # REASON FOR CHANGE: Midday breakout movers need fresh intraday rvol and curr_dv
+                    # so newly surging stocks pass Stage 1 and rank into Stage 2 immediately.
+                    # SAFE ROLLBACK: Previous cache lookup preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if cache_key in self._daily_cache:
+                    #     df = self._daily_cache[cache_key]
+                    # else:
+                    #     df = await self.data.history(symbol, "1Day", start, day_end, prefer_cache=True)
+                    #     if df is not None and len(df) >= _MIN_BARS:
+                    #         self._daily_cache[cache_key] = df
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
+                    cached_entry = self._daily_cache.get(cache_key)
+                    df = None
+                    cache_fresh = False
+                    if cached_entry is not None:
+                        if isinstance(cached_entry, tuple):
+                            cached_df, cached_at = cached_entry
+                            is_intraday = time(9, 30) <= now_et.time() <= time(16, 0)
+                            ttl_sec = 900.0 if is_intraday else 3600.0
+                            if (now_et - cached_at).total_seconds() < ttl_sec:
+                                df = cached_df
+                                cache_fresh = True
+                        else:
+                            df = cached_entry
+                            cache_fresh = True
+                    if not cache_fresh:
+                        df = await self.data.history(symbol, "1Day", start, day_end, prefer_cache=False)
                         if df is not None and len(df) >= _MIN_BARS:
-                            self._daily_cache[cache_key] = df
+                            self._daily_cache[cache_key] = (df, now_et)
+                    # =============================================================================
 
                     if df is None or len(df) < _MIN_BARS:
                         return None

@@ -44,8 +44,8 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
 
 - [x] G7: Full repository backend test suite passes across all test modules with zero regressions.
   CHECK: .venv\Scripts\pytest.exe backend/tests/ -q
-  EXPECT: 344 passed
-  EVIDENCE: automatic-evidence=v1; definition-sha256=8fafedccd912d9fca15f1586810901ce06a587e6b7934e4804c19605ba1b672e; exit=0; EXPECT=matched; output-sha256=61f797cfbe1f8ce71aa6078990ade8534fe10c1aa3699609b41644c41e91ef5e; output-bytes=1546; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries
+  EXPECT: 349 passed
+  EVIDENCE: automatic-evidence=v1; definition-sha256=3716151d0e44c64e951f0f597d3fd857f4d2d41bf8b1b618efcaad9dc5e5975f; exit=0; EXPECT=matched; output-sha256=5379aaba21352d5cc080de30bfc854c3c324aea59142e8230adb3826e486a43f; output-bytes=1751; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries
 
 - [x] G8: AlphaBot bb_squeeze parity with 15th percentile coil, institutional volume expansion, 0.2 ATR buffer, $5 price floor, anti-falling knife, and 3.5% profit target floor.
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_quant_cross_bot_parity.py -k "bb_squeeze" -q
@@ -81,3 +81,33 @@ Scope: Institutional quantitative hardening and full wiring verification of Beta
   CHECK: .venv\Scripts\pytest.exe backend/tests/test_forensic_parity_fixes.py -k "test_high_conviction_sizing_expansion" -q
   EXPECT: 1 passed
   EVIDENCE: automatic-evidence=v1; definition-sha256=19751f70491e5acc463889bc067c18f22a69b90cf5113a73924dc94a98e3c9cc; exit=0; EXPECT=matched; output-sha256=ebdbfa5928c1f3bd2e46a6858d2ca0fc1eaa50cd5859811e76c82519a956e16f; output-bytes=114; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries
+
+- [x] G15: Scanner Full-Universe Discovery enabled by default in live mode with liquid dollar-volume filter and 15-minute intraday cache refresh.
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_alphabot_profit_and_nopanic_parity.py -k "test_scanner_full_discovery_default_and_cache_ttl" -q
+  EXPECT: 1 passed
+  EVIDENCE: automatic-evidence=v1; definition-sha256=90a20a29b5d4de8e2ff8d636917cb33faf72c9c88858f9eeeff1b768fe6bee02; exit=0; EXPECT=matched; output-sha256=185cb902f0ca9a3284196de084621982bfa015f81c7eca4e3f003e97475a9007; output-bytes=114; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries
+
+- [x] G16: Uncapped Runner Brackets omit hard broker take_profit on runner_strategies when enable_native_bracket_targets is False.
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_alphabot_profit_and_nopanic_parity.py -k "test_runner_strategies_omit_hard_bracket_take_profit" -q
+  EXPECT: 1 passed
+  EVIDENCE: automatic-evidence=v1; definition-sha256=e4aa3b833a9f9da3e81e43fdc642cbd4cdca4456a5283c99f3faf868e806404f; exit=0; EXPECT=matched; output-sha256=27698655984b42274636d368abaaf0325d13480c262ddb37e38f3f3326e31780; output-bytes=114; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries
+
+- [x] G17: Runner Scale-Out Target defaults to +2.0R (holds 100% shares through +1.2R and scales out at +2.0R).
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_alphabot_profit_and_nopanic_parity.py -k "test_hold_full_size_until_2r_scale_out" -q
+  EXPECT: 1 passed
+  EVIDENCE: automatic-evidence=v1; definition-sha256=6f1ab60bc19f2f24dfcdfa4f51688c0881526e359acf1f7a95080fecc849cb34; exit=0; EXPECT=matched; output-sha256=262772f95f4d7ab35ec2eefd008b1d429bf8f2190c63eae9bf09da871e9b9e41; output-bytes=114; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries
+
+- [x] G18: Anti-Panic Mode blocks 10m VWAP dead-money cuts and green/flat time-stop cutouts, only cutting deeply stalled losers.
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_alphabot_profit_and_nopanic_parity.py -k "test_anti_panic_blocks_early_and_green_time_cuts" -q
+  EXPECT: 1 passed
+  EVIDENCE: automatic-evidence=v1; definition-sha256=00d2d8f384d053ff71dbd4f9e975503cd1efc3250c6f471d8d9695c16a37c6ca; exit=0; EXPECT=matched; output-sha256=52a03cecd5feeb15c1166ad228473b2fdbc33145865b1c001618678ee41f8a3a; output-bytes=114; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries
+
+- [x] G19: Anti-Panic Consolidation Guard (1.0 ATR cushion up to 0.50R) and Universal Runner Breathing Room (1.5x ATR trail on runner_strategies).
+  CHECK: .venv\Scripts\pytest.exe backend/tests/test_alphabot_profit_and_nopanic_parity.py -k "test_anti_panic_consolidation_and_runner_breathing_room" -q
+  EXPECT: 1 passed
+  EVIDENCE: automatic-evidence=v1; definition-sha256=b95ea8fb10d44eb1d0047ea59ce0ca8c730d1ae5e97840161547fdfe0942a5bd; exit=0; EXPECT=matched; output-sha256=a110d4db58a6035e690267ca3be6e200b3bb3f0f68a152e94f79e9750b0a06aa; output-bytes=114; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries
+
+- [x] G20: Full backend test suite passes with zero regressions after all AlphaBot profit & anti-panic parity changes.
+  CHECK: .venv\Scripts\pytest.exe backend/tests/ -q
+  EXPECT: 349 passed
+  EVIDENCE: automatic-evidence=v1; definition-sha256=3716151d0e44c64e951f0f597d3fd857f4d2d41bf8b1b618efcaad9dc5e5975f; exit=0; EXPECT=matched; output-sha256=23896f901d5d9bc458f6f4082fac1ad64959a6512d4d0db0c90dc6b35aed92bd; output-bytes=1727; shell=C:\WINDOWS\system32\cmd.exe; cwd=C:\Users\peddi\Desktop\Bots\Betadesk; path=9e8b76fe17e0/55 entries

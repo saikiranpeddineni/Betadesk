@@ -394,6 +394,19 @@ class RiskConfig(BaseModel):
     allow_short_trades: bool = Field(True, description="Allow short entry orders (governed by VWAP / regime gates)")
     # =============================================================================
     bot_incubation_minutes: float = Field(15.0, ge=0.0, le=120.0, description="Minimum trade holding window (mins) before indicator thesis exits are permitted")
+    # =============================================================================
+    # [MODIFIED 2026-11-25]: Alpha-Bot Runner & Anti-Panic Parity Flags
+    # ORIGINAL INTENT: Hard broker take_profit caps and 10m/35m mechanical time cuts
+    # terminated runners before +2R/+5R expansions.
+    # REASON FOR CHANGE: Omit hard broker take_profit caps on runner_strategies by default
+    # (enable_native_bracket_targets=False) and enable anti-panic consolidation/time guards
+    # (enable_anti_panic_mode=True) to match Alpha-Bot Master runner retention.
+    # SAFE ROLLBACK: Set enable_native_bracket_targets=True or enable_anti_panic_mode=False.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enable_native_bracket_targets: bool = Field(False, description="Allow hard broker take_profit caps on runner strategies (False = uncapped OTO runners)")
+    enable_anti_panic_mode: bool = Field(True, description="Protect consolidating positions from premature 10m VWAP cuts and green time-stop cutouts")
+    # =============================================================================
 
     # =============================================================================
     # [MODIFIED 2026-10-07]: Premarket Analysis and Trade Configuration
@@ -725,6 +738,19 @@ class Settings(BaseSettings):
     bot_all_or_nothing_exit: bool = Field(False, validation_alias="BOT_ALL_OR_NOTHING_EXIT")
     bot_runner_ladder: bool = Field(True, validation_alias="BOT_RUNNER_LADDER")
     bot_bank_1r: bool = Field(True, validation_alias="BOT_BANK_1R")
+    # =============================================================================
+    # [MODIFIED 2026-11-25]: Add bot_scale_out_target_r, enable_native_bracket_targets, enable_anti_panic_mode
+    # ORIGINAL INTENT: First partial sale rung was hardcoded to +1.0R (selling 50% at 1R),
+    # cutting average win size to $116 vs Alpha-Bot Master's $198.
+    # REASON FOR CHANGE: Default first partial scale-out to +2.0R so 100% of shares ride through
+    # early expansion, and expose native bracket target & anti-panic controls on Settings.
+    # SAFE ROLLBACK: Set BOT_SCALE_OUT_TARGET_R=1.0, BOT_ENABLE_NATIVE_BRACKET_TARGETS=true, BOT_ANTI_PANIC_MODE=false.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    bot_scale_out_target_r: float = Field(2.0, validation_alias="BOT_SCALE_OUT_TARGET_R")
+    enable_native_bracket_targets: bool = Field(False, validation_alias="BOT_ENABLE_NATIVE_BRACKET_TARGETS")
+    enable_anti_panic_mode: bool = Field(True, validation_alias="BOT_ANTI_PANIC_MODE")
+    # =============================================================================
     # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-09]: Base Model Field Defaults for Test Suite Parity
@@ -1065,6 +1091,8 @@ class Settings(BaseSettings):
             max_price=getattr(self, "max_price", 600.0),
             min_avg_dollar_volume=self.min_avg_dollar_volume,
             bot_incubation_minutes=self.bot_incubation_minutes,
+            enable_native_bracket_targets=self.enable_native_bracket_targets,
+            enable_anti_panic_mode=self.enable_anti_panic_mode,
             max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
             # =============================================================================
             # [MODIFIED 2026-11-11]: Update max_unresolved_directional_losses fallback to 3

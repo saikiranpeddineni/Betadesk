@@ -2600,6 +2600,24 @@ class RiskManager:
                 return RiskDecision(False, f"long take-profit must be above entry ({take_profit:.4f} <= {price:.4f})")
             if side == OrderSide.SELL and take_profit >= price:
                 return RiskDecision(False, f"short take-profit must be below entry ({take_profit:.4f} >= {price:.4f})")
+            # =============================================================================
+            # [MODIFIED 2026-11-25]: Omit Hard Broker Take-Profit on Runner Strategies
+            # ORIGINAL INTENT: Only omitted auto-synthesis when signal.take_profit was None.
+            # Strategies that populated signal.take_profit (e.g. orb 3.5R) still submitted a
+            # hard Alpaca bracket limit sell, capping 100% of shares instead of letting runners ride.
+            # REASON FOR CHANGE: Alpha-Bot Master explicitly sets take_profit=None on runner_strategies
+            # unless enable_native_bracket_targets=True (or a tight < 1.0R chop scalp is requested).
+            # SAFE ROLLBACK: Set cfg.enable_native_bracket_targets=True.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            _runner_strats = ("momentum", "news_breakout", "orb", "gap_and_go", "trend_pullback", "relative_strength", "bb_squeeze")
+            if (
+                signal.strategy in _runner_strats
+                and not getattr(cfg, "enable_native_bracket_targets", False)
+                and abs(take_profit - price) >= (stop_distance * 0.99)
+            ):
+                take_profit = None
+            # =============================================================================
 
         scale_out_target = signal.scale_out_target
         if scale_out_target is not None:
