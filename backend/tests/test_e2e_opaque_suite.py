@@ -426,7 +426,10 @@ class TestTier1FeatureCoverage:
         t1 = tracker.on_fill(Fill(order_id="o2", symbol="AMZN", side=OrderSide.SELL, qty=100.0, price=105.0, ts=MID_SESSION, reason="target"))
         assert t1 is not None and len(tracker.trades) == 1
         # Second fill: 100 shares 2 seconds later at same price
-        t2 = tracker.on_fill(Fill(order_id="o3", symbol="AMZN", side=OrderSide.SELL, qty=100.0, price=105.0, ts=MID_SESSION + timedelta(seconds=2), reason="target"))
+        # [MODIFIED 2026-12-09]: Partial executions share their parent order ID.
+        # The previous fixture used two separate orders:
+        # t2 = tracker.on_fill(Fill(order_id="o3", symbol="AMZN", side=OrderSide.SELL, qty=100.0, price=105.0, ts=MID_SESSION + timedelta(seconds=2), reason="target"))
+        t2 = tracker.on_fill(Fill(order_id="o2", symbol="AMZN", side=OrderSide.SELL, qty=100.0, price=105.0, ts=MID_SESSION + timedelta(seconds=2), reason="target"))
         assert t2 is not None
         assert len(tracker.trades) == 1  # Consolidated!
         assert tracker.trades[0].qty == 200.0

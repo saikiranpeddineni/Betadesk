@@ -27,6 +27,7 @@ from app.ai.insights import InsightEngine
 from app.ai.model import SignalModel
 from app.ai.regime import detect_regime, DynamicMarketRegimeEngine
 from app.backtest.metrics import compute_metrics
+from app.brokers.alpaca import AlpacaBroker
 from app.brokers.base import Broker, make_broker
 from app.brokers.paper import PaperBroker
 from app.config import DATA_DIR, MODELS_DIR, RiskConfig, Settings
@@ -645,6 +646,8 @@ class TradingEngine:
         db_orders = self.db.recent_orders(mode, limit=200)
         for o_dict in reversed(db_orders):
             self.recent_orders.appendleft(Order(**o_dict))
+        if isinstance(self.broker, AlpacaBroker):
+            self.broker.restore_working_entries(list(self.recent_orders))
 
         # =============================================================================
         # [MODIFIED 2026-10-23]: Reconcile Offline / Downtime Executions from Broker on Startup
@@ -662,6 +665,9 @@ class TradingEngine:
         for pos in await self.broker.positions():
             sym_key = pos.symbol.upper()
             strat = pos.strategy
+            entry = self._matching_position_entry(pos) if isinstance(self.broker, AlpacaBroker) else None
+            if entry is not None:
+                strat = entry.strategy
             if strat == "alpaca":
                 strat = self.db.get_last_strategy(pos.symbol, self.mode)
 
@@ -688,7 +694,7 @@ class TradingEngine:
             # [NEW CODE]:
             initial_risk = None
             # Scan recent_orders for the original entry order's stop loss
-            for o in self.recent_orders:
+            for o in ([entry] if entry is not None else self.recent_orders):
                 if o.symbol.upper() == sym_key and o.stop_loss and o.stop_loss > 0:
                     # Entry stop for long is below entry; for short is above entry
                     if (pos.qty > 0 and o.stop_loss < pos.avg_entry_price) or (pos.qty < 0 and o.stop_loss > pos.avg_entry_price):
@@ -702,13 +708,18 @@ class TradingEngine:
                 self._active_stops[sym_key] = stop_loss
             # =============================================================================
 
+            entry_ts = pos.opened_at
+            if entry is not None:
+                entry_ts = entry.filled_at
+
             self.portfolio._lots[sym_key] = _OpenLot(
                 qty=pos.qty,
                 avg_price=pos.avg_entry_price,
-                entry_ts=pos.opened_at,
+                entry_ts=entry_ts,
                 strategy=strat,
                 stop_loss=stop_loss,
                 initial_risk_per_share=initial_risk,
+                entry_order_id=entry.id if entry is not None else None,
             )
 
             # Reconstruct _peak_r for open runners to protect trailing stops across restarts
@@ -718,11 +729,11 @@ class TradingEngine:
                 cur_r = ((pos.market_price - pos.avg_entry_price) * direction) / initial_risk
 
             hist_peak_r = cur_r
-            if hasattr(self, "data") and self.data is not None and pos.opened_at is not None:
+            if hasattr(self, "data") and self.data is not None and entry_ts is not None:
                 try:
                     df_bars = self.data.frame(sym_key)
                     if df_bars is not None and not df_bars.empty:
-                        bars_since = df_bars[df_bars.index >= pos.opened_at]
+                        bars_since = df_bars[df_bars.index >= entry_ts]
                         if not bars_since.empty and initial_risk and initial_risk > 0:
                             if direction > 0:
                                 max_high = float(bars_since["high"].max())
@@ -765,6 +776,10 @@ class TradingEngine:
         # [NEW CODE]:
         saved_harvest = self.db.get_setting("harvest_state", mode=self.mode) or {}
         if isinstance(saved_harvest, dict):
+            # Alpaca may reopen a symbol while the engine is offline.
+            # The local simulator retains its existing checkpoint contract.
+            if isinstance(self.broker, AlpacaBroker):
+                saved_harvest = self._harvest_for_current_lots(saved_harvest)
             for sym in saved_harvest.get("banked_1r", []):
                 self._banked_1r.add(sym.upper())
             for sym in saved_harvest.get("scaled_out_symbols", []):
@@ -874,15 +889,30 @@ class TradingEngine:
             try:
                 cur_positions = {p.symbol.upper(): p for p in await self.broker.positions()}
             except Exception:  # noqa: BLE001
-                cur_positions = {}
+                # cur_positions = {}
+                cur_positions = None  # An unavailable snapshot cannot prove the account is flat.
 
+            # [MODIFIED 2026-12-09]: Keep independent executions distinct when
+            # their symbol, quantity and price happen to match. Both paths
+            # record the broker fill timestamp; include direction and preserve
+            # the precision stored in the ledger. Previous key preserved below.
             # Set of already recorded trades today: (symbol, round(qty, 2), round(exit_price, 2))
             recorded_exits = set()
+            recorded_exit_qty: dict[str, float] = {}
+            local_orders_by_id = {order.id: order for order in self.recent_orders}
+            from app.brokers.alpaca import AlpacaBroker
+
+            require_owned_entry = isinstance(self.broker, AlpacaBroker)
             offline_reconciled_count = 0
             for t in self.portfolio.trades:
                 try:
                     if t.exit_at.astimezone(ET).date() == today:
-                        recorded_exits.add((t.symbol.upper(), round(float(t.qty), 2), round(float(t.exit_price), 2)))
+                        # recorded_exits.add((t.symbol.upper(), round(float(t.qty), 2), round(float(t.exit_price), 2)))
+                        recorded_exits.add(
+                            (t.symbol.upper(), t.side, t.exit_at, round(t.qty, 8), round(t.exit_price, 4))
+                        )
+                        if t.exit_order_id:
+                            recorded_exit_qty[t.exit_order_id] = recorded_exit_qty.get(t.exit_order_id, 0.0) + t.qty
                 except Exception:  # noqa: BLE001
                     continue
 
@@ -907,6 +937,32 @@ class TradingEngine:
                     orders_by_symbol.setdefault(sym_name, []).append(o)
 
             for sym, sym_orders in orders_by_symbol.items():
+                # [MODIFIED 2026-12-09]: The original same-day stream
+                # misses carries opened in a previous session. Verify a
+                # complete same-symbol history against the observed position
+                # and current-day fills before using earlier lots as context.
+                if require_owned_entry and cur_positions is not None:
+                    ending_qty = cur_positions[sym].qty if sym in cur_positions else 0.0
+                    session_flow = sum(
+                        float(order.filled_qty) * (1 if str(order.side).split(".")[-1].lower() == "buy" else -1)
+                        for order in sym_orders
+                    )
+                    opening_qty = ending_qty - session_flow
+                    if abs(opening_qty) > 1e-9:
+                        history = await self.broker.get_symbol_reconciliation_orders(sym, today)
+                        if history is None:
+                            applog.warning("engine.reconcile", f"{sym}: skipping close reconciliation because opening quantity is unverified")
+                            continue
+                        previous = [order for order in history if order.filled_at.astimezone(ET).date() < today]
+                        prior_flow = sum(
+                            float(order.filled_qty) * (1 if str(order.side).split(".")[-1].lower() == "buy" else -1)
+                            for order in previous
+                        )
+                        session_history = {str(order.id): order for order in history if order.filled_at.astimezone(ET).date() == today}
+                        if abs(prior_flow - opening_qty) > 1e-9 or session_history != {str(order.id): order for order in sym_orders}:
+                            applog.warning("engine.reconcile", f"{sym}: broker history does not reconcile to the observed opening and session quantities")
+                            continue
+                        sym_orders = previous + sym_orders
                 sym_orders.sort(key=lambda o: getattr(o, "filled_at", None) or datetime.min.replace(tzinfo=UTC))
                 open_lots = []
 
@@ -931,6 +987,16 @@ class TradingEngine:
                         continue
 
                     # Order is an exit reducing/closing opposite open lots in FIFO order
+                    # [MODIFIED 2026-12-09]: Use recorded broker order identity
+                    # when present. The legacy signature below can miss a
+                    # consolidated fill with a different price or lot size.
+                    # An incomplete recorded order needs execution-level basis;
+                    # don't recreate its full close from an order average.
+                    exit_order_id = str(o.id) if getattr(o, "id", None) else None
+                    known_exit_qty = recorded_exit_qty.get(exit_order_id, 0.0) if exit_order_id else 0.0
+                    close_qty = min(qty, sum(lot["qty"] for lot in open_lots))
+                    if 0 < known_exit_qty < close_qty - 1e-9:
+                        applog.warning("engine.reconcile", f"{sym}: exit order {exit_order_id} already records {known_exit_qty:g}/{close_qty:g} shares; execution-level review required")
                     rem_qty = qty
                     while rem_qty > 1e-9 and open_lots and open_lots[0]["side"] != order_side:
                         lot = open_lots[0]
@@ -949,17 +1015,49 @@ class TradingEngine:
                         basis = entry_px * matched_qty
                         pnl_pct = round(pnl / basis * 100.0, 3) if basis else 0.0
 
-                        sig = (sym, round(matched_qty, 2), round(px, 2))
-                        if sig not in recorded_exits:
+                        # sig = (sym, round(matched_qty, 2), round(px, 2))
+                        trade_side = "long" if direction > 0 else "short"
+                        sig = (sym, trade_side, exit_at, round(matched_qty, 8), round(px, 4))
+                        # [MODIFIED 2026-12-09]: Alpaca order history is
+                        # account-wide. Only attribute P&L to Betadesk when the
+                        # matched entry ID belongs to its ledger. Check SQLite
+                        # if the entry is older than the in-memory order list.
+                        # if sig not in recorded_exits:
+                        # if not known_exit_qty and sig not in recorded_exits:
+                        entry_order_id = str(getattr(entry_order, "id", ""))
+                        dbo = local_orders_by_id.get(entry_order_id)
+                        if require_owned_entry and dbo is None and entry_order_id:
+                            dbo = self.db.get_order_by_id(entry_order_id, mode)
+                            if dbo is not None:
+                                local_orders_by_id[entry_order_id] = dbo
+                        owns_entry = not require_owned_entry or (
+                            dbo is not None and dbo.leg == "entry"
+                            and dbo.symbol.upper() == sym and dbo.side.value == lot_side
+                        )
+                        in_session = exit_at.astimezone(ET).date() == today
+                        if in_session and not known_exit_qty and sig not in recorded_exits and not owns_entry:
+                            applog.warning("engine.reconcile", f"{sym}: ignoring close of unowned entry {entry_order_id}")
+                        # if not known_exit_qty and sig not in recorded_exits and owns_entry:
+                        if in_session and not known_exit_qty and sig not in recorded_exits and owns_entry:
+                            # [MODIFIED 2026-12-09]: Use the matched entry order
+                            # for attribution and risk. Later orders for the
+                            # same symbol may belong to other strategies.
                             # Recover strategy and initial risk per share
-                            strat = self.db.get_last_strategy(sym, mode) if hasattr(self, "db") else "orb"
-                            initial_risk = None
-                            for dbo in self.recent_orders:
-                                if dbo.symbol.upper() == sym:
-                                    strat = dbo.strategy or strat
-                                    if dbo.stop_loss and dbo.stop_loss > 0:
-                                        initial_risk = max(1e-4, abs(entry_px - dbo.stop_loss))
-                                        break
+                            # strat = self.db.get_last_strategy(sym, mode) if hasattr(self, "db") else "orb"
+                            # initial_risk = None
+                            # for dbo in self.recent_orders:
+                            #     if dbo.symbol.upper() == sym:
+                            #         strat = dbo.strategy or strat
+                            #         if dbo.stop_loss and dbo.stop_loss > 0:
+                            #             initial_risk = max(1e-4, abs(entry_px - dbo.stop_loss))
+                            #             break
+                            # dbo = local_orders_by_id.get(str(getattr(entry_order, "id", "")))
+                            if dbo is not None:
+                                strat = dbo.strategy or "alpaca"
+                                initial_risk = max(1e-4, abs(entry_px - dbo.stop_loss)) if dbo.stop_loss else None
+                            else:
+                                strat = self.db.get_last_strategy(sym, mode) if hasattr(self, "db") else "orb"
+                                initial_risk = None
 
                             r_mult = round(pnl / (initial_risk * matched_qty), 2) if initial_risk and initial_risk > 0 else None
                             otype = str(getattr(o, "type", "") or getattr(o, "order_type", "")).lower()
@@ -979,6 +1077,8 @@ class TradingEngine:
                                 initial_risk_per_share=round(initial_risk, 4) if initial_risk else None,
                                 strategy=strat,
                                 exit_reason=exit_reason,
+                                # exit_order_id=str(o.id) if getattr(o, "id", None) else None,
+                                exit_order_id=exit_order_id,
                             )
 
                             # Persist and integrate
@@ -997,19 +1097,27 @@ class TradingEngine:
                                 or (rec_trade.pnl_pct is not None and abs(float(rec_trade.pnl_pct)) <= 0.20 and (r_mult_rec is None or abs(float(r_mult_rec)) <= 0.30))
                             )
                             rec_exit_aware = rec_trade.exit_at if rec_trade.exit_at.tzinfo is not None else rec_trade.exit_at.replace(tzinfo=UTC)
+                            # [MODIFIED 2026-12-09]: Ask the same order-based
+                            # risk counter used for live fills before updating
+                            # ticker memory for each reconciled lot.
+                            counted_loss = True
+                            if hasattr(self, "risk") and self.risk is not None:
+                                counted_loss = self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
                             if rec_trade.pnl < 0 and not is_rec_scratch:
                                 sym_upper = sym.upper()
                                 loss_info = self._session_ticker_losses.get(
                                     sym_upper, {"loss_count": 0, "total_loss": 0.0, "last_loss_at": rec_trade.exit_at}
                                 )
-                                loss_info["loss_count"] += 1
+                                # loss_info["loss_count"] += 1
+                                loss_info["loss_count"] += int(bool(counted_loss))
                                 loss_info["total_loss"] += rec_trade.pnl
                                 if loss_info.get("last_loss_at") is None or rec_exit_aware > loss_info["last_loss_at"]:
                                     loss_info["last_loss_at"] = rec_exit_aware
                                 self._session_ticker_losses[sym_upper] = loss_info
 
-                            if hasattr(self, "risk") and self.risk is not None:
-                                self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
+                            # Risk is now evaluated before ticker counters.
+                            # if hasattr(self, "risk") and self.risk is not None:
+                            #     self.risk.on_trade_closed(rec_trade, now=rec_exit_aware)
 
                             applog.info(
                                 "engine.reconcile",
@@ -1048,11 +1156,34 @@ class TradingEngine:
             applog.warning("engine.reconcile", f"offline trade reconciliation encountered non-fatal error: {exc}")
     # =============================================================================
 
+    def _harvest_lot_keys(self) -> dict[str, str]:
+        portfolio = getattr(self, "portfolio", None)
+        return {
+            symbol: f"{lot.entry_order_id or lot.entry_ts.isoformat()}|{'long' if lot.qty > 0 else 'short'}"
+            for symbol, lot in getattr(portfolio, "_lots", {}).items()
+            if isinstance(lot, _OpenLot) and lot.entry_ts is not None and lot.qty
+        }
+
+    def _harvest_for_current_lots(self, saved: dict) -> dict:
+        keys = saved.get("lot_keys")
+        if not isinstance(keys, dict):
+            return saved  # Legacy checkpoints lack lot identity.
+        current = self._harvest_lot_keys()
+        matching = {symbol for symbol, key in keys.items() if current.get(symbol) == key}
+        return {
+            name: {symbol: value for symbol, value in values.items() if symbol in matching}
+            if isinstance(values, dict)
+            else [symbol for symbol in values if symbol in matching]
+            for name, values in saved.items()
+            if name != "lot_keys" and isinstance(values, (dict, list))
+        }
+
     def _persist_runtime_state(self) -> None:
         """Persist safety-critical runtime harvest and risk state to database (P0-10)."""
         try:
             if hasattr(self, "db") and self.db is not None:
                 harvest_payload = {
+                    "lot_keys": self._harvest_lot_keys(),
                     "banked_1r": list(self._banked_1r),
                     "scaled_out_symbols": list(self._scaled_out_symbols),
                     "floor_requested": dict(self._floor_requested),
@@ -1989,6 +2120,7 @@ class TradingEngine:
 
     async def _ratchet_trails(self, new_closed: dict, positions: list) -> None:  # noqa: ANN001
         by_symbol = {p.symbol.upper(): p for p in positions}
+        alpaca = isinstance(getattr(self, "broker", None), AlpacaBroker)
         for symbol, bars in new_closed.items():
             pos = by_symbol.get(symbol.upper())
             # =============================================================================
@@ -2010,6 +2142,13 @@ class TradingEngine:
             # [NEW CODE]:
             if pos is None or pos.trail_stop_dist is None:
                 continue
+            if alpaca:
+                if not self._position_matches_fill_ledger(pos):
+                    continue
+                lot = self.portfolio._lots[symbol.upper()]
+                bars = bars[bars.index >= lot.entry_ts]
+                if bars.empty:
+                    continue
             # =============================================================================
             last = bars.iloc[-1]
             cand = self._trail_candidate(pos, float(last["high"]), float(last["low"]))
@@ -3621,7 +3760,15 @@ class TradingEngine:
                 sig.ai_confidence = ai_dec.confidence
                 sig.ai_reason = ai_dec.reason
                 sig.ai_trap_risk = ai_dec.trap_risk
-                sig.ai_size_multiplier = ai_dec.recommended_size_multiplier
+                # [MODIFIED 2026-12-10]: Let RiskManager own the sizing multiplier.
+                # The engine previously reapplied DERISK after risk sizing, so
+                # an enabled 0.5x recommendation could size at about 0.25x.
+                # Keep the existing DERISK fallback before computing the order.
+                # sig.ai_size_multiplier = ai_dec.recommended_size_multiplier
+                mult = ai_dec.recommended_size_multiplier
+                sig.ai_size_multiplier = (
+                    0.5 if ai_dec.verdict == "DERISK" and not 0.0 < mult < 1.0 else mult
+                )
                 # =============================================================================
 
             decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
@@ -3676,10 +3823,11 @@ class TradingEngine:
                 cfg_risk_obj = getattr(getattr(self, "risk", None), "config", None)
                 if ai_dec.verdict == "DERISK":
                     if getattr(cfg_risk_obj, "enable_ai_size_multiplier", False):
-                        orig_qty = decision.order.qty
-                        mult = ai_dec.recommended_size_multiplier if 0.0 < ai_dec.recommended_size_multiplier < 1.0 else 0.5
-                        decision.order.qty = max(1, int(orig_qty * mult))
-                        applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({mult:.2f}x) -- {ai_dec.reason}")
+                        # orig_qty = decision.order.qty
+                        # mult = ai_dec.recommended_size_multiplier if 0.0 < ai_dec.recommended_size_multiplier < 1.0 else 0.5
+                        # decision.order.qty = max(1, int(orig_qty * mult))
+                        # applog.info("engine", f"GEMINI DERISK {symbol}: scaled {orig_qty} -> {decision.order.qty} sh ({mult:.2f}x) -- {ai_dec.reason}")
+                        applog.info("engine", f"GEMINI DERISK {symbol}: risk-sized {decision.order.qty} sh ({sig.ai_size_multiplier:.2f}x risk budget) -- {ai_dec.reason}")
                     else:
                         applog.info("engine", f"GEMINI DERISK {symbol}: full size executed ({decision.order.qty} sh, enable_ai_size_multiplier=False) -- {ai_dec.reason}")
                 else:
@@ -3776,6 +3924,16 @@ class TradingEngine:
         known_strategies = {s.name for s in (getattr(self, "strategies", None) or [])}
         for fill in fills:
             order = order_by_id.get(fill.order_id)
+            # Save linked broker children for restart recovery, using the
+            # current lot's opening order to verify ownership.
+            linked = fill.order_snapshot
+            if order is None and linked is not None:
+                lot = self.portfolio._lots.get(fill.symbol.upper())
+                if (lot is not None and lot.entry_order_id
+                        and linked.parent_id == lot.entry_order_id and linked.id == fill.order_id):
+                    order = linked
+                    order_by_id[order.id] = order
+                    self.recent_orders.appendleft(order)
             # Foreign-fill guard: a fill with no local order AND no local lot
             # belongs to someone else trading this account (a second bot
             # instance, or a leftover bracket leg from a previous session).
@@ -3794,14 +3952,29 @@ class TradingEngine:
                     f"@ {fill.price:.2f} -- no local order or position",
                 )
                 continue
-            if order is not None and order.status != OrderStatus.FILLED:
-                # Paper orders share objects and are already updated; Alpaca
-                # orders are snapshots that need their fill state applied.
-                order.status = OrderStatus.FILLED
-                order.filled_qty = fill.qty
-                order.filled_avg_price = fill.price
-                order.filled_at = fill.ts
+            # [MODIFIED 2026-12-09]: A broker fill is an execution delta.
+            # Preserve cumulative broker quantity and pending status on
+            # partials; the portfolio still receives only new shares.
+            # if order is not None and order.status != OrderStatus.FILLED:
+            #     order.status = OrderStatus.FILLED
+            #     order.filled_qty = fill.qty
+            #     order.filled_avg_price = fill.price
+            #     order.filled_at = fill.ts
+            #     self.db.save_order(order, self.mode)
+            if order is not None and (order is linked or fill.order_status is not None or order.status != OrderStatus.FILLED):
+                order.status = fill.order_status if fill.order_status is not None else OrderStatus.FILLED
+                order.filled_qty = fill.order_filled_qty if fill.order_filled_qty is not None else fill.qty
+                if fill.qty > 0:
+                    order.filled_avg_price = fill.order_filled_avg_price if fill.order_filled_avg_price is not None else fill.price
+                    order.filled_at = fill.ts
                 self.db.save_order(order, self.mode)
+            if fill.qty <= 0:
+                continue
+            sym = fill.symbol.upper()
+            prior_lot = self.portfolio._lots.get(sym)
+            prior_qty = prior_lot.qty if prior_lot is not None else 0.0
+            if not self.portfolio.has_lot(sym):
+                self._peak_r.pop(sym, None)
             trade = self.portfolio.on_fill(fill)
             # =============================================================================
             # [MODIFIED 2026-11-05]: Immediate note_stop and _active_stops Seed on Entry Fill
@@ -3937,14 +4110,20 @@ class TradingEngine:
                 sym = trade.symbol.upper()
                 if hasattr(self, "_peak_r") and sym in self._peak_r:
                     trade.peak_r = round(float(self._peak_r[sym]), 2)
-                self.risk.on_trade_closed(trade, now=now)
+                # [MODIFIED 2026-12-09]: Risk receives the new execution only.
+                # The stored trade can include partials already sent to risk.
+                # self.risk.on_trade_closed(trade, now=now)
+                execution = self.portfolio.last_close_execution or trade
+                # self.risk.on_trade_closed(execution, now=now)
+                counted_loss = self.risk.on_trade_closed(execution, now=now)
                 self.db.save_trade(trade, self.mode)
                 self.publish("trade", trade.model_dump(mode="json"))
                 # =============================================================================
 
-                # Track cross-strategy ticker health
+                # Track cross-strategy ticker health on this execution only.
                 sym = trade.symbol.upper()
-                r = trade.r_multiple
+                # r = trade.r_multiple
+                r = execution.r_multiple
                 # =============================================================================
                 # [MODIFIED 2026-11-03]: Synchronize Cross-Strategy Scratch Threshold with manager.py
                 # ORIGINAL INTENT: Used strict 0.08% / 0.15R threshold.
@@ -3959,9 +4138,14 @@ class TradingEngine:
                 # )
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                is_scratch = trade.pnl == 0.0 or (
-                    (r is not None and abs(float(r)) <= 0.30 and (trade.pnl_pct is None or abs(float(trade.pnl_pct)) <= 0.30))
-                    or (trade.pnl_pct is not None and abs(float(trade.pnl_pct)) <= 0.20 and (r is None or abs(float(r)) <= 0.30))
+                # is_scratch = trade.pnl == 0.0 or (
+                #     (r is not None and abs(float(r)) <= 0.30 and (trade.pnl_pct is None or abs(float(trade.pnl_pct)) <= 0.30))
+                #     or (trade.pnl_pct is not None and abs(float(trade.pnl_pct)) <= 0.20 and (r is None or abs(float(r)) <= 0.30))
+                # )
+                pnl_pct = execution.pnl_pct
+                is_scratch = execution.pnl == 0.0 or (
+                    (r is not None and abs(float(r)) <= 0.30 and (pnl_pct is None or abs(float(pnl_pct)) <= 0.30))
+                    or (pnl_pct is not None and abs(float(pnl_pct)) <= 0.20 and (r is None or abs(float(r)) <= 0.30))
                 )
                 # =============================================================================
                 # =============================================================================
@@ -3997,15 +4181,19 @@ class TradingEngine:
                 # self._persist_runtime_state()
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                if trade.pnl < 0 and not is_scratch:
+                # if trade.pnl < 0 and not is_scratch:
+                if execution.pnl < 0 and not is_scratch:
                     info = self._session_ticker_losses.get(sym, {"loss_count": 0, "total_loss": 0.0})
                     info["last_loss_at"] = now
-                    info["loss_count"] = info.get("loss_count", 0) + 1
-                    info["total_loss"] = info.get("total_loss", 0.0) + trade.pnl
+                    # [MODIFIED 2026-12-09]: Count the same exit order once
+                    # while keeping the dollar loss from every execution.
+                    # info["loss_count"] = info.get("loss_count", 0) + 1
+                    info["loss_count"] = info.get("loss_count", 0) + int(bool(counted_loss))
+                    # info["total_loss"] = info.get("total_loss", 0.0) + trade.pnl
+                    info["total_loss"] = info.get("total_loss", 0.0) + execution.pnl
                     info["failed_entry_price"] = trade.entry_price
                     info["failed_side"] = trade.side
                     self._session_ticker_losses[sym] = info
-                self._persist_runtime_state()
                 # =============================================================================
                 # =============================================================================
 
@@ -4020,7 +4208,9 @@ class TradingEngine:
                 # is_partial_reduction = any(k in (trade.exit_reason or "").lower() for k in ("scale", "bank", "partial"))
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                is_partial_reduction = self.portfolio.has_lot(fill.symbol) and any(
+                remaining_lot = self.portfolio._lots.get(sym)
+                reversed_lot = remaining_lot is not None and remaining_lot.qty * prior_qty < 0
+                is_partial_reduction = remaining_lot is not None and not reversed_lot and any(
                     k in (trade.exit_reason or "").lower() for k in ("scale", "bank", "partial", "harvest", "exhaustion", "take_profit", "take profit")
                 )
                 # =============================================================================
@@ -4037,8 +4227,9 @@ class TradingEngine:
                 #     self._scaled_out_symbols.discard(fill.symbol.upper())
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                elif not self.portfolio.has_lot(fill.symbol):
+                elif remaining_lot is None or reversed_lot:
                     sym_u = fill.symbol.upper()
+                    self._peak_r.pop(sym_u, None)
                     self._scaled_out_symbols.discard(sym_u)
                     self._active_stops.pop(sym_u, None)
                     # (2026-10-15: also purge rung + runner state so the NEXT trade in this
@@ -4076,6 +4267,10 @@ class TradingEngine:
                         last_eval.pop(sym_u, None)
                     if hasattr(self.broker, "_trail_meta") and isinstance(getattr(self.broker, "_trail_meta", None), dict):
                         self.broker._trail_meta.pop(sym_u, None)
+                    if reversed_lot and order is not None and order.stop_loss is not None:
+                        self.portfolio.note_stop(sym_u, order.stop_loss)
+                        self._active_stops[sym_u] = order.stop_loss
+                self._persist_runtime_state()
                 # =============================================================================
                 self._trades_since_insight += 1
                 if self._trades_since_insight >= 5:
@@ -4464,6 +4659,10 @@ class TradingEngine:
         for pos in positions:
             sym = pos.symbol.upper()
             lot = self.portfolio._lots.get(sym)
+            # The positions endpoint can lag the orders endpoint around a
+            # close or re-entry. Only fills may establish an Alpaca lot.
+            if isinstance(getattr(self, "broker", None), AlpacaBroker) and not self._position_matches_fill_ledger(pos):
+                continue
             lot_strat = (lot.strategy if lot else None) or getattr(pos, "strategy", None) or "orb"
             risk = lot.initial_risk_per_share if lot else None
             if (not risk or risk <= 0) and pos.stop_loss is not None:
@@ -4502,6 +4701,8 @@ class TradingEngine:
             bars = new_closed.get(sym)
             extreme_probe = pos.market_price
             last_bar = None
+            if bars is not None and not bars.empty and isinstance(getattr(self, "broker", None), AlpacaBroker):
+                bars = bars[bars.index >= lot.entry_ts]
             if bars is not None and not bars.empty:
                 last_bar = bars.iloc[-1]
                 extreme_probe = float(last_bar["high"]) if direction > 0 else float(last_bar["low"])
@@ -6024,6 +6225,56 @@ class TradingEngine:
             self.publish("metrics", self.metrics_payload())
         self.publish("status", self.status())
 
+    def _position_matches_fill_ledger(self, position: Position) -> bool:
+        lot = self.portfolio._lots.get(position.symbol.upper())
+        return (
+            lot is not None
+            and abs(lot.qty - position.qty) < 1e-8
+            and abs(lot.avg_price - position.avg_entry_price) < 1e-4
+        )
+
+    def _matching_position_entry(self, position: Position) -> Order | None:
+        executions = sorted(
+            (order for order in self.recent_orders
+             if order.symbol.upper() == position.symbol.upper()
+             and order.filled_at is not None and order.filled_qty > 0),
+            key=lambda order: order.filled_at,
+            reverse=True,
+        )
+        if not executions:
+            return None
+        side = OrderSide.BUY if position.qty > 0 else OrderSide.SELL
+        # [MODIFIED 2026-12-10]: The latest-fill rule avoided attaching an
+        # earlier entry to a re-entry, but also lost the verified lot when a
+        # bracket child partially closed it. Accept linked reductions only.
+        # latest = executions[0]
+        # if (
+        #     (len(executions) > 1 and executions[1].filled_at == latest.filled_at)
+        #     or latest.leg != "entry"
+        #     or latest.side != side
+        #     or abs(latest.filled_qty - abs(position.qty)) > 1e-8
+        #     or latest.filled_avg_price is None
+        #     or abs(latest.filled_avg_price - position.avg_entry_price) > 1e-6
+        # ):
+        #     return None
+        # return latest
+        reductions: list[Order] = []
+        for i, order in enumerate(executions):
+            if i + 1 < len(executions) and executions[i + 1].filled_at == order.filled_at:
+                return None
+            if order.side != side:
+                reductions.append(order)
+                continue
+            if order.leg != "entry" or order.filled_avg_price is None:
+                return None
+            if abs(order.filled_avg_price - position.avg_entry_price) > 1e-6:
+                return None
+            if any(reduction.parent_id != order.id for reduction in reductions):
+                return None
+            remaining = order.filled_qty - sum(reduction.filled_qty for reduction in reductions)
+            return order if abs(remaining - abs(position.qty)) <= 1e-8 else None
+        return None
+
     def enrich_positions(self, positions: list[Position]) -> list[dict]:
         # =============================================================================
         # [MODIFIED 2026-11-04]: Comprehensive Stop Loss & Target Fallback Enrichment
@@ -6075,6 +6326,8 @@ class TradingEngine:
             sym_u = p.symbol.upper()
             lot = self.portfolio._lots.get(sym_u) if self.portfolio else None
             if lot:
+                if lot.entry_ts is not None:
+                    payload["opened_at"] = lot.entry_ts.isoformat()
                 if lot.strategy and lot.strategy != "manual":
                     payload["strategy"] = lot.strategy
                 if payload.get("stop_loss") is None and lot.stop_loss:

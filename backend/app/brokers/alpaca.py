@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from decimal import Decimal
 from datetime import UTC, datetime, time, timedelta
 
 from app.brokers.base import Broker, Fill
@@ -100,6 +101,7 @@ class AlpacaBroker(Broker):
         self._fills: list[Fill] = []
         self._emitted_fill_ids: set[str] = set()
         self._emitted_qty: dict[str, float] = {}  # order id -> qty already surfaced
+        self._emitted_notional: dict[str, Decimal] = {}  # order id -> cumulative fill value
         self._meta: dict[str, tuple[str, str]] = {}  # order id -> (strategy, reason)
         self._working_entry_ids: set[str] = set()  # order ids of pending entry orders
         self._symbol_meta: dict[str, tuple[str, str]] = {}  # symbol -> last entry (strategy, reason)
@@ -143,12 +145,20 @@ class AlpacaBroker(Broker):
         try:
             raw = await asyncio.to_thread(
                 self._client.get_orders,
-                GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=after, limit=500),
+                # [MODIFIED 2026-12-09]: Seed quantities for open partials
+                # as well as closes, so startup's broker position snapshot
+                # supplies the already-filled shares exactly once.
+                # GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=after, limit=500),
+                GetOrdersRequest(status=QueryOrderStatus.ALL, after=after, limit=500),
             )
             for o in raw:
                 oid = str(o.id)
                 self._emitted_fill_ids.add(oid)
                 self._emitted_qty[oid] = float(o.filled_qty or 0)
+                if o.filled_avg_price:
+                    self._emitted_notional[oid] = (
+                        Decimal(str(o.filled_qty or 0)) * Decimal(str(o.filled_avg_price))
+                    )
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"Initial fill reconciliation failed -- refusing to start: {exc}") from exc
 
@@ -205,6 +215,31 @@ class AlpacaBroker(Broker):
             applog.warning("broker.alpaca", f"get_session_closed_orders failed: {exc}")
             return []
     # =============================================================================
+
+    async def get_symbol_reconciliation_orders(self, symbol: str, session_date) -> list | None:
+        """Return complete available order history through the session, or None if unverified."""
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+        from zoneinfo import ZoneInfo
+
+        market_tz = ZoneInfo("America/New_York")
+        limit = 500
+        try:
+            raw = await asyncio.to_thread(
+                self._client.get_orders,
+                GetOrdersRequest(status=QueryOrderStatus.ALL, symbols=[symbol], limit=limit),
+            )
+            if len(raw) >= limit:
+                applog.warning("broker.alpaca", f"{symbol}: order history reached the reconciliation limit")
+                return None
+            filled = [order for order in raw if float(order.filled_qty or 0) > 0]
+            if any(not order.filled_at or not order.filled_avg_price for order in filled):
+                applog.warning("broker.alpaca", f"{symbol}: order history contains unconfirmed execution details")
+                return None
+            return [order for order in filled if order.filled_at.astimezone(market_tz).date() <= session_date]
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("broker.alpaca", f"{symbol}: reconciliation history lookup failed: {exc}")
+            return None
 
     async def positions(self) -> list[Position]:
         # =============================================================================
@@ -549,8 +584,9 @@ class AlpacaBroker(Broker):
 
             # Self-healing handler for Alpaca HTTP 422 base_price stop-loss geometry rejections
             # e.g.: {"base_price":"30.03","code":42210000,"message":"stop_loss.stop_price must be >= base_price + 0.01"}
-            if ("stop_loss.stop_price must be" in err_text or "42210000" in err_text) and req.stop_loss is not None:
+            if "stop_loss.stop_price must be" in err_text.lower() and req.stop_loss is not None:
                 base_price = None
+                retry_error = ""
                 match = re.search(r"\{.*\}", err_text)
                 if match:
                     try:
@@ -589,9 +625,10 @@ class AlpacaBroker(Broker):
                         try:
                             retry_raw = await asyncio.to_thread(self._client.submit_order, retry_request)
                         except Exception as retry_exc:
+                            retry_error = str(retry_exc)
                             applog.warning(
                                 "broker.alpaca",
-                                f"{req.symbol}: OTO retry failed ({retry_exc}). Falling back to clean entry order.",
+                                f"{req.symbol}: OTO retry failed ({retry_error}).",
                             )
 
                 # =============================================================================
@@ -626,7 +663,11 @@ class AlpacaBroker(Broker):
                 # [NEW CODE]:
                 if retry_raw is None:
                     # Layer 2: Check if retry_exc returned a fresher base_price and retry bracket once more
-                    r_match = re.search(r"\{.*\}", str(retry_exc)) if "retry_exc" in locals() else None
+                    r_match = (
+                        re.search(r"\{.*\}", retry_error)
+                        if "stop_loss.stop_price must be" in retry_error.lower()
+                        else None
+                    )
                     if r_match:
                         try:
                             r_data = json.loads(r_match.group(0))
@@ -699,6 +740,13 @@ class AlpacaBroker(Broker):
         applog.trade("broker.alpaca", f"Submitted {req.side.upper()} {qty} {req.symbol} ({req.strategy})")
         return order
 
+    def restore_working_entries(self, orders: list[Order]) -> None:
+        """Resume polling unfinished entry orders restored from this bot's ledger."""
+        self._working_entry_ids.update(
+            order.id for order in orders
+            if order.leg == "entry" and order.status == OrderStatus.SUBMITTED
+        )
+
     async def poll_fills(self) -> None:
         """Detect newly (partially-)filled orders; call once per engine tick."""
         from alpaca.trading.enums import QueryOrderStatus
@@ -708,29 +756,89 @@ class AlpacaBroker(Broker):
         try:
             raw = await asyncio.to_thread(
                 self._client.get_orders,
-                GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=after, limit=200),
+                # GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=after, limit=200),
+                GetOrdersRequest(status=QueryOrderStatus.ALL, after=after, limit=500),
             )
         except Exception as exc:  # noqa: BLE001
             applog.warning("broker.alpaca", f"fill poll failed: {exc}")
             return
-        for o in raw:
+        # [MODIFIED 2026-12-09]: The original loop consumed broker response
+        # order, which is sorted by submission time, newest first by default.
+        # Apply fills in execution order so an exit cannot open a phantom lot
+        # before a corresponding entry from the same poll is processed.
+        # for o in raw:
+        # [MODIFIED 2026-12-09]: Include open partials from our working
+        # entries, keeping ownership until terminal status. Preserve closed
+        # order polling and ignore unrelated open orders.
+        # for o in sorted(raw, key=lambda order: order.filled_at or datetime.max.replace(tzinfo=UTC)):
+        for o in sorted(raw, key=lambda order: order.filled_at or getattr(order, "updated_at", None) or datetime.max.replace(tzinfo=UTC)):
             oid = str(o.id)
-            self._working_entry_ids.discard(oid)
+            status = str(o.status).split(".")[-1].lower()
+            terminal = status in {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day", "calculated"}
+            # self._working_entry_ids.discard(oid)
+            was_working = oid in self._working_entry_ids
+            parent_id = self._order_parent_ids.get(oid)
+            if terminal:
+                self._working_entry_ids.discard(oid)
+            # elif not was_working or o.filled_qty is None:
+            # Known bracket children can also execute partially while open.
+            elif (not was_working and not parent_id) or o.filled_qty is None:
+                continue
             filled_qty = float(o.filled_qty or 0)
             already = self._emitted_qty.get(oid, 0.0)
             delta_qty = filled_qty - already
             if delta_qty <= 1e-9:
+                # Closing an order can change status without another fill.
+                # Keep the local order current without adding shares.
+                if was_working and terminal:
+                    self._fills.append(Fill(
+                        order_id=oid,
+                        symbol=o.symbol,
+                        side=OrderSide.BUY if _resolve_side(o.side) == "buy" else OrderSide.SELL,
+                        qty=0,
+                        price=0,
+                        ts=getattr(o, "updated_at", None) or o.filled_at or datetime.now(UTC),
+                        order_filled_qty=filled_qty,
+                        order_filled_avg_price=float(o.filled_avg_price) if o.filled_avg_price else None,
+                        order_status=_STATUS_MAP.get(status, OrderStatus.CANCELED),
+                    ))
                 continue
-            price = float(o.filled_avg_price) if o.filled_avg_price else None
-            if price is None:
+            # [MODIFIED 2026-12-09]: Price each new increment using the change
+            # in cumulative fill value. The previous average priced all shares,
+            # which distorted P&L when later executions filled at other prices.
+            # First snapshots keep the order average. Startup seeds cumulative
+            # value and quantity together to avoid replaying earlier shares.
+            # Previous calculation, preserved for rollback:
+            # price = float(o.filled_avg_price) if o.filled_avg_price else None
+            # if price is None:
+            #     continue
+            if not o.filled_avg_price:
                 continue
-            status = str(o.status).split(".")[-1].lower()
+            total_qty = Decimal(str(o.filled_qty))
+            notional = total_qty * Decimal(str(o.filled_avg_price))
+            previous_notional = self._emitted_notional.get(oid)
+            if already > 0 and previous_notional is None:
+                applog.warning("broker.alpaca", f"Missing cumulative fill value for order {oid}")
+                continue
+            price = float((notional - (previous_notional or Decimal(0))) / Decimal(str(delta_qty)))
+            if price <= 0:
+                applog.warning("broker.alpaca", f"Invalid incremental fill price for order {oid}")
+                continue
+            # status = str(o.status).split(".")[-1].lower()
             if status in ("canceled", "expired", "rejected") and filled_qty <= 0:
                 self._emitted_fill_ids.add(oid)
                 continue
             self._emitted_qty[oid] = filled_qty
+            self._emitted_notional[oid] = notional
             self._emitted_fill_ids.add(oid)
             strategy, reason = self._fill_meta(o)
+            order_snapshot = None
+            if parent_id:
+                order_snapshot = self._to_order(o).model_copy(update={
+                    "parent_id": parent_id,
+                    "leg": "stop" if reason == "stop_loss" else "target" if reason == "take_profit" else "exit",
+                    "filled_at": o.filled_at or getattr(o, "updated_at", None) or datetime.now(UTC),
+                })
             self._fills.append(
                 Fill(
                     order_id=oid,
@@ -740,7 +848,13 @@ class AlpacaBroker(Broker):
                     price=price,
                     strategy=strategy,
                     reason=reason,
-                    ts=o.filled_at or datetime.now(UTC),
+                    # ts=o.filled_at or datetime.now(UTC),
+                    ts=o.filled_at or getattr(o, "updated_at", None) or datetime.now(UTC),
+                    order_filled_qty=filled_qty,
+                    order_filled_avg_price=float(o.filled_avg_price),
+                    order_status=_STATUS_MAP.get(status, OrderStatus.CANCELED if terminal else OrderStatus.SUBMITTED),
+                    order_snapshot=order_snapshot,
+
                 )
             )
 
@@ -1257,21 +1371,63 @@ class AlpacaBroker(Broker):
                 # await asyncio.sleep(0.15)
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                for o in all_protective:
+                # [MODIFIED 2026-12-09]: The old delay gave cancellations
+                # time to release reserved shares but did not confirm release.
+                # Wait for terminal broker states and re-read size so a fill
+                # during cancellation cannot leave an oversized replacement.
+                # The native replace path above bypasses this fallback.
+                # for o in all_protective:
+                #     try:
+                #         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
+                #     except Exception:  # noqa: BLE001
+                #         pass
+                # # Also cancel any partially filled entry orders that hold position shares
+                # for eo in raw:
+                #     eo_status = str(getattr(eo, "status", "")).lower()
+                #     if "partially" in eo_status:
+                #         applog.info("broker.alpaca", f"{symbol}: Cancelling stale partially filled entry ({eo.id}) to unencumber position shares for protective stop")
+                #         try:
+                #             await asyncio.to_thread(self._client.cancel_order_by_id, str(eo.id))
+                #         except Exception:  # noqa: BLE001
+                #             pass
+                # await asyncio.sleep(0.15)
+                pending_ids = {str(order.id) for order in all_protective}
+                pending_ids.update(
+                    str(order.id) for order in raw
+                    if str(order.id) in own_entries
+                    and str(getattr(order, "status", "")).lower().endswith("partially_filled")
+                )
+                for order_id in sorted(pending_ids):
                     try:
-                        await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
-                    except Exception:  # noqa: BLE001
-                        pass
-                # Also cancel any partially filled entry orders that hold position shares
-                for eo in raw:
-                    eo_status = str(getattr(eo, "status", "")).lower()
-                    if "partially" in eo_status:
-                        applog.info("broker.alpaca", f"{symbol}: Cancelling stale partially filled entry ({eo.id}) to unencumber position shares for protective stop")
-                        try:
-                            await asyncio.to_thread(self._client.cancel_order_by_id, str(eo.id))
-                        except Exception:  # noqa: BLE001
-                            pass
-                await asyncio.sleep(0.15)
+                        await asyncio.to_thread(self._client.cancel_order_by_id, order_id)
+                    except Exception as exc:  # noqa: BLE001
+                        applog.warning("broker.alpaca", f"{symbol}: cancel request for {order_id}: {exc}")
+
+                terminal = {"canceled", "filled", "expired", "rejected", "replaced"}
+                for attempt in range(6):
+                    if not pending_ids:
+                        break
+                    for order_id in sorted(pending_ids):
+                        status_order = await asyncio.to_thread(self._client.get_order_by_id, order_id)
+                        status = str(status_order.status).split(".")[-1].lower()
+                        if status in terminal:
+                            pending_ids.remove(order_id)
+                    if pending_ids and attempt < 5:
+                        await asyncio.sleep(0.15)
+                if pending_ids:
+                    applog.warning("broker.alpaca", f"{symbol}: protective order cancellations still pending")
+                    return False
+
+                pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+                position_qty = float(pos.qty)
+                if position_qty == 0 or (position_qty > 0) != is_long:
+                    return False
+                qty = int(abs(position_qty))
+                available = getattr(pos, "qty_available", None)
+                if available is not None and abs(float(available)) < qty:
+                    applog.warning("broker.alpaca", f"{symbol}: shares still reserved after cancellation")
+                    return False
+
                 # =============================================================================
 
                 if qty >= 1:

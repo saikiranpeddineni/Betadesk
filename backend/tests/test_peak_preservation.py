@@ -6,13 +6,16 @@ import asyncio
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 import pandas as pd
 import pytest
 
 from app.brokers.paper import PaperBroker
+from app.brokers.alpaca import AlpacaBroker
+from app.brokers.base import Fill
 from app.config import RiskConfig
 from app.core.clock import MarketClock
-from app.core.domain import OrderRequest, OrderSide, OrderType, Position
+from app.core.domain import Order, OrderRequest, OrderSide, OrderStatus, OrderType, Position
 from app.core.engine import TradingEngine
 from app.portfolio.tracker import PortfolioTracker
 from app.risk.manager import AccountContext, RiskManager
@@ -42,6 +45,121 @@ def _mk_engine(broker: PaperBroker) -> TradingEngine:
     eng._last_exits = {}
     eng._trades_since_insight = 0
     return eng
+
+
+@pytest.mark.asyncio
+async def test_alpaca_reentry_ignores_stale_position_and_pre_entry_bar():
+    broker = MagicMock(spec=AlpacaBroker)
+    engine = _mk_engine(broker)
+    engine._scaled_out_symbols = set()
+    engine._persist_runtime_state = lambda: None
+    engine.orders_payload = lambda: []
+    engine.recent_orders.append(SimpleNamespace(id="reentry", status=OrderStatus.FILLED, stop_loss=72.22))
+    stale = Position(symbol="HOOD", qty=326, avg_entry_price=71.50, market_price=73.10, stop_loss=71.02)
+
+    engine.portfolio.on_fill(Fill(order_id="first", symbol="HOOD", side=OrderSide.BUY,
+                                  qty=326, price=71.50, ts=NOW, strategy="gap_and_go"))
+    engine._peak_r["HOOD"] = 3.52
+    old_checkpoint = {"lot_keys": engine._harvest_lot_keys(), "peak_r": {"HOOD": 3.52}, "banked_1r": ["HOOD"]}
+    assert engine._harvest_for_current_lots(old_checkpoint)["peak_r"] == {"HOOD": 3.52}
+    end = NOW + timedelta(minutes=21)
+    broker.drain_fills.return_value = [
+        Fill(order_id="first-exit", symbol="HOOD", side=OrderSide.SELL,
+             qty=326, price=72.77, ts=end, strategy="gap_and_go"),
+    ]
+    await engine._drain_fills(end)
+    assert "HOOD" not in engine._peak_r
+    await engine._protect_open_winners([stale], {})
+    assert not engine.portfolio.has_lot("HOOD")
+
+    reentry = end + timedelta(minutes=1, seconds=19)
+    broker.drain_fills.return_value = [
+        Fill(order_id="reentry", symbol="HOOD", side=OrderSide.BUY,
+             qty=322, price=72.65, ts=reentry, strategy="orb"),
+    ]
+    await engine._drain_fills(reentry)
+    assert engine._harvest_for_current_lots(old_checkpoint) == {"peak_r": {}, "banked_1r": []}
+    current = Position(symbol="HOOD", qty=322, avg_entry_price=72.65, market_price=72.94)
+    bars = pd.DataFrame([_bar(73.00, 74.50, 72.45, 72.50)],
+                        index=[pd.Timestamp(reentry).floor("min")])
+    await engine._protect_open_winners([current], {"HOOD": bars})
+    broker.drain_fills.return_value = [
+        Fill(order_id="reentry-exit", symbol="HOOD", side=OrderSide.SELL,
+             qty=322, price=72.77, ts=reentry + timedelta(minutes=4), strategy="orb"),
+    ]
+    await engine._drain_fills(reentry + timedelta(minutes=4))
+    trade = engine.portfolio.trades[-1]
+    assert (trade.entry_at, trade.strategy, trade.qty) == (reentry, "orb", 322)
+    assert trade.pnl == pytest.approx(38.64)
+    assert trade.initial_risk_per_share == pytest.approx(0.43)
+    assert trade.r_multiple == pytest.approx(0.28)
+    assert trade.peak_r == pytest.approx(0.67)
+
+
+@pytest.mark.asyncio
+async def test_position_reversal_clears_old_harvest_state_and_seeds_new_risk():
+    broker = MagicMock(spec=AlpacaBroker)
+    engine = _mk_engine(broker)
+    engine._scaled_out_symbols = set()
+    engine._persist_runtime_state = lambda: None
+    engine.orders_payload = lambda: []
+    engine.recent_orders.append(SimpleNamespace(id="reverse", status=OrderStatus.FILLED, stop_loss=102.0))
+    engine.portfolio.on_fill(Fill(order_id="long", symbol="SYM", side=OrderSide.BUY,
+                                  qty=10, price=98, ts=NOW, strategy="orb"))
+    engine._peak_r["SYM"] = 3.0
+    engine._banked_1r.add("SYM")
+    at = NOW + timedelta(minutes=20)
+    broker.drain_fills.return_value = [
+        Fill(order_id="reverse", symbol="SYM", side=OrderSide.SELL,
+             qty=15, price=100, ts=at, strategy="orb"),
+    ]
+    await engine._drain_fills(at)
+    assert engine.portfolio.trades[-1].peak_r == 3.0
+    assert "SYM" not in engine._peak_r
+    assert "SYM" not in engine._banked_1r
+    lot = engine.portfolio._lots["SYM"]
+    assert (lot.qty, lot.entry_order_id, lot.initial_risk_per_share, lot.peak_r) == (-5, "reverse", 2.0, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_alpaca_open_partial_target_is_persisted_with_its_entry_link():
+    broker = object.__new__(AlpacaBroker)
+    broker._client = MagicMock()
+    broker._fills = []
+    broker._working_entry_ids = set()
+    broker._emitted_fill_ids = set()
+    broker._emitted_qty = {}
+    broker._emitted_notional = {}
+    broker._order_parent_ids = {"target": "entry"}
+    broker._meta = {"target": ("orb", "take_profit")}
+    at = NOW + timedelta(minutes=15)
+    broker._client.get_orders.return_value = [SimpleNamespace(
+        id="target", client_order_id="", symbol="SYM", side="sell", type="limit",
+        status="partially_filled", qty="10", filled_qty="4", filled_avg_price="102",
+        limit_price="102", submitted_at=NOW, filled_at=None, updated_at=at,
+    )]
+    engine = _mk_engine(broker)
+    engine._current_position = AsyncMock(return_value=None)
+    engine._persist_runtime_state = lambda: None
+    engine.orders_payload = lambda: []
+    engine.db.save_order = MagicMock()
+    entry = Order(id="entry", symbol="SYM", side=OrderSide.BUY, qty=10, order_type=OrderType.MARKET,
+                  strategy="orb", status=OrderStatus.FILLED, filled_qty=10, filled_avg_price=100, filled_at=NOW)
+    engine.recent_orders.append(entry)
+    engine.portfolio.on_fill(Fill(order_id=entry.id, symbol="SYM", side=entry.side,
+                                  qty=10, price=100, ts=NOW, strategy="orb"))
+    await broker.poll_fills()
+    await engine._drain_fills(at)
+    runner = Position(symbol="SYM", qty=6, avg_entry_price=100, market_price=102)
+    assert engine._matching_position_entry(runner) is entry
+    assert engine.portfolio.trades[-1].qty == 4
+    engine.db.save_order.assert_called_once()
+    persisted = engine.db.save_order.call_args.args[0]
+    assert (persisted.id, persisted.parent_id, persisted.qty, persisted.filled_qty, persisted.filled_at) == (
+        "target", "entry", 10, 4, at)
+    await broker.poll_fills()
+    await engine._drain_fills(at)
+    assert len(engine.portfolio.trades) == 1
 
 
 def test_multi_tier_peak_r_preservation(monkeypatch):

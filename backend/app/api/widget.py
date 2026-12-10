@@ -126,12 +126,16 @@ async def _get_live_engine_data(engine) -> dict:
     lifetime_win_rate = float(stats.get("win_rate") or 0.0)
     lifetime_trades = int(stats.get("total_trades") or 0)
 
-    # Identical to TopBar.tsx: anchor to session settlement baseline
+    # [MODIFIED 2026-12-09]: Preserve the broker equity-change baseline
+    # for Day P&L. The residual after subtracting the local closed-trade
+    # ledger also includes basis differences and account activity, so use
+    # the marked open positions directly for unrealized P&L.
+    unrealized_pnl = round(sum(float(p.unrealized_pnl) for p in positions), 2)
     if account is not None and getattr(engine, "portfolio", None) is not None:
         day_pnl = round(engine.portfolio.day_pnl(account.equity), 2)
-        unrealized_pnl = round(day_pnl - day_realized_pnl, 2)
+        # unrealized_pnl = round(day_pnl - day_realized_pnl, 2)
     else:
-        unrealized_pnl = round(sum(float(getattr(p, "unrealized_pnl", 0.0) or 0.0) for p in positions), 2)
+        # unrealized_pnl = round(sum(float(getattr(p, "unrealized_pnl", 0.0) or 0.0) for p in positions), 2)
         day_pnl = round(day_realized_pnl + unrealized_pnl, 2)
 
     # Calculate strictly today's trades

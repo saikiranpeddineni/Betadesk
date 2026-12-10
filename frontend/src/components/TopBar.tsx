@@ -7,6 +7,8 @@ import { Modal } from "./Modal";
 export function TopBar(props: { onBacktest: () => void; onSettings: () => void }) {
   const status = useStore((s) => s.status);
   const account = useStore((s) => s.account);
+  const positions = useStore((s) => s.positions);
+  const openPositionPnl = positions.reduce((sum, position) => sum + position.unrealized_pnl, 0);
   const metrics = useStore((s) => s.metrics);
   const stats = metrics?.stats as Record<string, number | null> | undefined;
   const connected = useStore((s) => s.connected);
@@ -128,7 +130,10 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
           className="stat"
           title={
             stats?.day_realized_pnl != null && account?.day_pnl != null
-              ? `Day P&L (Net Equity Gain)\n• Realized: ${fmtSigned(stats.day_realized_pnl)}\n• Unrealized: ${fmtSigned(account.day_pnl - stats.day_realized_pnl)}`
+              // [MODIFIED 2026-12-09]: Use marked position P&L instead of
+              // the residual between broker equity and the local trade ledger.
+              // ? `Day P&L (Net Equity Gain)\n• Realized: ${fmtSigned(stats.day_realized_pnl)}\n• Unrealized: ${fmtSigned(account.day_pnl - stats.day_realized_pnl)}`
+              ? `Day P&L (Net Equity Change)\n• Ledger realized today: ${fmtSigned(stats.day_realized_pnl)}\n• Open position P&L: ${fmtSigned(openPositionPnl)}`
               : "Day P&L (Total Net Equity Gain)"
           }
         >

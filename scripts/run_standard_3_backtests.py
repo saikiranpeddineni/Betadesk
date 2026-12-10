@@ -134,6 +134,10 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
         start=start_dt,
         end=end_dt,
         starting_cash=payload.get("starting_cash", 100_000.0),
+        # [MODIFIED 2026-12-09]: Reuse saved execution costs when present.
+        # Older runs omitted some costs and used the replay defaults.
+        slippage_bps=payload.get("slippage_bps", 2.0),
+        commission_per_share=payload.get("commission_per_share", 0.0),
         risk=risk_config,
         strategies=strategies_dict,
         disable_scanner=payload.get("disable_scanner", True),

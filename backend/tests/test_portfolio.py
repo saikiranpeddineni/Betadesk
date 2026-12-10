@@ -30,6 +30,27 @@ def test_round_trip_long_produces_trade():
     assert p.day_trades_today == 1  # same-day round trip
 
 
+def test_entry_commission_allocated_through_partial_close_and_reversal():
+    tracker = PortfolioTracker()
+    tracker.on_fill(fill(qty=10).model_copy(update={"commission": 1.0}))
+    partial = tracker.on_fill(
+        fill(side=OrderSide.SELL, qty=4, price=102, ts=T0 + timedelta(minutes=1))
+        .model_copy(update={"commission": 0.4})
+    )
+    reversal = tracker.on_fill(
+        fill(side=OrderSide.SELL, qty=8, price=103, ts=T0 + timedelta(minutes=2))
+        .model_copy(update={"commission": 0.8})
+    )
+    cover = tracker.on_fill(
+        fill(qty=2, price=101, ts=T0 + timedelta(minutes=3)).model_copy(update={"commission": 0.2})
+    )
+    assert partial.pnl == pytest.approx(7.2)
+    assert reversal.pnl == pytest.approx(16.8)
+    assert cover.pnl == pytest.approx(3.6)
+    assert tracker.realized_pnl == pytest.approx(27.6)
+    assert not tracker.has_lot("AAPL")
+
+
 def test_short_round_trip():
     p = PortfolioTracker()
     p.on_fill(fill(side=OrderSide.SELL, qty=10, price=100.0))

@@ -89,6 +89,15 @@ def import_active_preset(db: Database, mode: str, path: Path | None = None) -> d
         applog.error("settings_sync", f"Failed to read preset {target_path}: {exc}")
         return None
 
+    # [MODIFIED 2026-12-09]: A preset exported in paper mode can contain
+    # settings validated only in paper. The original import below wrote
+    # directly to the requested mode. Validate before every database write;
+    # older presets without mode metadata still use the requested mode.
+    preset_mode = data.get("mode")
+    if preset_mode is not None and preset_mode != mode:
+        applog.warning("settings_sync", f"Preset for {preset_mode!r} cannot be imported into {mode!r}")
+        return None
+
     if "risk_config" in data and data["risk_config"]:
         db.set_setting("risk_config", data["risk_config"], mode=mode)
     if "strategies" in data and data["strategies"]:

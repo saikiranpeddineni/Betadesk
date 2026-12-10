@@ -146,6 +146,14 @@ class Database:
                 row.payload = payload
             s.commit()
 
+    def get_order_by_id(self, order_id: str, mode: str) -> Order | None:
+        """Return an exact order owned by the requested engine mode."""
+        with self._session() as s:
+            row = s.get(OrderRow, order_id)
+            if row is None or row.mode != mode:
+                return None
+            return Order.model_validate_json(row.payload)
+
     def get_last_strategy(self, symbol: str, mode: str) -> str:
         with self._session() as s:
             stmt = select(OrderRow).where(OrderRow.mode == mode).order_by(OrderRow.ts.desc()).limit(100)

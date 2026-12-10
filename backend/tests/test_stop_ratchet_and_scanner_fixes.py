@@ -86,12 +86,22 @@ async def test_alpaca_update_stop_loss_heals_order_already_replaced():
     unrelated_order = SimpleNamespace(id="old-bracket-1", type="stop", side="buy", qty="33", stop_price="115.00")
     broker._client.get_orders = MagicMock(side_effect=[[stale_order], [unrelated_order]])
     broker._client.cancel_order_by_id = MagicMock()
+    broker._client.get_order_by_id.side_effect = [
+        SimpleNamespace(status="pending_cancel"),
+        SimpleNamespace(status="canceled"),
+    ]
+    broker._client.get_open_position.side_effect = [
+        short_pos,
+        SimpleNamespace(qty="-20", current_price="112.00", qty_available="20"),
+    ]
     broker._client.submit_order = MagicMock(return_value=SimpleNamespace(id="clean-stop-3"))
 
     res2 = await broker.update_stop_loss("HOOD", 113.35)
     assert res2 is True
     broker._client.cancel_order_by_id.assert_called_with("old-bracket-1")
+    assert broker._client.get_order_by_id.call_count == 2
     broker._client.submit_order.assert_called_once()
+    assert broker._client.submit_order.call_args.args[0].qty == 20
 
 
 @pytest.mark.asyncio
@@ -239,7 +249,8 @@ async def test_check_synthetic_stops_picks_tightest_stop():
 
 
 @pytest.mark.asyncio
-async def test_alpaca_submit_auto_heals_base_price_rejection():
+@pytest.mark.parametrize("second_base", [None, 30.10])
+async def test_alpaca_submit_auto_heals_base_price_rejection(second_base):
     """Ensure AlpacaBroker.submit auto-adjusts stop loss on HTTP 422 base_price geometry rejections."""
     from app.core.domain import OrderRequest, OrderSide, OrderType
 
@@ -257,7 +268,13 @@ async def test_alpaca_submit_auto_heals_base_price_rejection():
         '{"base_price":"30.03","code":42210000,"message":"stop_loss.stop_price must be >= base_price + 0.01"}'
     )
     mock_raw = SimpleNamespace(id="raw-123")
-    broker._client.submit_order = MagicMock(side_effect=[first_call_err, mock_raw])
+    responses = [first_call_err]
+    if second_base is not None:
+        responses.append(Exception(
+            f'{{"base_price":"{second_base}","code":42210000,'
+            '"message":"stop_loss.stop_price must be >= base_price + 0.01"}'
+        ))
+    broker._client.submit_order = MagicMock(side_effect=[*responses, mock_raw])
 
     req = OrderRequest(
         symbol="ASST",
@@ -270,10 +287,33 @@ async def test_alpaca_submit_auto_heals_base_price_rejection():
     )
 
     order = await broker.submit(req)
-    assert broker._client.submit_order.call_count == 2
-    retry_req = broker._client.submit_order.call_args_list[1][0][0]
-    assert retry_req.stop_loss.stop_price >= 30.04
-    assert order.stop_loss >= 30.04
+    assert broker._client.submit_order.call_count == len(responses) + 1
+    retry_req = broker._client.submit_order.call_args.args[0]
+    assert retry_req.stop_loss.stop_price >= (second_base or 30.03) + 0.01
+    assert order.stop_loss == retry_req.stop_loss.stop_price
+
+
+@pytest.mark.asyncio
+async def test_alpaca_submit_reports_non_shortable_asset_without_stop_retry(monkeypatch):
+    from app.brokers import alpaca
+    from app.core.domain import OrderRequest, OrderSide, OrderStatus, OrderType
+
+    broker = object.__new__(AlpacaBroker)
+    broker._client = MagicMock()
+    broker._client.submit_order.side_effect = Exception(
+        '{"code":42210000,"message":"asset cannot be sold short"}'
+    )
+    log = MagicMock()
+    monkeypatch.setattr(alpaca, "applog", log)
+    order = await broker.submit(OrderRequest(
+        symbol="NVD", side=OrderSide.SELL, qty=100,
+        order_type=OrderType.MARKET, stop_loss=6.10,
+    ))
+    assert order.status == OrderStatus.REJECTED
+    assert "cannot be sold short" in order.reason
+    broker._client.submit_order.assert_called_once()
+    log.error.assert_called_once()
+    assert "cannot be sold short" in log.error.call_args.args[1]
 
 
 def test_risk_manager_enforces_min_dollar_risk_floor(open_clock):

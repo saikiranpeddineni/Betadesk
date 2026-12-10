@@ -208,12 +208,24 @@ class SignalModel:
         from sklearn.ensemble import HistGradientBoostingClassifier
         from sklearn.metrics import accuracy_score, roc_auc_score
 
-        xs, ys = [], []
+        # [MODIFIED 2026-12-09]: Track when each label becomes knowable.
+        # The previous chronological split used feature timestamps alone,
+        # allowing the final training labels to use validation-period bars.
+        # xs, ys = [], []
+        # for symbol, df in frames.items():
+        #     X, y = build_training_set(df, horizon_bars, threshold_pct)
+        #     if len(X) > 100:
+        #         xs.append(X)
+        #         ys.append(y)
+        xs, ys, label_ends = [], [], []
         for symbol, df in frames.items():
-            X, y = build_training_set(df, horizon_bars, threshold_pct)
+            bars = df.sort_index()
+            X, y = build_training_set(bars, horizon_bars, threshold_pct)
             if len(X) > 100:
                 xs.append(X)
                 ys.append(y)
+                label_end = pd.Series(bars.index, index=bars.index).shift(-horizon_bars)
+                label_ends.append(label_end.loc[X.index])
                 applog.info("ai.model", f"{symbol}: {len(X)} training samples")
         if not xs:
             raise ValueError("Not enough data to train (need >100 samples per symbol)")
@@ -226,8 +238,15 @@ class SignalModel:
         split = int(len(X) * 0.7)
         if split < 200 or len(X) - split < 100:
             raise ValueError(f"Dataset too small to validate ({len(X)} samples)")
-        X_train, X_val = X.iloc[:split], X.iloc[split:]
-        y_train, y_val = y.iloc[:split], y.iloc[split:]
+        # X_train, X_val = X.iloc[:split], X.iloc[split:]
+        # y_train, y_val = y.iloc[:split], y.iloc[split:]
+        X_val, y_val = X.iloc[split:], y.iloc[split:]
+        chronological_label_ends = pd.concat(label_ends).iloc[order]
+        pre_validation = chronological_label_ends.iloc[:split]
+        train_mask = (pre_validation < X_val.index[0]).to_numpy()
+        X_train, y_train = X.iloc[:split].iloc[train_mask], y.iloc[:split].iloc[train_mask]
+        if len(X_train) < 200:
+            raise ValueError(f"Dataset too small after excluding overlapping labels ({len(X_train)} training samples)")
 
         model = HistGradientBoostingClassifier(
             max_iter=300,
@@ -254,6 +273,14 @@ class SignalModel:
         self.meta = {
             "trained_at": datetime.now(UTC).isoformat(),
             "samples": int(len(X)),
+            "training_samples": len(X_train),
+            "validation_samples": len(X_val),
+            "purged_training_samples": split - len(X_train),
+            "training_feature_start": X_train.index[0].isoformat(),
+            "training_feature_end": X_train.index[-1].isoformat(),
+            "training_label_end": pre_validation.iloc[train_mask].max().isoformat(),
+            "validation_feature_start": X_val.index[0].isoformat(),
+            "validation_label_end": chronological_label_ends.iloc[split:].max().isoformat(),
             "validation_auc": round(auc, 4) if not np.isnan(auc) else None,
             "validation_accuracy": round(acc, 4),
             "base_rate": round(float(y.mean()), 4),

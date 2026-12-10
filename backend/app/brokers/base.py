@@ -17,6 +17,7 @@ from app.core.domain import (
     Order,
     OrderRequest,
     OrderSide,
+    OrderStatus,
     Position,
     utcnow,
 )
@@ -29,6 +30,12 @@ class Fill(BaseModel):
     qty: float
     price: float
     commission: float = 0.0
+    # Alpaca snapshots carry cumulative order state separately from this fill delta.
+    order_filled_qty: float | None = None
+    order_filled_avg_price: float | None = None
+    order_status: OrderStatus | None = None
+    # Populated only for broker-linked orders missing from the local OMS.
+    order_snapshot: Order | None = None
     strategy: str = "manual"
     reason: str = ""
     ts: datetime = Field(default_factory=utcnow)

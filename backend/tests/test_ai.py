@@ -61,6 +61,10 @@ def test_model_train_save_load(tmp_path):
     assert info["trained"]
     assert info["samples"] > 500
     assert 0.0 <= info["validation_accuracy"] <= 1.0
+    # Multi-symbol labels must finish before the first validation feature.
+    assert info["purged_training_samples"] > 0
+    assert pd.Timestamp(info["training_label_end"]) < pd.Timestamp(info["validation_feature_start"])
+    assert info["training_samples"] + info["validation_samples"] + info["purged_training_samples"] == info["samples"]
     reloaded = SignalModel(tmp_path / "models")
     assert reloaded.is_trained
     row = latest_feature_row(compute_features(frames["SPY"]))

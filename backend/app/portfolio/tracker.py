@@ -25,6 +25,8 @@ class _OpenLot:
     stop_loss: float | None = None
     initial_risk_per_share: float | None = None
     peak_r: float = 0.0
+    entry_commission: float = 0.0
+    entry_order_id: str | None = None
 
 
 @dataclass
@@ -128,20 +130,26 @@ class PortfolioTracker:
 
     # ---- fills ----
 
+    last_close_execution: TradeRecord | None = field(default=None, init=False, repr=False)
+
     def has_lot(self, symbol: str) -> bool:
         """True when the ledger holds an open position in `symbol`."""
         lot = self._lots.get(symbol.upper())
         return lot is not None and abs(lot.qty) > 1e-9
 
     def on_fill(self, fill: Fill) -> TradeRecord | None:
-        """Apply a fill to the ledger; returns a TradeRecord when a round trip closes."""
+        """Apply a fill and return the ledger record for any closed quantity."""
+        self.last_close_execution = None
         symbol = fill.symbol.upper()
         signed = fill.qty if fill.side == OrderSide.BUY else -fill.qty
         lot = self._lots.get(symbol)
 
         if lot is None or abs(lot.qty) < 1e-9:
             self._lots[symbol] = _OpenLot(
-                qty=signed, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy
+                # [MODIFIED 2026-12-09]: Carry opening fees with the shares.
+                # qty=signed, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy
+                qty=signed, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy,
+                entry_commission=fill.commission, entry_order_id=fill.order_id,
             )
             return None
 
@@ -149,12 +157,20 @@ class PortfolioTracker:
             total = lot.qty + signed
             lot.avg_price = (lot.avg_price * lot.qty + fill.price * signed) / total
             lot.qty = total
+            lot.entry_commission += fill.commission
             return None
 
         # Opposite-direction fill: close (part of) the round trip
         closed_qty = min(abs(lot.qty), abs(signed))
         direction = 1.0 if lot.qty > 0 else -1.0
-        pnl = (fill.price - lot.avg_price) * closed_qty * direction - fill.commission
+        # [MODIFIED 2026-12-09]: The old calculation deducted only
+        # the closing fee even though cash also paid entry fees. Allocate
+        # both fees by the shares closed; a reversal carries its remaining
+        # fee into the new lot. Zero-commission fills are unchanged.
+        # pnl = (fill.price - lot.avg_price) * closed_qty * direction - fill.commission
+        entry_fee = lot.entry_commission * (closed_qty / abs(lot.qty))
+        exit_fee = fill.commission * (closed_qty / abs(signed))
+        pnl = (fill.price - lot.avg_price) * closed_qty * direction - entry_fee - exit_fee
         basis = lot.avg_price * closed_qty
         r_multiple = None
         if lot.initial_risk_per_share:
@@ -199,12 +215,27 @@ class PortfolioTracker:
             peak_r=round(lot.peak_r, 2) if getattr(lot, "peak_r", 0.0) else None,
             strategy=lot.strategy,
             exit_reason=fill.reason or "exit",
+            exit_order_id=fill.order_id,
         )
         # =============================================================================
 
-        # Consolidate rapid broker partial fills (e.g. 104 sh + 109 sh within 5s at same exit px)
+        # [MODIFIED 2026-12-09]: Save the incremental close before merging.
+        # Risk checks need this fill alone; the returned ledger record may
+        # include realized amounts from fills they have already processed.
+        self.last_close_execution = trade.model_copy()
+
+        # [MODIFIED 2026-12-09]: Keep rapid partial-fill consolidation,
+        # but separate broker orders and position lots. Matching only the
+        # symbol, price and time window also grouped independent closes.
+        # Previous gate preserved below:
+        # if (
+        #     self.trades
+        #     and self.trades[-1].symbol == symbol
         if (
             self.trades
+            and trade.exit_order_id
+            and self.trades[-1].exit_order_id == trade.exit_order_id
+            and self.trades[-1].entry_at == trade.entry_at
             and self.trades[-1].symbol == symbol
             and self.trades[-1].side == trade.side
             and abs(self.trades[-1].exit_price - trade.exit_price) < 1e-4
@@ -250,10 +281,13 @@ class PortfolioTracker:
             del self._lots[symbol]
         elif (remainder > 0) == (lot.qty > 0):
             lot.qty = remainder  # partial close keeps basis
+            lot.entry_commission -= entry_fee
         else:
             # Flip: remainder opens a fresh lot at the fill price
             self._lots[symbol] = _OpenLot(
-                qty=remainder, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy
+                # qty=remainder, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy
+                qty=remainder, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy,
+                entry_commission=fill.commission - exit_fee, entry_order_id=fill.order_id,
             )
         applog.info(
             "portfolio",

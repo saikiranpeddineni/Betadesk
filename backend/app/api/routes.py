@@ -311,7 +311,9 @@ async def post_settings_sync(request: Request) -> dict:
     engine = _engine(request)
     data = import_active_preset(engine.db, engine.mode)
     if data is None:
-        raise HTTPException(status_code=404, detail="Active preset file not found")
+        # [MODIFIED 2026-12-09]: A missing or mismatched preset is unavailable for this mode.
+        # raise HTTPException(status_code=404, detail="Active preset file not found")
+        raise HTTPException(status_code=404, detail="No active preset available for the current mode")
     if "risk_config" in data and data["risk_config"]:
         engine.update_risk_config(data["risk_config"])
     if "strategies" in data and data["strategies"]:
@@ -484,6 +486,7 @@ class BacktestBody(BaseModel):
     start: str | None = None
     end: str | None = None
     starting_cash: float = Field(default=100_000.0, gt=0)
+    commission_per_share: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     use_ml_gate: bool = True
     disable_scanner: bool = True
     strategies: dict[str, dict] | None = None
@@ -540,6 +543,7 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
             start=start,
             end=end,
             starting_cash=body.starting_cash,
+            commission_per_share=body.commission_per_share,
             use_ml_gate=body.use_ml_gate,
             disable_scanner=body.disable_scanner,
             strategies=strat_overrides,

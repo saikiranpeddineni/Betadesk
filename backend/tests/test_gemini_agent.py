@@ -308,7 +308,14 @@ async def test_deterministic_quant_exit_on_stalled_lost_vwap(sample_df):
 
 
 @pytest.mark.asyncio
-async def test_engine_order_attribution_on_gemini_approval(sample_df):
+@pytest.mark.parametrize(
+    "verdict,recommendation,enabled,risk_multiplier,quantity",
+    [("APPROVED", 1.0, False, 1.0, 100),
+     ("DERISK", 0.5, True, 0.5, 50),
+     ("DERISK", 1.0, True, 0.5, 50),
+     ("DERISK", 0.5, False, 0.5, 100)],
+)
+async def test_engine_order_attribution_on_gemini_approval(sample_df, verdict, recommendation, enabled, risk_multiplier, quantity):
     """Verifies that TradingEngine attributes Gemini verdict and confidence to order."""
     from types import SimpleNamespace
     from app.core.domain import Order, utcnow
@@ -336,7 +343,14 @@ async def test_engine_order_attribution_on_gemini_approval(sample_df):
 
     mock_order = OrderRequest(symbol="AAPL", side=OrderSide.BUY, qty=100, order_type=OrderType.MARKET, strategy="momentum")
     eng.risk = MagicMock()
-    eng.risk.evaluate_entry = MagicMock(return_value=SimpleNamespace(approved=True, order=mock_order, reason="Risk OK"))
+    eng.risk.config.enable_ai_size_multiplier = enabled
+
+    def risk_size(signal, *_args, **_kwargs):
+        assert signal.ai_size_multiplier == risk_multiplier
+        mock_order.qty = int(100 * signal.ai_size_multiplier) if enabled else 100
+        return SimpleNamespace(approved=True, order=mock_order, reason="Risk OK")
+
+    eng.risk.evaluate_entry = MagicMock(side_effect=risk_size)
 
     submitted_order = Order(
         client_order_id="123",
@@ -353,16 +367,17 @@ async def test_engine_order_attribution_on_gemini_approval(sample_df):
     mock_council = MagicMock()
     mock_council.enabled = True
     mock_council.evaluate_entry = AsyncMock(
-        return_value=GeminiDecision(verdict="APPROVED", confidence=0.92, trap_risk="LOW", reason="Institutional conviction", recommended_size_multiplier=1.0)
+        return_value=GeminiDecision(verdict=verdict, confidence=0.92, trap_risk="LOW", reason="Institutional conviction", recommended_size_multiplier=recommendation)
     )
     eng.gemini_council = mock_council
 
     await eng._handle_entries("AAPL", [sig], sample_df, Regime.TREND_UP, utcnow())
 
-    assert mock_order.ai_verdict == "APPROVED"
+    assert mock_order.ai_verdict == verdict
+    assert mock_order.qty == quantity
     assert mock_order.ai_confidence == 0.92
     assert "Institutional conviction" in mock_order.ai_reason
-    assert "[APPROVED]" in mock_order.reason
+    assert f"[{verdict}]" in mock_order.reason
     eng.broker.submit.assert_called_once_with(mock_order)
 
 

@@ -134,6 +134,7 @@ class RiskManager:
         # Cumulative session tracking for daily trade quotas and hard lockout
         self.symbol_daily_trades: dict[str, int] = {}
         self.symbol_daily_losses: dict[str, int] = {}
+        self._exit_order_losses: dict[str, bool] = {}
         # Cumulative session profits per symbol to protect banked winners from lunch churn
         self.symbol_daily_profits: dict[str, float] = {}
         self._session_peak_pnl: float = 0.0
@@ -236,6 +237,7 @@ class RiskManager:
             "symbol_loss_streaks": dict(self.symbol_loss_streaks),
             "symbol_daily_trades": dict(self.symbol_daily_trades),
             "symbol_daily_losses": dict(self.symbol_daily_losses),
+            "exit_order_losses": dict(self._exit_order_losses),
             "symbol_daily_profits": dict(self.symbol_daily_profits),
             "live_mover_symbols": list(self.live_mover_symbols),
             "pdt_warned": self._pdt_warned,
@@ -396,6 +398,7 @@ class RiskManager:
                 self.symbol_daily_trades.update(data["symbol_daily_trades"])
             if data.get("symbol_daily_losses"):
                 self.symbol_daily_losses.update(data["symbol_daily_losses"])
+            self._exit_order_losses = dict(data.get("exit_order_losses", {}))
             if data.get("symbol_daily_profits"):
                 self.symbol_daily_profits.update(data["symbol_daily_profits"])
             if data.get("live_mover_symbols"):
@@ -407,6 +410,7 @@ class RiskManager:
             self.symbol_daily_trades.clear()
             self.symbol_daily_losses.clear()
             self.symbol_daily_profits.clear()
+            self._exit_order_losses.clear()
             # On fresh session, symbol_loss_streaks is empty or reconstructed exclusively from today's ground truth trades
         # =============================================================================
 
@@ -415,7 +419,9 @@ class RiskManager:
 
     # ---- lifecycle hooks ----
 
-    def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None) -> None:
+    # def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None) -> None:
+    def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None) -> bool:
+        """Apply an exit execution and report whether it added a counted loss."""
         strategy = trade.strategy or "manual"
         # =============================================================================
         # [MODIFIED 2026-11-03]: Timezone Normalization and Expired Cooldown Decay on Trade Close
@@ -486,12 +492,26 @@ class RiskManager:
         # SAFE ROLLBACK: Preserved below.
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
+        # [MODIFIED 2026-12-09]: Count the first execution of an exit
+        # order as a trade, and the first material loss as a loss. The old
+        # counter charged every execution, so one order could quarantine a
+        # ticker. Keep adding actual profit on every qualifying execution.
+        # self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
+        order_id = trade.exit_order_id
+        prior_loss = self._exit_order_losses.get(order_id) if order_id else None
+        if prior_loss is None:
+            self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
         if trade.pnl > 0 and not is_scratch:
             self.symbol_daily_profits[symbol] = self.symbol_daily_profits.get(symbol, 0.0) + trade.pnl
         # =============================================================================
 
-        if trade.pnl <= 0 and not is_scratch:
+        # if trade.pnl <= 0 and not is_scratch:
+        is_loss = trade.pnl < 0 and not is_scratch
+        if order_id:
+            self._exit_order_losses[order_id] = bool(prior_loss) or is_loss
+        if prior_loss is not None and (prior_loss or not is_loss):
+            return False
+        if is_loss:
             self.symbol_daily_losses[symbol] = self.symbol_daily_losses.get(symbol, 0) + 1
             streak = self.symbol_loss_streaks.get(symbol, 0) + 1
             self.symbol_loss_streaks[symbol] = streak
@@ -600,6 +620,8 @@ class RiskManager:
             }
             # =============================================================================
 
+        return is_loss
+
     def roll_session(self, session_date) -> None:  # noqa: ANN001
         # A daily halt may only clear on a verified forward session transition.
         if self.daily_halted and self.daily_halt_date is not None and session_date > self.daily_halt_date:
@@ -615,6 +637,7 @@ class RiskManager:
         self.symbol_daily_trades.clear()
         self.symbol_daily_losses.clear()
         self.symbol_daily_profits.clear()
+        self._exit_order_losses.clear()
         self._session_peak_pnl = 0.0
         self.daily_halt_reason = ""
 

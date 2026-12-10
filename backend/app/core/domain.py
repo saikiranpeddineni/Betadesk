@@ -249,6 +249,8 @@ class TradeRecord(BaseModel):
     pnl_pct: float
     r_multiple: float | None = None
     initial_risk_per_share: float | None = None
+    # Older ledger rows predate broker order provenance.
+    exit_order_id: str | None = None
     peak_r: float | None = None
     strategy: str = "manual"
     exit_reason: str = ""

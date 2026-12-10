@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
+from copy import copy
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -34,6 +35,8 @@ class BacktestParams(BaseModel):
     end: datetime
     starting_cash: float = 100_000.0
     slippage_bps: float = 2.0
+    # Explicit fee input for fee-aware replays; historical defaults are zero.
+    commission_per_share: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     use_ml_gate: bool = True
     # =============================================================================
     # [MODIFIED 2026-11-11]: Default disable_scanner to True to Prevent Un-Scoped Candidate Pool Freeze
@@ -65,6 +68,7 @@ class BacktestResult(BaseModel):
     equity_curve: list[tuple[datetime, float]]
     trades: list[TradeRecord]
     bars_processed: int = 0
+    model_info: dict = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -159,6 +163,27 @@ async def run_backtest(
     on_progress: Callable[[float], None] | None = None,
 ) -> BacktestResult:
     warnings: list[str] = []
+
+    # [MODIFIED 2026-12-09]: Preserve the model provenance used by the
+    # replay. Saved strategy parameters alone cannot tell whether a later
+    # model was used or whether its labels overlap the replay window.
+    from app.ai.model import SignalModel
+
+    if isinstance(model, SignalModel):
+        # Keep a concurrent retraining or inference fallback in another
+        # session from replacing this replay's estimator.
+        model = copy(model)
+    model_info = model.info() if isinstance(model, SignalModel) else {}
+    # The model still contributes to composite ranking with its gate off.
+    if model_info.get("trained"):
+        training_end = pd.to_datetime(model_info.get("training_label_end"), utc=True, errors="coerce")
+        validation_end = pd.to_datetime(model_info.get("validation_label_end"), utc=True, errors="coerce")
+        replay_start = pd.to_datetime(params.start, utc=True)
+        for phase, label_end in (("training", training_end), ("validation", validation_end)):
+            if pd.isna(label_end):
+                warnings.append(f"ML {phase} label cutoff is unknown; out-of-sample status is unverified.")
+            elif label_end >= replay_start:
+                warnings.append(f"ML {phase} labels overlap or extend beyond the replay start.")
 
     # 1. Precompute features for the ENTIRE candidate pool so the dynamic scanner
     # can freely switch symbols mid-backtest.
@@ -275,6 +300,7 @@ async def run_backtest(
     engine.broker = PaperBroker(
         starting_cash=params.starting_cash,
         slippage_bps=params.slippage_bps,
+        commission_per_share=params.commission_per_share,
         fill_market_on="next_open",
     )
     engine.model = model
@@ -453,6 +479,7 @@ async def run_backtest(
         equity_curve=_downsample_curve(engine.portfolio.equity_curve),
         trades=engine.portfolio.trades,
         bars_processed=bars_processed,
+        model_info=model_info,
         warnings=warnings,
     )
     applog.info(

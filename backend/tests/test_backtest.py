@@ -35,6 +35,25 @@ def test_generate_day_is_deterministic():
     assert (a["volume"] > 0).all()
 
 
+@pytest.mark.parametrize("validation_end,warning", [
+    (None, "ML validation label cutoff is unknown; out-of-sample status is unverified."),
+    ("2026-01-05T14:30:00Z", "ML validation labels overlap or extend beyond the replay start."),
+    ("2026-01-02T21:00:00Z", None),
+])
+async def test_backtest_reports_validation_label_provenance(data, model, validation_end, warning):
+    model.meta = {
+        "trained": True,
+        "training_label_end": "2026-01-02T15:00:00Z",
+        "validation_label_end": validation_end,
+    }
+    result = await run_backtest(data, model, BacktestParams(
+        symbols=["SPY"],
+        start=datetime(2026, 1, 5, 14, 30, tzinfo=UTC),
+        end=datetime(2026, 1, 5, 14, 35, tzinfo=UTC),
+    ))
+    assert [msg for msg in result.warnings if msg.startswith("ML ")] == ([warning] if warning else [])
+
+
 async def test_backtest_runs_and_reports(data, model, risk_config):
     params = BacktestParams(
         symbols=["SPY", "NVDA"],
@@ -45,6 +64,7 @@ async def test_backtest_runs_and_reports(data, model, risk_config):
     )
     result = await run_backtest(data, model, params)
     assert result.bars_processed > 1000  # ~390 one-minute replay ticks per session
+    assert result.model_info == model.info()
     assert len(result.equity_curve) > 100
     m = result.metrics
     for key in ("total_return_pct", "max_drawdown_pct", "sharpe", "win_rate", "profit_factor",
