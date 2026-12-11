@@ -258,6 +258,7 @@ class GeminiAgentCouncil:
         in-flight model and re-raises.
         """
         sem = self._semaphore()
+        _deadline = time.time() + max(0.5, float(self.timeout_sec))
         try:
             await asyncio.wait_for(sem.acquire(), timeout=self.timeout_sec)
         except TimeoutError:
@@ -267,15 +268,16 @@ class GeminiAgentCouncil:
                 f"({self._max_concurrent_calls} in flight) -- deterministic council")
             return None
         except asyncio.CancelledError:
-            for model in dict.fromkeys([self.model] + self._fallback_models):
-                self._model_cooldown[model] = time.time() + 60.0
+            # Cancelled while QUEUED: no model was tried, so cooling every
+            # model (incl. the working fallback) circuit-broke the whole
+            # council for 60s per engine-budget cancel.
             raise
         try:
-            return await self._call_gemini_inner(payload, label)
+            return await self._call_gemini_inner(payload, label, deadline=_deadline)
         finally:
             sem.release()
 
-    async def _call_gemini_inner(self, payload: dict, label: str = "") -> httpx.Response | None:
+    async def _call_gemini_inner(self, payload: dict, label: str = "", deadline: float | None = None) -> httpx.Response | None:
         now = time.time()
         # Dedupe (primary may equal a fallback after a settings override).
         models_to_try = list(dict.fromkeys([self.model] + self._fallback_models))
@@ -294,18 +296,29 @@ class GeminiAgentCouncil:
         last_exc: Exception | None = None
 
         for i, model in enumerate(available_models):
+            # Total cascade deadline: 3 models x per-request timeout blew
+            # the engine budget (8s x3 vs 8.5s), so slow primaries always
+            # ended in engine cancel + degraded derisk instead of a
+            # bounded fallback answer.
+            _remaining = (deadline - time.time()) if deadline else float(self.timeout_sec)
+            if _remaining <= 0.25:
+                applog.info("gemini_agent",
+                            f"[{label}] Gemini cascade deadline exhausted -- deterministic council")
+                return None
             url = GEMINI_API_URL.format(model=model)
             try:
                 # API key in a header, not the query string: URLs end up
                 # in exception messages and proxy logs, headers do not.
                 resp = await client.post(
-                    url, json=payload, headers={"x-goog-api-key": self.api_key})
+                    url, json=payload, headers={"x-goog-api-key": self.api_key},
+                    timeout=_remaining)
             except asyncio.CancelledError:
                 # A cancelled call (engine timeout/shutdown) must still
                 # cool the model down, else the next signal retries a
                 # hanging endpoint at full latency. CancelledError is a
                 # BaseException: the generic handler below never saw it.
-                self._model_cooldown[model] = time.time() + 60.0
+                self._model_cooldown[model] = max(
+                    self._model_cooldown.get(model, 0.0), time.time() + 60.0)
                 raise
             except (TimeoutError, httpx.TimeoutException, httpx.ReadTimeout) as exc:
                 last_exc = exc
@@ -477,7 +490,7 @@ class GeminiAgentCouncil:
                 return self._deterministic_evaluate_entry(
                     signal, symbol, df, account_equity, spy_regime, spy_vwap_bias,
                     prior_ticker_loss, degraded=True,
-                    degraded_label="Gemini unavailable",
+                    degraded_label="Gemini unavailable (timeout/429/circuit-breaker)",
                 )
 
             data = resp.json()

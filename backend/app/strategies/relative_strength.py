@@ -15,7 +15,7 @@ import pandas as pd
 from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
-from app.strategies.events import EventType
+from app.strategies.events import EventType, rth_session_bars
 
 ET = ZoneInfo("America/New_York")
 
@@ -107,10 +107,26 @@ class RelativeStrength(Strategy):
         return mult if math.isfinite(mult) and mult > 0 else 1.5
 
     def _vol_target(self, is_long: bool) -> float:
-        side = float(self.params.get(
-            "long_vol_z_min" if is_long else "short_vol_z_min", 1.0) or 1.0)
+        # Same precedence as _stop_mult: customized side > customized
+        # generic > side default. The old max(side, generic) meant
+        # tuning vol_z_min (the self-tune registry key) below the side
+        # default, or long_vol_z_min below the generic default, never
+        # reached the live derisk curve.
+        side_key = "long_vol_z_min" if is_long else "short_vol_z_min"
+        side = float(self.params.get(side_key, 1.0) or 1.0)
         generic = float(self.params.get("vol_z_min", 1.0) or 1.0)
-        return max(side, generic, 0.1)
+        side_custom = (side_key in self._explicit_params
+                       and side != float(self.default_params[side_key]))
+        generic_custom = ("vol_z_min" in self._explicit_params
+                          and generic != float(self.default_params["vol_z_min"]))
+        if side_custom:
+            target = side
+        elif generic_custom or ("vol_z_min" in self._explicit_params
+                                and side_key not in self._explicit_params):
+            target = generic
+        else:
+            target = side
+        return max(target, 0.1) if math.isfinite(target) else 1.0
 
     def _confidence_and_derisk(self, is_long: bool, rs_score: float,
                                vol_z: float | None,
@@ -173,9 +189,31 @@ class RelativeStrength(Strategy):
             # rest. Risk-reducing only -- never blocks anything.
             rs = ctx.rs_score
             key = (symbol.upper(), today)
+            # Re-emit while qty is unreduced: the engine suppresses
+            # scale-outs below +1.0R peak, which a decayed (often
+            # losing) lag trade rarely reaches, so mark-and-never-retry
+            # made this exit a dead branch live. Execution is proven
+            # by partial_exit_hit / qty below initial; the engine's
+            # one-partial guard prevents a second bank after a fill.
+            _initial = ctx.position.initial_qty
+            _profit = ((close_px - ctx.position.avg_entry_price)
+                       if ctx.position.qty > 0
+                       else (ctx.position.avg_entry_price - close_px))
+            _risk = getattr(ctx.position, "initial_risk", None)
+            if not _risk or float(_risk) <= 0:
+                _risk = (abs(ctx.position.avg_entry_price - ctx.position.stop_loss)
+                         if ctx.position.stop_loss
+                         else abs(ctx.position.avg_entry_price) * 0.01)
+            _already_banked = (
+                bool(getattr(ctx.position, "partial_exit_hit", False))
+                or (_initial is not None
+                    and abs(ctx.position.qty) < abs(_initial) * 0.99)
+                # Attempted at/above the engine's +1R scale gate: the
+                # bank could execute, so don't micro-slice the runner.
+                or (key in self._scaled_out and _profit >= float(_risk))
+            )
             if (rs is not None and math.isfinite(rs)
-                    and key not in self._scaled_out
-                    and not getattr(ctx.position, "partial_exit_hit", False)):
+                    and not _already_banked):
                 level = float(self.params.get("rs_decay_exit_level", 0.5) or 0.5)
                 decayed = ((ctx.position.qty > 0 and rs <= level)
                            or (ctx.position.qty < 0 and rs >= level))
@@ -240,8 +278,12 @@ class RelativeStrength(Strategy):
         if not self._entry_allowed(ctx, symbol, today):
             return None
         # Log-driven cutoff 2026-12-11: no late-morning/midday entries.
-        _end = self.params.get("end_time") or self.params.get("entry_cutoff_time")
-        if _end and now_time >= time.fromisoformat(str(_end)):
+        # Both keys exist in default_params, so `end_time or cutoff`
+        # ignored a payload setting only entry_cutoff_time; the
+        # earlier of the two is the effective cutoff.
+        _ends = [time.fromisoformat(str(v)) for v in
+                 (self.params.get("end_time"), self.params.get("entry_cutoff_time")) if v]
+        if _ends and now_time >= min(_ends):
             return None
         # =============================================================================
 
@@ -268,16 +310,30 @@ class RelativeStrength(Strategy):
         # derisks via _confidence_and_derisk instead of vetoing.
         # Volatile regime likewise derisks in the pipeline.
         vol_z = ctx.facts.volume_z
-        atr = float(last_row.get("atr14", close_px * 0.015))
-        vwap_val = float(last_row.get("vwap", close_px))
-        if not (math.isfinite(close_px) and math.isfinite(atr) and atr > 0
+        # No fabricated ATR/VWAP on an unenriched frame (missing
+        # columns defaulted atr=1.5% of price / vwap=close and sized
+        # a stop off invented inputs).
+        _atr_raw = last_row.get("atr14")
+        _vwap_raw = last_row.get("vwap")
+        atr = float(_atr_raw) if pd.notna(_atr_raw) else float("nan")
+        vwap_val = float(_vwap_raw) if pd.notna(_vwap_raw) else float("nan")
+        if not (math.isfinite(close_px) and close_px > 0 and math.isfinite(atr) and atr > 0
                 and math.isfinite(vwap_val) and vwap_val > 0):
             return None  # NaN atr/vwap would emit a Signal with a NaN stop
         dist_vwap_atr = (close_px - vwap_val) / atr
         # =============================================================================
 
-        # Local 30-bar high/low for breakout confirmation
-        local_df = df.iloc[-31:-1]
+        # Local 30-bar high/low for breakout confirmation, scoped to
+        # today's RTH bars: an unfiltered iloc[-31:-1] reaches into
+        # premarket/prior-session extremes whenever bars are missing
+        # (illiquid name, halt), so the "local" breakout level could
+        # be yesterday's high. Fall back to the raw slice only when
+        # today has too few RTH bars to define a local range.
+        _today_rth, _ = rth_session_bars(df)
+        if len(_today_rth) >= 6:
+            local_df = _today_rth.iloc[-31:-1] if len(_today_rth) > 1 else _today_rth.iloc[0:0]
+        else:
+            local_df = df.iloc[-31:-1]
         if local_df.empty:
             return None
 

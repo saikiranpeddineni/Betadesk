@@ -154,7 +154,7 @@ def test_shadow_book_exit_is_not_a_short():
     book.record(_sig(SignalAction.EXIT), "momentum", "lost conflict")
     book.record(_sig(SignalAction.SCALE_OUT_HALF), "momentum", "lost conflict")
     assert book.open == []
-    book.record(_sig(SignalAction.ENTER_SHORT), "momentum", "lost conflict")
+    book.record(Signal(symbol="AAPL", action=SignalAction.ENTER_SHORT, confidence=0.5, strategy="orb", price=100.0, stop_loss=102.0, take_profit=96.0), "momentum", "lost conflict")
     assert len(book.open) == 1 and book.open[0].is_long is False
 
 

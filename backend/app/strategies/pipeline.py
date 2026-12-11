@@ -156,6 +156,15 @@ class SignalPipeline:
 
         accepted: list[Signal] = []
         rejected: list[tuple[Signal, str]] = []
+        # Raw-frame guard: vol/VWAP setup factors below read indicator
+        # columns; a raw poll frame silently scored neutral while the
+        # enriched live/replay frame scored alignment (VWAP-bug class).
+        if df is not None and len(df) and not {"vol_z", "vwap"}.issubset(df.columns):
+            try:
+                from app.indicators.ta import enrich
+                df = enrich(df)
+            except Exception:
+                pass
         if features is None:
             features = latest_feature_row(df)
 
@@ -198,7 +207,9 @@ class SignalPipeline:
                 ml = 0.0  # missing/non-finite features: floor derisk, not zero-all
             ml = max(0.0, min(1.0, ml))
             sig.ml_probability = round(ml, 4)
-            setup = sig.confidence * weight * ml
+            _conf = sig.confidence
+            _conf = max(0.0, min(1.0, float(_conf))) if _conf is not None and math.isfinite(float(_conf)) else 0.0
+            setup = _conf * weight * ml
             # Volume/VWAP setup quality from the frame tail.
             try:
                 last = df.iloc[-1]
@@ -217,6 +228,7 @@ class SignalPipeline:
                     exp_mult = float(self.expectancy_fn(sig, df))
                     if not math.isfinite(exp_mult):
                         exp_mult = 1.0
+                    exp_mult = max(0.35, min(1.70, exp_mult))
                 except Exception:
                     exp_mult = 1.0
             # Conflict resolution score = learned expectancy x setup quality;
@@ -228,15 +240,16 @@ class SignalPipeline:
             # instead of rejecting (both directions, missing features too).
             derisk = self._volatile_derisk(
                 sig.strategy, regime, instance_params.get(sig.strategy))
-            if features is None and sig.confidence < 0.65:
+            if features is None and _conf < 0.65:
                 derisk = min(derisk, 0.50)  # warmup uncalibrated ML
             if threshold > 0.0 and ml < threshold:
                 derisk = min(derisk, 0.30 + 0.70 * (ml / threshold))
             if MIN_COMPOSITE_SCORE > 0.0 and setup < MIN_COMPOSITE_SCORE:
                 derisk = min(derisk, 0.30 + 0.70 * max(0.0, setup) / MIN_COMPOSITE_SCORE)
             derisk = max(0.30, min(1.0, derisk))
-            sig.dynamic_size_multiplier = max(
-                0.30, min(float(sig.dynamic_size_multiplier or 1.0), derisk))
+            _dyn_in = sig.dynamic_size_multiplier
+            _dyn_in = float(_dyn_in) if _dyn_in is not None and math.isfinite(float(_dyn_in)) else 1.0
+            sig.dynamic_size_multiplier = max(0.30, min(_dyn_in, derisk))
             entries.append(sig)
             # =============================================================================
 

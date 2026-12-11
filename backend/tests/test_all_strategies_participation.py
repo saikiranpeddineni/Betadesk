@@ -201,12 +201,12 @@ def test_shadow_book_resolves_virtual_outcome():
     book.record(_sig("bb_squeeze", 100.0, 98.0, 105.0), "orb", "lost conflict")
     assert book.update("AAPL", 101.0) == []          # still open
     out = book.update("AAPL", 105.0)                 # target hit: +2.5R
-    assert out and out[0]["shadow_r"] == 2.5
-    assert resolved == [("bb_squeeze", 2.5)]
+    assert out and out[0]["shadow_r"] == 2.45  # net of ~10bps shadow cost
+    assert resolved == [("bb_squeeze", 2.45)]
     book.expire_eod()  # new session: daily shadow dedupe resets
     book.record(_sig("bb_squeeze", 100.0, 98.0, 105.0), "orb", "lost conflict")
     out = book.update("AAPL", 97.0)                  # stop hit: -1R
-    assert out[0]["shadow_r"] == -1.0
+    assert out[0]["shadow_r"] == -1.55  # gap-through fill at observed price, net of shadow cost
 
 
 # ---- participation telemetry / starvation ----

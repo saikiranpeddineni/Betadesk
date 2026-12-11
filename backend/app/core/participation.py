@@ -151,12 +151,27 @@ def geometry_ok(strategy: str, price: float, stop: float | None,
     opposite sides of entry.
     """
     required = MIN_REWARD_RISK.get((strategy or "").lower(), 1.5)
-    rr = reward_risk(price, stop, target)
+    def _fin(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+    price_f, stop_f, target_f = _fin(price), _fin(stop), _fin(target)
+    if price_f is None or price_f <= 0 or (stop is not None and stop_f is None) \
+            or (target is not None and target_f is None):
+        return False, None, required
+    if stop_f is not None and stop_f == price_f:
+        return False, None, required
+    if target_f is not None and stop_f is not None and \
+            (stop_f - price_f) * (target_f - price_f) > 0:
+        return False, reward_risk(price_f, stop_f, target_f), required
+    rr = reward_risk(price_f, stop_f, target_f)
     if rr is None:
         return True, None, required
     assert stop is not None and target is not None
-    long_geometry = stop < price < target
-    short_geometry = target < price < stop
+    long_geometry = stop_f < price_f < target_f
+    short_geometry = target_f < price_f < stop_f
     if not (long_geometry or short_geometry):
         return False, rr, required
     return rr >= required, rr, required
@@ -173,7 +188,13 @@ def allocation_multiplier(expectancy_mult: float, setup_factor: float = 1.0,
     - A strategy below its fair share of today's submissions (and below its
       probe slots) gets an exploration bonus; a dominant one is trimmed.
     """
-    mult = float(expectancy_mult) * float(setup_factor)
+    def _fin(v, default):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return default
+        return f if math.isfinite(f) else default
+    mult = _fin(expectancy_mult, 0.35) * _fin(setup_factor, 0.4)
     if submitted_today < PROBE_SLOTS_PER_STRATEGY:
         mult *= 1.15                      # exploration: fund the probe slots
     elif total_submitted_today >= n_enabled:
@@ -182,7 +203,7 @@ def allocation_multiplier(expectancy_mult: float, setup_factor: float = 1.0,
             mult *= 0.75                  # crowding trim (soft, not a ban)
         elif submitted_today < 0.5 * fair_share:
             mult *= 1.10                  # under-represented: catch-up bonus
-    return max(ALLOCATION_FLOOR, min(ALLOCATION_CAP, mult))
+    return max(ALLOCATION_FLOOR, min(ALLOCATION_CAP, mult)) if math.isfinite(mult) else ALLOCATION_FLOOR
 
 
 @dataclass
@@ -256,8 +277,16 @@ class ParticipationTracker:
     def note_closed(self, strategy: str, pnl: float, r_multiple: float | None) -> None:
         c = self._c(strategy)
         c.closed += 1
-        c.pnl += float(pnl or 0.0)
-        if r_multiple is not None and math.isfinite(float(r_multiple)):
+        try:
+            _pnl = float(pnl or 0.0)
+        except (TypeError, ValueError):
+            _pnl = 0.0
+        c.pnl += _pnl if math.isfinite(_pnl) else 0.0
+        try:
+            _r_ok = r_multiple is not None and math.isfinite(float(r_multiple))
+        except (TypeError, ValueError):
+            _r_ok = False
+        if _r_ok:
             c.r_sum += max(-2.0, min(3.0, float(r_multiple)))
             c.r_n += 1
 
@@ -266,8 +295,14 @@ class ParticipationTracker:
 
     def note_shadow_outcome(self, strategy: str, r_multiple: float) -> None:
         c = self._c(strategy)
+        try:
+            _r = float(r_multiple)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(_r):
+            return  # NaN clamped to +3R by min/max ordering: poison
         c.shadow_n += 1
-        c.shadow_r_sum += max(-2.0, min(3.0, float(r_multiple)))
+        c.shadow_r_sum += max(-2.0, min(3.0, _r))
 
     @staticmethod
     def _gate_category(reason: str) -> str:
@@ -320,15 +355,16 @@ class ParticipationTracker:
         dominant strategy's soft cap yields when others are idle."""
         owed = 0
         for name in enabled:
-            if name == for_strategy:
+            key = str(name).lower()
+            if key == str(for_strategy).lower():
                 continue
-            if self.signals_today.get(name, 0) <= 0:
+            if self.signals_today.get(key, 0) <= 0:
                 continue                      # idle -> no reservation
-            owed += max(0, PROBE_SLOTS_PER_STRATEGY - self.submitted_today.get(name, 0))
+            owed += max(0, PROBE_SLOTS_PER_STRATEGY - self.submitted_today.get(key, 0))
         return owed
 
     def summary(self, enabled: list[str] | tuple[str, ...] | None = None) -> dict:
-        enabled_set = set(enabled) if enabled is not None else set(STRATEGY_NAMES)
+        enabled_set = {str(e).lower() for e in enabled} if enabled is not None else set(STRATEGY_NAMES)
         rows = {}
         for name in STRATEGY_NAMES:
             c = self._c(name)
@@ -484,7 +520,20 @@ class ShadowBook:
         # Only entries shadow-trade. EXIT / SCALE_OUT_HALF are not shorts:
         # treating every non-long as a short invented losing "short"
         # outcomes that poisoned expectancy for the suppressed strategy.
-        if entry > 0 and signal.stop_loss and signal.action in (
+        _is_long = signal.action == SignalAction.ENTER_LONG
+        _stop = signal.stop_loss
+        try:
+            _geom_ok = (
+                math.isfinite(entry) and entry > 0 and _stop is not None
+                and math.isfinite(float(_stop)) and float(_stop) > 0
+                and ((_is_long and float(_stop) < entry)
+                     or (not _is_long and float(_stop) > entry))
+                and (not target or (math.isfinite(float(target))
+                                    and ((_is_long and float(target) > entry)
+                                         or (not _is_long and float(target) < entry)))))
+        except (TypeError, ValueError):
+            _geom_ok = False
+        if _geom_ok and signal.action in (
                 SignalAction.ENTER_LONG, SignalAction.ENTER_SHORT):
             self.open.append(_Shadow(
                 strategy=signal.strategy, symbol=signal.symbol.upper(),
@@ -499,8 +548,13 @@ class ShadowBook:
 
     def update(self, symbol: str, price: float) -> list[dict]:
         """Resolve shadows for `symbol` at `price`; returns resolved rows."""
-        if price:
-            self.last_prices[symbol.upper()] = float(price)
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            return []
+        if not math.isfinite(price) or price <= 0:
+            return []
+        self.last_prices[symbol.upper()] = price
         out, keep = [], []
         for sh in self.open:
             if sh.symbol != symbol.upper() or not price:
@@ -510,16 +564,23 @@ class ShadowBook:
             if risk <= 0:
                 continue
             r = None
+            # Gap-through fills at the observed price, not exactly -1R /
+            # full target; minus ~10bps round-trip cost in R. Cost-free,
+            # gap-free shadows overstated suppressed expectancy (Dec 11
+            # trend shadow +0.068R gross vs taken losses).
+            _cost_r = 0.0010 * sh.entry / risk
             if sh.is_long:
                 if sh.stop and price <= sh.stop:
-                    r = -1.0
+                    r = max(-2.0, (price - sh.entry) / risk)
                 elif sh.target and price >= sh.target:
                     r = (sh.target - sh.entry) / risk
             else:
                 if sh.stop and price >= sh.stop:
-                    r = -1.0
+                    r = max(-2.0, (sh.entry - price) / risk)
                 elif sh.target and price <= sh.target:
                     r = (sh.entry - sh.target) / risk
+            if r is not None:
+                r -= _cost_r
             if r is None:
                 keep.append(sh)
                 continue
@@ -541,7 +602,7 @@ class ShadowBook:
             risk = abs(sh.entry - (sh.stop or sh.entry))
             if price and risk > 0:
                 r = ((price - sh.entry) if sh.is_long else (sh.entry - price)) / risk
-                r = max(-1.0, r)
+                r = max(-2.0, r) - 0.0010 * sh.entry / risk
                 if sh.target:
                     r = min(r, abs(sh.target - sh.entry) / risk)
             else:
@@ -564,6 +625,7 @@ class ShadowBook:
                          for s in self.open],
                 "resolved": list(self.resolved),
                 "suppressed_log": list(self.suppressed_log),
+                "seen_today": [list(k) for k in self._seen_today],
                 "last_prices": dict(self.last_prices)}
 
     def load_state(self, data) -> None:
@@ -605,6 +667,12 @@ class ShadowBook:
 
         self.resolved = _rows("resolved")
         self.suppressed_log = _rows("suppressed_log")
+        self._seen_today = {
+            (str(k[0]), str(k[1]).upper(), bool(k[2]))
+            for k in (data.get("seen_today") or [])
+            if isinstance(k, (list, tuple)) and len(k) == 3}
+        self._seen_today |= {(sh.strategy, sh.symbol, sh.is_long)
+                              for sh in self.open}
         prices = data.get("last_prices")
         self.last_prices = {}
         if isinstance(prices, dict):

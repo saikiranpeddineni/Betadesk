@@ -68,6 +68,20 @@ class NewsBreakout(Strategy):
         "short_size_multiplier": 0.60,
         "short_scale_out_rr": 1.5,   # earlier partial than long reward_risk
         "derisk_floor": 0.30,
+        # Cap executable stop distance (% of price), aligned with the
+        # risk max_stop_pct: a 1.25-ATR stop on a shock name could be
+        # >5% (or <=0 on a penny name) while target/trail geometry was
+        # built on that uncapped distance.
+        "max_stop_pct": 2.5,
+        # Probe tier (participation): SHOCK requires |gap|>3 AND rolling
+        # vol_z>3, but start_time 09:45 sits after the opening volume
+        # surge that produces vol_z>3, and the live watchlist is mostly
+        # large-cap/ETF names that rarely gap 3% -- Dec 11: zero signals
+        # all session. A non-SHOCK bar meeting the probe catalyst floor
+        # plus every other breakout filter trades at the derisk floor
+        # with capped confidence (so ORB still wins conflicts).
+        "probe_min_gap_pct": 2.0,
+        "probe_min_vol_z": 2.0,
         # =============================================================================
     }
 
@@ -90,39 +104,70 @@ class NewsBreakout(Strategy):
         self._target_state.clear()
         self._entry_risk.clear()
 
+    @staticmethod
+    def _finite(value: object, default: float | None = None) -> float | None:
+        try:
+            v = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        return v if math.isfinite(v) else default
+
+    @staticmethod
+    def _cap_stop(close_px: float, stop: float, is_long: bool,
+                  max_stop_pct: float) -> tuple[float, float]:
+        cap = close_px * max(0.1, max_stop_pct) / 100.0
+        if is_long and close_px - stop > cap:
+            return round(close_px - cap, 4), 0.5
+        if not is_long and stop - close_px > cap:
+            return round(close_px + cap, 4), 0.5
+        return stop, 1.0
+
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
-        if df.empty or ctx.event_type is None or ctx.facts is None:
+        # Position management must run even when the classifier produced
+        # no event/facts this bar (ORB already does this): gating the
+        # whole method on event_type/facts meant a held news position
+        # got no EOD/thesis exit whenever classification went quiet.
+        # Only NEW entries require SHOCK facts (checked below).
+        if df.empty:
             return None
+        if getattr(df.index, "tz", None) is None:
+            df = df.copy()
+            df.index = df.index.tz_localize("UTC")
 
         et_dates = df.index.tz_convert(ET).date
         today = et_dates[-1]
         last_row = df.iloc[-1]
-        close_px = float(last_row["close"])
-        if not math.isfinite(close_px) or close_px <= 0:
-            return None  # no usable price: never emit a NaN-priced signal
-        vwap = float(last_row.get("vwap", close_px))
-        if not math.isfinite(vwap) or vwap <= 0:
-            vwap = float("nan")  # sanitized (with derisk) on the entry path;
-            # position management below falls back to close_px
+        _close_raw = self._finite(last_row.get("close"))
+        close_px = _close_raw if (_close_raw is not None and _close_raw > 0) else float("nan")
+        _vwap_raw = self._finite(last_row.get("vwap")) if "vwap" in last_row else None
+        vwap = _vwap_raw if (_vwap_raw is not None and _vwap_raw > 0) else float("nan")
         now_time = df.index[-1].astimezone(ET).time()
+        sym = symbol.upper()
 
         # --- Active Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
             self._note_own_position(symbol)
             # Force exit at 15:55 ET so we don't hold overnight
             if now_time >= time(15, 55):
+                _px = close_px if math.isfinite(close_px) else (
+                    self._finite(getattr(ctx.position, "market_price", None))
+                    or ctx.position.avg_entry_price)
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
+                    strategy=self.name, reason="End of day exit (15:55 ET)",
+                    price=float(_px)
                 )
-
+            if not math.isfinite(close_px):
+                return None  # unpriceable bar: hold, no NaN geometry
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price
-            if not math.isfinite(vwap) or vwap <= 0:
-                vwap = close_px
-            atr_val = float(last_row.get("atr14", close_px * 0.01))
-            if not math.isfinite(atr_val) or atr_val <= 0:
-                atr_val = close_px * 0.01
+            # Missing/non-finite VWAP or ATR is unknown telemetry: hold
+            # without touching the fade count. Substituting close/1%
+            # used to reset confirmed fade evidence (or fabricate it).
+            _atr_raw = self._finite(last_row.get("atr14")) if "atr14" in last_row else None
+            if not math.isfinite(vwap) or _atr_raw is None or _atr_raw <= 0:
+                return None
+            atr_val = _atr_raw
             profit_dist = (close_px - entry_px) if ctx.position.qty > 0 else (entry_px - close_px)
             # =============================================================================
             # [MODIFIED 2026-10-12]: Anti-Whipsaw Runner Protection & 3-Bar VWAP Confirmation
@@ -165,24 +210,33 @@ class NewsBreakout(Strategy):
             # Once expanded into a runner or scaled out, do not kill on VWAP fade -- let engine profit ladder manage it
             if not is_runner:
                 opened_at = getattr(ctx.position, "opened_at", None)
-                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+                if opened_at is not None:
+                    # Restored positions may carry naive timestamps;
+                    # subtracting naive from aware crashed on_bar and
+                    # the engine swallowed it (position unmanaged).
+                    from datetime import UTC as _UTC
+                    _now = ctx.now if ctx.now.tzinfo is not None else ctx.now.replace(tzinfo=_UTC)
+                    _opened = opened_at if opened_at.tzinfo is not None else opened_at.replace(tzinfo=_UTC)
+                    trade_age_mins = (_now - _opened).total_seconds() / 60.0
+                else:
+                    trade_age_mins = 999.0
 
                 # 8-minute incubation period before checking VWAP fade + 3-bar confirmation with 0.85 ATR room
                 if trade_age_mins >= 8.0:
                     if ctx.position.qty > 0 and close_px < (vwap - 0.85 * atr_val):
-                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
                     elif ctx.position.qty < 0 and close_px > (vwap + 0.85 * atr_val):
-                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
                     else:
-                        self._vwap_fade_count[symbol] = 0
+                        self._vwap_fade_count[sym] = 0
 
-                    if self._vwap_fade_count.get(symbol, 0) >= 3:
+                    if self._vwap_fade_count.get(sym, 0) >= 3:
                         return Signal(
                             symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                             strategy=self.name, reason="Momentum faded (Confirmed breakdown beyond VWAP - 0.85 ATR)", price=close_px
                         )
                 else:
-                    self._vwap_fade_count[symbol] = 0
+                    self._vwap_fade_count[sym] = 0
             # =============================================================================
             return None
 
@@ -221,6 +275,10 @@ class NewsBreakout(Strategy):
             return None
         self._clear_flat_state(symbol)
 
+        if ctx.event_type is None or ctx.facts is None:
+            return None  # entries need the SHOCK classifier; exits did not
+        if not math.isfinite(close_px):
+            return None
         if not self._entry_allowed(ctx, symbol, today):
             return None
         # =============================================================================
@@ -252,24 +310,22 @@ class NewsBreakout(Strategy):
         # NaN geometry. Each substituted input costs half size.
         _floor = float(self.params.get("derisk_floor", 0.30) or 0.30)
         data_mult = 1.0
-        vol_z = ctx.facts.volume_z
-        if vol_z is None or not math.isfinite(float(vol_z)):
+        vol_z = self._finite(getattr(ctx.facts, "volume_z", None))
+        if vol_z is None:
             return None  # volume is the catalyst proof; unverifiable = no entry
-        vol_z = float(vol_z)
-        atr = float(last_row.get("atr14", close_px * 0.01))
+        _atr_entry = self._finite(last_row.get("atr14")) if "atr14" in last_row else None
+        atr = _atr_entry if _atr_entry is not None else float("nan")
         if not math.isfinite(atr) or atr <= 0:
             _bar_range = float(last_row["high"]) - float(last_row["low"])
             atr = _bar_range if (math.isfinite(_bar_range) and _bar_range > 0) \
                 else close_px * 0.01
             data_mult *= 0.5
-        gap_pct = ctx.facts.gap_pct
-        if gap_pct is None or not math.isfinite(float(gap_pct)):
-            _dist_open = getattr(ctx.facts, "distance_from_open_pct", None)
-            gap_pct = float(_dist_open) if (_dist_open is not None
-                                            and math.isfinite(float(_dist_open))) else 0.0
+        gap_pct = self._finite(getattr(ctx.facts, "gap_pct", None))
+        if gap_pct is None:
+            _dist_open = self._finite(
+                getattr(ctx.facts, "distance_from_open_pct", None))
+            gap_pct = _dist_open if _dist_open is not None else 0.0
             data_mult *= 0.5
-        else:
-            gap_pct = float(gap_pct)
         if not math.isfinite(vwap) or vwap <= 0:
             _today_tmp, _ = rth_session_bars(df)
             vwap = float(_today_tmp.iloc[0]["open"]) if not _today_tmp.empty else close_px
@@ -277,11 +333,11 @@ class NewsBreakout(Strategy):
                 vwap = close_px
             data_mult *= 0.5
         data_mult = max(_floor, min(1.0, data_mult))
-        pm_high = getattr(ctx, "pm_high", None)
-        if pm_high is not None and not (math.isfinite(float(pm_high)) and float(pm_high) > 0):
+        pm_high = self._finite(getattr(ctx, "pm_high", None))
+        if pm_high is not None and pm_high <= 0:
             pm_high = None
-        pm_low = getattr(ctx, "pm_low", None)
-        if pm_low is not None and not (math.isfinite(float(pm_low)) and float(pm_low) > 0):
+        pm_low = self._finite(getattr(ctx, "pm_low", None))
+        if pm_low is not None and pm_low <= 0:
             pm_low = None
 
         # =============================================================================
@@ -310,8 +366,16 @@ class NewsBreakout(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if ctx.event_type != EventType.SHOCK:
-            return None
+        _is_shock = ctx.event_type == EventType.SHOCK
+        _is_probe = False
+        if not _is_shock:
+            if ctx.event_type == EventType.REVERSAL:
+                return None  # rejection bar: never a catalyst continuation
+            _probe_gap = float(self.params.get("probe_min_gap_pct", 2.0) or 2.0)
+            _probe_vol = float(self.params.get("probe_min_vol_z", 2.0) or 2.0)
+            if abs(gap_pct) < _probe_gap or vol_z < _probe_vol:
+                return None
+            _is_probe = True
         # =============================================================================
         # =============================================================================
 
@@ -355,6 +419,9 @@ class NewsBreakout(Strategy):
         is_green_bar = close_px >= float(last_row["open"])
         is_red_bar = close_px <= float(last_row["open"])
 
+        _ohlc = [self._finite(last_row.get(c)) for c in ("open", "high", "low")]
+        if any(v is None or v <= 0 for v in _ohlc):
+            return None  # unverifiable trigger bar geometry
         candle_range = max(float(last_row["high"]) - float(last_row["low"]), 1e-6)
         close_ratio_long = (close_px - float(last_row["low"])) / candle_range
         close_ratio_short = (float(last_row["high"]) - close_px) / candle_range
@@ -380,7 +447,10 @@ class NewsBreakout(Strategy):
         # (real >=min_gap_pct catalyst + institutional volume), so it
         # subsumes that protection. dist_open is intentionally not restored.
         _min_gap = float(self.params.get("min_gap_pct", 3.0))
-        if vol_z < float(self.params.get("min_vol_z", 3.0)):
+        if _is_probe:
+            _min_gap = min(_min_gap,
+                           float(self.params.get("probe_min_gap_pct", 2.0) or 2.0))
+        elif vol_z < float(self.params.get("min_vol_z", 3.0)):
             return None
         gap_up = gap_pct >= _min_gap
         is_breakout_long = (close_px >= session_high_prev * 0.995) or (close_px >= recent_high_15m * 0.998)
@@ -416,8 +486,8 @@ class NewsBreakout(Strategy):
             # )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            pm_tag = ""
-            conf_long = 0.85
+            pm_tag = " [probe]" if _is_probe else ""
+            conf_long = 0.60 if _is_probe else 0.85
             rr_long = rr
             if pm_high is not None:
                 if close_px < pm_high and (pm_high - close_px) < 0.35 * atr:
@@ -431,11 +501,17 @@ class NewsBreakout(Strategy):
                     if len(_prior_closes_15) else False
                 if (close_px >= pm_high * 0.998 and _recently_below
                         and (close_px - pm_high) <= 1.0 * atr):
-                    conf_long = 0.90
+                    conf_long = 0.65 if _is_probe else 0.90
                     rr_long = max(rr_long, 3.25)
                     pm_tag = f" + cleared PMH ${pm_high:.2f}"
 
             stop = close_px - self.params["atr_stop_mult"] * atr
+            stop, _cap_mult = self._cap_stop(
+                close_px, stop, True,
+                float(self.params.get("max_stop_pct", 2.5) or 2.5))
+            _long_mult = max(_floor, min(1.0, data_mult * _cap_mult))
+            if _is_probe:
+                _long_mult = min(_long_mult, _floor)
             target = close_px + (close_px - stop) * rr_long
             # =============================================================================
             # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
@@ -450,8 +526,8 @@ class NewsBreakout(Strategy):
             # Consumed via mark_traded(symbol, today) on engine order approval
             # =============================================================================
             _long_reason = f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge{pm_tag}"
-            if data_mult < 0.999:
-                _long_reason += f" [derisk x{data_mult:.2f}]"
+            if _long_mult < 0.999:
+                _long_reason += f" [derisk x{_long_mult:.2f}]"
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -462,7 +538,7 @@ class NewsBreakout(Strategy):
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(close_px - stop, 4),
-                dynamic_size_multiplier=data_mult,
+                dynamic_size_multiplier=_long_mult,
             )
             # =============================================================================
 
@@ -503,8 +579,8 @@ class NewsBreakout(Strategy):
             # )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            pm_short_tag = ""
-            conf_short = 0.85
+            pm_short_tag = " [probe]" if _is_probe else ""
+            conf_short = 0.60 if _is_probe else 0.85
             # Earlier scale-out for shorts (DB: news shorts -$782): bank
             # at short_scale_out_rr instead of the long reward_risk.
             rr_short = min(rr, float(self.params.get("short_scale_out_rr", 1.5) or 1.5))
@@ -515,12 +591,15 @@ class NewsBreakout(Strategy):
                     if len(_prior_closes_15) else False
                 if (close_px <= pm_low * 1.002 and _recently_above
                         and (pm_low - close_px) <= 1.0 * atr):
-                    conf_short = 0.90
+                    conf_short = 0.65 if _is_probe else 0.90
                     # Still earlier than the long PMH expansion (3.25R).
                     rr_short = max(rr_short, 2.25)
                     pm_short_tag = f" + broke PML ${pm_low:.2f}"
 
             stop = close_px + self.params["atr_stop_mult"] * atr
+            stop, _cap_mult = self._cap_stop(
+                close_px, stop, False,
+                float(self.params.get("max_stop_pct", 2.5) or 2.5))
             target = close_px - (stop - close_px) * rr_short
             # =============================================================================
             # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
@@ -537,7 +616,9 @@ class NewsBreakout(Strategy):
             # Short base derisk (DB: news shorts -$782) compounded with
             # any data-quality derisk, floored -- participate, smaller.
             short_mult = max(_floor, min(1.0,
-                float(self.params.get("short_size_multiplier", 0.60) or 0.60) * data_mult))
+                float(self.params.get("short_size_multiplier", 0.60) or 0.60) * data_mult * _cap_mult))
+            if _is_probe:
+                short_mult = min(short_mult, _floor)
             _short_reason = (f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) "
                              f"+ Gap Down{pm_short_tag} [derisk x{short_mult:.2f}]")
             return Signal(

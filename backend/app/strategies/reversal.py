@@ -191,7 +191,11 @@ class VwapReversion(Strategy):
         # --- Position Management (Thesis Scale-Out & Runner Management) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
             self._note_own_position(symbol)
-            vwap = float(last.get("vwap", close))
+            # Missing/NaN VWAP must not default to close: that made
+            # hit_vwap trivially true and banked half on any profitable
+            # bar of an unenriched frame, misattributed as reversion.
+            _vwap_raw = last.get("vwap")
+            vwap = float(_vwap_raw) if pd.notna(_vwap_raw) else float("nan")
             today = df.index[-1].tz_convert(ET).date()
 
             # EOD Exit
@@ -219,7 +223,32 @@ class VwapReversion(Strategy):
             #         )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if (symbol, today) not in self._scaled_out:
+            # Re-emit while qty is unreduced: _scaled_out records an
+            # attempt, and the engine suppresses scale-outs below
+            # +1.0R peak (reachable here when risk widened the stop
+            # past the VWAP target). Mark-and-never-retry forfeited
+            # the bank for the whole session. Execution is proven by
+            # partial_exit_hit / qty below initial; the engine's
+            # one-partial guard prevents a second bank after a fill.
+            _initial = ctx.position.initial_qty
+            _gain = ((close - ctx.position.avg_entry_price)
+                     if ctx.position.qty > 0
+                     else (ctx.position.avg_entry_price - close))
+            _risk = getattr(ctx.position, "initial_risk", None)
+            if not _risk or float(_risk) <= 0:
+                _risk = (abs(ctx.position.avg_entry_price - ctx.position.stop_loss)
+                         if ctx.position.stop_loss
+                         else abs(ctx.position.avg_entry_price) * 0.01)
+            _already_banked = (
+                bool(getattr(ctx.position, "partial_exit_hit", False))
+                or (_initial is not None
+                    and abs(ctx.position.qty) < abs(_initial) * 0.99)
+                # Attempted at/above the engine's +1R scale gate: the
+                # bank could execute, so don't micro-slice the runner.
+                or ((symbol.upper(), today) in self._scaled_out
+                    and _gain >= float(_risk))
+            )
+            if not _already_banked and math.isfinite(vwap) and vwap > 0:
                 hit_vwap = (ctx.position.qty > 0 and close >= vwap) or (ctx.position.qty < 0 and close <= vwap)
                 if hit_vwap:
                     # VWAP is the thesis target: bank half on contact.
@@ -231,7 +260,7 @@ class VwapReversion(Strategy):
                     # profit (entry could sit past VWAP after slippage).
                     cur_gain = (close - ctx.position.avg_entry_price) if ctx.position.qty > 0 else (ctx.position.avg_entry_price - close)
                     if cur_gain > 0:
-                        self._scaled_out.add((symbol, today))
+                        self._scaled_out.add((symbol.upper(), today))
                         return Signal(
                             symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
                             strategy=self.name, reason="Reversion achieved (hit VWAP) -- banking 50% profit to let runner ride", price=close
@@ -261,12 +290,23 @@ class VwapReversion(Strategy):
         from app.indicators.ta import rolling_zscore
         has_quant_setup = False
         z_val = 0.0
-        if len(df) >= 60 and "vwap_dist_pct" in df.columns:
-            z_series = rolling_zscore(df["vwap_dist_pct"], 60)
-            if not z_series.empty and pd.notna(z_series.iloc[-1]):
+        if "vwap_dist_pct" in df.columns:
+            # Session-scope the z-score: vwap_dist_pct resets at each
+            # session's VWAP anchor, so a raw rolling-60 over the
+            # engine's multi-session frame mixed yesterday's/premarket
+            # distribution into today's stretch and manufactured (or
+            # masked) 2-sigma setups early in the session. Use today's
+            # RTH bars, period capped at 60, minimum 30 bars.
+            _today_rth_q, _ = rth_session_bars(df)
+            _q = _today_rth_q if len(_today_rth_q) >= 30 else df.iloc[0:0]
+            z_series = (rolling_zscore(_q["vwap_dist_pct"], min(60, len(_q)))
+                        if len(_q) >= 30 else None)
+            if z_series is not None and not z_series.empty and pd.notna(z_series.iloc[-1]):
                 z_val = float(z_series.iloc[-1])
-                rsi2_val = float(last.get("rsi2", 50.0))
-                er_val = float(last.get("er20", 0.0))
+                _rsi2_q = last.get("rsi2")
+                rsi2_val = float(_rsi2_q) if pd.notna(_rsi2_q) else 50.0
+                _er_q = last.get("er20")
+                er_val = float(_er_q) if pd.notna(_er_q) else 1.0
                 # Trigger when stretched >= 2.0 sigma with RSI2 confirmation in non-trending tape (er20 <= 0.32)
                 if er_val <= 0.32:
                     if z_val <= -2.0 and rsi2_val <= 15.0 and close < float(last.get("vwap", close)):
@@ -319,8 +359,12 @@ class VwapReversion(Strategy):
             return None
         # end_time (14:30) was defined but never read; enforce it like
         # relative_strength does (entry_cutoff_time accepted as alias).
-        _end = self.params.get("end_time") or self.params.get("entry_cutoff_time")
-        if _end and now_time >= time.fromisoformat(str(_end)):
+        # Both keys exist in default_params, so `end_time or cutoff`
+        # silently ignored a payload that set only entry_cutoff_time;
+        # the earlier of the two is the effective cutoff.
+        _ends = [time.fromisoformat(str(v)) for v in
+                 (self.params.get("end_time"), self.params.get("entry_cutoff_time")) if v]
+        if _ends and now_time >= min(_ends):
             return None
         # =============================================================================
 
@@ -335,12 +379,21 @@ class VwapReversion(Strategy):
         if not self._entry_allowed(ctx, symbol, today):
             return None
 
-        atr = float(last.get("atr14", close * 0.01))
-        vwap = float(last.get("vwap", close))
-        if not (math.isfinite(close) and math.isfinite(atr) and atr > 0
+        # No fabricated ATR/VWAP on an unenriched frame: missing
+        # columns used to default atr=1% of price / vwap=close and
+        # size a stop off invented inputs.
+        _atr_raw = last.get("atr14")
+        _vwap_raw = last.get("vwap")
+        atr = float(_atr_raw) if pd.notna(_atr_raw) else float("nan")
+        vwap = float(_vwap_raw) if pd.notna(_vwap_raw) else float("nan")
+        if not (math.isfinite(close) and close > 0 and math.isfinite(atr) and atr > 0
                 and math.isfinite(vwap) and vwap > 0):
             return None  # NaN atr/vwap would emit a Signal with a NaN stop
-        dist_vwap = ctx.facts.distance_from_vwap_pct if ctx.facts is not None else ((close / vwap - 1.0) * 100.0 if vwap else 0.0)
+        # Direction from the frame itself, not ctx.facts: a stale
+        # facts distance whose sign disagrees with close-vs-VWAP
+        # selected the wrong fade side (then died on R:R, or worse,
+        # traded into the displacement).
+        dist_vwap = (close / vwap - 1.0) * 100.0
 
         # =============================================================================
         # [MODIFIED 2026-10-13]: Restore 51cb247 Standard min_target_atr (0.5 ATR) Floor

@@ -193,8 +193,16 @@ class MarketClock:
         """True when all positions must be closed for the day."""
         if self.always_open:
             return False
-        if not self.is_open(dt):
+        if flatten_minutes_before_close <= 0:
             return False
+        et = self.to_et(dt or self.now_utc())
+        if not self.is_trading_day(et.date()):
+            return False
+        # Overdue flatten stays due after the close: a tick stalled past
+        # 16:00 (sequential Gemini/scanner work) previously missed the
+        # window forever and carried the position overnight. The engine
+        # marks the session flattened only once verified flat, and entry
+        # gates reject on market-closed regardless.
         return self.minutes_to_close(dt) <= flatten_minutes_before_close
 
     def next_open(self, dt: datetime | None = None) -> datetime:

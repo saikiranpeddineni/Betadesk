@@ -97,6 +97,12 @@ class PortfolioTracker:
         return True
 
     def mark_equity(self, equity: float, ts: datetime) -> None:
+        try:
+            equity = float(equity)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(equity) or equity <= 0:
+            return  # NaN equity must not pollute curve/peaks
         self.peak_equity = max(self.peak_equity, equity)
         self.session_peak_equity = max(self.session_peak_equity, equity)
 # =============================================================================
@@ -124,12 +130,17 @@ class PortfolioTracker:
 
     def note_stop(self, symbol: str, stop_loss: float | None) -> None:
         lot = self._lots.get(symbol.upper())
-        if lot and stop_loss is not None and math.isfinite(float(stop_loss)):
+        if lot and stop_loss is not None and math.isfinite(float(stop_loss)) and float(stop_loss) > 0:
             lot.stop_loss = float(stop_loss)  # trailing updates allowed
             if lot.initial_risk_per_share is None:
                 # Set ONCE per lot: ratcheted stops must not rewrite the
                 # original 1R unit (R multiples inflated as stop tightened).
-                lot.initial_risk_per_share = max(1e-4, abs(lot.avg_price - float(stop_loss)))
+                # Wrong-side/equal stop is not initial risk: deriving
+                # max(1e-4, abs) fabricated huge R multiples.
+                _d = (lot.avg_price - float(stop_loss)) if lot.qty > 0 \
+                    else (float(stop_loss) - lot.avg_price)
+                if _d > 0:
+                    lot.initial_risk_per_share = _d
 
     def note_trail_high(self, symbol: str, price: float) -> None:
         lot = self._lots.get(symbol.upper())
@@ -172,9 +183,12 @@ class PortfolioTracker:
     def on_fill(self, fill: Fill) -> TradeRecord | None:
         """Apply a fill and return the ledger record for any closed quantity."""
         self.last_close_execution = None
-        if not fill.qty or not math.isfinite(float(fill.qty)) or not fill.price \
-                or not math.isfinite(float(fill.price)):
-            return None  # zero/NaN fill must not open or flip a lot
+        if not fill.qty or not math.isfinite(float(fill.qty)) or float(fill.qty) < 0 \
+                or not fill.price or not math.isfinite(float(fill.price)) \
+                or float(fill.price) <= 0:
+            return None  # zero/negative/NaN fill must not open or flip a lot
+        if not math.isfinite(float(fill.commission or 0.0)) or float(fill.commission or 0.0) < 0:
+            fill.commission = 0.0
         symbol = fill.symbol.upper()
         signed = fill.qty if fill.side == OrderSide.BUY else -fill.qty
         lot = self._lots.get(symbol)

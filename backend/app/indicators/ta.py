@@ -282,7 +282,7 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     result as read-only. This is the hot path for replays (once per symbol per
     tick); skipping the copy removes a large share of replay runtime.
     """
-    if df.empty or is_enriched(df):
+    if df is None or df.empty or is_enriched(df):
         return df
     out = df.copy()
     close = out["close"]
@@ -341,9 +341,12 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
 
 
 REQUIRED_ENRICHED_COLUMNS = (
-    "ema9", "ema20", "ema50", "rsi14", "rsi2", "macd_hist", "atr14",
-    "bb_pos", "bb_width", "vwap", "vwap_dist_pct", "vol_z", "er20",
-    "ret_30", "ret_60", "ema9_dist_pct", "ema20_dist_pct"
+    "ema9", "ema20", "ema50", "rsi14", "rsi2", "macd", "macd_signal",
+    "macd_hist", "atr14", "bb_mid", "bb_upper", "bb_lower", "bb_pos",
+    "bb_width", "vwap", "vwap_std", "vwap_upper_1", "vwap_lower_1",
+    "vwap_upper_2", "vwap_lower_2", "vwap_dist_pct", "vol_sma20",
+    "vol_z", "er20", "ret_1", "ret_5", "ret_15", "ret_30", "ret_60",
+    "ema9_dist_pct", "ema20_dist_pct"
 )
 
 
@@ -362,9 +365,14 @@ REQUIRED_ENRICHED_COLUMNS = (
 # [NEW CODE]:
 def _enrich_fingerprint(df: pd.DataFrame):
     close = pd.to_numeric(df["close"], errors="coerce")
+    def _tail_sum(col):
+        if col not in df.columns or not len(df):
+            return 0.0
+        return float(pd.to_numeric(df[col], errors="coerce").tail(20).sum())
     return (len(df), str(df.index[-1]) if len(df) else "",
             float(close.iloc[-1]) if len(df) and pd.notna(close.iloc[-1]) else None,
-            float(close.tail(5).sum()) if len(df) else 0.0)
+            float(close.tail(20).sum()) if len(df) else 0.0,
+            _tail_sum("high"), _tail_sum("low"), _tail_sum("volume"))
 
 
 def is_enriched(df: pd.DataFrame) -> bool:

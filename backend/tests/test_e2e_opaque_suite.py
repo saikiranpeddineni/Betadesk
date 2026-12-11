@@ -877,7 +877,7 @@ class TestTier2BoundaryAndCornerCases:
         dt_1559 = datetime(2026, 1, 6, 20, 59, tzinfo=UTC)  # 15:59 EST (1m before close)
         assert clock.in_flatten_window(flatten_minutes_before_close=3, dt=dt_1559)
         dt_1600 = datetime(2026, 1, 6, 21, 0, tzinfo=UTC)  # 16:00 EST (session closed)
-        assert not clock.in_flatten_window(flatten_minutes_before_close=3, dt=dt_1600)
+        assert clock.in_flatten_window(flatten_minutes_before_close=3, dt=dt_1600)  # overdue flatten stays due until flat (Dec 11)
         # =============================================================================
 
     @pytest.mark.asyncio

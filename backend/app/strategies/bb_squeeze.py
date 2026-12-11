@@ -7,6 +7,7 @@ during a squeeze, then confirms the move on the next bar.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 import pandas as pd
@@ -119,16 +120,26 @@ class BollingerBandSqueeze(Strategy):
         # {symbol: {"long": {"ts": Timestamp, "emitted": bool}, ...}}
         self._events: dict[str, dict[str, dict]] = {}
         self._vwap_fade_count: dict[str, int] = {}
+        self._vwap_fade_bar: dict[str, object] = {}
         self._traded: set[tuple[str, object]] = set()
 
     def reset(self) -> None:
         self._events.clear()
         self._vwap_fade_count.clear()
+        self._vwap_fade_bar.clear()
         self._traded.clear()
 
     def _set_event(self, symbol: str, side: str, event_ts, bar_idx: int) -> None:
         if symbol not in self._events:
             self._events[symbol] = {}
+        existing = self._events[symbol].get(side)
+        # A confirmation bar that itself re-crosses the (moved) band must
+        # not overwrite the pending event and reset its clock to elapsed=0,
+        # which silently delayed/lost the confirmation. Keep the earliest
+        # pending event; only an already-emitted event may be replaced by
+        # a fresh breakout.
+        if existing is not None and not existing.get("emitted"):
+            return
         self._events[symbol][side] = {"ts": event_ts, "emitted": False}
 
     def _peek_event(self, symbol: str, side: str, current_ts, window: int) -> bool:
@@ -218,6 +229,7 @@ class BollingerBandSqueeze(Strategy):
                 # Fade evidence from before the runner phase must not carry
                 # over and kill the runner on a later dip.
                 self._vwap_fade_count[symbol] = 0
+                self._vwap_fade_bar.pop(symbol, None)
 
             # Once expanded into a runner or scaled out, do NOT kill on 1-min VWAP dips --
             # let the engine's dynamic profit ladder and trailing stop manage the multi-R runner!
@@ -230,12 +242,22 @@ class BollingerBandSqueeze(Strategy):
                     vwap = float(last["vwap"]) if pd.notna(last.get("vwap")) else close_px
                     atr_val = float(last["atr14"]) if pd.notna(last.get("atr14")) else close_px * 0.01
 
-                    if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
-                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
-                    elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
-                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
-                    else:
-                        self._vwap_fade_count[symbol] = 0
+                    # Count fade evidence once per bar: re-evaluating the
+                    # same closed bar (poll/retry) must not manufacture
+                    # the second confirming bar and exit on one print.
+                    bar_ts = df.index[-1]
+                    if self._vwap_fade_bar.get(symbol) != bar_ts:
+                        self._vwap_fade_bar[symbol] = bar_ts
+                        fade = (
+                            math.isfinite(close_px) and math.isfinite(vwap)
+                            and math.isfinite(atr_val) and atr_val > 0
+                            and ((ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val))
+                                 or (ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val)))
+                        )
+                        if fade:
+                            self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        else:
+                            self._vwap_fade_count[symbol] = 0
 
                     if self._vwap_fade_count.get(symbol, 0) >= 2:
                         return Signal(
@@ -248,6 +270,7 @@ class BollingerBandSqueeze(Strategy):
                         )
                 else:
                     self._vwap_fade_count[symbol] = 0
+                    self._vwap_fade_bar.pop(symbol, None)
             return None
 
         # Block the noisy opening auction
@@ -265,6 +288,7 @@ class BollingerBandSqueeze(Strategy):
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         self._clear_flat_state(symbol)
+        self._vwap_fade_bar.pop(symbol, None)
         today = now_et.date()
         if not self._entry_allowed(ctx, symbol, today):
             return None
@@ -274,7 +298,10 @@ class BollingerBandSqueeze(Strategy):
         # block_lunch is enabled; it no longer vetoes.
         minute_of_day = now_et.hour * 60 + now_et.minute
 
-        lb = int(p["width_percentile_lookback"])
+        # A lookback below ~5 makes the minimum percentile rank
+        # 1/(lb+1) exceed the squeeze threshold, so no squeeze could
+        # ever register; clamp degenerate payloads instead of going dark.
+        lb = max(5, int(p["width_percentile_lookback"]))
         if len(df) < 25:
             return None
 
@@ -286,11 +313,14 @@ class BollingerBandSqueeze(Strategy):
         close = float(last["close"])
         vol_z = float(last["vol_z"])
         atr = float(last["atr14"])
-        if atr <= 0:
+        # NaN close / inf ATR previously sailed through (NaN comparisons
+        # are False) and emitted a Signal with NaN/inf stop and target.
+        if not (math.isfinite(close) and close > 0 and math.isfinite(vol_z)
+                and math.isfinite(atr) and atr > 0):
             return None
 
         current_ts = df.index[-1]
-        window = int(p.get("event_window_bars", EVENT_WINDOW_BARS))
+        window = max(1, int(p.get("event_window_bars", EVENT_WINDOW_BARS)))
 
         # Vectorized squeeze detection: percentile rank of each bar's width within
         # the trailing lookback (rolling.rank is C-speed; replaces the per-bar loop).
@@ -359,7 +389,11 @@ class BollingerBandSqueeze(Strategy):
         spy_bias = getattr(ctx, "spy_vwap_bias", None)
         spy_regime = getattr(ctx, "spy_regime", None)
         open_px = float(last.get("open", close))
+        if not math.isfinite(open_px):
+            open_px = close
         ema20 = float(last.get("ema20", 0.0) or 0.0)
+        if not math.isfinite(ema20):
+            ema20 = 0.0
 
         # No-halt policy: mover / SPY / session-open / VWAP / structural /
         # acceptance disagreements derisk via dynamic_size_multiplier
@@ -446,7 +480,10 @@ class BollingerBandSqueeze(Strategy):
                     notes.append("extended")
             # Entry-location stretch: derisk, except unverifiable data
             # (missing/non-finite VWAP) which stays fail-closed.
-            if vwap_px <= 0:
+            # NaN VWAP: `nan <= 0` is False, so the old check let a
+            # missing VWAP through as a mere stretch derisk despite the
+            # fail-closed intent above.
+            if not math.isfinite(vwap_px) or vwap_px <= 0:
                 return None
             is_sound, _ = _entry_location_assessment(
                 symbol, close, vwap_px, atr,

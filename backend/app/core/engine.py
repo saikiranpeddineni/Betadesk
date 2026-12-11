@@ -530,7 +530,8 @@ class TradingEngine:
                 et = ts.astimezone(_ZI("America/New_York"))
                 return self.risk.expectancy.multiplier(
                     sig.strategy, sig.action == SignalAction.ENTER_LONG,
-                    et.time(), weekday=et.weekday(), symbol=sig.symbol)
+                    et.time(), weekday=et.weekday(), symbol=sig.symbol,
+                    now=ts)  # bar clock, not wall clock (replay parity)
             except Exception:
                 return 1.0
 
@@ -1937,7 +1938,9 @@ class TradingEngine:
         cooldown = getattr(council, "_model_cooldown", None)
         if isinstance(cooldown, dict):
             import time as _time
-            cooldown[str(getattr(council, "model", "gemini"))] = _time.time() + 60.0
+            _m = str(getattr(council, "model", "gemini"))
+            # Never shorten a longer quota cooldown (429 = 900s).
+            cooldown[_m] = max(cooldown.get(_m, 0.0), _time.time() + 60.0)
 
     async def _gemini_timed(self, coro, label: str, timeout: float | None = None):
         """Engine-side Gemini timeout: exit/harvest calls cannot stall the
@@ -3072,9 +3075,19 @@ class TradingEngine:
         _pm_ok = bool(getattr(getattr(self, "risk_config", None), "enable_premarket_trading", False)) and sctx.is_premarket
         if not _pm_ok:
             _strat_by_name = {st.name: st for st in self.strategies}
-            entries = [s for s in entries
-                       if _strat_by_name.get(s.strategy) is None
-                       or _strat_by_name[s.strategy].entry_window_ok(_now_et_t)]
+            _kept = []
+            for s in entries:
+                if _strat_by_name.get(s.strategy) is None \
+                        or _strat_by_name[s.strategy].entry_window_ok(_now_et_t):
+                    _kept.append(s)
+                elif getattr(self, "risk", None) is not None:
+                    # Window-filtered signals were invisible in participation
+                    # telemetry (news/rsi2 "0 signals" could not be told
+                    # apart from window starvation).
+                    self.risk.participation.note_signal(s.strategy)
+                    self.risk.participation.note_gate_rejection(
+                        s.strategy, "entry-window: outside strategy window")
+            entries = _kept
 
         # Dynamic Market Regime Strategy Edge Routing:
         # Quarantine new entries for strategies that historically underperform in this macro regime.
@@ -4846,9 +4859,10 @@ class TradingEngine:
                     # [NEW CODE]:
                     remaining_lot = self.portfolio._lots.get(sym)
                     reversed_lot = remaining_lot is not None and remaining_lot.qty * prior_qty < 0
-                    is_partial_reduction = remaining_lot is not None and not reversed_lot and any(
-                        k in (trade.exit_reason or "").lower() for k in ("scale", "bank", "partial", "harvest", "exhaustion", "take_profit", "take profit")
-                    )
+                    # Any same-direction remainder after a closing trade is
+                    # a partial reduction, whatever the exit reason text
+                    # (keyword matching missed e.g. DERISK-leak reasons).
+                    is_partial_reduction = remaining_lot is not None and not reversed_lot
                     # =============================================================================
                     if is_partial_reduction:
                         await self._apply_runner_protection(fill.symbol, now)
@@ -5388,6 +5402,19 @@ class TradingEngine:
                 if bars is not None and not bars.empty:
                     last_bar = bars.iloc[-1]
                     extreme_probe = float(last_bar["high"]) if direction > 0 else float(last_bar["low"])
+                # Indicator frame: new_closed bars are RAW live (enriched
+                # only in replay). Exhaustion/harvest/ladder-ATR read
+                # rsi2/vwap/atr14 and silently defaulted live, so
+                # exhaustion never fired and Gemini harvest saw one raw
+                # bar. Enrich the full frame; extremes above stay on
+                # new_closed bars since entry.
+                ind_bars = bars
+                if bars is None or bars.empty or not {"rsi2", "vwap", "atr14"}.issubset(bars.columns):
+                    try:
+                        ind_bars = enrich(self.data.frame(sym, "1Min", limit=400))
+                    except Exception:
+                        ind_bars = bars
+                last_ind = ind_bars.iloc[-1] if ind_bars is not None and not ind_bars.empty else last_bar
                 cur_r = ((pos.market_price - pos.avg_entry_price) * direction) / risk
                 peak_r = max(
                     self._peak_r.get(sym, 0.0),
@@ -5700,7 +5727,7 @@ class TradingEngine:
                 # =============================================================================
                 # =============================================================================
                     self._last_harvest_eval_r[sym] = peak_r
-                    bars_df = bars if bars is not None and not bars.empty else pd.DataFrame()
+                    bars_df = ind_bars if ind_bars is not None and not ind_bars.empty else pd.DataFrame()
 
                     harvest_dec = None
                     if gemini_council and gemini_council.enabled:
@@ -6084,9 +6111,9 @@ class TradingEngine:
 
                 # Leg 2: Statistical Exhaustion Harvest (Selling directly into Parabolic Blow-offs)
                 if peak_r >= 1.75 and sym not in harvested and last_bar is not None:
-                    rsi2 = float(last_bar.get("rsi2", 50.0))
-                    vwap = float(last_bar.get("vwap", pos.market_price))
-                    atr = float(last_bar.get("atr14", pos.market_price * 0.01))
+                    rsi2 = float(last_ind.get("rsi2", 50.0))
+                    vwap = float(last_ind.get("vwap", pos.market_price))
+                    atr = float(last_ind.get("atr14", pos.market_price * 0.01))
                     vwap_dist = abs(pos.market_price - vwap) / atr if atr > 0 else 0.0
 
                     is_exhaustion = (
@@ -6435,8 +6462,8 @@ class TradingEngine:
                         min_runner_floor_r = max(1.0, green_r) if (peak_r >= 2.0 or getattr(pos, "partial_exit_hit", False)) else green_r
                         # =============================================================================
                         runner_buf_r = _env_float("BOT_RUNNER_TRAIL_BUFFER_R", 1.50)
-                        if last_bar is not None:
-                            atr = float(last_bar.get("atr14", 0.0))
+                        if last_ind is not None:
+                            atr = float(last_ind.get("atr14", 0.0) or 0.0)
                             if atr > 0 and risk > 0:
                                 atr_r = atr / risk
                                 runner_buf_r = max(runner_buf_r, 1.5 * atr_r)

@@ -8,6 +8,8 @@ protective bracket). Shorts mirror the setup below VWAP.
 from __future__ import annotations
 
 import math
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -38,10 +40,29 @@ class MomentumCross(Strategy):
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
+        # Base clamps only reward_risk/time params. A stale DB payload with
+        # e.g. atr_stop_mult<=0 would emit a wrong-side stop, rsi_min>
+        # rsi_max starves longs, derisk_floor>1 inflates size. Bound every
+        # numeric param to its sane neighbourhood (tunable-params range).
+        _bounds = {"rsi_min": (0.0, 90.0), "rsi_max": (10.0, 100.0),
+                   "vol_z_min": (-3.0, 5.0), "atr_stop_mult": (0.5, 4.0),
+                   "reward_risk": (1.2, 5.0), "incubation_minutes": (0.0, 60.0),
+                   "entry_delay_minutes": (0.0, 120.0),
+                   "short_rsi_floor": (0.0, 60.0), "derisk_floor": (0.05, 1.0)}
+        for _k, (_lo, _hi) in _bounds.items():
+            _v = self.params.get(_k)
+            if _v is not None:
+                self.params[_k] = max(_lo, min(_hi, float(_v)))
+        if self.params["rsi_max"] <= self.params["rsi_min"]:
+            self.params["rsi_min"] = self.default_params["rsi_min"]
+            self.params["rsi_max"] = self.default_params["rsi_max"]
         self._traded: set[tuple[str, object]] = set()
         self._targets: dict[str, float] = {}
         self._scaled_out: set[tuple[str, object]] = set()
         self._vwap_fade_count: dict[str, int] = {}
+        self._max_qty_seen: dict[str, float] = {}
+        self._pos_first_seen: dict[str, datetime] = {}
+        self._scale_emit_bar: dict[str, object] = {}
 
     def reset(self) -> None:
         self._traded.clear()
@@ -51,6 +72,53 @@ class MomentumCross(Strategy):
         self._pending_targets.clear()
         self._target_state.clear()
         self._entry_risk.clear()
+        self._max_qty_seen.clear()
+        self._pos_first_seen.clear()
+        self._scale_emit_bar.clear()
+
+    def _clear_own_state(self, symbol: str) -> None:
+        self._clear_flat_state(symbol)
+        for _d in (self._max_qty_seen, self._pos_first_seen,
+                   self._scale_emit_bar):
+            _d.pop(symbol.upper(), None)
+            _d.pop(symbol, None)
+
+    def _note_qty(self, symbol: str, qty: float,
+                  initial: float | None) -> bool:
+        """True if the position was already reduced (partial banked by the
+        engine/broker tranche, bank-1R, decay harvest...). Engine sets
+        initial_qty from the lot's CURRENT qty, so qty<initial_qty alone
+        misses reductions; the max qty we have observed does not."""
+        sym = symbol.upper()
+        seen = self._max_qty_seen.get(sym, 0.0)
+        ref = max(seen, abs(initial) if initial else 0.0)
+        reduced = ref > 0 and abs(qty) < ref * 0.99
+        self._max_qty_seen[sym] = max(seen, abs(qty))
+        return reduced
+
+    def _age_mins(self, ctx: StrategyContext, symbol: str) -> float:
+        """Trade age robust to bogus opened_at: Alpaca positions rebuilt
+        without meta get opened_at=now on EVERY call (age pinned ~0,
+        incubation never expires); a future opened_at must not bypass
+        incubation either. First time WE saw the position is a floor."""
+        sym = symbol.upper()
+        now = ctx.now
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=ZoneInfo("America/New_York"))
+        first = self._pos_first_seen.setdefault(sym, now)
+        start = first
+        opened = getattr(ctx.position, "opened_at", None)
+        if isinstance(opened, datetime):
+            # opened_at >1 day in the future is a default/replay-clock
+            # artifact, not clock skew: age unknown, do not pin at 0.
+            _op = opened if opened.tzinfo else opened.replace(
+                tzinfo=ZoneInfo("America/New_York"))
+            if (_op - now).total_seconds() > 86400:
+                return 999.0
+            if opened.tzinfo is None:
+                opened = opened.replace(tzinfo=ZoneInfo("America/New_York"))
+            start = min(start, opened)
+        return max(0.0, (now - start).total_seconds() / 60.0)
 
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
@@ -62,34 +130,64 @@ class MomentumCross(Strategy):
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         p = self.params
-        if len(df) < 30:
-            return None
-        last, prev = df.iloc[-1], df.iloc[-2]
-        needed = ("ema9", "ema20", "vwap", "macd_hist", "rsi14", "atr14", "vol_z")
-        if any(pd.isna(last.get(c)) for c in needed) or any(pd.isna(prev.get(c)) for c in ("ema9", "ema20")):
-            return None
-
-        from datetime import time
-        from zoneinfo import ZoneInfo
         ET = ZoneInfo("America/New_York")
+        sym = symbol.upper()
+        _pos = ctx.position
+        _own = _pos is not None and _pos.qty != 0 and _pos.strategy == self.name
+        if not _own:
+            # Flat / foreign / zero-qty: stale per-trade state must clear
+            # even on a short or NaN frame (previously the len/NaN guards
+            # returned first and stale scale/fade state survived).
+            self._clear_own_state(symbol)
+            if _pos is not None and _pos.qty != 0:
+                return None
+        if df is None or len(df) == 0 or not isinstance(df.index, pd.DatetimeIndex):
+            return None
+        if df.index.tz is None:
+            # Naive index = ET wall clock (strategy convention); without
+            # this tz_convert raises and the engine swallows the strategy.
+            df = df.copy()
+            df.index = df.index.tz_localize(ET)
+        last = df.iloc[-1]
+        prev = df.iloc[-2] if len(df) >= 2 else last
+
+        def _fin(col, row=last):
+            try:
+                v = float(row.get(col))
+            except (TypeError, ValueError):
+                return None
+            return v if math.isfinite(v) else None
+
         now_time = df.index[-1].astimezone(ET).time()
         cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
-
-        close = float(last["close"])
-        atr = float(last["atr14"])
-        bar_tr = float(last["high"]) - float(last["low"])
-        effective_atr = max(atr, bar_tr)
-        rsi = float(last["rsi14"])
-        vol_z = float(last["vol_z"])
-        crossed_up = prev["ema9"] <= prev["ema20"] and last["ema9"] > last["ema20"]
-        crossed_down = prev["ema9"] >= prev["ema20"] and last["ema9"] < last["ema20"]
-
-        # Position Management (Runner Scaling & Incubation Protection)
-        if ctx.position is not None:
-            if ctx.position.strategy != self.name:
-                self._clear_flat_state(symbol)
+        close = _fin("close")
+        if close is None or close <= 0:
+            close = float(_pos.market_price) if (
+                _own and math.isfinite(float(_pos.market_price or 0))
+                and float(_pos.market_price or 0) > 0) else None
+            if close is None:
                 return None
+        atr = _fin("atr14") or 0.0
+        _hi, _lo = _fin("high"), _fin("low")
+        bar_tr = (_hi - _lo) if (_hi is not None and _lo is not None
+                                 and _hi >= _lo) else 0.0
+        effective_atr = max(atr, bar_tr) or close * 0.01
+        rsi = _fin("rsi14") or 0.0
+        vol_z = _fin("vol_z") or 0.0
+        _e9, _e20 = _fin("ema9"), _fin("ema20")
+        _p9, _p20 = _fin("ema9", prev), _fin("ema20", prev)
+        crossed_up = (None not in (_e9, _e20, _p9, _p20)
+                      and _p9 <= _p20 and _e9 > _e20)
+        crossed_down = (None not in (_e9, _e20, _p9, _p20)
+                        and _p9 >= _p20 and _e9 < _e20)
+
+        # Position Management (Runner Scaling & Incubation Protection).
+        # Runs even on short/NaN-indicator frames: EOD/scale exits must
+        # not die because ema/macd warmup is missing.
+        if _own:
             self._note_own_position(symbol)
+            already_reduced = self._note_qty(
+                symbol, ctx.position.qty, ctx.position.initial_qty)
 
             if now_time >= time(15, 55):
                 return Signal(
@@ -106,11 +204,20 @@ class MomentumCross(Strategy):
             stop_px = ctx.position.stop_loss
             today = df.index[-1].tz_convert(ET).date()
 
-            # Target Scale-Out (50% at 2.5R to lock in gains and fund runner)
-            target = self._targets.get(symbol.upper()) or self._targets.get(symbol)
-            if target and (symbol, today) not in self._scaled_out:
+            # Target Scale-Out (50% at 2.5R to lock in gains and fund runner).
+            # The engine suppresses scale-outs (peak<1R, Gemini veto, qty<2,
+            # resize failure) expecting a later retry, and separately banks
+            # its own predicted-peak/bank-1R tranche at the same target.
+            # Pre-marking _scaled_out made suppression permanent; ignoring
+            # an engine tranche double-banked. Retry on a later bar while
+            # qty is unreduced; never emit once qty actually dropped.
+            target = self._targets.get(sym) or self._targets.get(symbol)
+            if target and not already_reduced:
                 if (ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target):
-                    self._scaled_out.add((symbol, today))
+                    if self._scale_emit_bar.get(sym) == df.index[-1]:
+                        return None
+                    self._scale_emit_bar[sym] = df.index[-1]
+                    self._scaled_out.add((sym, today))
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.SCALE_OUT_HALF,
@@ -126,8 +233,10 @@ class MomentumCross(Strategy):
                     is_ratcheted = True
                 elif ctx.position.qty < 0 and stop_px < entry_px:
                     is_ratcheted = True
-            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or is_ratcheted
-            vwap_val = float(last.get("vwap", close))
+            has_runner = already_reduced or is_ratcheted
+            vwap_val = _fin("vwap")
+            if vwap_val is None or vwap_val <= 0:
+                vwap_val = close
 
             # Active runner: let it run with the engine's dynamic profit ratchet!
             # The runner ignores routine 1-min EMA crosses; only exits if structural thesis breaks across VWAP - 0.5 ATR
@@ -146,26 +255,25 @@ class MomentumCross(Strategy):
 
             # Non-runner initial position: INCUBATION PROTECTION
             # Do NOT panic exit during the incubation window!
-            opened_at = getattr(ctx.position, "opened_at", None)
-            trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if (opened_at is not None and ctx.now >= opened_at) else 999.0
+            trade_age_mins = self._age_mins(ctx, symbol)
             _inc = p.get("incubation_minutes", 15.0)
             incubation = 15.0 if _inc is None else float(_inc)
 
             if trade_age_mins < incubation:
                 # Under incubation: let the position breathe, protected solely by the structural stop
-                self._vwap_fade_count[symbol] = 0
+                self._vwap_fade_count[sym] = 0
                 return None
 
             # Post-incubation thesis invalidation: require confirmed breakdown beyond VWAP - 0.75 ATR
             fade_dist = 0.75 * effective_atr
             if ctx.position.qty > 0 and close < (vwap_val - fade_dist):
-                self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
             elif ctx.position.qty < 0 and close > (vwap_val + fade_dist):
-                self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
             else:
-                self._vwap_fade_count[symbol] = 0
+                self._vwap_fade_count[sym] = 0
 
-            if self._vwap_fade_count.get(symbol, 0) >= 2:
+            if self._vwap_fade_count.get(sym, 0) >= 2:
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
@@ -220,9 +328,18 @@ class MomentumCross(Strategy):
         # # (Removed once-per-day block that was added later)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        self._clear_flat_state(symbol)
+        self._clear_own_state(symbol)
         today = df.index[-1].tz_convert(ET).date()
         if not self._entry_allowed(ctx, symbol, today):
+            return None
+        # Entry needs the full enriched frame, finite (inf passed the old
+        # isna check and produced inf stops/targets).
+        if len(df) < 30:
+            return None
+        _needed = ("ema9", "ema20", "vwap", "macd_hist", "rsi14", "atr14",
+                   "vol_z", "open", "high", "low")
+        if any(_fin(c) is None for c in _needed) or any(
+                _fin(c, prev) is None for c in ("ema9", "ema20", "macd_hist")):
             return None
         # =============================================================================
 
@@ -231,15 +348,15 @@ class MomentumCross(Strategy):
 
         if now_time > cutoff_t:
             return None
-        confidence = min(0.85, 0.55 + 0.05 * max(0.0, vol_z) + 0.1 * (float(last["er20"]) if pd.notna(last.get("er20")) else 0.0))
+        confidence = min(0.85, 0.55 + 0.05 * max(0.0, vol_z) + 0.1 * (_fin("er20") or 0.0))
 
         # Structural regime check: Prevent VWAP traps
         # If ema20 is above VWAP, the structural trend is UP. Don't take momentum shorts.
         # If ema20 is below VWAP, the structural trend is DOWN. Don't take momentum longs.
         # EXCEPTION: In the first 30 minutes, EMAs are still catching up to the overnight gap
         # relative to the VWAP reset, so we ignore structural checks before 10:00 AM ET.
-        ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
-        vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
+        ema20_now = _fin("ema20") or 0.0
+        vwap_now = _fin("vwap") or 0.0
 
         minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
 
@@ -289,13 +406,22 @@ class MomentumCross(Strategy):
             from zoneinfo import ZoneInfo as _ZI
             _ET = _ZI("America/New_York")
             et_date = df.index[-1].tz_convert(_ET).date()
-            rth_bars = df[(df.index.tz_convert(_ET).date == et_date) & (df.index.tz_convert(_ET).time >= _time(9, 30))]
-            session_open = float(rth_bars.iloc[0]["open"]) if not rth_bars.empty else float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
+            _et_idx = df.index.tz_convert(_ET)
+            rth_bars = df[(_et_idx.date == et_date) & (_et_idx.time >= _time(9, 30))]
+            _day_bars = df[_et_idx.date == et_date]
+            # Stale frame with no bars today: old code IndexError'd here
+            # and the engine swallowed the whole strategy evaluation.
+            session_open = (float(rth_bars.iloc[0]["open"]) if not rth_bars.empty
+                            else float(_day_bars.iloc[0]["open"]) if not _day_bars.empty
+                            else close)
             structural_uptrend = session_open > ema20_now
             structural_downtrend = session_open < ema20_now
             # =============================================================================
 
-        max_long_stretch = 4.5 if (ctx.mover_bias == "gainer" or (ctx.mover_change_pct and ctx.mover_change_pct >= 5.0)) else 2.5
+        _mover_pct = ctx.mover_change_pct if (
+            isinstance(ctx.mover_change_pct, (int, float))
+            and math.isfinite(ctx.mover_change_pct)) else 0.0
+        max_long_stretch = 4.5 if (ctx.mover_bias == "gainer" or _mover_pct >= 5.0) else 2.5
         is_long_structurally_sound, long_block_reason = _entry_location_assessment(
             symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=max_long_stretch
         )
@@ -304,7 +430,8 @@ class MomentumCross(Strategy):
         )
 
         # BNF Panic Blocker: Don't short if the stock is deeply oversold on the multi-day chart
-        daily_sma = float(ctx.daily_sma20) if ctx.daily_sma20 else 0.0
+        daily_sma = float(ctx.daily_sma20) if (
+            ctx.daily_sma20 and math.isfinite(float(ctx.daily_sma20))) else 0.0
 
         is_bnf_panic = False
         if daily_sma > 0:
@@ -312,7 +439,7 @@ class MomentumCross(Strategy):
             if stretch_pct > 15.0:
                 is_bnf_panic = True
 
-        open_px = float(last["open"])
+        open_px = _fin("open") or close
 
         # =============================================================================
         # [MODIFIED 2026-10-13]: Restore High-Conviction Clean EMA9/EMA20 Crosses
@@ -354,7 +481,8 @@ class MomentumCross(Strategy):
         spy_adverse_short = (getattr(ctx, "spy_vwap_bias", None) == "above"
                              and getattr(ctx, "spy_regime", None) == Regime.TREND_UP)
 
-        _floor = float(p.get("derisk_floor", 0.30) or 0.30)
+        _floor = float(p.get("derisk_floor", 0.30)
+                       if p.get("derisk_floor") is not None else 0.30)
 
         def _size_mult(*factors: float) -> float:
             mult = 1.0
@@ -371,7 +499,7 @@ class MomentumCross(Strategy):
                 return 0.6
             return max(0.35, min(0.6, max_stretch / stretch))
 
-        eff_rsi_max = 88.0 if ctx.mover_bias == "gainer" else p["rsi_max"]
+        eff_rsi_max = max(88.0, p["rsi_max"]) if ctx.mover_bias == "gainer" else p["rsi_max"]
         # =============================================================================
         # [MODIFIED 2026-10-13]: Require Decisive Rising/Falling MACD Histogram
         # ORIGINAL INTENT: (float(last["macd_hist"]) > float(prev["macd_hist"]) or continuation_long)
@@ -403,7 +531,10 @@ class MomentumCross(Strategy):
             # (atr_stop_mult * effective_atr). The old target used plain
             # ATR while the stop used max(ATR, bar range), so on wide bars
             # the "2.5R" scale-out was really far fewer R than labelled.
-            risk = p["atr_stop_mult"] * effective_atr
+            # Risk floor: risk manager widens stops to >=0.45% of price;
+            # a tighter raw stop made the labelled 2.5R target <1R of
+            # executable risk (engine then suppressed the scale-out).
+            risk = max(p["atr_stop_mult"] * effective_atr, 0.0045 * close)
             stop = close - risk
             reason = f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}"
             if size_mult < 0.999:
@@ -413,7 +544,7 @@ class MomentumCross(Strategy):
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=confidence,
+                confidence=round(confidence * (0.75 + 0.25 * size_mult), 4),
                 strategy=self.name,
                 reason=reason,
                 price=close,
@@ -426,7 +557,8 @@ class MomentumCross(Strategy):
         # (100 - rsi_max = 15) allowed climax shorts at RSI 20 into
         # exhaustion. No shorts below short_rsi_floor (30); between the
         # floor and 35 size ramps up from half (derisk, not a ban above it).
-        _short_rsi_floor = float(p.get("short_rsi_floor", 30.0) or 30.0)
+        _short_rsi_floor = float(p.get("short_rsi_floor", 30.0)
+                                 if p.get("short_rsi_floor") is not None else 30.0)
         if (
             short_trigger
             and close < vwap_now
@@ -444,7 +576,8 @@ class MomentumCross(Strategy):
                 0.40 if is_bnf_panic else 1.0,
                 _rsi_factor,
             )
-            risk = p["atr_stop_mult"] * effective_atr  # same risk as stop
+            risk = max(p["atr_stop_mult"] * effective_atr,
+                       0.0045 * close)  # same floored risk as stop
             stop = close + risk
             reason = (
                 f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}"
@@ -458,7 +591,7 @@ class MomentumCross(Strategy):
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=confidence,
+                confidence=round(confidence * (0.75 + 0.25 * size_mult), 4),
                 strategy=self.name,
                 reason=reason,
                 price=close,

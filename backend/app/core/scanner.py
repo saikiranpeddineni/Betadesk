@@ -1060,9 +1060,11 @@ class MarketScanner:
         # full-universe discovery is off (one cached asset-list call/day);
         # without it the risk shortability guard has nothing to check.
         _meta_attempt = getattr(self, "_asset_meta_attempt", None)
-        if getattr(self, "load_asset_metadata", True) and not getattr(self, "asset_metadata", None) and (
+        if getattr(self, "load_asset_metadata", True) and (
                 _meta_attempt is None
-                or (datetime.now(UTC) - _meta_attempt) > timedelta(hours=1)):
+                or (datetime.now(UTC) - _meta_attempt) > timedelta(hours=24)
+                or (not getattr(self, "asset_metadata", None)
+                    and (datetime.now(UTC) - _meta_attempt) > timedelta(hours=1))):
             self._asset_meta_attempt = datetime.now(UTC)
             try:
                 await self._all_tradable_symbols()
@@ -1485,8 +1487,13 @@ class MarketScanner:
         # 1. Select top live discovered movers (includes high-momentum breakout & small-cap catalyst runners)
         for c in ranked:
             if c.get("source") == "live" and c["symbol"] not in selected:
-                selected.append(c["symbol"])
                 sec = c.get("sector", "live_mover")
+                # Sector cap applies to live movers too: uncapped, 25
+                # same-theme movers filled the watchlist top-30 and
+                # crowded out bucket diversity (correlated clusters).
+                if sector_counts.get(sec, 0) >= _MAX_PER_SECTOR:
+                    continue
+                selected.append(c["symbol"])
                 sector_counts[sec] = sector_counts.get(sec, 0) + 1
                 if len(selected) >= max_live:
                     break

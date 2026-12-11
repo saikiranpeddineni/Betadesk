@@ -88,7 +88,7 @@ def test_shadow_resolve_passes_context_and_entry_time():
     book.update("AAPL", 102.0)
     assert seen["symbol"] == "AAPL"
     assert seen["entry_time"] == entry_ts
-    assert seen["r"] == pytest.approx(2.0)
+    assert seen["r"] == pytest.approx(1.9)  # net of shadow cost
 
 
 async def test_replay_deterministic_council_not_degraded_capped():

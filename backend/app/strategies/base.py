@@ -270,10 +270,48 @@ class Strategy(ABC):
                     continue
                 t = dt_time.fromisoformat(str(default))
             if key == "start_time":
-                t = max(t, self.hard_entry_start)
+                # A start past the hard end is a permanently dead window.
+                t = min(max(t, self.hard_entry_start), self.hard_entry_end)
             elif key in ("end_time", "entry_cutoff_time"):
-                t = min(t, self.hard_entry_end)
+                t = max(min(t, self.hard_entry_end), self.hard_entry_start)
+            elif key == "early_confirmation_until":
+                t = min(max(t, self.hard_entry_start), self.hard_entry_end)
             self.params[key] = t.isoformat(timespec="minutes")
+        # Inverted start/end (e.g. start 12:00, cutoff 11:00 via a stale
+        # payload or update_strategy) silently starves the strategy all
+        # session; restore the default end instead of a dead window.
+        _start = self.params.get("start_time")
+        if _start:
+            for _end_key in ("end_time", "entry_cutoff_time"):
+                _end = self.params.get(_end_key)
+                if _end and dt_time.fromisoformat(str(_start)) >= dt_time.fromisoformat(str(_end)):
+                    _default_end = self.default_params.get(_end_key)
+                    if _default_end and dt_time.fromisoformat(str(_start)) < dt_time.fromisoformat(str(_default_end)):
+                        self.params[_end_key] = dt_time.fromisoformat(
+                            str(_default_end)).isoformat(timespec="minutes")
+        # update_strategy() merges params with params.update() and calls
+        # only _clamp_params(), bypassing _apply_param_overrides type
+        # validation: a string/bool/NaN value for orb/gap/news would ride
+        # into on_bar arithmetic. Restore defaults for wrong-typed values.
+        if self.name in ("orb", "gap_and_go", "news_breakout"):
+            for _key, _default in self.default_params.items():
+                if _key not in self.params or _key in self._TIME_PARAM_KEYS:
+                    continue
+                _value = self.params[_key]
+                if isinstance(_default, bool):
+                    if not isinstance(_value, bool):
+                        self.params[_key] = _default
+                elif _default is None:
+                    if _value is not None and not (
+                            isinstance(_value, (int, float))
+                            and not isinstance(_value, bool)
+                            and math.isfinite(float(_value))):
+                        self.params[_key] = None
+                elif isinstance(_default, (int, float)):
+                    if (isinstance(_value, bool)
+                            or not isinstance(_value, (int, float))
+                            or not math.isfinite(float(_value))):
+                        self.params[_key] = _default
         # Stale DB/benchmark payloads must not reintroduce toxic geometry:
         # Run 3/4 payloads carried bb/trend reward_risk=3.0 (scale-out never
         # reached, avg win << avg loss) and vwap atr_stop=1.5/min_target=0.5
@@ -287,6 +325,40 @@ class Strategy(ABC):
                                "short_min_target_atr": (1.8, 3.5),
                                "min_reward_risk": (1.4, 2.5)},
             "rsi2_reversion": {"atr_stop_mult": (0.5, 1.5)},
+            # orb/gap/news previously had NO bounds: a stale payload could
+            # set atr_stop_mult<0 (wrong-side stop), reward_risk=99
+            # (scale-out never reached), size multipliers >1, or negative
+            # volume floors. Bounds are wide safety rails, not tuning:
+            # huge anti-chase caps (20 ATR, used to disable) still pass.
+            "orb": {"reward_risk": (1.2, 4.0), "trending_reward_risk": (1.2, 5.0),
+                    "chop_reward_risk": (0.5, 1.5), "atr_stop_mult": (0.25, 3.0),
+                    "min_vol_z": (0.0, 10.0), "short_volume_z_min": (0.0, 10.0),
+                    "noon_min_vol_z": (0.0, 10.0), "institutional_vol_z": (0.0, 10.0),
+                    "max_ext_vwap_atr": (0.0, 20.0),
+                    "max_ext_vwap_atr_long": (0.0, 20.0),
+                    "max_dist_orb_atr": (0.0, 20.0), "max_stretch_atr": (0.5, 20.0),
+                    "midday_max_stretch_atr": (0.5, 20.0),
+                    "max_rejection_wick_ratio": (0.0, 1.0),
+                    "long_base_size_multiplier": (0.10, 1.0),
+                    "long_min_rs_score": (0.0, 1.0), "drift_buffer_pct": (0.0, 20.0),
+                    "min_risk_atr": (0.0, 50.0), "vwap_fade_atr_mult": (0.0, 3.0),
+                    "vwap_fade_atr": (0.0, 3.0), "vwap_fade_bars": (1.0, 10.0)},
+            "gap_and_go": {"reward_risk": (1.2, 4.0), "stop_atr_mult": (0.25, 3.0),
+                           "min_gap_pct": (0.1, 20.0), "vol_z_min": (0.0, 10.0),
+                           "max_ext_vwap_atr": (0.0, 20.0),
+                           "max_dist_high_atr": (0.0, 20.0),
+                           "time_decay_floor": (0.05, 1.0),
+                           "large_gap_derisk_pct": (1.0, 30.0),
+                           "max_stop_pct": (1.0, 4.0)},
+            "news_breakout": {"reward_risk": (1.2, 4.0), "atr_stop_mult": (0.25, 3.0),
+                              "max_stretch_atr": (0.5, 20.0),
+                              "min_gap_pct": (0.0, 20.0), "min_vol_z": (0.0, 15.0),
+                              "short_size_multiplier": (0.10, 1.0),
+                              "short_scale_out_rr": (0.5, 4.0),
+                              "derisk_floor": (0.05, 1.0),
+                              "max_stop_pct": (1.0, 4.0),
+                              "probe_min_gap_pct": (0.5, 10.0),
+                              "probe_min_vol_z": (0.5, 10.0)},
         }.get(self.name, {})
         for key, (lo, hi) in _bounds.items():
             if self.params.get(key) is not None:

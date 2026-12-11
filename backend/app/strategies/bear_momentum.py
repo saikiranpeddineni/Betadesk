@@ -8,6 +8,7 @@ protective bracket). Shorts mirror the setup below VWAP.
 from __future__ import annotations
 
 import math
+from datetime import datetime, time
 
 import pandas as pd
 
@@ -89,19 +90,94 @@ class BearMomentum(Strategy):
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
+        # Base clamps only reward_risk/entry_cutoff_time. Bound the rest:
+        # atr_stop_mult<=0 emits a wrong-side stop, derisk_floor>1
+        # inflates size, inverted RSI band starves the strategy.
+        _bounds = {"rsi_min": (0.0, 90.0), "rsi_max": (10.0, 100.0),
+                   "vol_z_min": (-3.0, 5.0), "atr_stop_mult": (0.5, 4.0),
+                   "reward_risk": (1.2, 5.0), "derisk_floor": (0.05, 1.0)}
+        for _k, (_lo, _hi) in _bounds.items():
+            _v = self.params.get(_k)
+            if _v is not None:
+                self.params[_k] = max(_lo, min(_hi, float(_v)))
+        if self.params["rsi_max"] <= self.params["rsi_min"]:
+            self.params["rsi_min"] = self.default_params["rsi_min"]
+            self.params["rsi_max"] = self.default_params["rsi_max"]
+        # afternoon_derisk_* are NOT in base._TIME_PARAM_KEYS, so an
+        # invalid time string in a DB payload passed validation and then
+        # raised in on_bar on every entry bar (engine swallowed it:
+        # bear entries silently dead). Validate here, fall back to defaults.
+        for _k in ("afternoon_derisk_start", "afternoon_derisk_floor_time"):
+            try:
+                time.fromisoformat(str(self.params.get(_k)))
+            except (TypeError, ValueError):
+                self.params[_k] = self.default_params[_k]
+        if (time.fromisoformat(str(self.params["afternoon_derisk_floor_time"]))
+                <= time.fromisoformat(str(self.params["afternoon_derisk_start"]))):
+            self.params["afternoon_derisk_start"] = self.default_params["afternoon_derisk_start"]
+            self.params["afternoon_derisk_floor_time"] = self.default_params["afternoon_derisk_floor_time"]
         self._traded: set[tuple[str, object]] = set()
         self._targets: dict[str, float] = {}
         self._scaled_out: set[tuple[str, object]] = set()
         self._breakeven: set[tuple[str, object]] = set()
+        self._max_qty_seen: dict[str, float] = {}
+        self._pos_first_seen: dict[str, datetime] = {}
+        self._scale_emit_bar: dict[str, object] = {}
+        self._last_emit: dict[str, object] = {}
 
     def reset(self) -> None:
         self._traded.clear()
         self._targets.clear()
         self._scaled_out.clear()
         self._breakeven.clear()
+        self._last_emit.clear()
         self._pending_targets.clear()
         self._target_state.clear()
         self._entry_risk.clear()
+        self._max_qty_seen.clear()
+        self._pos_first_seen.clear()
+        self._scale_emit_bar.clear()
+
+    def _clear_own_state(self, symbol: str) -> None:
+        self._clear_flat_state(symbol)
+        for _d in (self._max_qty_seen, self._pos_first_seen,
+                   self._scale_emit_bar):
+            _d.pop(symbol.upper(), None)
+            _d.pop(symbol, None)
+
+    def _note_qty(self, symbol: str, qty: float,
+                  initial: float | None) -> bool:
+        """True if already reduced by an engine/broker partial (predicted-
+        peak tranche, bank-1R, decay harvest). Engine initial_qty is the
+        lot's CURRENT qty, so qty<initial_qty misses reductions."""
+        sym = symbol.upper()
+        seen = self._max_qty_seen.get(sym, 0.0)
+        ref = max(seen, abs(initial) if initial else 0.0)
+        reduced = ref > 0 and abs(qty) < ref * 0.99
+        self._max_qty_seen[sym] = max(seen, abs(qty))
+        return reduced
+
+    def _age_mins(self, ctx: StrategyContext, symbol: str) -> float:
+        """Age robust to bogus opened_at (rebuilt Alpaca positions get
+        opened_at=now every call -> age pinned ~0; future opened_at must
+        not bypass incubation). First-seen time is the floor."""
+        sym = symbol.upper()
+        now = ctx.now
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=ET)
+        first = self._pos_first_seen.setdefault(sym, now)
+        start = first
+        opened = getattr(ctx.position, "opened_at", None)
+        if isinstance(opened, datetime):
+            # opened_at >1 day in the future is a default/replay-clock
+            # artifact, not clock skew: age unknown, do not pin at 0.
+            _op = opened if opened.tzinfo else opened.replace(tzinfo=ET)
+            if (_op - now).total_seconds() > 86400:
+                return 999.0
+            if opened.tzinfo is None:
+                opened = opened.replace(tzinfo=ET)
+            start = min(start, opened)
+        return max(0.0, (now - start).total_seconds() / 60.0)
 
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
@@ -113,43 +189,61 @@ class BearMomentum(Strategy):
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         p = self.params
-        if len(df) < 30:
-            return None
-        last, prev = df.iloc[-1], df.iloc[-2]
-        needed = ("ema9", "ema20", "vwap", "macd_hist", "rsi14", "atr14", "vol_z")
-        if any(pd.isna(last.get(c)) for c in needed) or any(pd.isna(prev.get(c)) for c in ("ema9", "ema20")):
-            return None
-
-        from datetime import time
-        from zoneinfo import ZoneInfo
-        ET = ZoneInfo("America/New_York")
-        now_time = df.index[-1].astimezone(ET).time()
-        et_dates = df.index.tz_convert(ET).date
-        today = et_dates[-1]
-
-        close = float(last["close"])
-        atr = float(last["atr14"])
-        bar_tr = float(last["high"]) - float(last["low"])
-        effective_atr = max(atr, bar_tr)
-        rsi = float(last["rsi14"])
-        vol_z = float(last["vol_z"])
-        crossed_up = prev["ema9"] <= prev["ema20"] and last["ema9"] > last["ema20"]
-        crossed_down = prev["ema9"] >= prev["ema20"] and last["ema9"] < last["ema20"]
-
-        # Early exit management for an open momentum position
-        if ctx.position is not None:
-            if ctx.position.strategy != self.name:
-                self._clear_flat_state(symbol)
+        sym = symbol.upper()
+        _pos = ctx.position
+        _own = _pos is not None and _pos.qty != 0 and _pos.strategy == self.name
+        if not _own:
+            # Clear stale per-trade state even on short/NaN frames (the old
+            # len/NaN/atr guards returned before _clear_flat_state).
+            self._clear_own_state(symbol)
+            if _pos is not None and _pos.qty != 0:
                 return None
+        if df is None or len(df) == 0 or not isinstance(df.index, pd.DatetimeIndex):
+            return None
+        if df.index.tz is None:
+            df = df.copy()
+            df.index = df.index.tz_localize(ET)
+        last = df.iloc[-1]
+        prev = df.iloc[-2] if len(df) >= 2 else last
+
+        def _fin(col, row=last):
+            try:
+                v = float(row.get(col))
+            except (TypeError, ValueError):
+                return None
+            return v if math.isfinite(v) else None
+
+        now_time = df.index[-1].astimezone(ET).time()
+        today = df.index[-1].tz_convert(ET).date()
+        close = _fin("close")
+        if close is None or close <= 0:
+            close = float(_pos.market_price) if (
+                _own and math.isfinite(float(_pos.market_price or 0))
+                and float(_pos.market_price or 0) > 0) else None
+            if close is None:
+                return None
+        atr = _fin("atr14") or 0.0
+        _hi, _lo = _fin("high"), _fin("low")
+        bar_tr = (_hi - _lo) if (_hi is not None and _lo is not None
+                                 and _hi >= _lo) else 0.0
+        effective_atr = max(atr, bar_tr) or close * 0.01
+        rsi = _fin("rsi14") or 0.0
+        vol_z = _fin("vol_z") or 0.0
+        _e9, _e20 = _fin("ema9"), _fin("ema20")
+        _p9, _p20 = _fin("ema9", prev), _fin("ema20", prev)
+        crossed_up = (None not in (_e9, _e20, _p9, _p20)
+                      and _p9 <= _p20 and _e9 > _e20)
+        crossed_down = (None not in (_e9, _e20, _p9, _p20)
+                        and _p9 >= _p20 and _e9 < _e20)
+
+        # Exit management runs even on short/NaN-indicator frames.
+        if _own:
             self._note_own_position(symbol)
-
-            vwap_val = float(last.get("vwap", close))
-
-            # (Scale out logic removed, peak run used hard take profit)
-            from datetime import time
-            from zoneinfo import ZoneInfo
-            ET = ZoneInfo("America/New_York")
-            now_time = df.index[-1].astimezone(ET).time()
+            already_reduced = self._note_qty(
+                symbol, ctx.position.qty, ctx.position.initial_qty)
+            vwap_val = _fin("vwap")
+            if vwap_val is None or vwap_val <= 0:
+                vwap_val = close
             if now_time >= time(15, 55):
                 return Signal(
                     symbol=symbol,
@@ -164,13 +258,17 @@ class BearMomentum(Strategy):
             # reward_risk target: bank half at target, runner rides with
             # breakeven protection (previously reward_risk/_targets/
             # _scaled_out were defined but never wired).
-            _target = self._targets.get(symbol.upper()) or self._targets.get(symbol)
-            _today_be = df.index[-1].astimezone(ET).date()
-            if (_target and (symbol, _today_be) not in self._scaled_out
-                    and (symbol.upper(), _today_be) not in self._scaled_out
+            # Retry on a later bar if the engine suppressed the scale-out
+            # (peak<1R/Gemini veto/resize fail); never re-bank once qty
+            # actually dropped (engine tranche/bank-1R already banked).
+            _target = self._targets.get(sym) or self._targets.get(symbol)
+            _today_be = today
+            if (_target and not already_reduced
+                    and self._scale_emit_bar.get(sym) != df.index[-1]
                     and ((ctx.position.qty > 0 and close >= _target)
                          or (ctx.position.qty < 0 and close <= _target))):
-                self._scaled_out.add((symbol, _today_be))
+                self._scale_emit_bar[sym] = df.index[-1]
+                self._scaled_out.add((sym, _today_be))
                 return Signal(
                     symbol=symbol, action=SignalAction.SCALE_OUT_HALF,
                     confidence=1.0, strategy=self.name,
@@ -181,17 +279,16 @@ class BearMomentum(Strategy):
             # Breakeven arms at +1.5R of the INITIAL risk unit. The live
             # stop_loss ratchets (trailing/breakeven), so deriving R from it
             # shrinks the unit as the trade works and arms far too early.
-            _init_risk = self._entry_risk.get(symbol.upper()) or getattr(
+            _init_risk = self._entry_risk.get(sym) or getattr(
                 ctx.position, "initial_risk", None)
             if _init_risk is None and ctx.position.stop_loss:
                 _init_risk = abs(ctx.position.avg_entry_price - ctx.position.stop_loss)
-            if _init_risk:
+            if _init_risk and math.isfinite(float(_init_risk)) and float(_init_risk) > 0:
                 risk = float(_init_risk)
-                today = df.index[-1].astimezone(ET).date()
-                if (symbol, today) not in self._breakeven:
+                if not already_reduced:
                     if (ctx.position.qty > 0 and close >= ctx.position.avg_entry_price + 1.5 * risk) or \
                        (ctx.position.qty < 0 and close <= ctx.position.avg_entry_price - 1.5 * risk):
-                        self._breakeven.add((symbol, today))
+                        self._breakeven.add((sym, today))
                         # Partial scale + breakeven runner (2026-12-11)
                         # instead of the old full EXIT when price later
                         # returned to entry: bank half at +1.5R now; the
@@ -201,9 +298,9 @@ class BearMomentum(Strategy):
                         # runner instead of dumping the whole position.
                         # If the target scale-out already fired, the runner
                         # is already breakeven-protected -- do nothing.
-                        if (symbol, today) not in self._scaled_out and \
-                                (symbol.upper(), today) not in self._scaled_out:
-                            self._scaled_out.add((symbol, today))
+                        if self._scale_emit_bar.get(sym) != df.index[-1]:
+                            self._scale_emit_bar[sym] = df.index[-1]
+                            self._scaled_out.add((sym, today))
                             return Signal(
                                 symbol=symbol, action=SignalAction.SCALE_OUT_HALF,
                                 confidence=1.0, strategy=self.name,
@@ -269,13 +366,12 @@ class BearMomentum(Strategy):
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price
             profit_dist = (close - entry_px) if ctx.position.qty > 0 else (entry_px - close)
-            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 0.80 * effective_atr)
+            has_runner = already_reduced or (profit_dist >= 0.80 * effective_atr)
 
             # Once expanded into a runner or scaled out, do not kill on routine EMA crosses or VWAP taps --
             # let the engine's dynamic profit ladder and trailing stop manage the multi-R runner!
             if not has_runner:
-                opened_at = getattr(ctx.position, "opened_at", None)
-                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+                trade_age_mins = self._age_mins(ctx, symbol)
                 if trade_age_mins >= 8.0:
                     if ctx.position.qty > 0 and crossed_down and close < (vwap_val - 0.5 * effective_atr):
                         return Signal(
@@ -296,13 +392,15 @@ class BearMomentum(Strategy):
                             price=close,
                         )
 
-                # Thesis broken: Momentum faded (Give it 1.5 ATR breathing room below/above VWAP) only if not runner
-                if ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
+                # Thesis broken: Momentum faded (1.5 ATR breathing room),
+                # only if not runner and past the same 8m incubation as
+                # the EMA fade above (was unguarded: minute-1 dump).
+                if trade_age_mins >= 8.0 and ctx.position.qty > 0 and close < (vwap_val - 1.5 * effective_atr):
                     return Signal(
                         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                         strategy=self.name, reason="Momentum faded (Close < VWAP - 1.5 ATR)", price=close
                     )
-                elif ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
+                elif trade_age_mins >= 8.0 and ctx.position.qty < 0 and close > (vwap_val + 1.5 * effective_atr):
                     return Signal(
                         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
                         strategy=self.name, reason="Momentum faded (Close > VWAP + 1.5 ATR)", price=close
@@ -323,22 +421,39 @@ class BearMomentum(Strategy):
         # SAFE ROLLBACK: Remove this check.
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        self._clear_flat_state(symbol)
-        today = df.index[-1].tz_convert(ET).date()
+        self._clear_own_state(symbol)
         if not self._entry_allowed(ctx, symbol, today):
+            return None
+        if len(df) < 30:
+            return None
+        _needed = ("ema9", "ema20", "vwap", "macd_hist", "rsi14", "atr14",
+                   "vol_z", "open", "high", "low")
+        if any(_fin(c) is None for c in _needed) or any(
+                _fin(c, prev) is None for c in ("ema9", "ema20", "macd_hist")):
             return None
         # =============================================================================
 
         cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
         if now_time > cutoff_t:
             return None
+        # Emission dedup: continuation_short re-fires every bar in a
+        # downtrend and rejection does not consume the day gate; same
+        # symbol within 5m is the same setup (pipeline/Gemini load).
+        _last_emit = self._last_emit.get(sym)
+        if _last_emit is not None:
+            try:
+                if (df.index[-1] - _last_emit).total_seconds() < 5 * 60:
+                    return None
+            except TypeError:
+                pass
 
         # Afternoon derisk ramp: full size until afternoon_derisk_start
         # (14:30), then linearly down to derisk_floor at
         # afternoon_derisk_floor_time (15:30), floored thereafter.
         # Late breakdown shorts face MOC imbalance / squeeze risk, but
         # they still participate -- smaller, not banned.
-        _floor = float(p.get("derisk_floor", 0.30) or 0.30)
+        _floor = float(p.get("derisk_floor", 0.30)
+                       if p.get("derisk_floor") is not None else 0.30)
         _ramp_start = time.fromisoformat(p.get("afternoon_derisk_start", "14:30"))
         _ramp_end = time.fromisoformat(p.get("afternoon_derisk_floor_time", "15:30"))
         def _mins(t):
@@ -352,19 +467,19 @@ class BearMomentum(Strategy):
 
         # Afternoon Trend Filter: Allow clean continuation moves without requiring extreme volume
         if now_time >= time(12, 30):
-            er20 = float(last.get("er20", 0.0))
+            er20 = _fin("er20") or 0.0  # NaN er20 used to fail open here
             if vol_z <= 0.5 and er20 <= 0.30:
                 return None
 
-        confidence = min(0.85, 0.55 + 0.05 * max(0.0, vol_z) + 0.1 * (float(last["er20"]) if pd.notna(last.get("er20")) else 0.0))
+        confidence = min(0.85, 0.55 + 0.05 * max(0.0, vol_z) + 0.1 * (_fin("er20") or 0.0))
 
         # Structural regime check: Prevent VWAP traps
         # If ema20 is above VWAP, the structural trend is UP. Don't take momentum shorts.
         # If ema20 is below VWAP, the structural trend is DOWN. Don't take momentum longs.
         # EXCEPTION: In the first 30 minutes, EMAs are still catching up to the overnight gap
         # relative to the VWAP reset, so we ignore structural checks before 10:00 AM ET.
-        ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
-        vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
+        ema20_now = _fin("ema20") or 0.0
+        vwap_now = _fin("vwap") or 0.0
 
         minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
 
@@ -391,8 +506,12 @@ class BearMomentum(Strategy):
             from zoneinfo import ZoneInfo as _ZI
             _ET = _ZI("America/New_York")
             et_date = df.index[-1].tz_convert(_ET).date()
-            rth_bars = df[(df.index.tz_convert(_ET).date == et_date) & (df.index.tz_convert(_ET).time >= _time(9, 30))]
-            session_open = float(rth_bars.iloc[0]["open"]) if not rth_bars.empty else float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
+            _et_idx = df.index.tz_convert(_ET)
+            rth_bars = df[(_et_idx.date == et_date) & (_et_idx.time >= _time(9, 30))]
+            _day_bars = df[_et_idx.date == et_date]
+            session_open = (float(rth_bars.iloc[0]["open"]) if not rth_bars.empty
+                            else float(_day_bars.iloc[0]["open"]) if not _day_bars.empty
+                            else close)
             structural_uptrend = session_open > ema20_now
             # =============================================================================
 
@@ -404,7 +523,8 @@ class BearMomentum(Strategy):
         )
 
         # BNF Panic Blocker: Don't short if the stock is deeply oversold on the multi-day chart
-        daily_sma = float(ctx.daily_sma20) if ctx.daily_sma20 else 0.0
+        daily_sma = float(ctx.daily_sma20) if (
+            ctx.daily_sma20 and math.isfinite(float(ctx.daily_sma20))) else 0.0
 
         is_bnf_panic = False
         if daily_sma > 0:
@@ -413,10 +533,10 @@ class BearMomentum(Strategy):
                 is_bnf_panic = True
 
         # Trend continuation: in an intact downtrend, price tests EMA9 and confirms resistance
-        ema9_val = float(last["ema9"])
-        ema20_val = float(last["ema20"])
-        high_px = float(last["high"])
-        open_px = float(last["open"])
+        ema9_val = _fin("ema9") or close
+        ema20_val = _fin("ema20") or close
+        high_px = _fin("high") or close
+        open_px = _fin("open") or close
 
         continuation_short = (
             ema9_val < ema20_val
@@ -486,9 +606,9 @@ class BearMomentum(Strategy):
             and (float(last["macd_hist"]) < float(prev["macd_hist"]) or continuation_short)
             and rsi_floor <= rsi <= (100.0 - p["rsi_min"])
             and not is_exhausted_short
-            and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
-            and is_short_structurally_sound
-            and not is_bnf_panic
+            # Structural uptrend / VWAP stretch / BNF panic derisk below
+            # (like momentum) instead of vetoing: bear participates small
+            # rather than going dark in exactly the tapes it hedges.
         ):
         # =============================================================================
             # Macro Market Trend Alignment Guard:
@@ -531,16 +651,29 @@ class BearMomentum(Strategy):
             spy_factor = 0.50 if (spy_bullish and not is_idiosyncratic_weakness) else 1.0
             # =============================================================================
 
-            stop = close + p["atr_stop_mult"] * effective_atr
-            risk = stop - close
+            # Floored risk: risk manager widens stops to >=0.45% of price;
+            # target/breakeven R must use executable risk, not raw ATR.
+            risk = max(p["atr_stop_mult"] * effective_atr, 0.0045 * close)
+            stop = close + risk
             target_px = close - float(p.get("reward_risk", 1.8)) * risk
             self._set_target(symbol, target_px, risk=risk)
 
-            size_mult = afternoon_factor * spy_factor * capitulation_factor * stretch_factor
+            _struct_factor = 0.60 if structural_uptrend else 1.0
+            if is_short_structurally_sound:
+                _loc_factor = 1.0
+            else:
+                _stretch = (vwap_now - close) / effective_atr if effective_atr > 0 else 0.0
+                _loc_factor = (max(0.35, min(0.6, 2.5 / _stretch))
+                               if _stretch > 0 else 0.6)
+            _bnf_factor = 0.40 if is_bnf_panic else 1.0
+            size_mult = (afternoon_factor * spy_factor * capitulation_factor
+                         * stretch_factor * _struct_factor * _loc_factor
+                         * _bnf_factor)
             if not math.isfinite(size_mult):
                 size_mult = _floor
             size_mult = max(_floor, min(1.0, size_mult))
 
+            self._last_emit[sym] = df.index[-1]
             trigger_reason = "EMA9<EMA20 cross" if crossed_down else "EMA9 rejection continuation"
             reason = f"{trigger_reason} below VWAP, MACD falling, RSI {rsi:.0f}"
             if size_mult < 0.999:
@@ -548,7 +681,7 @@ class BearMomentum(Strategy):
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=confidence,
+                confidence=round(confidence * (0.75 + 0.25 * size_mult), 4),
                 strategy=self.name,
                 reason=reason,
                 price=close,

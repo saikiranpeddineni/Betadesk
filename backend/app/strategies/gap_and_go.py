@@ -14,6 +14,7 @@ via Signal.dynamic_size_multiplier instead of vetoing the trade.
 
 from __future__ import annotations
 
+import math
 from datetime import time
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,7 @@ from app.strategies.entry_intelligence import _entry_location_assessment
 from app.strategies.events import rth_session_bars
 
 ET = ZoneInfo("America/New_York")
+
 
 
 @register
@@ -133,6 +135,11 @@ class GapAndGo(Strategy):
         "time_decay_floor": 0.30,
         "large_gap_derisk_pct": 6.0,  # |gap| beyond this is exhaustion-prone
         "use_daily_drift_filter": True, # don't short stocks in strong daily uptrends
+        # Cap executable stop distance (% of price): an ATR stop on a
+        # high-ATR gapper could exceed 5% while risk caps the effective
+        # stop at 2.5%, leaving target/trail geometry based on the
+        # uncapped distance (scale-out unreachable, trail too wide).
+        "max_stop_pct": 2.5,
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -184,9 +191,32 @@ class GapAndGo(Strategy):
             return round(close_px + min_dist, 4), 0.5
         return stop, 1.0
 
+    @staticmethod
+    def _finite(value: object, default: float | None = None) -> float | None:
+        try:
+            v = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+        return v if math.isfinite(v) else default
+
+    @staticmethod
+    def _cap_stop(close_px: float, stop: float, is_long: bool,
+                  max_stop_pct: float) -> tuple[float, float]:
+        """Cap stop distance at max_stop_pct of price, derisking 0.5x
+        when capped (tighter-than-ATR stop sits inside the noise)."""
+        cap = close_px * max(0.1, max_stop_pct) / 100.0
+        if is_long and close_px - stop > cap:
+            return round(close_px - cap, 4), 0.5
+        if not is_long and stop - close_px > cap:
+            return round(close_px + cap, 4), 0.5
+        return stop, 1.0
+
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty:
             return None
+        if getattr(df.index, "tz", None) is None:
+            df = df.copy()
+            df.index = df.index.tz_localize("UTC")
 
         et_dates = df.index.tz_convert(ET).date
         et_times = df.index.tz_convert(ET).time
@@ -196,13 +226,17 @@ class GapAndGo(Strategy):
         if ctx.position is not None:
             if ctx.position.strategy == self.name:
                 if now_time >= time(15, 55):
+                    _close = self._finite(df.iloc[-1].get("close"))
+                    _px = _close if (_close is not None and _close > 0) else (
+                        self._finite(getattr(ctx.position, "market_price", None))
+                        or ctx.position.avg_entry_price)
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.EXIT,
                         confidence=1.0,
                         strategy=self.name,
                         reason="End of day exit (15:55 ET)",
-                        price=float(df.iloc[-1]["close"]),
+                        price=float(_px),
                     )
             return None
 
@@ -244,24 +278,22 @@ class GapAndGo(Strategy):
         # continuation feature, NOT the gap. Using it as the gap let a
         # stock that merely drifted up intraday (no overnight gap) trade
         # as a "gap & go", and masked real gaps that had faded intraday.
-        intraday_pct = float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)
+        intraday_pct = self._finite(getattr(ctx, "mover_change_pct", None), 0.0) or 0.0
         gap_pct = None
         gap_verified = False
         today_rth, prev_rth = rth_session_bars(df)
         if not today_rth.empty and not prev_rth.empty:
-            prev_close = float(prev_rth["close"].iloc[-1])
-            day_open = float(today_rth["open"].iloc[0])
-            if prev_close > 0:
+            prev_close = self._finite(prev_rth["close"].iloc[-1], 0.0) or 0.0
+            day_open = self._finite(today_rth["open"].iloc[0], 0.0) or 0.0
+            if prev_close > 0 and day_open > 0:
                 gap_pct = round((day_open - prev_close) / prev_close * 100.0, 2)
                 gap_verified = True
         if gap_pct is None:
-            facts_gap = getattr(getattr(ctx, "facts", None), "gap_pct", None)
-            try:
-                if facts_gap:
-                    gap_pct = float(facts_gap)
-                    gap_verified = True
-            except (TypeError, ValueError):
-                pass
+            facts_gap = self._finite(
+                getattr(getattr(ctx, "facts", None), "gap_pct", None))
+            if facts_gap:
+                gap_pct = facts_gap
+                gap_verified = True
         if gap_pct is None:
             # No prior session in frame: mover % is the only proxy left.
             # Trade it smaller (unverified) rather than not at all.
@@ -279,7 +311,7 @@ class GapAndGo(Strategy):
 
         last_row = df.iloc[-1]
         for col in ("close", "open", "vwap", "ema9", "ema20", "vol_z", "atr14"):
-            if col not in last_row or pd.isna(last_row[col]):
+            if col not in last_row or self._finite(last_row[col]) is None:
                 return None
 
         close_px = float(last_row["close"])
@@ -294,10 +326,11 @@ class GapAndGo(Strategy):
             return None
 
         # Anti-squeeze & Daily trend alignment: don't short stocks trading well above daily SMA20
-        if p.get("use_daily_drift_filter", True) and ctx.daily_sma20 is not None:
-            if is_gap_down and close_px > ctx.daily_sma20 * 1.02:
+        _daily_sma = self._finite(getattr(ctx, "daily_sma20", None))
+        if p.get("use_daily_drift_filter", True) and _daily_sma is not None and _daily_sma > 0:
+            if is_gap_down and close_px > _daily_sma * 1.02:
                 return None  # fighting a strong multi-day uptrend / short squeeze
-            if is_gap_up and close_px < ctx.daily_sma20 * 0.95:
+            if is_gap_up and close_px < _daily_sma * 0.95:
                 return None  # buying into a dead daily downtrend
 
         # =============================================================================
@@ -459,32 +492,40 @@ class GapAndGo(Strategy):
         effective_rr_long = reward_risk
         effective_rr_short = reward_risk
 
+        _pm_high = self._finite(getattr(ctx, "pm_high", None))
+        if _pm_high is not None and _pm_high <= 0:
+            _pm_high = None
+        _pm_low = self._finite(getattr(ctx, "pm_low", None))
+        if _pm_low is not None and _pm_low <= 0:
+            _pm_low = None
+        _pm_volume = self._finite(getattr(ctx, "pm_volume", None), 0.0) or 0.0
+        _mover_rvol = self._finite(getattr(ctx, "mover_rvol", None), 1.0)
         if p.get("use_premarket_levels", True):
             # Guard against overhead resistance trap into PMH
-            if ctx.pm_high is not None and is_gap_up:
-                if close_px < ctx.pm_high and (ctx.pm_high - close_px) < 0.35 * atr:
+            if _pm_high is not None and is_gap_up:
+                if close_px < _pm_high and (_pm_high - close_px) < 0.35 * atr:
                     return None  # overhead resistance trap right under PMH
-                if close_px >= ctx.pm_high * 0.995:
+                if close_px >= _pm_high * 0.995:
                     pm_bonus = 0.05
-                    pm_long_tag = f" above PMH ${ctx.pm_high:.2f}"
+                    pm_long_tag = f" above PMH ${_pm_high:.2f}"
                     # Dynamic Multi-R Expansion for high-volume catalyst runners
-                    if ctx.pm_volume >= 100_000 or getattr(ctx, "mover_rvol", 1.0) >= 3.0:
+                    if _pm_volume >= 100_000 or _mover_rvol >= 3.0:
                         effective_rr_long = max(effective_rr_long, 4.0)
-                    elif ctx.pm_volume >= 50_000 or getattr(ctx, "mover_rvol", 1.0) >= 2.0:
+                    elif _pm_volume >= 50_000 or _mover_rvol >= 2.0:
                         effective_rr_long = max(effective_rr_long, 3.5)
                     else:
                         effective_rr_long = max(effective_rr_long, 3.0)
 
             # Guard against bounce support trap into PML
-            if ctx.pm_low is not None and is_gap_down:
-                if close_px > ctx.pm_low and (close_px - ctx.pm_low) < 0.35 * atr:
+            if _pm_low is not None and is_gap_down:
+                if close_px > _pm_low and (close_px - _pm_low) < 0.35 * atr:
                     return None  # bounce support trap right above PML
-                if close_px <= ctx.pm_low * 1.005:
+                if close_px <= _pm_low * 1.005:
                     pm_bonus = 0.05
-                    pm_short_tag = f" below PML ${ctx.pm_low:.2f}"
-                    if ctx.pm_volume >= 100_000 or getattr(ctx, "mover_rvol", 1.0) >= 3.0:
+                    pm_short_tag = f" below PML ${_pm_low:.2f}"
+                    if _pm_volume >= 100_000 or _mover_rvol >= 3.0:
                         effective_rr_short = max(effective_rr_short, 4.0)
-                    elif ctx.pm_volume >= 50_000 or getattr(ctx, "mover_rvol", 1.0) >= 2.0:
+                    elif _pm_volume >= 50_000 or _mover_rvol >= 2.0:
                         effective_rr_short = max(effective_rr_short, 3.5)
                     else:
                         effective_rr_short = max(effective_rr_short, 3.0)
@@ -549,13 +590,15 @@ class GapAndGo(Strategy):
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if is_gap_up and close_px > vwap and ema9 > ema20 and close_px > open_px:
-            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
+            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.BUY, max_stretch_atr=max_ext)
             if not is_sound:
                 return None
             stop = max(ema20 - 0.5 * atr, close_px - stop_atr_mult * atr)
-            if close_px < 5.0 and stop <= 0:
-                stop = max(0.01, round(close_px * 0.85, 4))
+            stop, _cap_mult = self._cap_stop(
+                close_px, stop, True,
+                float(p.get("max_stop_pct", 2.5) or 2.5))
             stop, _guard_mult = self._guard_stop(close_px, stop, atr, True)
+            _guard_mult *= _cap_mult
             long_mult = round(max(0.10, min(1.0, size_mult * _guard_mult)), 4)
             # =============================================================================
             # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
@@ -584,13 +627,15 @@ class GapAndGo(Strategy):
             )
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
-            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
+            is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.SELL, max_stretch_atr=max_ext)
             if not is_sound:
                 return None
             stop = min(ema20 + 0.5 * atr, close_px + stop_atr_mult * atr)
-            if close_px < 5.0 and (stop - close_px) > close_px * 0.25:
-                stop = round(close_px * 1.20, 4)
+            stop, _cap_mult = self._cap_stop(
+                close_px, stop, False,
+                float(p.get("max_stop_pct", 2.5) or 2.5))
             stop, _guard_mult = self._guard_stop(close_px, stop, atr, False)
+            _guard_mult *= _cap_mult
             short_mult = round(max(0.10, min(1.0, size_mult * _guard_mult)), 4)
             # =============================================================================
             # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)

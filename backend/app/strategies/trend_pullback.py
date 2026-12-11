@@ -7,7 +7,8 @@ then enters on a rejection wick candle. High R:R (typically 2.5â€“3.5R).
 
 from __future__ import annotations
 
-from datetime import time
+import math
+from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -148,12 +149,73 @@ class TrendPullback(Strategy):
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
+        # Base clamps reward_risk/max_stop_atr/stop_atr_buffer/time only.
+        # Bound the rest so a stale payload cannot invert the setup
+        # (min_wick_ratio>1, trail<=0, min_er20>1 starving entries).
+        _bounds = {"min_er20": (0.0, 1.0), "max_vol_z": (-2.0, 10.0),
+                   "min_wick_ratio": (0.0, 1.0),
+                   "trail_risk_frac": (0.1, 2.0), "trail_atr_cap": (0.1, 3.0)}
+        for _k, (_lo, _hi) in _bounds.items():
+            _v = self.params.get(_k)
+            if _v is not None:
+                self.params[_k] = max(_lo, min(_hi, float(_v)))
         self._traded: set[tuple[str, object]] = set()
         self._vwap_fade_count: dict[str, int] = {}
+        self._max_qty_seen: dict[str, float] = {}
+        self._pos_first_seen: dict[str, datetime] = {}
+        self._last_emit: dict[tuple[str, bool], object] = {}
 
     def reset(self) -> None:
         self._traded.clear()
         self._vwap_fade_count.clear()
+        self._last_emit.clear()
+        # Base target lifecycle state (was not cleared here, unlike
+        # momentum/bear): stale pending target/risk survived a reset.
+        self._pending_targets.clear()
+        self._target_state.clear()
+        self._entry_risk.clear()
+        self._max_qty_seen.clear()
+        self._pos_first_seen.clear()
+
+    def _clear_own_state(self, symbol: str) -> None:
+        self._clear_flat_state(symbol)
+        for _d in (self._max_qty_seen, self._pos_first_seen):
+            _d.pop(symbol.upper(), None)
+            _d.pop(symbol, None)
+
+    def _note_qty(self, symbol: str, qty: float,
+                  initial: float | None) -> bool:
+        """True if already reduced by an engine/broker partial. Engine
+        initial_qty is the lot's CURRENT qty, so qty<initial_qty misses
+        reductions; max observed qty does not."""
+        sym = symbol.upper()
+        seen = self._max_qty_seen.get(sym, 0.0)
+        ref = max(seen, abs(initial) if initial else 0.0)
+        reduced = ref > 0 and abs(qty) < ref * 0.99
+        self._max_qty_seen[sym] = max(seen, abs(qty))
+        return reduced
+
+    def _age_mins(self, ctx: StrategyContext, symbol: str) -> float:
+        """Age robust to bogus opened_at (rebuilt Alpaca positions get
+        opened_at=now every call -> fade incubation never expires;
+        future opened_at must not bypass it). First-seen is the floor."""
+        sym = symbol.upper()
+        now = ctx.now
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=ET)
+        first = self._pos_first_seen.setdefault(sym, now)
+        start = first
+        opened = getattr(ctx.position, "opened_at", None)
+        if isinstance(opened, datetime):
+            # opened_at >1 day in the future is a default/replay-clock
+            # artifact, not clock skew: age unknown, do not pin at 0.
+            _op = opened if opened.tzinfo else opened.replace(tzinfo=ET)
+            if (_op - now).total_seconds() > 86400:
+                return 999.0
+            if opened.tzinfo is None:
+                opened = opened.replace(tzinfo=ET)
+            start = min(start, opened)
+        return max(0.0, (now - start).total_seconds() / 60.0)
 
     # -- quality scoring helpers (derisks, never vetoes) -------------------
     @staticmethod
@@ -169,23 +231,45 @@ class TrendPullback(Strategy):
 
     @staticmethod
     def _clamp(value: float, lo: float, hi: float) -> float:
+        if value != value:  # NaN: derisk to the floor, never hi
+            return lo
         return max(lo, min(hi, value))
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
-        if df.empty:
+        sym = symbol.upper()
+        _pos = ctx.position
+        _own = _pos is not None and _pos.qty != 0 and _pos.strategy == self.name
+        if not _own:
+            self._clear_own_state(symbol)
+            if _pos is not None and _pos.qty != 0:
+                return None
+        if df is None or len(df) == 0 or not isinstance(df.index, pd.DatetimeIndex):
             return None
-
+        if df.index.tz is None:
+            df = df.copy()
+            df.index = df.index.tz_localize(ET)
         last_row = df.iloc[-1]
 
-        # Early exit management for open positions (VWAP Trailing Runner)
-        if ctx.position is not None:
-            if ctx.position.strategy != self.name:
-                self._clear_flat_state(symbol)
+        def _fin(col, row=last_row):
+            try:
+                v = float(row.get(col))
+            except (TypeError, ValueError):
                 return None
-            self._note_own_position(symbol)
+            return v if math.isfinite(v) else None
 
-            from datetime import time
+        # Early exit management for open positions (VWAP Trailing Runner)
+        if _own:
+            self._note_own_position(symbol)
+            already_reduced = self._note_qty(
+                symbol, ctx.position.qty, ctx.position.initial_qty)
             now_time = df.index[-1].astimezone(ET).time()
+            close_px = _fin("close")
+            if close_px is None or close_px <= 0:
+                close_px = float(_pos.market_price) if (
+                    math.isfinite(float(_pos.market_price or 0))
+                    and float(_pos.market_price or 0) > 0) else None
+                if close_px is None:
+                    return None
             if now_time >= time(15, 55):
                 return Signal(
                     symbol=symbol,
@@ -193,13 +277,12 @@ class TrendPullback(Strategy):
                     confidence=1.0,
                     strategy=self.name,
                     reason="End of day exit (15:55 ET)",
-                    price=float(last_row["close"]),
+                    price=close_px,
                 )
-
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price
-            close_px = float(last_row["close"])
-            atr_val = float(last_row["atr14"]) if pd.notna(last_row.get("atr14")) else close_px * 0.01
+            _atr = _fin("atr14")
+            atr_val = _atr if (_atr is not None and _atr > 0) else close_px * 0.01
             # =============================================================================
             # [MODIFIED 2026-10-12]: Anti-Whipsaw Runner Protection & 3-Bar Confirmation for Trend Pullback
             # ORIGINAL INTENT: Used 5-min incubation, 0.5 ATR buffer, and 2-bar confirmation with 1.20 ATR runner threshold.
@@ -225,13 +308,13 @@ class TrendPullback(Strategy):
             #         atr_val = float(last_row["atr14"]) if pd.notna(last_row.get("atr14")) else close_px * 0.01
             #
             #         if ctx.position.qty > 0 and close_px < (vwap - 0.5 * atr_val):
-            #             self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            #             self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
             #         elif ctx.position.qty < 0 and close_px > (vwap + 0.5 * atr_val):
-            #             self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+            #             self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
             #         else:
-            #             self._vwap_fade_count[symbol] = 0
+            #             self._vwap_fade_count[sym] = 0
             #
-            #         if self._vwap_fade_count.get(symbol, 0) >= 2:
+            #         if self._vwap_fade_count.get(sym, 0) >= 2:
             #             return Signal(
             #                 symbol=symbol,
             #                 action=SignalAction.EXIT,
@@ -241,47 +324,47 @@ class TrendPullback(Strategy):
             #                 price=close_px,
             #             )
             #     else:
-            #         self._vwap_fade_count[symbol] = 0
+            #         self._vwap_fade_count[sym] = 0
             # return None
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             profit_dist = (close_px - entry_px) if ctx.position.qty > 0 else (entry_px - close_px)
-            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 0.80 * atr_val)
+            has_runner = already_reduced or (profit_dist >= 0.80 * atr_val)
 
             # Once expanded into a runner or scaled out, do NOT kill on 1-min VWAP dips --
             # let the engine's dynamic profit ladder and trailing stop manage the multi-R runner!
             if not has_runner:
-                opened_at = getattr(ctx.position, "opened_at", None)
-                trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if opened_at else 999.0
+                trade_age_mins = self._age_mins(ctx, symbol)
 
                 # 8-minute incubation period before checking VWAP fade + 3-bar confirmation with 0.85 ATR buffer
                 if trade_age_mins >= 8.0:
-                    close_px = float(last_row["close"])
-                    vwap = float(last_row["vwap"]) if pd.notna(last_row.get("vwap")) else close_px
-                    atr_val = float(last_row["atr14"]) if pd.notna(last_row.get("atr14")) else close_px * 0.01
+                    _vw = _fin("vwap")
+                    vwap = _vw if (_vw is not None and _vw > 0) else close_px
 
                     if ctx.position.qty > 0 and close_px < (vwap - 0.85 * atr_val):
-                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
                     elif ctx.position.qty < 0 and close_px > (vwap + 0.85 * atr_val):
-                        self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                        self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
                     else:
-                        self._vwap_fade_count[symbol] = 0
+                        self._vwap_fade_count[sym] = 0
 
-                    if self._vwap_fade_count.get(symbol, 0) >= 3:
+                    if self._vwap_fade_count.get(sym, 0) >= 3:
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,
                             confidence=0.9,
                             strategy=self.name,
-                            reason="Thesis invalidation (Close < VWAP - 0.85 ATR)",
+                            reason=("Thesis invalidation (Close < VWAP - 0.85 ATR)"
+                                    if ctx.position.qty > 0 else
+                                    "Thesis invalidation (Close > VWAP + 0.85 ATR)"),
                             price=close_px,
                         )
                 else:
-                    self._vwap_fade_count[symbol] = 0
+                    self._vwap_fade_count[sym] = 0
             return None
             # =============================================================================
 
-        self._clear_flat_state(symbol)
+        self._clear_own_state(symbol)
         et_dates = df.index.tz_convert(ET).date
         today = et_dates[-1]
 
@@ -303,22 +386,19 @@ class TrendPullback(Strategy):
 
         p = self.params
 
-        # Required indicators
-        for col in ("er20", "ema20", "ema50", "rsi14", "vol_z", "atr14"):
-            if col not in last_row or pd.isna(last_row[col]):
-                return None
-
-        er20 = float(last_row["er20"])
-        ema20 = float(last_row["ema20"])
-        ema50 = float(last_row["ema50"])
-        rsi14 = float(last_row["rsi14"])
-        vol_z = float(last_row["vol_z"])
-        atr14 = float(last_row["atr14"])
-
-        close_px = float(last_row["close"])
-        open_px = float(last_row["open"])
-        high_px = float(last_row["high"])
-        low_px = float(last_row["low"])
+        # Required indicators, finite (inf passed the old isna check and
+        # produced inf stops; atr14<=0 divided through quality scoring).
+        _req = {c: _fin(c) for c in ("er20", "ema20", "ema50", "rsi14",
+                                     "vol_z", "atr14", "close", "open",
+                                     "high", "low")}
+        if any(v is None for v in _req.values()):
+            return None
+        er20, ema20, ema50 = _req["er20"], _req["ema20"], _req["ema50"]
+        rsi14, vol_z, atr14 = _req["rsi14"], _req["vol_z"], _req["atr14"]
+        close_px, open_px = _req["close"], _req["open"]
+        high_px, low_px = _req["high"], _req["low"]
+        if atr14 <= 0 or ema50 <= 0 or close_px <= 0 or high_px < low_px:
+            return None
 
         candle_range = max(high_px - low_px, 1e-6)
 
@@ -329,7 +409,8 @@ class TrendPullback(Strategy):
             er_mult = self._clamp(0.45 + 0.55 * max(0.0, er20) / max(float(p["min_er20"]), 1e-9),
                                   0.45, 1.0)
 
-        vwap = float(last_row["vwap"]) if "vwap" in last_row and pd.notna(last_row["vwap"]) else None
+        _vw = _fin("vwap")
+        vwap = _vw if (_vw is not None and _vw > 0) else None
 
         # =============================================================================
         # [MODIFIED 2026-10-17]: Calibrated Multi-Bar Trend Pullback with Session Window (Forensic Upgrade)
@@ -421,8 +502,10 @@ class TrendPullback(Strategy):
             return None
 
         # Check prior bar for touch window
-        prev_low = float(df.iloc[-2]["low"]) if len(df) >= 2 else low_px
-        prev_high = float(df.iloc[-2]["high"]) if len(df) >= 2 else high_px
+        prev_low = (_fin("low", df.iloc[-2]) if len(df) >= 2 else None)
+        prev_low = low_px if prev_low is None else prev_low
+        prev_high = (_fin("high", df.iloc[-2]) if len(df) >= 2 else None)
+        prev_high = high_px if prev_high is None else prev_high
 
         # =============================================================================
         # [MODIFIED 2026-11-04]: Add Macro Leveraged ETF Defense, Mover Bias Gate, and EMA9 Alignment
@@ -466,15 +549,17 @@ class TrendPullback(Strategy):
             _BEAR_LEVERED = {"SQQQ", "SPXS", "SOXS", "SPXU", "TECS", "FAZ", "QID", "SDS"}
             spy_bias = getattr(ctx, "spy_vwap_bias", None)
             levered_adverse = (
-                (spy_bias == "above" and ((not is_long and symbol in _BULL_LEVERED)
-                                          or (is_long and symbol in _BEAR_LEVERED)))
-                or (spy_bias == "below" and ((is_long and symbol in _BULL_LEVERED)
-                                             or (not is_long and symbol in _BEAR_LEVERED))))
+                (spy_bias == "above" and ((not is_long and sym in _BULL_LEVERED)
+                                          or (is_long and sym in _BEAR_LEVERED)))
+                or (spy_bias == "below" and ((is_long and sym in _BULL_LEVERED)
+                                             or (not is_long and sym in _BEAR_LEVERED))))
             if levered_adverse:
                 mult *= 0.45
                 notes.append("levered-macro")
             # Mover direction -> derisk (strong runner short / dump long).
-            mover_pct = float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)
+            _mp = getattr(ctx, "mover_change_pct", 0.0)
+            mover_pct = float(_mp) if (isinstance(_mp, (int, float))
+                                       and math.isfinite(_mp)) else 0.0
             if not is_long and (getattr(ctx, "mover_bias", None) == "gainer"
                                 or mover_pct >= 1.5
                                 or (vwap is not None and close_px > vwap * 1.01)):
@@ -492,7 +577,8 @@ class TrendPullback(Strategy):
             ema9_slope = self._slope_atr(df, "ema9", atr14, bars=5)
             signed_slope = ema9_slope if is_long else -ema9_slope
             ema9_mult = self._clamp(0.85 + 0.30 * signed_slope, 0.55, 1.0)
-            ema9 = float(last_row["ema9"]) if "ema9" in last_row and pd.notna(last_row["ema9"]) else close_px
+            ema9 = _fin("ema9")
+            ema9 = close_px if ema9 is None else ema9
             if (is_long and close_px < ema9) or (not is_long and close_px > ema9):
                 ema9_mult *= 0.85
             mult *= ema9_mult
@@ -510,7 +596,7 @@ class TrendPullback(Strategy):
                 aligned = (spy_bias == "above") == is_long
                 htf_votes.append(1.0 if aligned else -1.0)
             daily_sma20 = getattr(ctx, "daily_sma20", None)
-            if daily_sma20:
+            if daily_sma20 and math.isfinite(float(daily_sma20)):
                 aligned = (close_px >= float(daily_sma20)) == is_long
                 htf_votes.append(1.0 if aligned else -1.0)
             if htf_votes:
@@ -563,7 +649,7 @@ class TrendPullback(Strategy):
             if "volume" in df.columns and len(df) >= 20:
                 recent_vol = float(df["volume"].tail(5).mean())
                 prior_vol = float(df["volume"].iloc[-20:-5].mean())
-                if prior_vol > 0:
+                if prior_vol > 0 and math.isfinite(recent_vol) and math.isfinite(prior_vol):
                     ratio = recent_vol / prior_vol
                     if ratio <= 0.8:
                         contraction_mult = 1.0
@@ -591,6 +677,23 @@ class TrendPullback(Strategy):
             return pullback_mult * eff_vol_mult, conf_delta, notes
 
         def _emit(is_long: bool, wick_ratio: float) -> Signal | None:
+            # Emission dedup: the touch trigger re-fires every 1-min bar
+            # while price oscillates around EMA20, and a selection/
+            # conflict rejection does not consume the day gate, so the
+            # same setup re-emitted bar after bar (Dec 11: 1,288 trend
+            # signals, 1,164 selection-suppressed, each burning pipeline
+            # + Gemini evaluation). Same symbol+direction within 10m is
+            # the same setup, not new information. Not a ban: a fresh
+            # pullback after the cooldown, or the opposite direction,
+            # emits normally.
+            _bar_ts = df.index[-1]
+            _last_emit = self._last_emit.get((sym, is_long))
+            if _last_emit is not None:
+                try:
+                    if (_bar_ts - _last_emit).total_seconds() < 10 * 60:
+                        return None
+                except TypeError:
+                    pass
             mult, notes = _direction_mult(is_long)
             q_mult, conf_delta, q_notes = _quality(is_long, wick_ratio)
             mult *= q_mult
@@ -627,16 +730,32 @@ class TrendPullback(Strategy):
             # 1.25 ATR from entry. EMA50-0.75ATR routinely sat
             # 1.5-2.5 ATR away: full-R losses ~2.6x the decay-banked
             # wins. Swing invalidation is the thesis break point.
-            _swing_buf = min(float(p.get("stop_atr_buffer", 0.25)), 0.25) * atr14
+            # stop_atr_buffer / max_stop_atr params must reach the stop:
+            # buffer was silently capped at 0.25 and the cap hardcoded
+            # 1.25 ATR regardless of the (base-clamped) param.
+            _swing_buf = float(p.get("stop_atr_buffer", 0.25)) * atr14
+            _cap = float(p.get("max_stop_atr", 1.25)) * atr14
             _recent = df.tail(6)
             if is_long:
                 swing = float(_recent["low"].min()) if "low" in _recent else low_px
-                stop = max(swing - _swing_buf, close_px - 1.25 * atr14)
+                if not math.isfinite(swing):
+                    swing = low_px
+                stop = max(swing - _swing_buf, close_px - _cap)
             else:
                 swing = float(_recent["high"].max()) if "high" in _recent else high_px
-                stop = min(swing + _swing_buf, close_px + 1.25 * atr14)
+                if not math.isfinite(swing):
+                    swing = high_px
+                stop = min(swing + _swing_buf, close_px + _cap)
             risk = abs(close_px - stop)
-            if risk <= 0:
+            # Executable-risk floor: risk manager widens stops to
+            # >=max(0.6 ATR, 0.45% price). A tight swing stop (0.2-0.3%)
+            # was widened 2x while the 1.2R target stayed on raw risk,
+            # so wins banked ~0.5R against full-R losses (Run4 avg win
+            # $45 vs avg loss $116). Floor the stop itself so target,
+            # trail and sizing all price the same R.
+            risk = max(risk, 0.60 * atr14, 0.0045 * close_px)
+            stop = close_px - risk if is_long else close_px + risk
+            if risk <= 0 or not math.isfinite(risk):
                 return None
             # Entry already extended >0.75 ATR beyond EMA20 is chasing,
             # not a pullback: steep derisk by extension.
@@ -650,13 +769,20 @@ class TrendPullback(Strategy):
                 mult *= self._clamp(max_stop / risk, 0.3, 1.0)
                 notes.append("wide-stop")
             mult = self._clamp(mult, 0.15, 1.0)
+            # Confidence graded by the derisk mult: pipeline conflict and
+            # risk quality read confidence, and trend's ungraded ~0.85
+            # let weak pullbacks outrank cleaner momentum/bear setups
+            # (and pass selection as "quality" the strategy itself had
+            # already derisked to x0.15-0.4).
             confidence = self._clamp(
-                0.55 + 0.15 * min(2.0, er20) + 0.10 * min(1.0, wick_ratio) + conf_delta,
+                (0.55 + 0.15 * min(2.0, er20) + 0.10 * min(1.0, wick_ratio)
+                 + conf_delta) * (0.75 + 0.25 * mult),
                 0.35, 0.90)
             # Trail tighter than full R so the runner locks progress sooner.
             trail = min(float(p.get("trail_risk_frac", 0.75)) * risk,
                         float(p.get("trail_atr_cap", 0.9)) * atr14)
             target = close_px + reward_risk * risk if is_long else close_px - reward_risk * risk
+            self._last_emit[(sym, is_long)] = _bar_ts
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG if is_long else SignalAction.ENTER_SHORT,

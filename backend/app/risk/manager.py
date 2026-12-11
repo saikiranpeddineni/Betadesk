@@ -649,7 +649,22 @@ class RiskManager:
         if is_same_session:
             self.consecutive_losses = data.get("consecutive_losses", 0)
             self.strategy_consecutive_losses = data.get("strategy_consecutive_losses", {})
-            self._session_peak_pnl = float(data.get("session_peak_pnl", 0.0))
+            # Dec 11 bug: state persisted after midnight ET tags the new
+            # calendar date with yesterday's peak PnL; a pre-open restart
+            # then restored it, arming profit-giveback derisk all day.
+            # Peak only restores once today's session has actually opened.
+            _pre_open = False
+            if hasattr(self, "clock") and self.clock is not None:
+                try:
+                    _pre_open = bool(self.clock.is_premarket()) or (
+                        not self.clock.is_open()
+                        and self.clock.to_et(self.clock.now_utc()).time()
+                        < self.clock.to_et(self.clock.now_utc()).replace(
+                            hour=9, minute=30, second=0, microsecond=0).time())
+                except Exception:  # noqa: BLE001
+                    _pre_open = False
+            self._session_peak_pnl = (
+                0.0 if _pre_open else float(data.get("session_peak_pnl", 0.0) or 0.0))
             if data.get("symbol_loss_streaks"):
                 self.symbol_loss_streaks.update(data["symbol_loss_streaks"])
             if data.get("symbol_daily_trades"):
@@ -1704,20 +1719,38 @@ class RiskManager:
             mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))  # 0.8-1.2
         if bars is not None and not bars.empty:
             last = bars.iloc[-1]
-            vol_z = _fin(last.get("vol_z"), -1.0)  # NaN vol derisks
-            mult *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
+            if "vol_z" in bars.columns:
+                vol_z = _fin(last.get("vol_z"), -1.0)  # NaN vol derisks
+                mult *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
+            # Missing column = raw frame: neutral, as in pipeline (a raw
+            # frame must not silently derisk vs the enriched live frame).
             vwap = _fin(last.get("vwap"))
             px = _fin(last.get("close"))
             if vwap > 0 and px > 0:
                 aligned = px > vwap if signal.action == SignalAction.ENTER_LONG else px < vwap
-                mult *= 1.1 if aligned else 0.75
+                strat = str(getattr(signal, "strategy", "") or "").lower()
+                if strat == "vwap_reversion":
+                    pass  # dislocation IS the setup (pipeline: neutral)
+                elif strat == "relative_strength":
+                    mult *= 1.05 if aligned else 1.0
+                else:
+                    mult *= 1.1 if aligned else 0.75
         regime = getattr(signal, "regime", None)
         if regime is not None:
             aligned = (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_LONG) or \
                       (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_SHORT)
             counter = (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_LONG) or \
                       (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_SHORT)
-            mult *= 1.15 if aligned else 0.7 if counter else 0.9
+            if regime == Regime.RANGE:
+                # Range (ER~0) favors reversion, penalizes breakout/trend
+                # continuation; previously every strategy got 0.9, so
+                # range-appropriate strategies were derisked in their
+                # own regime and breakout strategies under-penalized.
+                strat = str(getattr(signal, "strategy", "") or "").lower()
+                mult *= 1.10 if strat in ("vwap_reversion", "rsi2_reversion",
+                                          "bb_squeeze") else 0.85
+            else:
+                mult *= 1.15 if aligned else 0.7 if counter else 0.9
         if now_et_time is not None:
             from datetime import time as _t
             if now_et_time < _t(10, 0):
@@ -1742,20 +1775,35 @@ class RiskManager:
             mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))
         if bars is not None and not bars.empty:
             last = bars.iloc[-1]
-            vol_z = _fin(last.get("vol_z"), -1.0)  # NaN vol derisks
-            mult *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
+            if "vol_z" in bars.columns:
+                vol_z = _fin(last.get("vol_z"), -1.0)  # NaN vol derisks
+                mult *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
+            # Missing column = raw frame: neutral, as in pipeline.
             vwap = _fin(last.get("vwap"))
             px = _fin(last.get("close"))
             if vwap > 0 and px > 0:
                 aligned = px > vwap if signal.action == SignalAction.ENTER_LONG else px < vwap
-                mult *= 1.1 if aligned else 0.75
+                strat = str(getattr(signal, "strategy", "") or "").lower()
+                if strat == "vwap_reversion":
+                    pass  # dislocation IS the setup (pipeline: neutral)
+                elif strat == "relative_strength":
+                    mult *= 1.05 if aligned else 1.0
+                else:
+                    mult *= 1.1 if aligned else 0.75
         regime = getattr(signal, "regime", None)
         if regime is not None:
             aligned = (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_LONG) or \
                       (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_SHORT)
             counter = (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_LONG) or \
                       (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_SHORT)
-            mult *= 1.15 if aligned else 0.7 if counter else 0.9
+            if regime == Regime.RANGE:
+                # Range (ER~0) favors reversion, penalizes breakout/trend
+                # continuation; previously all strategies got 0.9.
+                strat = str(getattr(signal, "strategy", "") or "").lower()
+                mult *= 1.10 if strat in ("vwap_reversion", "rsi2_reversion",
+                                          "bb_squeeze") else 0.85
+            else:
+                mult *= 1.15 if aligned else 0.7 if counter else 0.9
         return mult if math.isfinite(mult) else 0.4
 
     def learned_quality_multiplier(self, signal, bars, now_et_time, weekday=None,
@@ -2479,10 +2527,12 @@ class RiskManager:
         try:
             _strat_positions = [p for p in ctx.positions
                                 if (p.strategy or "").lower() == _strat and p.stop_loss]
-            _strat_heat = sum(abs(p.qty) * abs(p.avg_entry_price - p.stop_loss)
-                              for p in _strat_positions)
-            _total_heat0 = sum(abs(p.qty) * abs(p.avg_entry_price - p.stop_loss)
-                               for p in ctx.positions if p.stop_loss)
+            def _heat_of(p) -> float:
+                _d = (p.avg_entry_price - p.stop_loss) if p.qty > 0 \
+                    else (p.stop_loss - p.avg_entry_price)
+                return abs(p.qty) * max(0.0, _d)
+            _strat_heat = sum(_heat_of(p) for p in _strat_positions)
+            _total_heat0 = sum(_heat_of(p) for p in ctx.positions if p.stop_loss)
             # Real crowding only: with 1-2 positions open any incumbent
             # is trivially >40% of heat, so the old unconditional rule
             # halved whoever traded first. Derisk via overflow (sizing
@@ -2559,7 +2609,13 @@ class RiskManager:
         # share ramp 0.60->0.80 -- carrying old quality-scale bars
         # (0.75/0.90/1.00) over verbatim made the top bars
         # mathematically unreachable at low dyn (quality cap 1.60).
-        _eff_quality = (_quality_mult / max(_reentry_factor, 1e-9)) * math.sqrt(_dyn)
+        # Selection quality excludes dynamic/Gemini derisk: derisk already
+        # shrinks size via combined sizing, and folding sqrt(dyn) into the
+        # admissibility bar made bars unreachable when Gemini derisked
+        # 0.30-0.50x (91% of Dec 11 entries): effective quality ~0.23 vs
+        # bar 0.60 = de facto ban beyond nominal capacity, trend 1,164
+        # selection-suppressed. Quality = learned allocation only.
+        _eff_quality = _quality_mult / max(_reentry_factor, 1e-9)
         _is_probe_sel = _submitted < PROBE_SLOTS_PER_STRATEGY
         # Honest denominator: day_trades_today counts completed
         # episodes and lags open positions/partial legs, so selection
@@ -3135,17 +3191,23 @@ class RiskManager:
         # Portfolio heat cap (2026-12-11): 20 correlated positions could each
         # risk ~$255 and breach the daily halt together. Cap total remaining
         # stop risk and same-direction stop risk as % of equity.
+        _pre_heat_caps = list(_qty_caps)  # notional/shares/vol/BP caps
         _heat_cap = getattr(cfg, "max_portfolio_heat_pct", 0.0) or 0.0
         _dir_cap = getattr(cfg, "max_same_direction_heat_pct", 0.0) or 0.0
         if (_heat_cap > 0 or _dir_cap > 0) and ctx.equity > 0:
             def _open_risk(pos) -> float:
-                # Heat = initial entry-to-stop risk (market-to-stop shrinks
-                # underwater and understates true heat).
+                # Heat = remaining entry-to-current-stop risk, directional
+                # and floored at zero: a runner whose stop ratcheted into
+                # profit carries no remaining heat. initial_risk/abs()
+                # counted locked-in profit as heat, crowding out entries.
+                if pos.stop_loss:
+                    _d = (float(pos.avg_entry_price) - float(pos.stop_loss)) \
+                        if pos.qty > 0 else \
+                        (float(pos.stop_loss) - float(pos.avg_entry_price))
+                    return abs(pos.qty) * max(0.0, _d)
                 if pos.initial_risk:
                     return abs(pos.qty) * float(pos.initial_risk)
-                if not pos.stop_loss:
-                    return 0.0
-                return abs(pos.qty) * abs(float(pos.avg_entry_price) - float(pos.stop_loss))
+                return 0.0
             _pend_total, _pend_long, _pend_short = pending_entry_risk(
                 getattr(ctx, "pending_orders", []) or [], ctx.positions)
             _total_heat = sum(_open_risk(p) for p in ctx.positions) + _pend_total
@@ -3230,7 +3292,7 @@ class RiskManager:
                 # veto the $100 floor produced qty 1-8 churn legs live
                 # (MU 1+5 sh, SNOW 5, NET 6) whose wins cannot pay.
                 # Notional/BP/volume caps (first caps) still bind.
-                _cap_qty = min(_qty_caps[:4])  # notional/shares/vol/BP; heat excluded if _qty_caps else _target_qty
+                _cap_qty = min(_pre_heat_caps) if _pre_heat_caps else _target_qty  # heat excluded (soft cap), consistently
                 if max_dollar_risk > 0:
                     _cap_qty = min(_cap_qty, int(max_dollar_risk * 0.85 / stop_distance))
                 if _cap_qty > qty:

@@ -244,14 +244,19 @@ class AlpacaBroker(Broker):
                     status=QueryOrderStatus.ALL, after=cur or after, limit=lim,
                     nested=True, direction=Sort.ASC))
             for o in raw:
-                oid = str(o.id)
-                # _emitted_fill_ids tracks terminal notifications emitted by
-                # THIS process; seeding qty/notional (below) prevents replay.
-                self._emitted_qty[oid] = float(o.filled_qty or 0)
-                if o.filled_avg_price:
-                    self._emitted_notional[oid] = (
-                        Decimal(str(o.filled_qty or 0)) * Decimal(str(o.filled_avg_price))
-                    )
+                # Seed bracket legs too: seeding only top-level orders made
+                # the first poll re-emit pre-restart stop/target fills as
+                # new exits (phantom/flip lots).
+                self._register_children(
+                    o, self._meta.get(str(o.id), ("alpaca", ""))[0])
+                for _o in [o, *(getattr(o, "legs", None) or [])]:
+                    oid = str(_o.id)
+                    self._emitted_qty[oid] = float(_o.filled_qty or 0)
+                    if _o.filled_avg_price:
+                        self._emitted_notional[oid] = (
+                            Decimal(str(_o.filled_qty or 0))
+                            * Decimal(str(_o.filled_avg_price))
+                        )
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"Initial fill reconciliation failed -- refusing to start: {exc}") from exc
 
@@ -525,6 +530,8 @@ class AlpacaBroker(Broker):
                 leg = "stop"
             elif str(o.id) in self._order_parent_ids and "limit" in otype:
                 leg = "target"
+            elif reason and reason.startswith(("[DERISK]", "[APPROVED]")):
+                leg = "entry"  # Gemini-prefixed entry reason, whatever it mentions
             elif reason:
                 leg = _leg_for_reason(reason, default="entry")
             else:
@@ -1168,7 +1175,7 @@ class AlpacaBroker(Broker):
                 return p_strat, "stop_loss"
             if "limit" in otype:
                 return p_strat, "take_profit"
-            return p_strat, p_reason or f"alpaca_bracket_exit:{otype or 'unknown_type'}"
+            return p_strat, f"alpaca_bracket_exit:{otype or 'unknown_type'}"
         otype = _resolve_type(o.type)
         symbol = str(o.symbol).upper()
         strat = self._symbol_strategies.get(symbol, "")
@@ -1184,11 +1191,11 @@ class AlpacaBroker(Broker):
             return strat, "stop_loss"
         if "limit" in otype:
             return strat, "take_profit"
-        last_reason = self._symbol_meta.get(symbol, ("", ""))[1]
-        is_entry = any(k in (last_reason or "").lower() for k in ("event", "broke", "breakout", "rip", "dump", "squeeze", "gap up", "gap down", "reversal", "lag"))
-        if last_reason and not is_entry:
-            return strat, last_reason
-        return strat, f"alpaca_exit_unattributed:{otype or 'unknown_type'}"
+        # Never attribute an unknown fill with the last ENTRY reason:
+        # "[DERISK] ... | Gemini ..." entry text leaked into exit_reason
+        # (Dec 11) because it matched no entry keyword. Unknown fills are
+        # labelled unattributed; strategy attribution above is preserved.
+        return strat, f"alpaca_fill_unattributed:{otype or 'unknown_type'}"
         # ============================================================================="
 
     def drain_fills(self) -> list[Fill]:

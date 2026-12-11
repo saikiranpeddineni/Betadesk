@@ -16,6 +16,8 @@ stops (1.25 ATR / 0.35%) and a 1.5R target.
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 
 from app.core.domain import OrderSide, Regime, Signal, SignalAction
@@ -75,18 +77,25 @@ class Rsi2Reversion(Strategy):
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         p = self.params
-        if len(df) < 70:
+        if df.empty:
             return None
         last = df.iloc[-1]
-        if any(pd.isna(last.get(c)) for c in ("rsi2", "ema50", "atr14")):
-            return None
         close = float(last["close"])
-        rsi2 = float(last["rsi2"])
-        atr = float(last["atr14"])
+        # Position management must not depend on entry warmup: the old
+        # len<70 / NaN-indicator early return also suppressed the EOD
+        # exit and normalization harvest for an open position whenever
+        # the frame shrank or an indicator went NaN. Entry still
+        # requires the full warmup (checked after position management).
+        _rsi2_raw = last.get("rsi2")
+        rsi2 = float(_rsi2_raw) if pd.notna(_rsi2_raw) else float("nan")
+        _atr_raw = last.get("atr14")
+        atr = float(_atr_raw) if pd.notna(_atr_raw) else float("nan")
 
-        # Release scale-out memory once position is flat
+        # Release scale-out memory once position is flat (upper-cased:
+        # base _clear_flat_state discards the upper-case key, so a
+        # lower-case symbol entry would otherwise go stale).
         if ctx.position is None or ctx.position.strategy != self.name:
-            self._scaled_out.discard(symbol)
+            self._scaled_out.discard(symbol.upper())
             self._clear_flat_state(symbol)
         else:
             self._note_own_position(symbol)
@@ -109,6 +118,9 @@ class Rsi2Reversion(Strategy):
                     price=close,
                 )
 
+            if not (math.isfinite(close) and math.isfinite(rsi2)
+                    and math.isfinite(atr) and atr > 0):
+                return None  # EOD above still fired; no harvest on bad data
             # Avoid premature exit: Only exit on RSI normalization IF trade has achieved structural profit target (>= 1.75 ATR)
             entry_px = ctx.position.avg_entry_price
             min_profit_r = p.get("rsi2_profit_r", 0.5)
@@ -212,32 +224,27 @@ class Rsi2Reversion(Strategy):
             # (min_dist computed above from risk_unit; it was previously
             # overwritten here with an ATR-based gate, so rsi2_profit_r
             # never actually measured R vs the stop.)
-            if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"]:
+            normalized = (
+                (ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"])
+                or (ctx.position.qty < 0 and rsi2 <= 100 - p["rsi2_exit"])
+            )
+            if normalized:
                 if profit_dist < min_dist:
                     return None
-                if p.get("scale_out_half", True) and symbol not in self._scaled_out and abs(ctx.position.qty) >= 2:
-                    self._scaled_out.add(symbol)
-                    return Signal(
-                        symbol=symbol,
-                        action=SignalAction.SCALE_OUT_HALF,
-                        confidence=0.85,
-                        strategy=self.name,
-                        reason=f"RSI(2) profit normalization to {rsi2:.0f} (scale out half / bank 50%)",
-                        price=close,
-                    )
-                return Signal(
-                    symbol=symbol,
-                    action=SignalAction.EXIT,
-                    confidence=0.9,
-                    strategy=self.name,
-                    reason=f"RSI(2) profit normalization to {rsi2:.0f}",
-                    price=close,
-                )
-            elif ctx.position.qty < 0 and rsi2 <= 100 - p["rsi2_exit"]:
-                if profit_dist < min_dist:
-                    return None
-                if p.get("scale_out_half", True) and symbol not in self._scaled_out and abs(ctx.position.qty) >= 2:
-                    self._scaled_out.add(symbol)
+                # Scale-out accounting: _scaled_out records an ATTEMPT,
+                # not a fill. The engine suppresses SCALE_OUT_HALF below
+                # +1.0R peak (this harvest unlocks at +0.5R), and the old
+                # code then converted the suppressed bank-half into a
+                # full EXIT next bar -- winners capped at ~0.5R while
+                # losers ran to -1R. While profit is still below the
+                # engine's +1R scale gate, re-emit the scale-out; once
+                # profit reaches +1R the bank could execute, so a repeat
+                # normalization exits the runner instead of micro-slicing.
+                _attempted = symbol.upper() in self._scaled_out
+                if (p.get("scale_out_half", True)
+                        and abs(ctx.position.qty) >= 2
+                        and not (_attempted and profit_dist >= risk_unit)):
+                    self._scaled_out.add(symbol.upper())
                     return Signal(
                         symbol=symbol,
                         action=SignalAction.SCALE_OUT_HALF,
@@ -257,8 +264,18 @@ class Rsi2Reversion(Strategy):
             return None
             # =============================================================================
 
+        # Entry warmup (position management above already ran).
+        if len(df) < 70 or any(pd.isna(last.get(c)) for c in ("rsi2", "ema50", "atr14")):
+            return None
+        if not (math.isfinite(close) and close > 0 and math.isfinite(rsi2)
+                and math.isfinite(atr) and atr > 0):
+            return None
         ema20_now = float(last["ema20"]) if pd.notna(last.get("ema20")) else 0.0
         vwap_now = float(last["vwap"]) if pd.notna(last.get("vwap")) else 0.0
+        if not math.isfinite(ema20_now):
+            ema20_now = 0.0
+        if not math.isfinite(vwap_now):
+            vwap_now = 0.0
 
         from zoneinfo import ZoneInfo
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
@@ -330,6 +347,20 @@ class Rsi2Reversion(Strategy):
         prev_bar = df.iloc[-2] if len(df) >= 2 else last
         stabilized_long = not p.get("require_stabilization", True) or float(last["low"]) >= float(prev_bar["low"])
         stabilized_short = not p.get("require_stabilization", True) or float(last["high"]) <= float(prev_bar["high"])
+        # Trigger/confirmation split (participation wiring): requiring
+        # RSI(2)<=5 AND a green, higher-low bar on the SAME bar is
+        # near-impossible -- a green close lifts Wilder RSI(2) (alpha
+        # 0.5) far above 5, so the strategy emitted ~zero signals in
+        # benchmarks (0/16k simulated bars met the full conjunction;
+        # green+stabilized killed 834/835 RSI extremes). The extreme
+        # may print on the prior bar; this bar is the reversal
+        # confirmation. Mirror for the short probe.
+        _prev_rsi2_raw = prev_bar.get("rsi2") if hasattr(prev_bar, "get") else None
+        prev_rsi2 = float(_prev_rsi2_raw) if pd.notna(_prev_rsi2_raw) else rsi2
+        if not math.isfinite(prev_rsi2):
+            prev_rsi2 = rsi2
+        trigger_rsi2_long = min(rsi2, prev_rsi2)
+        trigger_rsi2_short = max(rsi2, prev_rsi2)
 
         # Long Entry: RSI2 Oversold in an uptrend, with green reversal & higher low
         # Proximity to VWAP: prevent buying extended post-reclaim tops (P1-16)
@@ -376,7 +407,7 @@ class Rsi2Reversion(Strategy):
             return mult, conf_adj, ("; " + ", ".join(notes)) if notes else ""
 
         vwap_stretch_ok = (close - vwap_now) <= 1.0 * effective_atr
-        if rsi2 <= p["rsi2_entry"] and close > vwap_now and ema50_rising and vwap_stretch_ok and not structural_downtrend and is_green and stabilized_long:
+        if trigger_rsi2_long <= p["rsi2_entry"] and close > vwap_now and ema50_rising and vwap_stretch_ok and not structural_downtrend and is_green and stabilized_long:
             is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=3.5)
             if not is_sound:
                 return None
@@ -389,9 +420,9 @@ class Rsi2Reversion(Strategy):
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=round(max(0.40, min(0.8, 0.55 + (p["rsi2_entry"] - rsi2) * 0.04 + _ctx_conf)), 4),
+                confidence=round(max(0.40, min(0.8, 0.55 + (p["rsi2_entry"] - trigger_rsi2_long) * 0.04 + _ctx_conf)), 4),
                 strategy=self.name,
-                reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal){_ctx_note}, size x{_size_mult:.2f}",
+                reason=f"RSI(2) {trigger_rsi2_long:.1f} dip above VWAP (Green Reversal){_ctx_note}, size x{_size_mult:.2f}",
                 price=close,
                 stop_loss=round(stop, 4),
                 take_profit=round(close + p["reward_risk"] * (close - stop), 4),  # true R:R vs actual stop
@@ -421,7 +452,7 @@ class Rsi2Reversion(Strategy):
             # EMA50 with EMA50 falling, red + stabilized (lower high).
             short_entry_thresh = float(p.get("rsi2_short_entry", 95.0) or 95.0)
             vwap_stretch_short_ok = (vwap_now - close) <= 1.0 * effective_atr
-            if rsi2 >= short_entry_thresh and close < vwap_now and close < ema50_now and ema50_falling and vwap_stretch_short_ok and not structural_uptrend and is_red and stabilized_short:
+            if trigger_rsi2_short >= short_entry_thresh and close < vwap_now and close < ema50_now and ema50_falling and vwap_stretch_short_ok and not structural_uptrend and is_red and stabilized_short:
                 is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.SELL, max_stretch_atr=3.5)
                 if not is_sound:
                     return None
@@ -436,9 +467,9 @@ class Rsi2Reversion(Strategy):
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.ENTER_SHORT,
-                    confidence=round(max(0.40, min(0.8, 0.50 + (rsi2 - short_entry_thresh) * 0.04 + _ctx_conf)), 4),
+                    confidence=round(max(0.40, min(0.8, 0.50 + (trigger_rsi2_short - short_entry_thresh) * 0.04 + _ctx_conf)), 4),
                     strategy=self.name,
-                    reason=f"RSI(2) {rsi2:.1f} spike below VWAP/EMA50 (Red Reversal probe){_ctx_note}, size x{_size_mult:.2f}",
+                    reason=f"RSI(2) {trigger_rsi2_short:.1f} spike below VWAP/EMA50 (Red Reversal probe){_ctx_note}, size x{_size_mult:.2f}",
                     price=close,
                     stop_loss=round(stop, 4),
                     take_profit=round(close - p["reward_risk"] * (stop - close), 4),  # true R:R vs actual stop

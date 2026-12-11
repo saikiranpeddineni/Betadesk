@@ -105,6 +105,7 @@ def test_selection_denominator_counts_submissions(risk_config, open_clock):
     rm.participation.submitted_today["momentum"] = 5  # not a probe
     bars = _bars()
     price = float(bars["close"].iloc[-1])
+    rm.learned_quality_multiplier = lambda *a, **k: 0.4  # weak learned quality
     sig = _sig(price, strategy="momentum", dynamic_size_multiplier=0.30)
     dec = rm.evaluate_entry(sig, _ctx(day_trades=0), bars, now=MID_SESSION)
     assert not dec.approved
