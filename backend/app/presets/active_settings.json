@@ -194,12 +194,12 @@
         "min_er20": 0.3,
         "max_vol_z": 0.8,
         "min_wick_ratio": 0.2,
-        "reward_risk": 1.5,
-        "stop_atr_buffer": 0.75,
+        "reward_risk": 1.2,
+        "stop_atr_buffer": 0.25,
         "start_time": "10:15",
         "end_time": "14:30",
         "entry_cutoff_time": "14:30",
-        "max_stop_atr": 1.75
+        "max_stop_atr": 1.25
       }
     },
     "rsi2_reversion": {
@@ -271,5 +271,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "c87799e53facf6da"
+  "content_hash": "52785b3b6c8c6733"
 }

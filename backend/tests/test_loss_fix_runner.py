@@ -23,8 +23,8 @@ def test_stale_payload_geometry_clamped():
     assert bb.params["reward_risk"] == 2.0
     assert bb.params["atr_stop_mult"] == 2.0
     tr = TrendPullback({"reward_risk": 3.0, "max_stop_atr": 3.0})
-    assert tr.params["reward_risk"] == 2.0
-    assert tr.params["max_stop_atr"] == 1.75
+    assert tr.params["reward_risk"] == 1.6
+    assert tr.params["max_stop_atr"] == 1.25
     vw = VwapReversion({"atr_stop_mult": 1.5, "min_target_atr": 0.5,
                                 "min_reward_risk": 0.8})
     assert vw.params["atr_stop_mult"] == 1.0

@@ -95,6 +95,7 @@ class Signal(BaseModel):
     # Decision telemetry (2026-12-11): persisted on orders/trades so AI/ML
     # attribution and expectancy learning are measurable, not NULL.
     quality_multiplier: float | None = None
+    eff_quality: float | None = None  # selection eff-quality at entry (telemetry)
     predicted_peak: float | None = None
     # No-halt dynamic sizing (2026-12-11): engine gates that used to block
     # an entry (regime quarantine, midday chop, correlated-entry governor,
@@ -134,6 +135,7 @@ class OrderRequest(BaseModel):
     ai_reason: str | None = None
     ml_probability: float | None = None
     quality_multiplier: float | None = None
+    eff_quality: float | None = None  # selection eff-quality at entry (telemetry)
     predicted_peak: float | None = None
     vol_z: float | None = None
     ext_vwap_atr: float | None = None
@@ -168,6 +170,7 @@ class Order(BaseModel):
     ai_reason: str | None = None
     ml_probability: float | None = None
     quality_multiplier: float | None = None
+    eff_quality: float | None = None  # selection eff-quality at entry (telemetry)
     predicted_peak: float | None = None
 
 
@@ -287,6 +290,7 @@ class TradeRecord(BaseModel):
     ai_confidence: float | None = None
     ml_probability: float | None = None
     quality_multiplier: float | None = None
+    eff_quality: float | None = None  # selection eff-quality at entry (telemetry)
     predicted_peak: float | None = None
     mfe_r: float | None = None
     mae_r: float | None = None

@@ -116,7 +116,8 @@ def harvest_action(cur_r: float, peak_r: float, decay: float,
                    giveback_peak_r: float = 0.5, giveback_frac: float = 0.5,
                    decay_harvest: float = 0.75, decay_exit: float = 0.75,
                    scratch_minutes: float = 15.0, scratch_peak_r: float = 0.25,
-                   scratch_exit_r: float = -0.30) -> str | None:  # align ParamSet/engine
+                   scratch_exit_r: float = -0.30,
+                   min_harvest_peak_r: float = 0.0) -> str | None:  # align ParamSet/engine
     """Decide peak-harvest action from R excursion + momentum decay.
 
     DB evidence: median capture ratio 0.42; 101 trades peaked >=0.5R and
@@ -129,7 +130,8 @@ def harvest_action(cur_r: float, peak_r: float, decay: float,
     """
     if not all(math.isfinite(v) for v in (
             cur_r, peak_r, decay, age_minutes, giveback_peak_r, giveback_frac,
-            decay_harvest, decay_exit, scratch_minutes, scratch_peak_r, scratch_exit_r)):
+            decay_harvest, decay_exit, scratch_minutes, scratch_peak_r, scratch_exit_r,
+            min_harvest_peak_r)):
         return None
     decay = max(0.0, min(1.0, decay))
     # Proven runner (peak >=2R, still >=+1R): decay alone must not bank or
@@ -141,11 +143,14 @@ def harvest_action(cur_r: float, peak_r: float, decay: float,
             return "harvest_tranche"
         return None
     # Giveback guard: had a real peak, retraced most of it, momentum dying.
-    if peak_r >= giveback_peak_r and decay >= 0.5:
+    # min_harvest_peak_r (trend_pullback 0.75): decay-banking sub-0.75R
+    # peaks manufactured tiny wins vs full-R losses; let those trades
+    # reach scale-out or stop instead. Thesis/scratch still apply.
+    if peak_r >= max(giveback_peak_r, min_harvest_peak_r) and decay >= 0.5:
         if cur_r <= peak_r * (1.0 - giveback_frac):
             return "harvest_tranche" if cur_r > 0.1 else "exit"
     # Exhaustion harvest: strong profit + momentum clearly decaying.
-    if cur_r >= 0.3 and decay >= decay_harvest:
+    if cur_r >= 0.3 and peak_r >= min_harvest_peak_r and decay >= decay_harvest:
         return "harvest_tranche"
     # Thesis break: underwater with momentum gone -- don't ride to full fade.
     if cur_r <= -0.3 and decay >= decay_exit:

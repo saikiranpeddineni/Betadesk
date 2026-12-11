@@ -187,11 +187,12 @@ def _trend_signal(df, params=None, **ctx_kw):
 
 
 def test_bbtrend_research_trend_defaults_scaleout_and_tighter_trail():
-    assert TrendPullback.default_params["reward_risk"] == 1.5
+    assert TrendPullback.default_params["reward_risk"] == 1.2
     sig = _trend_signal(_trend_frame())
     assert sig is not None and sig.action == SignalAction.ENTER_LONG
     risk = sig.price - sig.stop_loss
-    assert sig.scale_out_target == pytest.approx(sig.price + 1.5 * risk)
+    assert risk <= 1.25  # swing stop capped at 1.25 ATR
+    assert sig.scale_out_target == pytest.approx(sig.price + 1.2 * risk)
     assert sig.trail_stop_dist < risk  # tighter than full R
 
 
@@ -215,8 +216,9 @@ def test_bbtrend_research_trend_wide_stop_inverse_derisk():
     healthy = _trend_signal(_trend_frame())
     wide = _trend_signal(_trend_frame(ema50=[98.0] * 30))
     assert wide is not None  # formerly rejected outright
-    assert wide.dynamic_size_multiplier < 0.6 * healthy.dynamic_size_multiplier
-    assert "wide-stop" in wide.reason
+    # Swing stop no longer widens with EMA50 distance: risk capped
+    # at 1.25 ATR regardless of where EMA50 sits.
+    assert wide.price - wide.stop_loss <= 1.25
 
 
 def test_bbtrend_research_trend_pullback_quality_scored():

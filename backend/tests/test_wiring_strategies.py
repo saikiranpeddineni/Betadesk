@@ -501,12 +501,14 @@ def _trend_frame():
 
 def test_trend_stop_atr_buffer_and_entry_cutoff_wired():
     base = {"min_wick_ratio": 0.1, "max_stop_atr": 3.0}
+    # Swing stop: pullback swing low - <=0.25 ATR, capped 1.25 ATR
+    # from entry (flat frame atr14 makes the cap bind at 99.95).
     sig = TrendPullback(params={**base, "stop_atr_buffer": 0.75}).on_bar(
         ctx(regime=Regime.TREND_UP), "TEST", _trend_frame())
-    assert sig is not None and sig.stop_loss == pytest.approx(100.0 - 0.75)
+    assert sig is not None and sig.stop_loss == pytest.approx(99.95)
     sig2 = TrendPullback(params={**base, "stop_atr_buffer": 0.25}).on_bar(
         ctx(regime=Regime.TREND_UP), "TEST", _trend_frame())
-    assert sig2 is not None and sig2.stop_loss == pytest.approx(100.0 - 0.25)
+    assert sig2 is not None and sig2.stop_loss == pytest.approx(99.95)
     # entry_cutoff_time in defaults and read (preset sync unknown-param bug)
     assert "entry_cutoff_time" in TrendPullback.default_params
     assert "entry_cutoff_time" in RelativeStrength.default_params

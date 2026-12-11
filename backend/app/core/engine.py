@@ -2390,6 +2390,12 @@ class TradingEngine:
         # 1.6x at 6R; be_stop/ladder floors still lock a rising minimum.
         _widen = 1.0 + 0.15 * min(max(peak_r - 2.0, 0.0), 4.0)
         effective_dist = max(dist, 0.80 * risk) * _widen
+        # Post-VWAP-bank runner: thesis complete, remaining tranche is
+        # a bonus -- trail tight at 0.5R instead of giving the
+        # reversion back (mean-reversion runners round-trip fastest).
+        if (lot is not None and (lot.strategy or "") == "vwap_reversion"
+                and symbol in getattr(self, "_scaled_out_symbols", set())):
+            effective_dist = 0.5 * risk
 
         # =============================================================================
         # [MODIFIED 2026-10-12]: Multi-Stage Profit Lock & Breakeven Ratchet
@@ -5034,6 +5040,7 @@ class TradingEngine:
                             "ai_confidence": getattr(_o, "ai_confidence", None),
                             "ml_probability": getattr(_o, "ml_probability", None),
                             "quality_multiplier": getattr(_o, "quality_multiplier", None),
+                            "eff_quality": getattr(_o, "eff_quality", None),
                             "predicted_peak": getattr(_o, "predicted_peak", None),
                             "scale_out_target": getattr(_o, "scale_out_target", None),
                             "entry_order_id": fill.order_id,
@@ -5522,8 +5529,10 @@ class TradingEngine:
                             _age = 0.0
                     _si = getattr(getattr(self, "risk", None), "self_improve", None)
                     _champion = _si.champion if _si else None
+                    _strat_name = (lot.strategy if lot else "") or ""
                     _action = harvest_action(
                         cur_r, peak_r, _decay, _age,
+                        min_harvest_peak_r=0.75 if _strat_name == "trend_pullback" else 0.0,
                         giveback_peak_r=_champion.harvest_giveback_peak_r if _champion else 0.5,
                         giveback_frac=_champion.harvest_giveback_frac if _champion else 0.5,
                         decay_harvest=_champion.harvest_decay_harvest if _champion else 0.75,
@@ -5532,11 +5541,26 @@ class TradingEngine:
                         decay_exit=_champion.harvest_decay_harvest if _champion else 0.75,
                         scratch_exit_r=_champion.scratch_exit_r if _champion else -0.30,
                     )
+                    # VWAP reversion progressing toward VWAP: decay is
+                    # expected (extension unwinding); scratching/exiting
+                    # mid-reversion manufactured tiny wins vs full-R
+                    # losses. Suppress decay actions while distance to
+                    # VWAP is shrinking and trade not deeply underwater.
+                    if _action is not None and _strat_name == "vwap_reversion" and cur_r > -0.5:
+                        try:
+                            _closes = _decay_bars["close"].astype(float)
+                            _vwaps = _decay_bars["vwap"].astype(float)
+                            _dist_now = abs(float(_closes.iloc[-1]) - float(_vwaps.iloc[-1]))
+                            _dist_then = abs(float(_closes.iloc[-4]) - float(_vwaps.iloc[-4]))
+                            if _dist_now < _dist_then:
+                                _action = None
+                        except Exception:
+                            pass
                     _harvested = getattr(self, "_decay_harvested", None)
                     if _harvested is None:
                         _harvested = self._decay_harvested = set()
                     if _action == "harvest_tranche" and sym not in _harvested and abs(pos.qty) >= 2:
-                        _qty = float(int(abs(pos.qty) // 2))
+                        _qty = float(int(abs(pos.qty) // 3)) if abs(pos.qty) >= 3 else float(int(abs(pos.qty) // 2))
                         applog.info("engine", f"{sym}: decay harvest tranche {_qty:g} sh at {cur_r:+.2f}R (peak {peak_r:.2f}R, decay {_decay:.2f}) -- runner rides")
                         try:
                             _resized = await self.broker.resize_protective_orders(sym, abs(pos.qty) - _qty)

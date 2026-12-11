@@ -985,6 +985,7 @@ class AlpacaBroker(Broker):
         order.ai_reason = getattr(req, "ai_reason", None)
         order.ml_probability = getattr(req, "ml_probability", None)
         order.quality_multiplier = getattr(req, "quality_multiplier", None)
+        order.eff_quality = getattr(req, "eff_quality", None)
         order.predicted_peak = getattr(req, "predicted_peak", None)
         applog.trade("broker.alpaca", f"Submitted {req.side.upper()} {qty} {req.symbol} ({req.strategy})")
         return order

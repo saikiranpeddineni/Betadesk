@@ -259,6 +259,7 @@ class PortfolioTracker:
             ai_confidence=(getattr(lot, "telemetry", None) or {}).get("ai_confidence"),
             ml_probability=(getattr(lot, "telemetry", None) or {}).get("ml_probability"),
             quality_multiplier=(getattr(lot, "telemetry", None) or {}).get("quality_multiplier"),
+            eff_quality=(getattr(lot, "telemetry", None) or {}).get("eff_quality"),
             predicted_peak=(getattr(lot, "telemetry", None) or {}).get("predicted_peak"),
             mfe_r=round(lot.peak_r, 3) if lot.peak_r else None,
             mae_r=round(lot.mae_r, 3) if getattr(lot, "mae_r", 0.0) else None,

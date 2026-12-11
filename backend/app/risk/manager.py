@@ -1771,6 +1771,7 @@ class RiskManager:
         learned = self.expectancy.multiplier(
             strat, is_long, now_et_time,
             weekday=weekday, symbol=getattr(signal, "symbol", None), now=now)
+        self._last_expectancy_mult = learned  # economics size-up gate
         mult = allocation_multiplier(
             learned, self._setup_factor(signal, bars),
             submitted_today=self.participation.submitted_today.get(strat, 0),
@@ -2432,9 +2433,19 @@ class RiskManager:
             _overflow.append((f"geometry R:R {_rr:.2f} below min {_req:.2f}"
                               + (" (chop scalp)" if _is_chop_scalp else ""), _geometry_factor))
         _strat = (signal.strategy or "").lower()
+        # VWAP geometry re-check AFTER stop widening (min_noise =
+        # max(0.45% price, cost cushion, 0.6 ATR)): the strategy's
+        # 1.2-1.4R check uses its raw stop; widening can invert the
+        # payoff (target at VWAP < widened stop). Inverted geometry
+        # derisks to probe size and forfeits economics size-up.
+        _vwap_inverted = False
+        if _strat == "vwap_reversion" and _target is not None and stop_distance > 0:
+            if abs(_target - price) < 1.2 * stop_distance:
+                _vwap_inverted = True
+                _overflow.append((
+                    f"vwap target {abs(_target - price) / stop_distance:.2f}R "
+                    "below 1.2x widened stop (probe size)", 0.35))
         _submitted = self.participation.submitted_today.get(_strat, 0)
-        _soft_cap = max(PROBE_SLOTS_PER_STRATEGY + 4,
-                        int(cfg.max_daily_trades * SOFT_CAP_SHARE))
         _reserved = self.participation.reserved_probe_slots(_strat, self.enabled_strategies)
         # Dominance derisk applies whether or not peers still owe probe
         # slots: "peers filled their probes" is not "peers idle" -- the
@@ -2587,25 +2598,31 @@ class RiskManager:
                 f"selection: {len(ctx.positions)} positions beyond nominal "
                 f"{_nominal_pos}; effective quality {_eff_quality:.2f} "
                 "below overflow bar 0.60")
-        # Per-strategy share selection: beyond the soft cap (35% of
-        # nominal daily trades) a dominant strategy's marginal trades
-        # must clear a quality bar that ramps with dominance (0.60 at
-        # the cap -> 0.80 at 2x cap, eff-quality scale). Exceptional setups still trade;
-        # mediocre volume is selected out and shadow-scored. Applies
-        # to every strategy (ORB included), probe slots exempt.
-        # Justified by DB history (trend_pullback -$889, marginal
-        # high-frequency trades ~breakeven-minus-costs), not Run 4 P&L.
-        if not _is_probe_sel and _submitted >= _soft_cap:
+        # Per-strategy share selection: share of ACTUAL entries today
+        # (rolling), not nominal capacity. The old denominator (35% of
+        # nominal 100 benchmark / 60 live = 35/21 entries) never fired
+        # at real pace (Run 4: trend 19.2/day of 63 total). Beyond 35%
+        # of today's submissions (min 15 entries for a stable share),
+        # marginal trades clear a bar ramping 0.60 -> 0.80 at 70%
+        # share (eff-quality scale). Exceptional setups still trade;
+        # mediocre volume is selected out and shadow-scored. Probes
+        # exempt; applies to every strategy (ORB included). At live
+        # preset pace (~60/day) a >35% strategy is >21 entries -- the
+        # bar now tracks the day as it actually unfolds.
+        _total_submitted = sum(self.participation.submitted_today.values())
+        _share = (_submitted / _total_submitted) if _total_submitted else 0.0
+        if (not _is_probe_sel and _total_submitted >= 15
+                and _share > SOFT_CAP_SHARE):
             _share_bar = 0.60 + 0.20 * min(
-                1.0, (_submitted - _soft_cap) / max(1, _soft_cap))
+                1.0, (_share - SOFT_CAP_SHARE) / SOFT_CAP_SHARE)
             if _eff_quality < _share_bar:
                 return RiskDecision(
                     False,
-                    f"selection: {_strat} share {_submitted} entries today "
-                    f"beyond soft cap {_soft_cap}; effective quality "
-                    f"{_eff_quality:.2f} below share bar {_share_bar:.2f} "
-                    "-- dominant-strategy marginal setup selected out, "
-                    "shadow-scored")
+                    f"selection: {_strat} share {_submitted}/{_total_submitted} "
+                    f"entries today ({_share:.0%}) beyond {SOFT_CAP_SHARE:.0%}; "
+                    f"effective quality {_eff_quality:.2f} below share bar "
+                    f"{_share_bar:.2f} -- dominant-strategy marginal setup "
+                    "selected out, shadow-scored")
         # Same-symbol re-entry ramp: DB evidence -- 2nd same-symbol
         # entry/day was profitable (+$6,236), 3rd+ lost (-$3,922).
         # Repeat entries must prove higher quality instead of merely
@@ -2644,15 +2661,17 @@ class RiskManager:
         _combined = _quality_mult * min(_appetite, _overflow_factor, _dyn)
         _combined = max(0.20, min(1.60, _combined))
         signal.quality_multiplier = round(_combined, 3)
+        signal.eff_quality = round(_eff_quality, 3)
         risk_amount *= _combined
         max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
         if (getattr(signal, "strategy", "") or "") in ("vwap_reversion", "rsi2_reversion") \
                 and max_dollar_risk > 0:
             # Mean-reversion wins are capped at VWAP/RSI exit while losses
-            # run to full stop (Run3/4 avg loss 6-10x avg win): cap the
+            # run to full stop (Run3/4 avg loss 6-10x avg win, PF ~0.11
+            # even after the 0.65x cap): cap the
             # dollar risk so a loss cannot erase many wins. Probes still
             # participate at this size; no ban.
-            max_dollar_risk = 0.65 * max_dollar_risk
+            max_dollar_risk = 0.50 * max_dollar_risk
         # =============================================================================
         # [MODIFIED 2026-10-07]: 15% Execution Slippage Buffer on Dollar Risk Ceiling
         # ORIGINAL INTENT: risk_amount = min(risk_amount, max_dollar_risk) allocated 100% of
@@ -3190,8 +3209,16 @@ class RiskManager:
         _is_probe = _submitted < PROBE_SLOTS_PER_STRATEGY
         _stop_bps = stop_distance / price * 10_000.0
         _cost_frac_r = (_cost_bps_rt / _stop_bps) if _stop_bps > 0 else 1.0
+        # Size-up only for proven expectancy (>=0.7 learned multiplier)
+        # or probe slots: sizing a negative-expectancy strategy UP to
+        # the floor manufactured full-size losses (trend/vwap). Weak
+        # non-probes below the floor are selected out below instead.
+        _exp_mult = _fin(getattr(self, "_last_expectancy_mult", 1.0), 1.0)
+        _econ_eligible = _is_probe or (
+            _eff_quality >= _econ_bar and _exp_mult >= 0.7
+            and not _vwap_inverted)
         if _econ_floor > 0 and actual_dollar_risk < _econ_floor:
-            if _eff_quality >= _econ_bar or _is_probe:
+            if _econ_eligible:
                 _target_qty = int(math.ceil(_econ_floor / stop_distance))
                 _cap_qty = min(_qty_caps) if _qty_caps else _target_qty
                 if max_dollar_risk > 0:
@@ -3204,13 +3231,13 @@ class RiskManager:
                         f"{symbol}: economics floor -- sized up to {qty} sh "
                         f"(${actual_dollar_risk:,.0f} stop risk, cost "
                         f"{_cost_frac_r:.0%} of R)")
-            if actual_dollar_risk < _econ_floor and not _is_probe \
-                    and _eff_quality < _econ_bar:
+            if actual_dollar_risk < _econ_floor and not _econ_eligible:
                 return RiskDecision(
                     False,
                     f"economics: sized risk ${actual_dollar_risk:,.0f} below "
                     f"economic floor ${_econ_floor:,.0f} at quality "
-                    f"{_quality_mult:.2f} (cost {_cost_frac_r:.0%} of R) -- "
+                    f"{_quality_mult:.2f} expectancy {_exp_mult:.2f} "
+                    f"(cost {_cost_frac_r:.0%} of R) -- "
                     f"weak setup selected out, shadow-scored")
         if (_stop_cost_multiple > 0 and _cost_bps_rt > 0
                 and _stop_bps < _stop_cost_multiple * _cost_bps_rt
@@ -3415,6 +3442,7 @@ class RiskManager:
             ai_reason=getattr(signal, "ai_reason", None),
             ml_probability=getattr(signal, "ml_probability", None),
             quality_multiplier=getattr(signal, "quality_multiplier", None),
+            eff_quality=getattr(signal, "eff_quality", None),
             predicted_peak=estimate_peak(price, atr or 0.0, bars,
                                          signal.action == SignalAction.ENTER_LONG),
         )

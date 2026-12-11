@@ -39,7 +39,7 @@ STRATEGY_PRIOR_R: dict[tuple[str, bool], float] = {
     ("bear_momentum", False): 0.0,
     ("pullback_rearm", True): 0.05, ("pullback_rearm", False): 0.05,
     ("rsi2_reversion", True): -0.25, ("rsi2_reversion", False): -0.15,
-    ("trend_pullback", True): -0.10, ("trend_pullback", False): -0.10,
+    ("trend_pullback", True): -0.20, ("trend_pullback", False): -0.20,
     ("relative_strength", True): -0.20, ("relative_strength", False): 0.10,
     ("bb_squeeze", True): 0.10, ("bb_squeeze", False): -0.25,
 }
@@ -126,12 +126,26 @@ class ExpectancyTracker:
             keys.insert(1, (f"sym|{symbol.upper()}|{d}", base))
         return keys
 
+    def _prior_weight_for(self, key: str) -> float:
+        # Static weekday/time offsets are context, not evidence: each
+        # specific bucket used to carry the full 12 pseudo-trades, so
+        # Thu/Fri + morning priors masked a losing strategy-direction
+        # record for dozens of episodes. Specific buckets get a light
+        # prior; strategy-direction (the decision-relevant record)
+        # keeps the full prior weight.
+        if key.count("|") == 3:
+            return min(4.0, self.prior_weight)
+        if key.count("|") == 2 or key.startswith("sym|"):
+            return min(6.0, self.prior_weight)
+        return self.prior_weight
+
     def _posterior_r(self, key: str, prior_r: float, now_ts: float) -> tuple[float, float]:
         b = self.buckets.get(key)
         if b is None:
             return prior_r, 0.0
         b.decay(now_ts)
-        post = (prior_r * self.prior_weight + b.sum_r) / (self.prior_weight + b.n)
+        pw = self._prior_weight_for(key)
+        post = (prior_r * pw + b.sum_r) / (pw + b.n)
         return post, b.n
 
     def multiplier(self, strategy: str, is_long: bool, now_et_time: time | None,
@@ -155,17 +169,17 @@ class ExpectancyTracker:
         for key, prior_r in self._keys(strategy, is_long, bucket, weekday, symbol):
             post, n = self._posterior_r(key, prior_r, now_ts)
             if key.startswith("sym|"):
-                w = 0.15
+                w = 0.10
             elif key.count("|") == 3:
-                w = 0.45
+                w = 0.30
             elif key.count("|") == 2:
-                w = 0.25
+                w = 0.15
             elif key.startswith("all|"):
                 w = 0.10
             else:
-                w = 0.20
-            # Confidence in a bucket grows with evidence vs prior weight.
-            w *= 0.5 + 0.5 * min(1.0, n / self.prior_weight)
+                w = 0.35  # strategy-direction record dominates sizing
+            # Confidence in a bucket grows with evidence vs its prior.
+            w *= 0.5 + 0.5 * min(1.0, n / self._prior_weight_for(key))
             total_w += w
             total += w * post
         post_r = total / total_w if total_w else 0.0

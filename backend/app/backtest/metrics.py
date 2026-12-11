@@ -116,11 +116,63 @@ def compute_metrics(
     for t in trades:
         _key = (t.symbol, t.strategy, t.entry_at, round(float(t.entry_price), 4))
         _episodes[_key] = _episodes.get(_key, 0.0) + float(t.pnl)
+    # Per-strategy telemetry: scale-out reach rate (episodes banking a
+    # scale-out / episodes), exit-reason R distribution, and entry
+    # eff-quality vs outcome -- the attribution needed to tell whether
+    # selection/sizing/geometry changes actually work per strategy.
+    _ep_legs: dict[tuple, list] = {}
+    for t in trades:
+        _k = (t.symbol, t.strategy, t.entry_at, round(float(t.entry_price), 4))
+        _ep_legs.setdefault(_k, []).append(t)
+    _per_strategy: dict[str, dict] = {}
+    for (_sym, _strat, _ea, _ep), _legs in _ep_legs.items():
+        _row = _per_strategy.setdefault(_strat, {
+            "episodes": 0, "scale_out_episodes": 0, "pnl": 0.0,
+            "exit_reasons": {}, "eff_quality_buckets": {}})
+        _row["episodes"] += 1
+        _row["pnl"] += sum(float(x.pnl) for x in _legs)
+        if any("scale_out" in (x.exit_reason or "") or "Scaled out" in (x.exit_reason or "")
+               for x in _legs):
+            _row["scale_out_episodes"] += 1
+        for x in _legs:
+            _reason = (x.exit_reason or "unknown").split(" (")[0][:60]
+            _er = _row["exit_reasons"].setdefault(_reason, {"n": 0, "r_sum": 0.0, "pnl": 0.0})
+            _er["n"] += 1
+            _er["pnl"] += float(x.pnl)
+            if x.r_multiple is not None:
+                _er["r_sum"] += float(x.r_multiple)
+        _eq = next((x.eff_quality for x in _legs
+                    if getattr(x, "eff_quality", None) is not None), None)
+        if _eq is None:
+            _eq = next((x.quality_multiplier for x in _legs
+                        if x.quality_multiplier is not None), None)
+        if _eq is not None:
+            _b = ("<0.5" if _eq < 0.5 else "0.5-0.8" if _eq < 0.8
+                  else "0.8-1.1" if _eq < 1.1 else ">=1.1")
+            _bk = _row["eff_quality_buckets"].setdefault(
+                _b, {"episodes": 0, "pnl": 0.0, "r_sum": 0.0})
+            _bk["episodes"] += 1
+            _bk["pnl"] += sum(float(x.pnl) for x in _legs)
+            _bk["r_sum"] += sum(float(x.r_multiple) for x in _legs
+                                 if x.r_multiple is not None)
+    for _row in _per_strategy.values():
+        _row["pnl"] = round(_row["pnl"], 2)
+        _row["scale_out_reach_rate"] = (
+            round(_row["scale_out_episodes"] / _row["episodes"], 3)
+            if _row["episodes"] else None)
+        for _er in _row["exit_reasons"].values():
+            _er["avg_r"] = round(_er.pop("r_sum") / _er["n"], 3) if _er["n"] else None
+            _er["pnl"] = round(_er["pnl"], 2)
+        for _bk in _row["eff_quality_buckets"].values():
+            _bk["avg_r"] = (round(_bk.pop("r_sum") / _bk["episodes"], 3)
+                            if _bk["episodes"] else None)
+            _bk["pnl"] = round(_bk["pnl"], 2)
     _ep_pnls = list(_episodes.values())
     _ep_wins = [x for x in _ep_pnls if x > 0]
     _ep_losses = [x for x in _ep_pnls if x < 0]
 
     return {
+        "per_strategy_telemetry": _per_strategy,
         "episodes": len(_ep_pnls),
         "episode_win_rate": round(len(_ep_wins) / len(_ep_pnls) * 100.0, 1) if _ep_pnls else 0.0,
         "episode_avg_win": round(sum(_ep_wins) / len(_ep_wins), 2) if _ep_wins else 0.0,

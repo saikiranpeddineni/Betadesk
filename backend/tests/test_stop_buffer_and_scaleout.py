@@ -9,7 +9,7 @@ from app.core.domain import SignalAction, Regime, Position
 
 def test_trend_pullback_stop_buffer():
     strat = TrendPullback()
-    assert strat.params.get("stop_atr_buffer") == 0.75
+    assert strat.params.get("stop_atr_buffer") == 0.25  # swing buffer
 
     n = 60
     closes = np.linspace(100, 110, n)
@@ -40,7 +40,8 @@ def test_trend_pullback_stop_buffer():
     sig = strat.on_bar(ctx, "TEST", df)
     if sig is not None and sig.action == SignalAction.ENTER_LONG:
         risk = sig.price - sig.stop_loss
-        assert risk >= 0.75, f"Expected risk >= 0.75, got {risk}"
+        # Swing stop capped at 1.25 ATR (atr14=1.0 here)
+        assert 0 < risk <= 1.25, f"Expected swing risk <= 1.25, got {risk}"
 
 def test_rsi_reversion_scaleout():
     strat = Rsi2Reversion(params={"scale_out_half": True})

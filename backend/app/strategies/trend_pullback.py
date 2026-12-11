@@ -132,13 +132,14 @@ class TrendPullback(Strategy):
         "min_er20": 0.35,         # Efficiency Ratio -- filter out sideways chop (master calibration)
         "max_vol_z": 0.80,        # max volume Z on pullback (low-volume digestion)
         "min_wick_ratio": 0.30,   # rejection wick >= 30% of candle range
-        "max_stop_atr": 1.75,     # reference geometry: wider stops derisk inversely, never veto
-        # Bank at 1.5R (scale-outs/runners are the profitable DB shape) and
-        # trail the runner tighter than the full initial risk.
-        "reward_risk": 1.5,
+        "max_stop_atr": 1.25,     # swing stop capped at 1.25 ATR (see _emit)
+        # Bank 1/3 at 1.2R (reachable: avg win must pay vs avg loss;
+        # 1.5-3R scale-outs were rarely reached, wins decay-banked
+        # tiny while losses ran full stop), runner keeps 2/3.
+        "reward_risk": 1.2,
         "trail_risk_frac": 0.75,  # trail distance as a fraction of initial risk (< 1R)
         "trail_atr_cap": 0.9,     # ... and at most this many ATR
-        "stop_atr_buffer": 0.75,  # ATR buffer below swing pivot
+        "stop_atr_buffer": 0.25,  # ATR buffer beyond pullback swing extreme
         "start_time": "10:15",    # active after morning ORB expansion window
         "end_time": "14:30",
         "entry_cutoff_time": "14:30",  # preset sets this; must exist in defaults
@@ -606,7 +607,7 @@ class TrendPullback(Strategy):
                 mult *= self._clamp(0.55 + 0.45 * wick_ratio / max(min_wick, 1e-9), 0.55, 1.0)
                 notes.append("weak-wick")
             # Pullback that dug through support/resistance derisks.
-            buf = float(p.get("stop_atr_buffer", 0.75)) * atr14
+            buf = 0.75 * atr14  # support-breach reference (not the stop buffer)
             if is_long and low_px < ema50 - buf:
                 mult *= 0.6
                 notes.append("support-breach")
@@ -622,12 +623,29 @@ class TrendPullback(Strategy):
             if not is_sound:
                 mult *= 0.4
                 notes.append("stretch")
-            stop = (ema50 - buf) if is_long else (ema50 + buf)
+            # Stop at the pullback swing extreme - 0.25 ATR, capped at
+            # 1.25 ATR from entry. EMA50-0.75ATR routinely sat
+            # 1.5-2.5 ATR away: full-R losses ~2.6x the decay-banked
+            # wins. Swing invalidation is the thesis break point.
+            _swing_buf = min(float(p.get("stop_atr_buffer", 0.25)), 0.25) * atr14
+            _recent = df.tail(6)
+            if is_long:
+                swing = float(_recent["low"].min()) if "low" in _recent else low_px
+                stop = max(swing - _swing_buf, close_px - 1.25 * atr14)
+            else:
+                swing = float(_recent["high"].max()) if "high" in _recent else high_px
+                stop = min(swing + _swing_buf, close_px + 1.25 * atr14)
             risk = abs(close_px - stop)
             if risk <= 0:
                 return None
+            # Entry already extended >0.75 ATR beyond EMA20 is chasing,
+            # not a pullback: steep derisk by extension.
+            ext_atr = ((close_px - ema20) if is_long else (ema20 - close_px)) / atr14 if atr14 > 0 else 0.0
+            if ext_atr > 0.75:
+                mult *= self._clamp(0.75 / ext_atr, 0.30, 0.85)
+                notes.append(f"ext-ema20 {ext_atr:.1f}atr")
             # Wide stop: inverse derisk (risk-normalized heat) not rejection.
-            max_stop = float(p.get("max_stop_atr", 1.75)) * atr14
+            max_stop = float(p.get("max_stop_atr", 1.25)) * atr14
             if risk > max_stop:
                 mult *= self._clamp(max_stop / risk, 0.3, 1.0)
                 notes.append("wide-stop")

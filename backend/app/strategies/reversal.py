@@ -480,6 +480,10 @@ class VwapReversion(Strategy):
                 price=close,
                 stop_loss=round(stop, 4),
                 take_profit=round(vwap, 4),
+                # Post-bank runner trail (engine tightens to 0.5R once
+                # the VWAP tranche banks); without a trail distance the
+                # runner had no trailing protection at all.
+                trail_stop_dist=round(abs(close - stop), 4),
                 dynamic_size_multiplier=round(size_mult, 4),
             )
 

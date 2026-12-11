@@ -281,8 +281,8 @@ class Strategy(ABC):
         _bounds = {
             "bb_squeeze": {"reward_risk": (1.2, 2.0), "short_reward_risk": (0.8, 1.5),
                            "atr_stop_mult": (1.0, 2.0)},
-            "trend_pullback": {"reward_risk": (1.2, 2.0), "max_stop_atr": (0.5, 1.75),
-                               "stop_atr_buffer": (0.25, 1.0)},
+            "trend_pullback": {"reward_risk": (1.0, 1.6), "max_stop_atr": (0.5, 1.25),
+                               "stop_atr_buffer": (0.1, 0.5)},
             "vwap_reversion": {"atr_stop_mult": (0.5, 1.0), "min_target_atr": (1.4, 3.0),
                                "short_min_target_atr": (1.8, 3.5),
                                "min_reward_risk": (1.4, 2.5)},

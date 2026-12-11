@@ -227,6 +227,7 @@ class PaperBroker(Broker):
             ai_reason=req.ai_reason,
             ml_probability=getattr(req, "ml_probability", None),
             quality_multiplier=getattr(req, "quality_multiplier", None),
+            eff_quality=getattr(req, "eff_quality", None),
             predicted_peak=getattr(req, "predicted_peak", None),
             leg=leg,
         )
@@ -995,7 +996,7 @@ class PaperBroker(Broker):
             elif pos.scale_out_target is not None and h >= pos.scale_out_target:
                 target_px = pos.scale_out_target
                 pos.scale_out_target = None
-                self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
+                self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=1.0 / 3.0)
         else:  # short: stop wins ambiguous bars
             if pos.stop_loss is not None and h >= pos.stop_loss:
                 self._exit_position(pos, max(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.BUY)
@@ -1004,7 +1005,7 @@ class PaperBroker(Broker):
             elif pos.scale_out_target is not None and low <= pos.scale_out_target:
                 target_px = pos.scale_out_target
                 pos.scale_out_target = None
-                self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
+                self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=1.0 / 3.0)
     # =============================================================================
 
     def _exit_position(self, pos: Position, price: float, reason: str, slip_side: OrderSide | None = None, scale_factor: float = 1.0) -> None:

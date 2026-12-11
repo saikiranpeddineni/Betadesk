@@ -225,10 +225,12 @@ def test_episode_metrics_aggregate_legs():
 
 def test_share_bar_reachable_for_typical_setup(risk_config, open_clock):
     # Typical aligned setup: quality ~0.95, dyn 0.55 -> eff ~0.70.
-    # Just past soft cap it must trade (bar 0.60), not be banned.
+    # Just past 35% share of actual entries it must trade (bar ~0.61),
+    # not be banned.
     risk_config.max_daily_trades = 100
     rm = RiskManager(risk_config, open_clock)
-    rm.participation.submitted_today["trend_pullback"] = 36
+    rm.participation.submitted_today.update(
+        {"trend_pullback": 13, "orb": 12, "bb_squeeze": 11})
     rm.learned_quality_multiplier = lambda *a, **k: 0.95
     bars = _bars()
     price = float(bars["close"].iloc[-1])
