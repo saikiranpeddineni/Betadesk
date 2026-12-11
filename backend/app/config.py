@@ -62,8 +62,16 @@ class RiskConfig(BaseModel):
     min_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to $200 in production/paper config to prevent single/double-digit churn)")
     max_position_pct: float = Field(35.0, ge=0.01, le=500.0)
     max_open_positions: int = Field(4, ge=1, le=10000)
-    max_portfolio_heat_pct: float = Field(0.0, ge=0.0, le=100.0, description='Cap on total open stop risk as % of equity; 0=disabled')
-    max_same_direction_heat_pct: float = Field(0.0, ge=0.0, le=100.0, description='Cap on same-direction open stop risk as % of equity; 0=disabled')
+    max_portfolio_heat_pct: float = Field(0.0, ge=0.0, le=100.0, description='SOFT nominal total open stop risk as % of equity (no-halt: beyond it only top-expectancy setups enter, sized down to fit/floor; 0=disabled)')
+    max_same_direction_heat_pct: float = Field(0.0, ge=0.0, le=100.0, description='SOFT nominal same-direction open stop risk as % of equity (no-halt soft cap; 0=disabled)')
+    # No-halt dynamic risk appetite (2026-12-11, Sai directive): losses,
+    # drawdown, streaks, cooldowns, time windows and nominal capacity
+    # overflow scale size down toward this floor -- never to zero, never a
+    # halt. Only mechanical stops remain (market closed, exchange-halted /
+    # non-shortable symbol, insufficient buying power, unhedged-position
+    # emergency exit, manual kill switch, EOD flatten).
+    risk_appetite_floor: float = Field(0.30, ge=0.05, le=1.0, description="Minimum dynamic risk-appetite multiplier under stress; sizing never scales below this floor")
+    soft_capacity_min_confidence: float = Field(0.65, ge=0.0, le=1.0, description="Beyond nominal capacity (positions/trades/heat/sector), setups at/above this confidence (or with learned quality >= 1.0) still enter at reduced size")
     # Execution-safety gates (sweep B): quoted-spread, reward:risk after stop
     # widening/rounding, stale-bar and true symbol daily-P&L lockout.
     max_spread_pct: float = Field(1.0, ge=0.0, description="Max quoted bid-ask spread as % of mid; 0=disabled. Only applied when a real quote exists")
@@ -71,7 +79,7 @@ class RiskConfig(BaseModel):
     # (min_reward_risk defined once above with le=10.0; fix branch had a
     # duplicate definition whose later, unbounded Field silently won.)
     max_bar_age_minutes: float = Field(10.0, ge=0.0, description="Reject entries on intraday bars older than this vs evaluation time; 0=disabled")
-    symbol_max_daily_loss_dollars: float = Field(0.0, ge=0.0, description="Lock symbol for session when true net daily P&L <= -this; 0=derive 2x max_dollar_risk if set, else disabled")
+    symbol_max_daily_loss_dollars: float = Field(0.0, ge=0.0, description="Symbol derisk reference: net daily P&L at/below -this scales that symbol size down (no lockout); 0=derive 2x max_dollar_risk if set")
     rejection_cooldown_minutes: float = Field(15.0, ge=0.0, description="Base decaying cooldown after non-shortable / insufficient-buying-power broker rejection (doubles per repeat, capped 4h)")
     # =============================================================================
     # [ADDED 2026-11-18]: Sector Correlation Guard Capacity Limit (Trader-Risk)
@@ -221,7 +229,7 @@ class RiskConfig(BaseModel):
     # [NEW CODE]:
     entry_block_windows: str = Field(
         "09:30-09:45",
-        description="Comma-separated HH:MM-HH:MM ET ranges when NEW entries are blocked (e.g. '09:30-09:45').",
+        description="Comma-separated HH:MM-HH:MM ET derisk windows: entries inside size down (time-of-day prior), never blocked.",
         max_length=500,
     )
     # =============================================================================
@@ -452,7 +460,7 @@ class RiskConfig(BaseModel):
     # SAFE ROLLBACK: Preserved below.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Max entries in the same direction per 5m rolling window")
+    # max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Nominal same-direction entries per 5m window; beyond it entries derisk (no governor block)")
     # -----------------------------------------------------------------------------
     # =============================================================================
     # [MODIFIED 2026-11-11]: Calibrate max_unresolved_directional_losses from 2 to 3 (Option 2 Recommended Approach)
@@ -462,11 +470,11 @@ class RiskConfig(BaseModel):
     # SAFE ROLLBACK: Previous setting preserved below as comment.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
-    # max_unresolved_directional_losses: int = Field(2, ge=1, le=20, description="Max open positions in same direction in drawdown before new entries in that direction are blocked")
+    # max_unresolved_directional_losses: int = Field(2, ge=1, le=20, description="Nominal losing same-direction positions; beyond it new entries derisk / top-quality only (no block)")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Max entries in the same direction per 5m rolling window")
-    max_unresolved_directional_losses: int = Field(3, ge=1, le=20, description="Max open positions in same direction in drawdown before new entries in that direction are blocked")
+    max_correlated_entries_per_window: int = Field(2, ge=1, le=20, description="Nominal same-direction entries per 5m window; beyond it entries derisk (no governor block)")
+    max_unresolved_directional_losses: int = Field(3, ge=1, le=20, description="Nominal losing same-direction positions; beyond it new entries derisk / top-quality only (no block)")
     # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-10-20]: Strategy Specialization: ORB Breakout Excluded Symbols
@@ -1038,6 +1046,8 @@ class Settings(BaseSettings):
     max_unresolved_directional_losses: int = Field(3, ge=1, le=20, validation_alias=AliasChoices("MAX_UNRESOLVED_DIRECTIONAL_LOSSES", "BOT_MAX_UNRESOLVED_LOSSES"))
     max_portfolio_heat_pct: float = Field(0.0, ge=0.0, validation_alias="MAX_PORTFOLIO_HEAT_PCT")
     max_same_direction_heat_pct: float = Field(0.0, ge=0.0, validation_alias="MAX_SAME_DIRECTION_HEAT_PCT")
+    risk_appetite_floor: float = Field(0.30, ge=0.05, le=1.0, validation_alias="RISK_APPETITE_FLOOR")
+    soft_capacity_min_confidence: float = Field(0.65, ge=0.0, le=1.0, validation_alias="SOFT_CAPACITY_MIN_CONFIDENCE")
     max_spread_pct: float = Field(1.0, ge=0.0, validation_alias="MAX_SPREAD_PCT")
     max_spread_atr_mult: float = Field(0.75, ge=0.0, validation_alias="MAX_SPREAD_ATR_MULT")
     min_reward_risk: float = Field(1.0, ge=0.0, validation_alias="MIN_REWARD_RISK")
@@ -1209,6 +1219,8 @@ class Settings(BaseSettings):
             max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
             max_portfolio_heat_pct=getattr(self, "max_portfolio_heat_pct", 0.0),
             max_same_direction_heat_pct=getattr(self, "max_same_direction_heat_pct", 0.0),
+            risk_appetite_floor=getattr(self, "risk_appetite_floor", 0.30),
+            soft_capacity_min_confidence=getattr(self, "soft_capacity_min_confidence", 0.65),
             max_spread_pct=getattr(self, "max_spread_pct", 1.0),
             max_spread_atr_mult=getattr(self, "max_spread_atr_mult", 0.75),
             min_reward_risk=getattr(self, "min_reward_risk", 1.0),

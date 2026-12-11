@@ -112,8 +112,8 @@ def test_vwap_reversion_triggers_on_quant_dislocation_in_range():
     assert sig.take_profit == 100.0
 
 
-def test_sector_correlation_guard_enforces_max_positions():
-    """Verify RiskManager rejects entry when max_correlated_sector_positions is reached."""
+def test_sector_correlation_soft_cap_derisks():
+    """No-halt: sector at nominal cap derisks top setups instead of rejecting."""
     cfg = RiskConfig(max_correlated_sector_positions=2, max_open_positions=10)
     clock = MarketClock()
     rm = RiskManager(cfg, clock)
@@ -137,16 +137,16 @@ def test_sector_correlation_guard_enforces_max_positions():
     # 15:30 UTC is 10:30 ET (regular market hours)
     now_dt = datetime(2026, 11, 18, 15, 30, tzinfo=UTC)
 
-    # 1. Candidate 3 in same SOXX sector (AMAT) -> Must be rejected
+    # 1. Candidate 3 in same SOXX sector (AMAT) -> approved, derisked
     sig_amat = Signal(symbol="AMAT", action=SignalAction.ENTER_SHORT, confidence=0.75, price=80.0, stop_loss=80.80, strategy="orb")
     dec_amat = rm.evaluate_entry(sig_amat, ctx, df, now=now_dt)
-    assert dec_amat.approved is False
-    assert "sector correlation limit reached: SOXX" in dec_amat.reason
+    assert dec_amat.approved is True, dec_amat.reason
 
     # 2. Candidate in different sector (CAT -> XLI) -> Must pass
     sig_cat = Signal(symbol="CAT", action=SignalAction.ENTER_SHORT, confidence=0.75, price=80.0, stop_loss=80.80, strategy="orb")
     dec_cat = rm.evaluate_entry(sig_cat, ctx, df, now=now_dt)
     assert dec_cat.approved is True, f"Distinct sector entry should be approved, got: {dec_cat.reason}"
+    assert dec_amat.order.qty < dec_cat.order.qty
 
 
 @pytest.mark.asyncio

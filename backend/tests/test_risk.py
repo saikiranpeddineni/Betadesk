@@ -96,23 +96,26 @@ def test_rejects_duplicate_symbol(rm: RiskManager, bars):
     assert "already open" in decision.reason
 
 
-def test_rejects_max_positions(rm: RiskManager, bars):
+def test_max_positions_soft_cap_derisks_top_setup(rm: RiskManager, bars):
+    # No-halt: nominal position cap derisks instead of rejecting.
     positions = [
         Position(symbol="MSFT", qty=10, avg_entry_price=100, market_price=100),
         Position(symbol="NVDA", qty=10, avg_entry_price=100, market_price=100),
     ]
+    baseline = rm.evaluate_entry(long_signal(), ctx(), bars, now=MID_SESSION)
     decision = rm.evaluate_entry(long_signal(), ctx(positions=positions), bars, now=MID_SESSION)
-    assert not decision.approved
-    assert "max open positions" in decision.reason
+    assert decision.approved, decision.reason
+    assert decision.order.qty < baseline.order.qty
 
 
-def test_rejects_outside_entry_window(risk_config, real_clock, bars):
+def test_late_session_derisks_not_blocks(risk_config, real_clock, bars):
+    # No-halt: former no-entry window is a late-session derisk prior.
+    risk_config.max_bar_age_minutes = 0.0
     rm = RiskManager(risk_config, real_clock)
-    # 15:45 ET on 2026-01-06 == 20:45 UTC; within 30-min no-entry window
-    late = datetime(2026, 1, 6, 20, 45, tzinfo=UTC)
+    late = datetime(2026, 1, 6, 20, 45, tzinfo=UTC)  # 15:45 ET
     decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=late)
-    assert not decision.approved
-    assert "entry window" in decision.reason
+    assert decision.approved, decision.reason
+    assert rm.risk_appetite(ctx(), long_signal(), late) < 1.0
 
 
 # =============================================================================
@@ -135,14 +138,13 @@ def test_rejects_outside_entry_window(risk_config, real_clock, bars):
 # =============================================================================
 
 
-def test_max_drawdown_kill_switch(rm: RiskManager, bars):
-    halted = rm.check_halts(ctx(equity=89_000, peak=100_000), now=MID_SESSION)
-    assert halted == "hard"
-    assert rm.hard_halted
-    decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=MID_SESSION)
-    assert not decision.approved and "hard halt" in decision.reason
-    rm.reset_hard_halt()
+def test_max_drawdown_derisks_never_kill_switch(rm: RiskManager, bars):
+    # No-halt: drawdown beyond the old kill switch only derisks.
+    assert rm.check_halts(ctx(equity=89_000, peak=100_000), now=MID_SESSION) is None
     assert not rm.hard_halted
+    decision = rm.evaluate_entry(
+        long_signal(), ctx(equity=89_000, peak=100_000), bars, now=MID_SESSION)
+    assert decision.approved, decision.reason
 
 
 def test_consecutive_loss_cooldown(rm: RiskManager, bars):
@@ -156,7 +158,7 @@ def test_consecutive_loss_cooldown(rm: RiskManager, bars):
     rm.on_trade_closed(losing, now=now)  # limit = 2
     assert rm.in_cooldown(now)
     decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=now)
-    assert not decision.approved and "cooldown" in decision.reason
+    assert decision.approved, decision.reason  # cooldown derisks, never pauses
     assert not rm.in_cooldown(now + timedelta(minutes=31))
     winner = losing.model_copy(update={"pnl": 50.0})
     rm.cooldown_until = None

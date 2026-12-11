@@ -397,8 +397,8 @@ async def test_alpaca_update_stop_loss_monotonic_ratchet():
     broker._client.replace_order_by_id.assert_called_once()
 
 
-def test_risk_manager_locks_out_symbol_after_max_daily_losses():
-    """Verify that RiskManager enforces a hard lockout once a symbol reaches symbol_max_daily_losses."""
+def test_risk_manager_derisks_symbol_after_max_daily_losses():
+    """No-halt: symbol at max daily losses sizes down, never locks out."""
     cfg = RiskConfig(symbol_max_daily_losses=2)
     rm = RiskManager(cfg, MarketClock(always_open=True))
     rm.symbol_loss_streaks["MU"] = 2
@@ -414,8 +414,8 @@ def test_risk_manager_locks_out_symbol_after_max_daily_losses():
     df = pd.DataFrame({"close": [100.0]*10, "volume": [1000.0]*10, "vwap": [99.0]*10})
 
     dec = rm.evaluate_entry(sig, ctx, df)
-    assert dec.approved is False
-    assert "maximum daily losses" in dec.reason
+    assert dec.approved is True, dec.reason
+    assert dec.order.qty >= 1
 
 
 def test_repeat_ticker_loss_structural_reentry_unlock():

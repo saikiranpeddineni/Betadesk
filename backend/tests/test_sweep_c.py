@@ -125,13 +125,14 @@ def test_preset_params_cannot_widen_hard_window_or_invert_rr():
         "orb": {"enabled": True, "params": {"entry_cutoff_time": "15:58"}},
     })}
     news = strats["news_breakout"]
-    assert news.params["start_time"] == "09:45"
-    assert news.params["entry_cutoff_time"] == "15:30"
+    # No-halt windows span regular hours; ORB definition window stays.
+    assert news.params["start_time"] == "09:30"
+    assert news.params["entry_cutoff_time"] == "15:55"
     assert news.params["reward_risk"] >= 1.2
     assert strats["orb"].params["entry_cutoff_time"] == "13:30"
-    for strat in strats.values():
-        assert not strat.entry_window_ok(time(15, 45))
-        assert not strat.entry_window_ok(time(9, 32)) or strat.name == "gap_and_go"
+    assert strats["news_breakout"].entry_window_ok(time(15, 45))
+    assert strats["news_breakout"].entry_window_ok(time(9, 32))
+    assert not strats["orb"].entry_window_ok(time(15, 45))
 
 
 # --- news catalyst gate ------------------------------------------------------

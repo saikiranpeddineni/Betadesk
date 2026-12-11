@@ -109,7 +109,8 @@ def test_orb_crowding_yields_to_active_peers_but_not_idle(risk_config, open_cloc
     rm.participation.note_signal("trend_pullback")
     d2 = rm.evaluate_entry(_sig("orb", price, price - 2, price + 5, symbol="MSFT"),
                            _ctx(day_trades=26), bars, now=MID_SESSION)
-    assert not d2.approved and "allocation soft cap" in d2.reason
+    assert d2.approved, d2.reason  # no-halt: crowded ORB derisks, peers keep probe edge
+    assert d2.order.qty < d.order.qty
     # ...while the under-participating peer itself gets its probe trade.
     d3 = rm.evaluate_entry(_sig("rsi2_reversion", price, price - 2, price + 5,
                                 symbol="NVDA"),

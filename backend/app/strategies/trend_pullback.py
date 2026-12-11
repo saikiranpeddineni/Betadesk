@@ -23,7 +23,7 @@ ET = ZoneInfo("America/New_York")
 class TrendPullback(Strategy):
     name = "trend_pullback"
     hard_entry_start = time(10,15)
-    hard_entry_end = time(15,30)
+    hard_entry_end = time(15,55)
     description = "Buys pullbacks into the EMA20/50 value zone during established trends"
 
     is_breakout = False

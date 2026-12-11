@@ -139,7 +139,7 @@ def test_symbol_cooldown_escalates_on_repeat_losses(open_clock):
     assert rm.symbol_loss_streaks.get("MU", 0) == 0
 
 
-def test_entry_block_window_gates(open_clock):
+def test_entry_block_window_derisks(open_clock):
     from app.config import RiskConfig
     from app.risk.manager import RiskManager
 
@@ -150,8 +150,8 @@ def test_entry_block_window_gates(open_clock):
     sig = _mk_signal("momentum")
     d_in = rm.is_entry_permitted(sig, now=inside)
     d_out = rm.is_entry_permitted(sig, now=outside)
-    assert not d_in.approved and "blocked entry window" in d_in.reason
-    assert d_out.approved
+    assert d_in.approved and d_out.approved  # no-halt: window derisks only
+    assert rm.risk_appetite(None, sig, inside) < rm.risk_appetite(None, sig, outside)
 
 
 # --------------------------------------------------------------------------

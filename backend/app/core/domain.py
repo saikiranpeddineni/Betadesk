@@ -96,6 +96,11 @@ class Signal(BaseModel):
     # attribution and expectancy learning are measurable, not NULL.
     quality_multiplier: float | None = None
     predicted_peak: float | None = None
+    # No-halt dynamic sizing (2026-12-11): engine gates that used to block
+    # an entry (regime quarantine, midday chop, correlated-entry governor,
+    # failed-ticker quarantine) now scale size through this multiplier
+    # instead. 1.0 = full size; risk manager clamps to (0, 1].
+    dynamic_size_multiplier: float = 1.0
     # Execution-safety metadata propagated from scanner/quote (2026-12-11 sweep B).
     # None = unknown (never treated as permission or as a ban by itself).
     bid: float | None = None

@@ -142,7 +142,10 @@ def test_pending_entry_risk_counted():
     rm = make_rm(max_portfolio_heat_pct=0.25)  # $250 cap on $100k
     dec = rm.evaluate_entry(long_sig(), ctx(pending_orders=pending), bars(),
                             now=MID_SESSION)
-    assert not dec.approved and "heat" in dec.reason
+    # Soft heat cap: pending heat scales the entry down, never blocks it.
+    assert dec.approved, dec.reason
+    baseline = make_rm().evaluate_entry(long_sig(), ctx(), bars(), now=MID_SESSION)
+    assert dec.order.qty < baseline.order.qty
 
 
 def test_pending_notional_reserves_buying_power():
@@ -197,7 +200,7 @@ def test_symbol_daily_pnl_not_streak():
     assert "daily" not in dec.reason or dec.approved
 
 
-def test_symbol_daily_pnl_lockout_after_win_between_losses():
+def test_symbol_daily_pnl_derisk_after_win_between_losses():
     rm = make_rm(symbol_max_daily_losses=2, symbol_max_daily_loss_dollars=600.0)
     rm.on_trade_closed(_trade(-400.0), now=NOW)
     rm.on_trade_closed(_trade(50.0), now=NOW)   # win must not erase damage
@@ -208,7 +211,8 @@ def test_symbol_daily_pnl_lockout_after_win_between_losses():
     sig = Signal(symbol="MU", action=SignalAction.ENTER_LONG, confidence=0.7,
                  strategy="test", price=price, stop_loss=price - 2.0)
     dec = rm.evaluate_entry(sig, ctx(), b, now=MID_SESSION)
-    assert not dec.approved and "daily" in dec.reason
+    assert dec.approved, dec.reason  # no-halt: derisked, not locked out
+    assert rm.risk_appetite(ctx(), sig, MID_SESSION) < 1.0
 
 
 # ---- 3. stop geometry: R:R + sub-$1 rounding ----

@@ -21,8 +21,8 @@ ET = ZoneInfo("America/New_York")
 @register
 class NewsBreakout(Strategy):
     name = "news_breakout"
-    hard_entry_start = time(9,45)
-    hard_entry_end = time(15,30)
+    hard_entry_start = time(9,30)
+    hard_entry_end = time(15,55)
     description = "Trades SHOCK events on massive volume spikes (News/Earnings)"
     enabled_by_default = True
 

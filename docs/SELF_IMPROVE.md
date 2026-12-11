@@ -155,3 +155,51 @@ shadows and history are preserved.
   plugged into candidate scoring.
 - No UI panel yet; status is available via the engine status payload
   and logs (`self_improve` source).
+
+## No-halt dynamic risk appetite (2026-12-11)
+
+Sai's directive: *"I don't need any halts. Bot shouldn't stop trading at
+any point. It should dynamically decide what to trade."*
+
+There are no automatic halts anymore. Daily loss, drawdown, losing
+streaks (global / strategy / symbol), former cooldown and quarantine
+windows, symbol daily P&L/loss/trade counts, profit-target/giveback
+protection, time-of-day windows (opening, midday, late session), regime
+quarantine, midday chop, correlated-entry bursts and nominal capacity
+overflow (open positions, trades/day, portfolio/same-direction heat,
+sector count, unresolved losing positions, allocation crowding) all feed
+one continuous **risk-appetite multiplier** in
+`RiskManager.appetite_breakdown()` plus soft-capacity pressure factors.
+Size scales down toward `risk_appetite_floor` (0.30x) under stress —
+never to zero — overflow capacity is reserved for top-expectancy setups
+(confidence >= `soft_capacity_min_confidence` or learned quality >= 1.0),
+and the expectancy engine shifts allocation toward currently-best
+strategy x direction x time buckets. Appetite recovers automatically as
+P&L/expectancy improves; `check_halts()` only updates the snapshot and
+always returns `None`.
+
+The only hard stops left are mechanical: market closed (including
+premarket when disabled), the EOD flatten window (day-trading mandate —
+kept; revisit with Sai if overnight holding is ever wanted),
+exchange-halted / non-shortable symbols, broker-rejection cooldown for
+that symbol, insufficient buying power, unhedged-position emergency
+protection, PDT law on small live accounts, and Sai's manual kill switch
+(`RiskManager.set_manual_kill_switch`). Legacy persisted automatic halts
+are ignored on restore so a stopped bot can never resurrect.
+
+Risk note: with no daily-loss/drawdown halt, a bad day now bleeds at
+floor size instead of stopping. The floor, expectancy learning and
+peak harvesting are the protection; paper-test and watch episode
+expectancy, Monday/ORB-long P&L and capture ratio before any live size.
+
+### EOD flatten + shadow overnight sleeve
+
+Sai confirmed closing everything at market close. At EOD flatten,
+strong winners (cur_r >= 1R) are recorded by
+`core/overnight_shadow.py` as hypothetical overnight candidates and
+scored next session (next-open proxy, next-day last, overnight MFE/MAE,
+all incremental R vs the flatten exit), persisted in DB settings and
+exposed in engine status as `overnight_shadow`. No position is ever held
+overnight; the data exists so a future overnight sleeve can be judged
+on evidence (promotion would still need Sai's approval, like any
+code/rule change).

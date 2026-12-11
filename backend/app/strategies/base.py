@@ -135,8 +135,8 @@ class Strategy(ABC):
     # Hard ET entry window: preset/DB params may narrow it, never widen it.
     # 09:30-09:45 was the toxic bucket in the DB forensic; entries after
     # 15:30 run into the 15:55 flatten with no time to work.
-    hard_entry_start: dt_time = dt_time(9, 45)
-    hard_entry_end: dt_time = dt_time(15, 30)
+    hard_entry_start: dt_time = dt_time(9, 30)
+    hard_entry_end: dt_time = dt_time(15, 55)
     min_reward_risk: float = 1.2
     # =============================================================================
     # [MODIFIED 2026-10-12]: Calibrate Strategy Default ML Threshold to 0.48

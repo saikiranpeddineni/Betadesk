@@ -26,7 +26,7 @@ ET = ZoneInfo("America/New_York")
 class GapAndGo(Strategy):
     name = "gap_and_go"
     hard_entry_start = time(9,30)
-    hard_entry_end = time(15,30)
+    hard_entry_end = time(15,55)
     description = "Pre-market catalyst continuation (Gap & Go)"
 
     # =============================================================================

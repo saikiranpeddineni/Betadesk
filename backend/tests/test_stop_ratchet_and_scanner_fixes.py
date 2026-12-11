@@ -316,8 +316,8 @@ async def test_alpaca_submit_reports_non_shortable_asset_without_stop_retry(monk
     assert "cannot be sold short" in log.error.call_args.args[1]
 
 
-def test_risk_manager_enforces_min_dollar_risk_floor(open_clock):
-    """Verify that RiskManager rejects setups where caps reduce total dollar risk below min_dollar_risk floor."""
+def test_risk_manager_allows_exploration_size_below_min_risk(open_clock):
+    """No-halt: derisked exploration size below min_dollar_risk still trades."""
     from app.config import RiskConfig
     from app.core.domain import Signal, SignalAction
     from app.risk.manager import AccountContext, RiskManager
@@ -356,8 +356,8 @@ def test_risk_manager_enforces_min_dollar_risk_floor(open_clock):
         is_paper=True,
     )
     decision = rm.evaluate_entry(sig, ctx, bars, now=MID_SESSION)
-    assert not decision.approved
-    assert "below minimum viable trade floor" in decision.reason
+    assert decision.approved, decision.reason
+    assert decision.order.qty >= 1
 
     # 2. Fully viable setup: AAPL with $2.50 stop distance.
     # Dollar risk = min(90000 * 0.0075 = 675, 750) = 675.
@@ -462,11 +462,11 @@ def test_engine_trail_incubation_and_proof():
 
 
 @pytest.mark.asyncio
-async def test_cross_strategy_ticker_memory_blocks_reentry():
-    """Verify that a stock incurring a loss is gated across other strategies."""
+async def test_cross_strategy_ticker_memory_derisks_reentry():
+    """No-halt: a stock incurring a loss derisks across strategies, never blocks."""
     from app.core.domain import OrderSide, Position, Regime, Signal, SignalAction, utcnow
     from app.core.engine import TradingEngine
-    from unittest.mock import MagicMock
+    from unittest.mock import AsyncMock, MagicMock
 
     eng = object.__new__(TradingEngine)
     eng._session_ticker_losses = {
@@ -483,6 +483,15 @@ async def test_cross_strategy_ticker_memory_blocks_reentry():
     eng.risk = MagicMock()
     eng.clock = MagicMock(session_date=lambda now: "2026-09-23")
     eng._note_entry_results = MagicMock()
+    eng.risk.config.symbol_quarantine_minutes = 60
+    eng.risk.config.symbol_cooldown_minutes = 30
+    eng.risk.config.max_correlated_entries_per_window = 2
+    eng.risk.evaluate_entry = MagicMock(
+        return_value=SimpleNamespace(approved=False, reason="test", order=None))
+    eng._build_entry_ctx = AsyncMock(return_value=SimpleNamespace(equity=100_000.0))
+    eng.gemini_council = None
+    eng._recent_entries = []
+
 
     # Incoming signal from a DIFFERENT strategy (e.g. orb) with normal confidence (0.60)
     sig_low_conf = Signal(
@@ -498,10 +507,11 @@ async def test_cross_strategy_ticker_memory_blocks_reentry():
     df_dummy = pd.DataFrame({"close": [189.99]})
     await eng._handle_entries("MRNA", [sig_low_conf], df_dummy, Regime.TREND_UP, utcnow())
 
-    # Risk manager evaluate_entry must NOT have been called because cross-strategy gate blocked it!
-    eng.risk.evaluate_entry.assert_not_called()
+    # Entry reaches risk sizing, derisked by failed-ticker memory.
+    eng.risk.evaluate_entry.assert_called()
+    assert sig_low_conf.dynamic_size_multiplier < 1.0
 
-    # When loss_count reaches 2, even high confidence must be quarantined
+    # loss_count 2: high confidence also trades, derisked harder
     eng._session_ticker_losses["MRNA"]["loss_count"] = 2
     sig_high_conf = Signal(
         symbol="MRNA",
@@ -513,7 +523,8 @@ async def test_cross_strategy_ticker_memory_blocks_reentry():
     )
     eng.pipeline.process = MagicMock(return_value=([sig_high_conf], []))
     await eng._handle_entries("MRNA", [sig_high_conf], df_dummy, Regime.TREND_UP, utcnow())
-    eng.risk.evaluate_entry.assert_not_called()
+    assert eng.risk.evaluate_entry.call_count == 2
+    assert sig_high_conf.dynamic_size_multiplier <= 0.55
 
 
 @pytest.mark.asyncio

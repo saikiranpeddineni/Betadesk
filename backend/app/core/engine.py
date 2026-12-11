@@ -175,14 +175,10 @@ class TradingEngine:
         # init previously overwrote start_time=09:30 / cutoffs=15:58 for
         # every strategy, silently defeating preset windows (loss-logic
         # wiring bug: configured cutoffs never took effect live).
+        # No-halt: preset strategy windows stand as configured (former
+        # forced ORB/gap cutoffs + lunch block removed); time-of-day
+        # quality is handled by appetite/expectancy derisking.
         for s in self.strategies:
-            _caps = {"orb": "11:00", "gap_and_go": "11:30"}
-            if s.name in _caps:
-                for _key in ("entry_cutoff_time", "end_time"):
-                    if s.params.get(_key):
-                        s.params[_key] = min(str(s.params[_key]), _caps[s.name])
-            if "block_lunch" in s.params:
-                s.params["block_lunch"] = True
             s._clamp_params()
         # All-strategies participation (2026-12-11): per-strategy entry
         # windows/params from the preset are respected as-is. The old loop
@@ -252,6 +248,15 @@ class TradingEngine:
         self._last_midday_intel_ts: float = 0.0
         # [(ts, symbol, direction)] rolling window tracking for correlated-entry governance
         self._recent_entries: list[tuple[datetime, str, str]] = []
+        # Shadow-only overnight candidates (EOD flatten stays; no real
+        # overnight holding -- evidence for a possible future sleeve).
+        from app.core.overnight_shadow import OvernightShadowTracker
+        self.overnight_shadow = OvernightShadowTracker()
+        try:
+            self.overnight_shadow.load_state(
+                db.get_setting("overnight_shadow", mode=settings.mode))
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("engine", f"overnight shadow state load failed: {exc}")
 
     @property
     def recent_orders(self) -> deque[Order]:
@@ -324,7 +329,11 @@ class TradingEngine:
         if self.state == EngineState.RUNNING:
             raise RuntimeError("Engine is already running")
         if self.state == EngineState.HALTED:
-            raise RuntimeError("Engine is halted by the risk kill switch -- reset the halt first")
+            # Legacy halted state: automatic halts no longer exist, so
+            # only Sai's manual kill switch can keep the engine stopped.
+            if getattr(getattr(self, "risk", None), "manual_kill_switch", False):
+                raise RuntimeError("Manual kill switch is on -- turn it off first")
+            self.state = EngineState.STOPPED
         mode = (mode or self.mode).lower()
         if mode not in ("demo", "paper", "live"):
             raise ValueError(f"Unknown mode {mode!r}")
@@ -1815,38 +1824,12 @@ class TradingEngine:
             pending_unknown=pending_unknown,
         )
         # =============================================================================
-        halt = self.risk.check_halts(ctx, now=now)
-        if halt == "hard":
-            await self._flatten_with_retry("max drawdown kill switch")
-            await self._drain_fills(now)
-            self.state = EngineState.HALTED
-            positions = await self.broker.positions()
-            self.insights.on_risk_event(
-                "Kill switch tripped", self.risk.hard_halt_reason, severity="danger"
-            )
-            self.publish("status", self.status())
-        elif halt == "daily":
-            reason = getattr(self.risk, "daily_halt_reason", "") or ""
-            if "profit" in reason.lower():
-                await self._flatten_with_retry(reason)
-                await self._drain_fills(now)
-                positions = await self.broker.positions()
-                self.insights.on_risk_event(
-                    "Daily profit locked",
-                    f"Preserving gains: {reason}.",
-                    severity="warning",
-                )
-            # else: daily-loss halt flatten decommissioned (master);
-            # entries are gated in risk, positions keep their stops.
-
-        # 3b. Halted but still holding (flatten failed earlier): keep retrying.
-        if (self.risk.hard_halted or self.risk.daily_halted) and positions and halt is None:
-            applog.error("engine",
-                         f"Halt active but {len(positions)} position(s) still open -- retrying flatten")
-            await self._flatten_with_retry(
-                self.risk.hard_halt_reason or self.risk.daily_halt_reason or "halt flatten retry")
-            await self._drain_fills(now)
-            positions = await self.broker.positions()
+        # No-halt dynamic mode (2026-12-11): check_halts only updates
+        # the risk-appetite snapshot -- losses/drawdown/profit giveback
+        # derisk sizing, they never flatten or stop the bot. The only
+        # flatten paths left are EOD (below), Sai's manual flatten, and
+        # unhedged-position emergency protection.
+        self.risk.check_halts(ctx, now=now)
 
         # 4. end-of-day flatten
         if (
@@ -1886,6 +1869,20 @@ class TradingEngine:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             applog.info("engine", "End-of-day window -- Cancel-Before-Close quiescence, then verified flatten")
+            try:
+                _cands = self.overnight_shadow.record_eod(
+                    positions, session, now=now,
+                    peak_r_by_symbol=getattr(self, "_peak_r", {}))
+                self.overnight_shadow.finalize_before(session)
+                if _cands:
+                    applog.info(
+                        "engine",
+                        f"Overnight shadow: recorded {len(_cands)} strong winner(s) "
+                        "as hypothetical overnight candidates (flattening anyway)")
+                self.db.set_setting("overnight_shadow",
+                                    self.overnight_shadow.to_state(), mode=self.mode)
+            except Exception as exc:  # noqa: BLE001 - flatten must still run
+                applog.warning("engine", f"overnight shadow record failed: {exc}")
             try:
                 # Step a: cancel resting bracket/OTO/entry legs first
                 _cancel = getattr(self.broker, "cancel_all", None) or getattr(self.broker, "cancel_orders", None)
@@ -2510,6 +2507,13 @@ class TradingEngine:
             self.publish("insight", self.insights.on_regime_change(symbol, regime, details).model_dump(mode="json"))
 
         session = self.clock.session_date(now)
+        try:
+            if self.overnight_shadow.observe(
+                    symbol, float(df.iloc[-1]["close"]), session, now=now):
+                self.db.set_setting("overnight_shadow",
+                                    self.overnight_shadow.to_state(), mode=self.mode)
+        except Exception:  # noqa: BLE001 - telemetry must never break trading
+            pass
         sma20 = self._daily_sma20.get(symbol.upper())
         mover = self._mover_meta.get(symbol.upper(), {})
         change_pct = mover.get("change_pct", 0.0)
@@ -2714,20 +2718,21 @@ class TradingEngine:
         valid_entries = []
         for sig in entries:
             if regime_engine.is_strategy_quarantined(sig.strategy, macro_regime):
+                # No-halt: regime-unfit strategy derisks, never quarantined.
+                sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, 0.50)
                 applog.info(
                     "engine",
-                    f"{symbol}: gating new {sig.strategy} entry -- strategy quarantined in {macro_regime} to preserve capital"
+                    f"{symbol}: derisking {sig.strategy} entry 0.50x -- regime-unfit in {macro_regime} (no quarantine)"
                 )
-                continue
             # Symbol vs. Tape Concordance Gate:
             if macro_regime == "BEAR_TREND" and sig.action == SignalAction.ENTER_LONG and sig.strategy in ("orb", "gap_and_go", "momentum"):
                 rvol = getattr(sctx, "mover_rvol", 1.0) or 1.0
                 if rvol < 2.5:
+                    sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, 0.60)
                     applog.info(
                         "engine",
-                        f"{symbol}: gating new long {sig.strategy} entry in macro BEAR_TREND (rvol={rvol:.2f} < 2.5) -- preserving capital against tape drain"
+                        f"{symbol}: derisking long {sig.strategy} entry 0.60x in macro BEAR_TREND (rvol={rvol:.2f} < 2.5)"
                     )
-                    continue
 
             # =============================================================================
             # [MODIFIED 2026-11-18]: Calibrated Sideways Chop Breakout Decoupling Gate (Trader-Entry / Trader-Risk)
@@ -3310,12 +3315,14 @@ class TradingEngine:
             is_institutional_breakout = vol_z >= 0.8
             # =============================================================================
             if is_midday_chop and not is_institutional_breakout:
+                # No-halt: midday chop derisks, never suppresses.
+                for _sig in entries:
+                    _sig.dynamic_size_multiplier = min(_sig.dynamic_size_multiplier, 0.60)
                 applog.info(
                     "engine",
-                    f"{symbol}: suppressing low-volume entry during Midday Chop ({now_et.strftime('%H:%M')} ET, vol_z {vol_z:.1f} < 1.0, {range_count}/{total_reg} names range-bound) to preserve capital",
+                    f"{symbol}: derisking entry 0.60x during Midday Chop ({now_et.strftime('%H:%M')} ET, vol_z {vol_z:.1f}, {range_count}/{total_reg} names range-bound)",
                 )
-            else:
-                await self._handle_entries(symbol, entries, df, regime, now)
+            await self._handle_entries(symbol, entries, df, regime, now)
             # =============================================================================
         # =============================================================================
 
@@ -3567,10 +3574,12 @@ class TradingEngine:
                         except (TypeError, ValueError):
                             quarantine_min = 0.0
                         if quarantine_min > 0 and elapsed < quarantine_min:
-                            reason = f"Cross-strategy ticker quarantine: {sym_key} has {loss_count} losses today -- locked out for {quarantine_min:.0f}m ({elapsed:.0f}m elapsed) to eliminate chop"
-                            applog.warning("engine", reason)
-                            self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                            continue
+                            # No-halt: decaying symbol derisk, others trade.
+                            _f = 0.50 + 0.50 * (elapsed / quarantine_min)
+                            sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, _f)
+                            applog.warning(
+                                "engine",
+                                f"Cross-strategy ticker derisk: {sym_key} has {loss_count} losses today -- sizing {_f:.2f}x ({elapsed:.0f}m/{quarantine_min:.0f}m)")
                     if last_loss is not None:
                         elapsed = (now - last_loss).total_seconds() / 60.0
                         # Check structural level invalidation memory (within 30m, same side, within 0.35% of failed level)
@@ -3581,10 +3590,10 @@ class TradingEngine:
                             if sig_side == failed_side:
                                 price_dist_pct = abs(sig.price - float(failed_entry)) / float(failed_entry) if float(failed_entry) > 0 else 1.0
                                 if price_dist_pct < 0.0035:
-                                    reason = f"Structural level invalidated by prior session loss: {sym_key} failed at ${float(failed_entry):.2f} ({elapsed:.0f}m ago) -- re-entry at same level blocked"
-                                    applog.info("engine", f"{sym_key}: {reason}")
-                                    self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                                    continue
+                                    sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, 0.50)
+                                    applog.info(
+                                        "engine",
+                                        f"{sym_key}: derisking 0.50x -- re-entry near failed level ${float(failed_entry):.2f} ({elapsed:.0f}m ago)")
 
                         cooldown_val = getattr(getattr(self.risk, "config", None), "symbol_cooldown_minutes", 0)
                         try:
@@ -3592,10 +3601,11 @@ class TradingEngine:
                         except (TypeError, ValueError):
                             cooldown_threshold = 0.0
                         if cooldown_threshold > 0 and elapsed < cooldown_threshold:
-                            reason = f"Cross-strategy failed-ticker gate: {sym_key} lost ${abs(loss_info['total_loss']):.2f} earlier. In cooling period ({elapsed:.0f}m / {cooldown_threshold:.0f}m) -- re-entry blocked across all strategies"
-                            applog.info("engine", f"{sym_key}: {reason}")
-                            self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                            continue
+                            _f = 0.55 + 0.45 * (elapsed / cooldown_threshold)
+                            sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, _f)
+                            applog.info(
+                                "engine",
+                                f"{sym_key}: failed-ticker derisk {_f:.2f}x ({elapsed:.0f}m/{cooldown_threshold:.0f}m cooling)")
             # =============================================================================
             # [MODIFIED 2026-10-14]: Correlated-Entry Governor (P0-4 / Finding 3.1)
             # ORIGINAL INTENT: Evaluated signals independently per ticker, allowing correlated
@@ -3700,10 +3710,11 @@ class TradingEngine:
                     unhedged_same_dir.append(e)
 
             if len(unhedged_same_dir) >= max_correlated:
-                reason = f"Correlated entry governor: {len(unhedged_same_dir)} unhedged {direction_str} entries already active in last 5m (cap: {max_correlated}) -- holding fire"
-                applog.info("engine", f"{sym_key}: {reason}")
-                self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                continue
+                # No-halt: correlated burst derisks instead of holding fire.
+                sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, 0.60)
+                applog.info(
+                    "engine",
+                    f"{sym_key}: correlated-entry derisk 0.60x ({len(unhedged_same_dir)} unhedged {direction_str} entries in last 5m, nominal {max_correlated})")
             # =============================================================================
 
             ctx = await self._build_entry_ctx(now=now)
@@ -6787,6 +6798,8 @@ class TradingEngine:
             "participation": (self.risk.participation.summary(
                 [s.name for s in self.strategies if s.enabled]) if self.risk else None),
             "shadow": (self.pipeline.shadow_book.summary() if getattr(self,"pipeline",None) else None),
+            "overnight_shadow": (self.overnight_shadow.summary()
+                                 if getattr(self, "overnight_shadow", None) else None),
         }
 
     # ------------------------------------------------------------------
@@ -6796,8 +6809,8 @@ class TradingEngine:
     async def manual_order(self, req: OrderRequest) -> Order:
         if self.state != EngineState.RUNNING or self.broker is None:
             raise RuntimeError("Engine is not running")
-        if self.risk and self.risk.hard_halted:
-            raise RuntimeError("Hard halt active -- reset the kill switch first")
+        if self.risk and getattr(self.risk, "manual_kill_switch", False):
+            raise RuntimeError("Manual kill switch active -- turn it off first")
         req.strategy = "manual"
         order = await self.broker.submit(req)
         self.recent_orders.appendleft(order)

@@ -58,7 +58,7 @@ def test_preset_is_paper_and_tightened():
     assert {"orb", "bear_momentum", "gap_and_go"} <= set(enabled)
 
 
-def test_portfolio_heat_cap_blocks_correlated_stack(risk_config, open_clock, bars):
+def test_portfolio_heat_soft_cap_scales_correlated_stack(risk_config, open_clock, bars):
     risk_config.max_open_positions = 20
     risk_config.max_portfolio_heat_pct = 2.0
     risk_config.max_same_direction_heat_pct = 1.2
@@ -66,9 +66,10 @@ def test_portfolio_heat_cap_blocks_correlated_stack(risk_config, open_clock, bar
     # Existing long with $1,500 remaining stop risk (1.5% of equity).
     pos = Position(symbol="MSFT", qty=500, avg_entry_price=100, market_price=100,
                    stop_loss=97.0)
+    baseline = rm.evaluate_entry(_signal(), _ctx(), bars, now=MID_SESSION)
     decision = rm.evaluate_entry(_signal(), _ctx([pos]), bars, now=MID_SESSION)
-    assert not decision.approved
-    assert "heat cap" in decision.reason
+    assert decision.approved, decision.reason  # soft cap: sized down, not blocked
+    assert decision.order.qty < baseline.order.qty
 
 
 def test_breakeven_trailed_position_adds_no_heat(risk_config, open_clock, bars):

@@ -22,7 +22,7 @@ ET = ZoneInfo("America/New_York")
 class VwapReversion(Strategy):
     name = "vwap_reversion"  # Keeping internal name same so settings still match
     hard_entry_start = time(9,50)
-    hard_entry_end = time(15,30)
+    hard_entry_end = time(15,55)
     description = "Trades REVERSAL events from extreme displacements."
     # =============================================================================
     # [MODIFIED 2026-10-14]: Normalize R:R and Risk Parameters (P1-16)

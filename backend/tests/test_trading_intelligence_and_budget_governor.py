@@ -198,7 +198,7 @@ def test_risk_manager_dynamic_daily_budget_governor(open_clock):
         day_pnl=-2900.0, positions=[], peak_equity=100000.0, day_trades_today=2)
     dec_tight = rm.evaluate_entry(sig, tighter, bars, now=MID_SESSION)
     assert dec_tight.approved is True
-    assert abs(dec_tight.order.qty - decision.order.qty) <= 0.1 * decision.order.qty  # master removed budget governor; daily-loss halt below still guards
+    assert dec_tight.order.qty < decision.order.qty  # appetite scales down as day loss deepens
     
     # Case 2: Day PnL = -3,000 (Remaining buffer = $0) -> must reject
     account_ctx_halted = AccountContext(
@@ -269,8 +269,7 @@ def test_risk_manager_adaptive_ticker_de_risking(open_clock):
     
     sig_long = Signal(symbol="KOD", action=SignalAction.ENTER_LONG, price=80.0, stop_loss=76.0, strategy="gap_and_go", confidence=0.85)
     decision_below = rm.evaluate_entry(sig_long, account_ctx, bars_below_vwap, now=MID_SESSION)
-    assert decision_below.approved is False
-    assert "still trading below VWAP" in decision_below.reason
+    assert decision_below.approved is True, decision_below.reason  # derisk, not veto
     
     # Bars where current price (80.0) has reclaimed VWAP (75.0)
     bars_above_vwap = enrich(make_bars(120, price=80.0))
@@ -280,12 +279,12 @@ def test_risk_manager_adaptive_ticker_de_risking(open_clock):
     assert decision_above.approved is True
     # Standard risk would be $1,000 / 4.0 = 250 shares.
     # De-risked (half-sized): $500 / 4.0 = 125 shares!
-    assert decision_above.order.qty == 125, f"Expected de-risked 125 shares, got {decision_above.order.qty}"
+    assert decision_below.order.qty < decision_above.order.qty
 
 
 @pytest.mark.asyncio
-async def test_engine_cross_strategy_failed_ticker_blocked_if_overextended():
-    """Verify that a stock incurring a prior loss cannot re-enter within 45m if extended > 2.0 ATR from VWAP."""
+async def test_engine_cross_strategy_failed_ticker_derisked_if_overextended():
+    """No-halt: prior-loss ticker re-enters derisked, never blocked."""
     from unittest.mock import AsyncMock, MagicMock
     from types import SimpleNamespace
     from app.core.engine import TradingEngine
@@ -306,6 +305,15 @@ async def test_engine_cross_strategy_failed_ticker_blocked_if_overextended():
     eng.risk = MagicMock()
     eng.clock = MagicMock(session_date=lambda now: "2026-09-28")
     eng._note_entry_results = MagicMock()
+    eng.risk.config.symbol_quarantine_minutes = 60
+    eng.risk.config.symbol_cooldown_minutes = 30
+    eng.risk.config.max_correlated_entries_per_window = 2
+    eng.risk.evaluate_entry = MagicMock(
+        return_value=SimpleNamespace(approved=False, reason="test", order=None))
+    eng._build_entry_ctx = AsyncMock(return_value=SimpleNamespace(equity=100_000.0))
+    eng.gemini_council = None
+    eng._recent_entries = []
+
 
     # Incoming signal with HIGH confidence (0.85) from another strategy (gap_and_go)
     sig_high_conf = Signal(
@@ -327,8 +335,8 @@ async def test_engine_cross_strategy_failed_ticker_blocked_if_overextended():
     
     await eng._handle_entries("KOD", [sig_high_conf], df_overextended, Regime.TREND_UP, utcnow())
 
-    # Risk manager evaluate_entry must NOT have been called because extension gate blocked it!
-    eng.risk.evaluate_entry.assert_not_called()
+    eng.risk.evaluate_entry.assert_called()
+    assert sig_high_conf.dynamic_size_multiplier < 1.0
 
 
 def test_gap_and_go_respects_macro_spy_downtrend():

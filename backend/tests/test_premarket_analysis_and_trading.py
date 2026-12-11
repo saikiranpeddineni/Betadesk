@@ -449,9 +449,8 @@ def test_risk_manager_ai_size_multiplier():
 # =============================================================================
 # [ADDED 2026-10-07]: Regression Tests for Protective Safeguards 1, 2, & 3
 # -----------------------------------------------------------------------------
-def test_opening_auction_uncrossing_blackout():
-    """Safeguard 1: First 5 minutes of regular market hours (09:30-09:35 ET) are strictly
-    blacked out against ALL entries with zero exemptions to eliminate opening cross traps."""
+def test_opening_auction_window_derisks():
+    """No-halt: first 5 minutes derisk hardest (0.45x appetite) but never black out."""
     clock = MarketClock()
     cfg = RiskConfig(entry_block_windows="09:30-09:45")
     rm = RiskManager(cfg, clock)
@@ -467,11 +466,10 @@ def test_opening_auction_uncrossing_blackout():
         ai_confidence=0.90,
     )
 
-    # 09:32 ET (13:32 UTC) -> inside opening auction uncrossing blackout -> MUST BE REJECTED
     now_0932 = datetime(2026, 10, 7, 13, 32, tzinfo=UTC)
     d1 = rm.is_entry_permitted(catalyst_sig, now=now_0932)
-    assert not d1.approved
-    assert "opening auction uncrossing blackout" in d1.reason
+    assert d1.approved
+    assert rm.risk_appetite(None, catalyst_sig, now_0932) <= 0.45
 
     # 09:35 ET (13:35 UTC) -> outside uncrossing blackout -> Gemini catalyst EXEMPTION PERMITTED
     now_0935 = datetime(2026, 10, 7, 13, 35, tzinfo=UTC)

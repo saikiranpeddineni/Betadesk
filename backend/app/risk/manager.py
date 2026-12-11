@@ -1,17 +1,23 @@
 """Risk manager -- every order passes through here before reaching a broker.
 
-Capital preservation rules, in evaluation order:
+NO-HALT dynamic decision-making (Sai directive, 2026-12-11): the bot
+never stops trading by rule. Daily loss, drawdown, losing streaks,
+cooldowns, profit giveback, time-of-day windows and nominal capacity
+overflow (positions / trades / heat / sector) feed a continuous
+risk-appetite scaler that sizes entries down toward the exploration
+floor and reserves overflow capacity for top-expectancy setups, while
+the expectancy engine shifts allocation toward currently-best
+strategy x direction x time buckets. Appetite recovers automatically
+as P&L / expectancy improves. The ONLY hard stops left are mechanical:
+market closed (incl. premarket when disabled and the EOD flatten
+window), exchange-halted / non-shortable symbol, broker rejection
+cooldown for that symbol (non-shortable / insufficient buying power),
+insufficient buying power, unhedged-position emergency protection in
+the engine, PDT law on small live accounts, and Sai's manual kill
+switch. EOD flatten is kept (day-trading mandate).
 
-1. kill switches: hard halt (max drawdown) and daily halt (max daily loss)
-2. loss-streak cooldown (global, per-strategy, per-symbol)
-3. session windows: entries blocked near the close; flatten window enforced
-4. exposure: max open positions, one position per symbol, per-position cap
-5. pending order dedup: block if order already in-flight for this symbol
-6. instrument quality: minimum price and liquidity
-7. PDT protection for small live accounts (rolling 5-day window)
-8. stop/take-profit geometry validation
-9. ATR/stop-based position sizing -- risk a fixed % of equity per trade
-10. Optional limit order support (entry_order_type = "limit")
+Evaluation order: mechanical gates, instrument quality, geometry,
+expectancy/quality sizing x risk appetite x soft-capacity pressure.
 """
 
 from __future__ import annotations
@@ -183,8 +189,13 @@ class RiskManager:
         self._config = config
         # =============================================================================
         self.clock = clock
+        # Legacy halt flags kept for API/UI compatibility; they are never
+        # set by automatic rules anymore (no-halt directive). The only
+        # hard stop is Sai's manual kill switch below.
         self.hard_halted: bool = False
         self.hard_halt_reason: str = ""
+        self.manual_kill_switch: bool = False
+        self.manual_kill_reason: str = ""
         self.daily_halted: bool = False
         self.daily_halt_date: date | None = None
         self.daily_halt_reason: str = ""
@@ -206,6 +217,11 @@ class RiskManager:
         # Cumulative session profits per symbol to protect banked winners from lunch churn
         self.symbol_daily_profits: dict[str, float] = {}
         self._session_peak_pnl: float = 0.0
+        # Latest account snapshot for risk-appetite computation when a
+        # caller evaluates without a fresh AccountContext.
+        self._appetite_ctx: dict = {}
+        self._last_appetite: float = 1.0
+        self._last_appetite_reasons: list[str] = []
         self._pdt_warned = False
         self._blocked_windows: list[tuple[time, time]] | None = None
         # Learning expectancy engine: sizes by proven edge, recovers as
@@ -351,8 +367,10 @@ class RiskManager:
             "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
             "symbol_cooldowns": {sym: ts.isoformat() for sym, ts in self.symbol_cooldowns.items()},
             "strategy_cooldowns": {s: ts.isoformat() for s, ts in self.strategy_cooldowns.items()},
-            "hard_halted": self.hard_halted,
-            "hard_halt_reason": self.hard_halt_reason,
+            "hard_halted": False,
+            "hard_halt_reason": "",
+            "manual_kill_switch": self.manual_kill_switch,
+            "manual_kill_reason": self.manual_kill_reason,
             # =============================================================================
             # [MODIFIED 2026-11-06]: Permanently disable daily_halted in persisted state
             # ORIGINAL INTENT: Saved self.daily_halted into risk checkpoint.
@@ -424,8 +442,15 @@ class RiskManager:
             now_dt = datetime.now(UTC)
 
         # Persistent safety halts survive across sessions until manually reset
-        self.hard_halted = bool(data.get("hard_halted", False))
-        self.hard_halt_reason = data.get("hard_halt_reason", "")
+        # No-halt: a legacy persisted automatic hard halt must never
+        # resurrect a stopped bot. Only Sai's manual kill switch persists.
+        if data.get("hard_halted"):
+            applog.warning("risk", "ignoring legacy persisted hard halt "
+                           "(no-halt dynamic mode); trading continues derisked")
+        self.hard_halted = False
+        self.hard_halt_reason = ""
+        self.manual_kill_switch = bool(data.get("manual_kill_switch", False))
+        self.manual_kill_reason = str(data.get("manual_kill_reason", "") or "")
         # =============================================================================
         # [MODIFIED 2026-11-06]: Disallow restoring daily_halted state
         # ORIGINAL INTENT: Restored daily_halted flag from persistent storage checkpoint.
@@ -755,14 +780,14 @@ class RiskManager:
                     minutes = max(quarantine_mins, escalated_mins)
                     applog.warning(
                         "risk",
-                        f"TICKER QUARANTINE: {symbol} has {streak} repeat losses (limit {max_symbol_losses}) "
-                        f"-- locking out ticker for {minutes} minutes to eliminate chop",
+                        f"TICKER DERISK: {symbol} has {streak} repeat losses (limit {max_symbol_losses}) "
+                        f"-- sizing this ticker down for {minutes} minutes while others trade",
                     )
                 else:
                     minutes = escalated_mins
                     applog.warning(
                         "risk",
-                        f"Loss on {symbol} (streak {streak}) -- cooling down this ticker for "
+                        f"Loss on {symbol} (streak {streak}) -- derisking this ticker for "
                         f"{minutes} minutes",
                     )
                 self.symbol_cooldowns[symbol] = now_dt + timedelta(minutes=minutes)
@@ -772,8 +797,8 @@ class RiskManager:
                 self.cooldown_until = now_dt + timedelta(minutes=self.config.cooldown_minutes)
                 applog.warning(
                     "risk",
-                    f"{self.consecutive_losses} consecutive losses -- pausing new entries "
-                    f"for {self.config.cooldown_minutes} minutes",
+                    f"{self.consecutive_losses} consecutive losses -- risk appetite "
+                    f"derisked for {self.config.cooldown_minutes} minutes (bot keeps trading smaller)",
                 )
             # Per-strategy consecutive loss tracking
             current_losses = self.strategy_consecutive_losses.get(strategy, 0) + 1
@@ -784,7 +809,7 @@ class RiskManager:
                 applog.warning(
                     "risk",
                     f"Strategy '{strategy}' has {current_losses} consecutive losses -- "
-                    f"pausing for {self.config.strategy_cooldown_minutes} minutes",
+                    f"derisking it for {self.config.strategy_cooldown_minutes} minutes; other strategies carry on",
                 )
         else:
             # =============================================================================
@@ -894,422 +919,205 @@ class RiskManager:
     #     applog.warning("risk", "Hard halt manually reset -- trading re-enabled")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    def set_manual_kill_switch(self, on: bool, reason: str = "") -> None:
+        """Sai's manual kill switch -- the ONLY hard stop by design."""
+        self.manual_kill_switch = bool(on)
+        self.manual_kill_reason = reason if on else ""
+        applog.warning("risk", f"Manual kill switch {'ON' if on else 'OFF'}"
+                       + (f": {reason}" if reason else ""))
+
     def reset_hard_halt(self) -> None:
+        # Legacy API: clears the manual kill switch (automatic halts no
+        # longer exist).
         self.hard_halted = False
         self.hard_halt_reason = ""
-        applog.warning("risk", "Hard halt manually reset -- trading re-enabled")
+        self.manual_kill_switch = False
+        self.manual_kill_reason = ""
+        applog.warning("risk", "Manual kill switch reset -- trading re-enabled")
 
     def reset_daily_halt(self, current_day_pnl: float = 0.0) -> None:
         self.daily_halted = False
         self.daily_halt_date = None
         self.daily_halt_reason = ""
         self._session_peak_pnl = max(0.0, current_day_pnl)
-        applog.warning("risk", f"Daily session halt manually reset -- trading re-enabled (peak PnL baseline: ${self._session_peak_pnl:,.2f})")
-    # ==============================================================================
 
-    # ---- halt checks (engine calls every tick) ----
+    # ---- no-halt dynamic risk appetite -----------------------------------
+    def _cooldown_factor(self, until, configured_minutes, max_derisk, now) -> float:
+        """Decaying derisk while a former cooldown window runs: deepest at
+        the start, recovering linearly to 1.0 as the window elapses."""
+        if until is None:
+            return 1.0
+        remaining = (_aware(until) - _aware(now)).total_seconds() / 60.0
+        if remaining <= 0:
+            return 1.0
+        total = float(configured_minutes or 0) or remaining
+        frac = max(0.0, min(1.0, remaining / total))
+        return 1.0 - max_derisk * frac
+
+    def risk_appetite(self, ctx: AccountContext | None = None,
+                      signal: Signal | None = None,
+                      now: datetime | None = None) -> float:
+        return self.appetite_breakdown(ctx, signal, now)[0]
+
+    def appetite_breakdown(self, ctx: AccountContext | None = None,
+                           signal: Signal | None = None,
+                           now: datetime | None = None) -> tuple[float, list[str]]:
+        """Continuous risk-appetite multiplier in [floor, 1.0].
+
+        Every former halt/block is a factor here: daily loss vs the old
+        daily-loss limit, drawdown vs the old kill-switch threshold,
+        global/strategy/symbol loss streaks and cooldown windows, symbol
+        daily P&L/losses/trades, profit-target/giveback protection, and
+        time-of-day priors (opening window, midday, late session). The
+        product is floored at risk_appetite_floor -- size shrinks and
+        selection tightens under stress, but never reaches zero, and it
+        recovers automatically as P&L/expectancy improves.
+        """
+        cfg = self.config
+        if ctx is not None:
+            self._appetite_ctx = {
+                "equity": float(ctx.equity or 0.0),
+                "day_pnl": float(ctx.day_pnl or 0.0),
+                "session_start_equity": float(ctx.session_start_equity or 0.0),
+                "peak_equity": float(getattr(ctx, "session_peak_equity", 0.0)
+                                     or ctx.peak_equity or 0.0),
+            }
+            if ctx.day_pnl > self._session_peak_pnl:
+                self._session_peak_pnl = float(ctx.day_pnl)
+        snap = self._appetite_ctx or {}
+        equity = snap.get("equity", 0.0)
+        day_pnl = snap.get("day_pnl", 0.0)
+        start_eq = snap.get("session_start_equity", 0.0) or equity
+        peak_eq = snap.get("peak_equity", 0.0)
+        factors: list[tuple[str, float]] = []
+
+        if start_eq > 0 and day_pnl < 0:
+            loss_pct = -day_pnl / start_eq * 100.0
+            ref = float(getattr(cfg, "max_daily_loss_pct", 3.0) or 3.0)
+            factors.append((f"day loss {loss_pct:.2f}%",
+                            math.exp(-0.7 * loss_pct / ref)))
+        if peak_eq > 0 and equity > 0 and equity < peak_eq:
+            dd_pct = (peak_eq - equity) / peak_eq * 100.0
+            ref = float(getattr(cfg, "max_drawdown_pct", 15.0) or 15.0)
+            factors.append((f"drawdown {dd_pct:.1f}%",
+                            math.exp(-0.7 * dd_pct / ref)))
+        # Profit protection without a lock: past target / deep giveback
+        # from the session peak sizes down, winners keep running.
+        if getattr(cfg, "enable_daily_profit_lock", False) and start_eq > 0:
+            target_pct = float(getattr(cfg, "daily_profit_target_pct", 0.0) or 0.0)
+            if target_pct > 0 and day_pnl >= start_eq * target_pct / 100.0:
+                factors.append(("profit target banked", 0.85))
+            arm = min(start_eq * float(getattr(cfg, "daily_profit_lock_arm_pct", 0.75)) / 100.0,
+                      float(getattr(cfg, "daily_profit_lock_arm_dollars", 0.0) or 1e18))
+            if self._session_peak_pnl >= arm > 0:
+                floor_pnl = self._session_peak_pnl * (
+                    1.0 - float(getattr(cfg, "daily_profit_lock_giveback_pct", 35.0)) / 100.0)
+                if day_pnl <= floor_pnl:
+                    factors.append(("profit giveback", 0.65))
+        if self.consecutive_losses:
+            factors.append((f"{self.consecutive_losses} consecutive losses",
+                            0.93 ** min(self.consecutive_losses, 12)))
+        f = self._cooldown_factor(self.cooldown_until, cfg.cooldown_minutes, 0.45, now)
+        if f < 1.0:
+            factors.append(("loss-streak derisk window", f))
+
+        symbol = signal.symbol.upper() if signal is not None else None
+        strategy = (signal.strategy or "manual") if signal is not None else None
+        if strategy:
+            s_streak = self.strategy_consecutive_losses.get(strategy, 0)
+            if s_streak:
+                factors.append((f"strategy streak {s_streak}", 0.95 ** min(s_streak, 10)))
+            f = self._cooldown_factor(self.strategy_cooldowns.get(strategy),
+                                      cfg.strategy_cooldown_minutes, 0.40, now)
+            if f < 1.0:
+                factors.append(("strategy derisk window", f))
+        if symbol:
+            sym_streak = self.symbol_loss_streaks.get(symbol, 0)
+            if sym_streak:
+                factors.append((f"symbol streak {sym_streak}", 0.90 ** min(sym_streak, 8)))
+            f = self._cooldown_factor(
+                self.symbol_cooldowns.get(symbol),
+                max(cfg.symbol_cooldown_minutes,
+                    getattr(cfg, "symbol_quarantine_minutes", 0) or 0), 0.50, now)
+            if f < 1.0:
+                factors.append(("symbol derisk window", f))
+            sym_pnl = self.symbol_daily_pnl.get(symbol, 0.0)
+            dollar_limit = float(getattr(cfg, "symbol_max_daily_loss_dollars", 0.0) or 0.0)
+            if dollar_limit <= 0 and (getattr(cfg, "max_dollar_risk", 0.0) or 0) > 0:
+                dollar_limit = 2.0 * float(cfg.max_dollar_risk)
+            if dollar_limit > 0 and sym_pnl < 0:
+                factors.append((f"symbol day P&L ${sym_pnl:,.0f}",
+                                math.exp(-0.5 * min(3.0, -sym_pnl / dollar_limit))))
+            sym_losses = self.symbol_daily_loss_count.get(symbol, 0)
+            max_losses = int(getattr(cfg, "symbol_max_daily_losses", 2) or 2)
+            if sym_losses >= max_losses and sym_pnl < 0:
+                factors.append((f"symbol {sym_losses} losses today", 0.65))
+            sym_trades = self.symbol_daily_trades.get(symbol, 0)
+            max_trades = int(getattr(cfg, "symbol_max_daily_trades", 6) or 6)
+            if sym_trades >= max_trades:
+                factors.append((f"symbol {sym_trades} trades today",
+                                0.75 ** (sym_trades - max_trades + 1)))
+
+        # Time-of-day priors (former entry-block windows / midday gate /
+        # no-entry-before-close): derisk, never block.
+        now_dt = _aware(now)
+        local_t = now_dt.astimezone(ET).time()
+        if time(9, 30) <= local_t < time(9, 35):
+            factors.append(("opening auction window", 0.45))
+        elif any(st <= local_t <= et for st, et in self._blocked_entry_windows()):
+            catalyst = (
+                signal is not None
+                and getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
+                and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
+                and float(getattr(signal, "ai_confidence", 0.0) or 0.0) >= 0.70)
+            factors.append(("opening derisk window", 0.85 if catalyst else 0.60))
+        if time(11, 30) <= local_t <= time(13, 30):
+            if getattr(cfg, "midday_liquidity_gate", False):
+                min_conf = float(getattr(cfg, "midday_min_confidence", 0.5) or 0.5)
+                conf = float(getattr(signal, "confidence", 0.5) or 0.5) if signal else 0.5
+                factors.append(("midday liquidity lull",
+                                0.85 if conf >= min_conf else 0.55))
+            if symbol and self.symbol_daily_profits.get(symbol, 0.0) >= 100.0:
+                factors.append(("banked-winner midday protection", 0.60))
+        no_entry = int(getattr(cfg, "no_entry_minutes_before_close", 0) or 0)
+        if no_entry > 0 and not getattr(self.clock, "always_open", False):
+            mins_left = self.clock.minutes_to_close(now_dt)
+            if 0 < mins_left <= no_entry:
+                # Scale 0.75 -> 0.45 as the close approaches; the EOD
+                # flatten window itself remains mechanical.
+                factors.append(("late session",
+                                0.45 + 0.30 * (mins_left / no_entry)))
+
+        appetite = 1.0
+        for _, f in factors:
+            appetite *= max(0.05, min(1.0, f))
+        floor = float(getattr(cfg, "risk_appetite_floor", 0.30) or 0.30)
+        appetite = max(floor, min(1.0, appetite))
+        reasons = [f"{name} x{f:.2f}" for name, f in factors if f < 0.999]
+        self._last_appetite = appetite
+        self._last_appetite_reasons = reasons
+        return appetite, reasons
 
     def check_halts(self, ctx: AccountContext, now: datetime | None = None) -> str | None:
-        """Returns 'daily' or 'hard' when a halt newly trips this tick."""
-        # =============================================================================
-        # [MODIFIED 2026-10-14]: Evaluate Drawdown Halt against Session Peak Equity (P0-7 / Finding 5.1)
-        # ORIGINAL INTENT: Evaluated max_drawdown_pct strictly against all-time ctx.peak_equity.
-        # REASON FOR CHANGE: Stale all-time peaks from weeks/months prior caused normal intraday
-        # market action to trigger false hard halts on engine startup. Evaluating against
-        # session_peak_equity isolates intraday pullbacks while falling back to peak_equity.
-        # SAFE ROLLBACK: Original code preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if not self.hard_halted and ctx.peak_equity > 0:
-        #     dd_pct = (ctx.peak_equity - ctx.equity) / ctx.peak_equity * 100.0
-        #     if dd_pct >= self.config.max_drawdown_pct:
-        #         self.hard_halted = True
-        #         self.hard_halt_reason = (
-        #             f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}%"
-        #         )
-        #         applog.error("risk", f"KILL SWITCH: {self.hard_halt_reason}")
-        #         return "hard"
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        ref_peak = getattr(ctx, "session_peak_equity", 0.0) or ctx.peak_equity
-        if not self.hard_halted and ref_peak > 0:
-            dd_pct = (ref_peak - ctx.equity) / ref_peak * 100.0
-            if dd_pct >= self.config.max_drawdown_pct:
-                self.hard_halted = True
-                self.hard_halt_reason = (
-                    f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}% (session peak: ${ref_peak:,.2f})"
-                )
-                applog.error("risk", f"KILL SWITCH: {self.hard_halt_reason}")
-                return "hard"
-        # =============================================================================
-        # =============================================================================
-        # [MODIFIED 2026-11-06]: Fully Disable Session Loss and Profit Lock Halts
-        # ORIGINAL INTENT: Halted trading when loss_pct >= max_daily_loss_pct or when profit target / giveback triggered.
-        # REASON FOR CHANGE: User directive ("I see the issue again - remove this code fully, i dont need this halt").
-        # The bot must continue trading without session-level halts or midday flattenings.
-        # SAFE ROLLBACK: Previous halt logic preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        #         if not self.daily_halted and ctx.session_start_equity > 0:
-        #             loss_pct = -ctx.day_pnl / ctx.session_start_equity * 100.0
-        #             if loss_pct >= self.config.max_daily_loss_pct:
-        #                 self.daily_halted = True
-        #                 self.daily_halt_date = self.clock.session_date(now)
-        #                 self.daily_halt_reason = f"Daily loss limit hit: day loss {loss_pct:.2f}% >= {self.config.max_daily_loss_pct}%"
-        #                 applog.error(
-        #                     "risk",
-        #                     f"DAILY HALT: day loss {loss_pct:.2f}% >= {self.config.max_daily_loss_pct}% "
-        #                     "-- flattening and stopping for the session",
-        #                 )
-        #                 return "daily"
-        # 
-        #             # =============================================================================
-        #             # [MODIFIED 2026-10-07]: High-Watermark Daily Profit Lock with Dollar & Percent Arming
-        #             # ORIGINAL INTENT: Required session_start_equity * (arm_pct / 100.0) where arm_pct=2.0% ($2,000).
-        #             # On 2026-10-06, day peaked at $1,200 (+4R) and decayed to $500 because 2.0% ($2,000) never armed.
-        #             # REASON FOR CHANGE: Support daily_profit_lock_arm_dollars (default $750 / +2.5R) so profit lock
-        #             # arms once +2.5R is reached, and locks >= 75% of peak gains on giveback pullbacks.
-        #             # SAFE ROLLBACK: Original arming logic preserved below.
-        #             # -----------------------------------------------------------------------------
-        #             # [PREVIOUS CODE - PRESERVED]:
-        #             # if getattr(self.config, "enable_daily_profit_lock", True):
-        #             #     if ctx.day_pnl > self._session_peak_pnl:
-        #             #         self._session_peak_pnl = ctx.day_pnl
-        #             #
-        #             #     arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 2.0)
-        #             #     arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-        #             #     if self._session_peak_pnl >= arm_dollar:
-        #             #         giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-        #             #         giveback_mult = giveback_pct / 100.0
-        #             #         floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #             #         if ctx.day_pnl <= floor:
-        #             #             self.daily_halted = True
-        #             #             self.daily_halt_date = self.clock.session_date(now)
-        #             #             applog.warning(
-        #             #                 "risk",
-        #             #                 f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #             #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #             #             )
-        #             #             return "daily"
-        #             # -----------------------------------------------------------------------------
-        #             # =============================================================================
-        #             # [MODIFIED 2026-10-13]: Default enable_daily_profit_lock to False per 51cb247
-        #             # ORIGINAL INTENT: Defaulted to True, shutting down trading midday after reaching $750 peak.
-        #             # REASON FOR CHANGE: In 51cb247 baseline, trading ran across all sessions without artificial profit ceilings.
-        #             # SAFE ROLLBACK: Previous line preserved below as comment.
-        #             # -----------------------------------------------------------------------------
-        #             # [PREVIOUS CODE - PRESERVED]:
-        #             # if getattr(self.config, "enable_daily_profit_lock", True):
-        #             # -----------------------------------------------------------------------------
-        #             # =============================================================================
-        #             # [MODIFIED 2026-10-16]: Support Daily Target Profit Lock (Min 2.0% Goal)
-        #             # ORIGINAL INTENT: Only supported trailing giveback after arming threshold.
-        #             # REASON FOR CHANGE: When user specifies a daily profit target (e.g. min 2.0% / $2,000 on $100k),
-        #             # once session profit meets the target (+ $50 buffer to absorb exit spread/slippage,
-        #             # ensuring settled PnL never breaches below $2,000.00), bank and protect the target immediately.
-        #             # SAFE ROLLBACK: Previous lines preserved below.
-        #             # -----------------------------------------------------------------------------
-        #             # [PREVIOUS CODE - PRESERVED]:
-        #             # if getattr(self.config, "enable_daily_profit_lock", False):
-        #             #     if ctx.day_pnl > self._session_peak_pnl:
-        #             #         self._session_peak_pnl = ctx.day_pnl
-        #             #     arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
-        #             #     arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
-        #             #     arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-        #             #     if arm_dollars_cap > 0:
-        #             #         arm_dollar = min(arm_dollar, arm_dollars_cap)
-        #             #     if self._session_peak_pnl >= arm_dollar:
-        #             #         giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-        #             #         giveback_mult = giveback_pct / 100.0
-        #             #         floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #             #         if ctx.day_pnl <= floor:
-        #             #             self.daily_halted = True
-        #             #             self.daily_halt_date = self.clock.session_date(now)
-        #             #             self.daily_halt_reason = (
-        #             #                 f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #             #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #             #             )
-        #             #             applog.warning(
-        #             #                 "risk",
-        #             #                 f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #             #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #             #             )
-        #             #             return "daily"
-        #             # -----------------------------------------------------------------------------
-        #             # =============================================================================
-        #             # [MODIFIED 2026-10-16]: Guard Daily Target Profit Lock with target_pct > 0.0 check
-        #             # ORIGINAL INTENT: Evaluated target_pnl with hardcoded fallback of 2.0 and added $50.00 buffer.
-        #             # REASON FOR CHANGE: If daily_profit_target_pct is configured as 0.0 (disabled), calculating
-        #             # target_pnl as $50.00 caused any positive PnL to prematurely trip daily target lock.
-        #             # SAFE ROLLBACK: Previous lines preserved below.
-        #             # -----------------------------------------------------------------------------
-        #             # [PREVIOUS CODE - PRESERVED]:
-        #             # if getattr(self.config, "enable_daily_profit_lock", True):
-        #             #     # Daily Target Profit Lock:
-        #             #     target_pnl = ctx.session_start_equity * (getattr(self.config, "daily_profit_target_pct", 2.0) / 100.0) + 50.0
-        #             #     if ctx.day_pnl >= target_pnl:
-        #             #         self.daily_halted = True
-        #             #         self.daily_halt_date = self.clock.session_date(now)
-        #             #         self.daily_halt_reason = (
-        #             #             f"Min 2% Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
-        #             #         )
-        #             #         applog.warning(
-        #             #             "risk",
-        #             #             f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) "
-        #             #             "-- flattening and locking target for the session",
-        #             #         )
-        #             #         return "daily"
-        #             # -----------------------------------------------------------------------------
-        #             # [NEW CODE]:
-        #             if getattr(self.config, "enable_daily_profit_lock", True):
-        #                 # Daily Target Profit Lock:
-        #                 target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-        #                 if target_pct > 0.0:
-        #                     target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
-        #                     if ctx.day_pnl >= target_pnl:
-        #                         self.daily_halted = True
-        #                         self.daily_halt_date = self.clock.session_date(now)
-        #                         self.daily_halt_reason = (
-        #                             f"Min 2% Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
-        #                         )
-        #                         applog.warning(
-        #                             "risk",
-        #                             f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) "
-        #                             "-- flattening and locking target for the session",
-        #                         )
-        #                         return "daily"
-        #             # =============================================================================
-        # 
-        #                 if ctx.day_pnl > self._session_peak_pnl:
-        #                     self._session_peak_pnl = ctx.day_pnl
-        # 
-        #                 arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
-        #                 arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
-        #                 arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-        #                 if arm_dollars_cap > 0:
-        #                     arm_dollar = min(arm_dollar, arm_dollars_cap)
-        # 
-        #                 # =============================================================================
-        #                 # [MODIFIED 2026-10-15]: Harmonize Trailing Giveback with Daily Profit Target Lock
-        #                 # ORIGINAL INTENT: Arm giveback lock at arm_dollar ($750/$1500), halting if PnL drops below floor.
-        #                 # REASON FOR CHANGE: If daily_profit_target_pct is enabled (e.g. 2.0% / $2,000), arming
-        #                 # giveback on a sub-target peak (e.g. $1,500) and halting at $786 permanently ends
-        #                 # the day before the bot can reach the user's min 2% target. Trailing giveback should
-        #                 # only halt if target is reached or if daily_profit_target_pct is disabled (<= 0.0).
-        #                 # SAFE ROLLBACK: Preserved below.
-        #                 # -----------------------------------------------------------------------------
-        #                 # [PREVIOUS CODE - PRESERVED]:
-        #                 # if self._session_peak_pnl >= arm_dollar:
-        #                 #     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-        #                 #     giveback_mult = giveback_pct / 100.0
-        #                 #     floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #                 #     if ctx.day_pnl <= floor:
-        #                 #         self.daily_halted = True
-        #                 #         self.daily_halt_date = self.clock.session_date(now)
-        #                 #         self.daily_halt_reason = (
-        #                 #             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #                 #         )
-        #                 #         applog.warning(
-        #                 #             "risk",
-        #                 #             f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #                 #         )
-        #                 #         return "daily"
-        #                 # -----------------------------------------------------------------------------
-        #                 # =============================================================================
-        #                 # [MODIFIED 2026-11-06]: Universal Trailing Giveback & Banked Profit Protection
-        #                 # ORIGINAL INTENT: Gated giveback floor check behind target_pct <= 0.0.
-        #                 # REASON FOR CHANGE: When daily_profit_target_pct is configured (> 0, e.g. 2.5%), gating behind
-        #                 # target_pct <= 0.0 completely disabled trailing giveback. On Nov 5, when bot reached a peak of
-        #                 # +$3,372 realized / +$4,356 total equity, zero giveback protection engaged, allowing a full giveback
-        #                 # down to +$658. Arming trailing giveback whenever session peak >= arm_dollar ($1,000 / $1,500)
-        #                 # ensures banked gains are permanently secured once reached.
-        #                 # SAFE ROLLBACK: Previous condition preserved below as comments.
-        #                 # -----------------------------------------------------------------------------
-        #                 # [PREVIOUS CODE - PRESERVED]:
-        #                 # target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-        #                 # if target_pct <= 0.0 and self._session_peak_pnl >= arm_dollar:
-        #                 #     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-        #                 #     giveback_mult = giveback_pct / 100.0
-        #                 #     floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #                 #     if ctx.day_pnl <= floor:
-        #                 #         self.daily_halted = True
-        #                 #         self.daily_halt_date = self.clock.session_date(now)
-        #                 #         self.daily_halt_reason = (
-        #                 #             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #                 #         )
-        #                 #         return "daily"
-        #                 # -----------------------------------------------------------------------------
-        #                 # =============================================================================
-        #                 # [MODIFIED 2026-11-06]: Target-Harmonized Universal Trailing Giveback
-        #                 # ORIGINAL INTENT: Armed giveback whenever session peak >= arm_dollar ($1,000).
-        #                 # REASON FOR CHANGE: When daily_profit_target_pct > 0.0 (e.g. 2.5% / $2,156), arming giveback
-        #                 # at just $1,000 (+1.15%) and halting at $794 prematurely freezes the session at +$693,
-        #                 # preventing the bot from continuing trades to reach its 2.5% target.
-        #                 # Harmonizing: arm giveback if session peak >= target_pnl (when target_pct > 0),
-        #                 # or >= arm_dollar (when target_pct <= 0). This preserves post-target protection
-        #                 # (locking in peaks like +$3,372 well above target) while preventing premature sub-target shutdowns.
-        #                 # SAFE ROLLBACK: Previous universal check preserved below as comments.
-        #                 # -----------------------------------------------------------------------------
-        #                 # [PREVIOUS CODE - PRESERVED]:
-        #                 # if self._session_peak_pnl >= arm_dollar:
-        #                 #     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 35.0)
-        #                 #     giveback_mult = giveback_pct / 100.0
-        #                 #     floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #                 #     if ctx.day_pnl <= floor:
-        #                 #         self.daily_halted = True
-        #                 #         self.daily_halt_date = self.clock.session_date(now)
-        #                 #         self.daily_halt_reason = (
-        #                 #             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #                 #         )
-        #                 #         applog.warning(
-        #                 #             "risk",
-        #                 #             f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #                 #         )
-        #                 #         return "daily"
-        #                 # -----------------------------------------------------------------------------
-        #                 # [NEW CODE]:
-        #                 effective_arm = target_pnl if (target_pct > 0.0) else arm_dollar
-        #                 if self._session_peak_pnl >= effective_arm:
-        #                     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 35.0)
-        #                     giveback_mult = giveback_pct / 100.0
-        #                     floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #                     if ctx.day_pnl <= floor:
-        #                         self.daily_halted = True
-        #                         self.daily_halt_date = self.clock.session_date(now)
-        #                         self.daily_halt_reason = (
-        #                             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #                         )
-        #                         applog.warning(
-        #                             "risk",
-        #                             f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #                         )
-        #                         return "daily"
-        #                 # =============================================================================
-        #             # =============================================================================
-        # =============================================================================
-        # [MODIFIED 2026-11-10]: Re-enable Universal Trailing Profit Lock Protection
-        # ORIGINAL INTENT: Commented out all daily session halts and profit locks per user directive,
-        # tracking only _session_peak_pnl without triggering trading halts.
-        # REASON FOR CHANGE: Live trading over the past 5 sessions proved that without a trailing
-        # giveback floor, morning peaks (+ $3,372 on Nov 5, + $1,402 on Nov 10) were severely diluted
-        # or flipped negative (-$246 on Nov 9). Activating trailing giveback when enable_daily_profit_lock=True
-        # locks in banked gains once arm threshold or target is achieved.
-        # SAFE ROLLBACK: Previous unhalted tracking preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # # Track session peak pnl for analytics/reporting without triggering trading halts
-        # if ctx.day_pnl > self._session_peak_pnl:
-        #     self._session_peak_pnl = ctx.day_pnl
-        # return None
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        if ctx.day_pnl > self._session_peak_pnl:
-            self._session_peak_pnl = ctx.day_pnl
+        """No-halt: update the risk-appetite snapshot; NEVER trips a halt.
 
-        # =============================================================================
-        # [MODIFIED 2026-11-20]: Uncap Daily Profit Target to Allow Multi-Thousand Dollar Sessions
-        # ORIGINAL INTENT: When ctx.day_pnl >= target_pnl ($2,050.00), returned "daily" to halt trading.
-        # REASON FOR CHANGE: User directive: "dont lock Risk Gate Status DAILY TARGET LOCK Triggered
-        # Banked > $2,050.00, capital safely guarded. let the bot make 3k or 5k or 10k in a day".
-        # Capping profit at $2,050 arbitrarily cut off winners and prevented capturing afternoon runners.
-        # Banked profits continue to run freely; milestone is logged without terminating trading.
-        # SAFE ROLLBACK: Previous lines preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if getattr(self.config, "enable_daily_profit_lock", True):
-        #     target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-        #     if target_pct > 0.0:
-        #         target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
-        #         if ctx.day_pnl >= target_pnl:
-        #             self.daily_halted = False
-        #             self.daily_halt_date = self.clock.session_date(now)
-        #             self.daily_halt_reason = (
-        #                 f"Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
-        #             )
-        #             applog.warning(
-        #                 "risk",
-        #                 f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target",
-        #             )
-        #             return "daily"
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        if getattr(self.config, "enable_daily_profit_lock", False):
-            target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-            if target_pct > 0.0:
-                target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
-                if ctx.day_pnl >= target_pnl:
-                    applog.info(
-                        "risk",
-                        f"DAILY TARGET MILESTONE: Session banked ${ctx.day_pnl:,.2f} (Milestone: ${target_pnl:,.2f}) -- letting winners run uncapped",
-                    )
-        # =============================================================================
-
-            arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
-            arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
-            arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-            if arm_dollars_cap > 0:
-                arm_dollar = min(arm_dollar, arm_dollars_cap)
-
-            effective_arm = target_pnl if (target_pct > 0.0) else arm_dollar
-            if self._session_peak_pnl >= effective_arm:
-                giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 35.0)
-                giveback_mult = giveback_pct / 100.0
-                floor = self._session_peak_pnl * (1.0 - giveback_mult)
-                if ctx.day_pnl <= floor:
-                    # [MODIFIED 2026-11-11]: Permanently disable daily_halted per user invariant
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # self.daily_halted = True
-                    # [NEW CODE]:
-                    self.daily_halted = False
-                    self.daily_halt_date = self.clock.session_date(now)
-                    self.daily_halt_reason = (
-                        f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-                        f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-                    )
-                    applog.warning(
-                        "risk",
-                        f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-                        f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-                    )
-                    return "daily"
-        # =============================================================================
+        Kept under its legacy name for engine/API compatibility. Daily
+        loss, drawdown and profit giveback now only derisk sizing via
+        appetite_breakdown(). Always returns None.
+        """
+        appetite, reasons = self.appetite_breakdown(ctx, now=now)
+        bucket = round(appetite, 1)
+        if bucket != getattr(self, "_last_appetite_bucket", None):
+            self._last_appetite_bucket = bucket
+            if appetite < 0.99:
+                applog.warning(
+                    "risk",
+                    f"Risk appetite {appetite:.2f}x ({'; '.join(reasons)}) -- "
+                    "bot keeps trading smaller/pickier, no halt")
+            else:
+                applog.info("risk", "Risk appetite recovered to 1.00x")
         return None
 
-    # =============================================================================
-    # [MODIFIED 2026-11-03]: Timezone-Safe Cooldown Evaluation with Automatic Streak Decay
-    # ORIGINAL INTENT: Evaluated now < cooldown_until directly without timezone normalization.
-    # When cooldown expired, consecutive_losses was not reset, causing the very next loss to
-    # immediately trigger another cooldown pause.
-    # REASON FOR CHANGE: Timezone mismatch (naive vs aware) causes TypeErrors. Furthermore, once
-    # the timeout penalty is served, the streak must reset to 0 to prevent perpetual cooldown
-    # locking on subsequent single trades.
-    # SAFE ROLLBACK: Previous implementations preserved below as comments.
-    # -----------------------------------------------------------------------------
-    # [PREVIOUS CODE - PRESERVED]:
-    # def in_cooldown(self, now: datetime | None = None) -> bool:
-    #     now = now or datetime.now(UTC)
-    #     return self.cooldown_until is not None and now < self.cooldown_until
-    #
-    # def is_strategy_in_cooldown(self, strategy: str, now: datetime | None = None) -> bool:
-    #     """Check if a specific strategy is currently in its per-strategy cooldown."""
-    #     now = now or datetime.now(UTC)
-    #     cooldown_until = self.strategy_cooldowns.get(strategy)
-    #     return cooldown_until is not None and now < cooldown_until
-    #
-    # def is_symbol_in_cooldown(self, symbol: str, now: datetime | None = None) -> bool:
-    #     """Check if a specific symbol is currently in its per-symbol cooldown."""
-    #     now = now or datetime.now(UTC)
-    #     cooldown_until = self.symbol_cooldowns.get(symbol.upper())
-    #     return cooldown_until is not None and now < cooldown_until
-    # -----------------------------------------------------------------------------
-    # [NEW CODE]:
     def in_cooldown(self, now: datetime | None = None) -> bool:
         if self.cooldown_until is None:
             return False
@@ -1433,13 +1241,20 @@ class RiskManager:
         return self._blocked_windows
 
     def is_entry_permitted(self, signal: Signal, now: datetime | None = None) -> RiskDecision:
-        """Lightweight gate for halts, cooldowns, and time windows.
+        """Mechanical gates ONLY (no-halt directive).
 
-        Run before fetching market data so expensive data calls are skipped
-        when the entry is already blocked.
+        Former halts/cooldowns/entry-block windows/midday gates no longer
+        reject here -- they derisk via appetite_breakdown() during
+        sizing. What remains: Sai's manual kill switch, non-shortable
+        symbol, broker-rejection cooldown for that symbol, and market
+        closed (premarket when disabled, after close, EOD flatten
+        window).
         """
         cfg = self.config
         symbol = signal.symbol.upper()
+        if self.manual_kill_switch:
+            return RiskDecision(
+                False, f"manual kill switch active: {self.manual_kill_reason or 'set by Sai'}")
         if signal.action == SignalAction.ENTER_SHORT and symbol in NON_SHORTABLE_SYMBOLS:
             return RiskDecision(False, f"shortability guard: {symbol} is non-shortable/leveraged-inverse (log rejections)")
         if signal.action == SignalAction.ENTER_SHORT:
@@ -1457,238 +1272,17 @@ class RiskManager:
         _rej = self.rejection_block(symbol, signal.action == SignalAction.ENTER_SHORT, now)
         if _rej:
             return RiskDecision(False, _rej)
-        strategy = signal.strategy or "manual"
-
-        if self.hard_halted:
-            return RiskDecision(False, f"hard halt active: {self.hard_halt_reason}")
-        # =============================================================================
-        # [MODIFIED 2026-11-06]: Remove daily_halted gate from order verification
-        # ORIGINAL INTENT: Blocked all new trades if daily_halted was true.
-        # REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
-        # SAFE ROLLBACK: Previous gate preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if self.daily_halted:
-        #     return RiskDecision(False, "daily loss halt active")
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]: (daily_halted check bypassed per user directive)
-        # =============================================================================
-        if self.config.cooldown_minutes > 0 and self.in_cooldown(now):
-            return RiskDecision(False, "loss-streak cooldown active")
-        if self.config.strategy_cooldown_minutes > 0 and self.is_strategy_in_cooldown(strategy, now):
-            return RiskDecision(False, f"strategy '{strategy}' cooldown active")
-        if self.config.symbol_cooldown_minutes > 0 and self.is_symbol_in_cooldown(symbol, now):
-            return RiskDecision(False, f"ticker-specific cooldown active for {symbol}")
-        if now is not None or not getattr(self.clock, "always_open", False):
-            now_dt = now or datetime.now(UTC)
-            local_t = now_dt.astimezone(ET).time()
-            # =============================================================================
-            # [MODIFIED 2026-11-04]: Banked Winner Midday Rest Gate (11:30 - 13:30 ET)
-            # ORIGINAL INTENT: Allowed winning tickers to re-enter continuously throughout the session.
-            # REASON FOR CHANGE: Forensic audit proved tickers with massive morning wins (e.g. INTC +$313)
-            # re-entered during midday lunch chop (12:03 ET) and gave back all profits (-$293 loss).
-            # When a ticker has banked >= $100.00 profit, lock out re-entries during 11:30-13:30 ET lunch chop.
-            # SAFE ROLLBACK: Remove the check below.
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            # =============================================================================
-            # [MODIFIED 2026-11-05]: Calibrated Banked Winner Midday Continuation Bypass (Approach 2)
-            # ORIGINAL INTENT: Blanket locked out ANY re-entry for a symbol with banked_win >= 100 during 11:30-13:30 ET.
-            # REASON FOR CHANGE: While this protected Nov 4 INTC (-$293 lunch chop inside consolidation),
-            # it also blocked high-volume institutional continuation runners (IREN short +$625, NBIS short +$648)
-            # when price was breaking to a fresh expansion extreme with institutional volume.
-            # Midday lockout engages when banked_win >= 100 UNLESS the signal is a high-volume continuation (vol_z >= 0.8).
-            # SAFE ROLLBACK: Previous lines preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # banked_win = self.symbol_daily_profits.get(symbol, 0.0)
-            # if time(11, 30) <= local_t <= time(13, 30) and banked_win >= 100.0:
-            #     return RiskDecision(
-            #         False,
-            #         f"Banked winner protection: {symbol} has already banked +${banked_win:.2f} today -- midday re-entry during 11:30-13:30 ET lunch chop is locked out to protect daily gains",
-            #     )
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            banked_win = self.symbol_daily_profits.get(symbol, 0.0)
-            if time(11, 30) <= local_t <= time(13, 30) and banked_win >= 100.0:
-                # Extract vol_z from signal reason or attributes if available
-                vol_z = 0.0
-                if "vol_z" in (signal.reason or ""):
-                    try:
-                        import re
-                        m = re.search(r"vol_z\s*([+-]?\d+(?:\.\d+)?)", signal.reason)
-                        if m:
-                            vol_z = float(m.group(1))
-                    except Exception:
-                        vol_z = 0.0
-                is_continuation_runner = (vol_z >= 0.8) and (signal.confidence >= 0.70)
-                if not is_continuation_runner:
-                    return RiskDecision(
-                        False,
-                        f"Banked winner protection: {symbol} has banked +${banked_win:.2f} today -- midday re-entry during 11:30-13:30 ET locked out (vol_z {vol_z:.1f} < 0.8) to protect morning gains",
-                    )
-            # =============================================================================
-            # =============================================================================
-            for start_t, end_t in self._blocked_entry_windows():
-                if start_t <= local_t <= end_t:
-                    # =============================================================================
-                    # [MODIFIED 2026-10-06]: Allow Gemini-approved high-conviction catalysts during opening window
-                    # ORIGINAL INTENT: Unconditionally block ALL entries between start_t and end_t (e.g. 09:30-09:45 ET).
-                    # REASON FOR CHANGE: Real catalyst breakouts (like APUS z=3.15 rip) with verified Gemini approval
-                    # and LOW trap risk were blocked alongside opening noise.
-                    # SAFE ROLLBACK: Previous unconditional block preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # -----------------------------------------------------------------------------
-                    # =============================================================================
-                    # [MODIFIED 2026-10-07]: Premarket Catalyst Recognition in Opening Window Exemption
-                    # ORIGINAL INTENT: Only recognized "catalyst" or "shock" in signal reason.
-                    # REASON FOR CHANGE: Breakouts clearing PMH or breaking PML during the opening drive
-                    # are prime catalyst events; recognizing "pmh", "pml", "premarket" prevents false lockouts.
-                    # SAFE ROLLBACK: Original catalyst check preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # is_gemini_catalyst = (
-                    #     getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
-                    #     and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
-                    #     and float(getattr(signal, "ai_confidence", 0.0) or 0.0) >= 0.70
-                    #     and (
-                    #         signal.strategy in {"news_breakout", "gap_and_go", "orb"}
-                    #         or "catalyst" in str(signal.reason).lower()
-                    #         or "shock" in str(signal.reason).lower()
-                    #     )
-                    # )
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
-                    is_gemini_catalyst = (
-                        getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
-                        and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
-                        and float(getattr(signal, "ai_confidence", 0.0) or 0.0) >= 0.70
-                        and (
-                            signal.strategy in {"news_breakout", "gap_and_go", "orb"}
-                            or "catalyst" in str(signal.reason).lower()
-                            or "shock" in str(signal.reason).lower()
-                            or "pmh" in str(signal.reason).lower()
-                            or "pml" in str(signal.reason).lower()
-                            or "premarket" in str(signal.reason).lower()
-                        )
-                    )
-                    # =============================================================================
-                    # [MODIFIED 2026-10-13]: Replace Hardcoded 09:30-09:35 Auction Blackout with Premarket Analysis
-                    # ORIGINAL INTENT: Hardcoded 09:30-09:35 ET uncrossing blackout was added to prevent opening-bell
-                    # whips before premarket analysis was integrated into StrategyContext and GeminiCouncil.
-                    # REASON FOR CHANGE: With premarket analysis active (PMH, PML, PM VWAP, and PM volume),
-                    # opening auction setups are dynamically evaluated against true support/resistance rather than
-                    # blanket time gates. Rigid clock blocks killed premier ORB breakouts (e.g. MU +$1,510, MSFT +$150).
-                    # SAFE ROLLBACK: Previous uncrossing blackout logic is preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if time(9, 30) <= local_t < time(9, 35):
-                    #     return RiskDecision(
-                    #         False,
-                    #         f"inside opening auction uncrossing blackout (09:30-09:35 ET): no entries permitted during opening bell whip",
-                    #     )
-                    # if is_gemini_catalyst:
-                    #     applog.info(
-                    #         "risk",
-                    #         f"EXEMPTING {symbol} from opening blackout window {start_t}-{end_t} ET: "
-                    #         f"Gemini verified catalyst ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
-                    #         f"conf={signal.ai_confidence:.2f})"
-                    #     )
-                    # else:
-                    #     return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # -----------------------------------------------------------------------------
-                    # =============================================================================
-                    # [MODIFIED 2026-10-14]: Re-instate Strict Opening Auction Blackout (Audit Finding 3.1 & P0-1)
-                    # ORIGINAL INTENT: Allowed Gemini catalysts to enter even between 09:30-09:35 ET.
-                    # REASON FOR CHANGE: Opening 5 minutes (09:30-09:35 ET) are the uncrossing auction whip window.
-                    # No setup has edge during uncrossing; 09:30-09:35 must be strictly blacked out with zero exemptions.
-                    # From 09:35 onwards, verified Gemini catalysts are permitted to enter during the block window.
-                    # SAFE ROLLBACK: Previous lines preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if is_gemini_catalyst:
-                    #     applog.info(
-                    #         "risk",
-                    #         f"EXEMPTING {symbol} from opening window {start_t}-{end_t} ET: "
-                    #         f"premarket analysis verified setup ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
-                    #         f"conf={signal.ai_confidence:.2f})"
-                    #     )
-                    # else:
-                    #     return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
-                    if time(9, 30) <= local_t < time(9, 35):
-                        return RiskDecision(
-                            False,
-                            f"inside opening auction uncrossing blackout (09:30-09:35 ET): no entries permitted during opening bell whip",
-                        )
-                    if is_gemini_catalyst:
-                        applog.info(
-                            "risk",
-                            f"EXEMPTING {symbol} from opening window {start_t}-{end_t} ET: "
-                            f"premarket analysis verified setup ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
-                            f"conf={signal.ai_confidence:.2f})"
-                        )
-                    else:
-                        return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # =============================================================================
-
-        # =============================================================================
-        # [MODIFIED 2026-10-17]: Midday Adaptive Liquidity Gate (11:30 - 13:30 ET)
-        # ORIGINAL INTENT: Evaluated 11:30 to 13:00 ET with midday_min_confidence check.
-        # REASON FOR CHANGE: Forensic audit of Oct 14 and Oct 02 showed the 13:00-13:30 ET window suffered
-        # repeat whipsaws before institutional afternoon order flows arrived at 13:30 ET.
-        # Extending the adaptive gate to 13:30 ET eliminates midday false breakouts while preserving
-        # high-confidence setups.
-        # SAFE ROLLBACK: The original code is preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
-        # if getattr(cfg, "midday_liquidity_gate", False):
-        #     if time(11, 30) <= local_t <= time(13, 0):
-        #         min_conf = getattr(cfg, "midday_min_confidence", 0.50)
-        #         if signal.confidence < min_conf:
-        #             return RiskDecision(
-        #                 False,
-        #                 f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
-        #             )
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        if getattr(cfg, "midday_liquidity_gate", False):
-            if time(11, 30) <= local_t <= time(13, 30):
-                min_conf = getattr(cfg, "midday_min_confidence", 0.50)
-                if signal.confidence < min_conf:
-                    return RiskDecision(
-                        False,
-                        f"midday liquidity lull (11:30-13:30 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
-                    )
-        # =============================================================================
-
-        # =============================================================================
-        # [MODIFIED 2026-10-07]: Premarket Session Gating in Precheck
-        # ORIGINAL INTENT: If outside regular session (09:30-16:00 ET), unconditionally returned outside entry window.
-        # REASON FOR CHANGE: Support premarket trades when enable_premarket_trading is True,
-        # otherwise provide explicit premarket gating rejection reason.
-        # SAFE ROLLBACK: Original window check preserved below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if cfg.no_entry_minutes_before_close > 0 and not self.clock.in_entry_window(cfg.no_entry_minutes_before_close, now):
-        #     return RiskDecision(False, "outside entry window (market closed or too near close)")
-        # return RiskDecision(True, "permitted")
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
-        if self.clock.is_premarket(now) and not allow_pm:
-            return RiskDecision(False, "outside entry window (premarket trading disabled)")
-
-        if cfg.no_entry_minutes_before_close > 0 and not self.clock.in_entry_window(
-            cfg.no_entry_minutes_before_close, now, allow_premarket=allow_pm
-        ):
-            return RiskDecision(False, "outside entry window (market closed or too near close)")
+        if not getattr(self.clock, "always_open", False):
+            now_dt = _aware(now)
+            allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
+            if self.clock.is_premarket(now_dt) and not allow_pm:
+                return RiskDecision(False, "market closed for entries (premarket trading disabled)")
+            if not self.clock.is_open(now_dt, allow_premarket=allow_pm):
+                return RiskDecision(False, "market closed")
+            if self.should_flatten(now_dt):
+                return RiskDecision(
+                    False, "EOD flatten window (day-trading mandate; entries resume next session)")
         return RiskDecision(True, "permitted")
-        # =============================================================================
 
     def compute_effective_stop(
         self, signal: Signal, price: float, bars: pd.DataFrame
@@ -2036,6 +1630,11 @@ class RiskManager:
 
         cfg = self.config
         symbol = signal.symbol.upper()
+        # Soft-capacity pressure (no-halt): nominal caps append derisk
+        # factors here instead of rejecting; applied during sizing, with
+        # overflow capacity reserved for top-expectancy setups.
+        _overflow: list[tuple[str, float]] = []
+        _top_quality = True
 
         if getattr(ctx, "pending_unknown", False):
             return RiskDecision(False, "open-orders state unknown (broker query failed) -- entries fail closed")
@@ -2061,7 +1660,9 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if len(ctx.positions) >= cfg.max_open_positions:
-            return RiskDecision(False, f"max open positions ({cfg.max_open_positions}) reached")
+            _excess = len(ctx.positions) - cfg.max_open_positions + 1
+            _overflow.append((f"beyond nominal {cfg.max_open_positions} positions",
+                              0.65 ** _excess))
 
         # =============================================================================
         # [MODIFIED 2026-10-26]: SEC EDGAR 8-K Regulatory Hazard Guard (Dilution/Bankruptcy)
@@ -2085,10 +1686,7 @@ class RiskManager:
             vol_z = signal.metrics.get("vol_z", 0.0) if hasattr(signal, "metrics") and signal.metrics else 0.0
             conf = getattr(signal, "confidence", 0.0) or getattr(signal, "ai_confidence", 0.0) or 0.0
             if conf < 0.60 and vol_z < 0.5:
-                return RiskDecision(
-                    False,
-                    f"tiered capacity: slot {len(ctx.positions)+1} reserved for high-conviction catalysts (conf {conf:.2f} < 0.60, vol_z {vol_z:.1f} < 0.5)",
-                )
+                _overflow.append((f"tiered capacity slot {len(ctx.positions)+1}", 0.60))
         # =============================================================================
 
         # =============================================================================
@@ -2125,10 +1723,8 @@ class RiskManager:
         same_side_losing = [p for p in same_side_positions if (p.unrealized_pnl or 0.0) < -50.0]
         max_unresolved = getattr(cfg, "max_unresolved_directional_losses", 3)
         if len(same_side_losing) >= max_unresolved:
-            return RiskDecision(
-                False,
-                f"unresolved risk gate: already holding {len(same_side_losing)} meaningfully losing {sig_side} positions (<-$50 PnL, cap: {max_unresolved}) -- pyramiding blocked until existing trades recover or stop out",
-            )
+            _overflow.append(
+                (f"{len(same_side_losing)} losing {sig_side} positions open", 0.65))
         # =============================================================================
 
         # =============================================================================
@@ -2157,16 +1753,16 @@ class RiskManager:
             if max_sector_pos is not None and 0 < max_sector_pos < 90:
                 same_sector_count = sum(1 for p in ctx.positions if get_sector_etf(p.symbol) == sig_sector)
                 if same_sector_count >= max_sector_pos:
-                    return RiskDecision(
-                        False,
-                        f"sector correlation limit reached: {sig_sector} already has {same_sector_count} open positions (max {max_sector_pos})",
-                    )
+                    _overflow.append(
+                        (f"sector {sig_sector} at {same_sector_count} positions", 0.70))
         # =============================================================================
         # =============================================================================
 
         # 3b. Daily trade cap — hard ceiling regardless of capital remaining
         if ctx.day_trades_today >= cfg.max_daily_trades:
-            return RiskDecision(False, f"daily trade cap ({cfg.max_daily_trades}) reached")
+            _excess = ctx.day_trades_today - cfg.max_daily_trades + 1
+            _overflow.append((f"beyond nominal {cfg.max_daily_trades} trades/day",
+                              0.85 ** min(_excess, 10)))
 
         # =============================================================================
         # [MODIFIED 2026-10-20]: Strategy Specialization Gate (ORB Excluded Symbols)
@@ -2255,9 +1851,9 @@ class RiskManager:
             vwap_val = float(last_bar.get("vwap") or 0.0)
             if vwap_val > 0:
                 if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
-                    return RiskDecision(False, f"opening noise veto: long price below VWAP ({price:.2f} < {vwap_val:.2f})")
+                    _overflow.append(("opening long below VWAP", 0.60))
                 if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
-                    return RiskDecision(False, f"opening noise veto: short price above VWAP ({price:.2f} > {vwap_val:.2f})")
+                    _overflow.append(("opening short above VWAP", 0.60))
         # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-13]: Refine Anti-Squeeze Guard for Confirmed VWAP Fades
@@ -2608,10 +2204,10 @@ class RiskManager:
         if _reserved > 0 and _submitted >= PROBE_SLOTS_PER_STRATEGY and (
                 _submitted >= _soft_cap
                 or ctx.day_trades_today >= cfg.max_daily_trades - _reserved):
-            self.participation.note_gate_rejection(signal.strategy, "allocation soft cap")
-            return RiskDecision(False, f"allocation soft cap: {_strat} submitted {_submitted} today "
-                                       f"(soft cap {_soft_cap}); yielding {_reserved} reserved probe "
-                                       f"slot(s) to under-participating strategies")
+            # No-halt: crowded strategy yields size, not its right to
+            # trade; under-participating peers keep their probe advantage
+            # through allocation_multiplier / expectancy.
+            _overflow.append((f"allocation soft cap ({_strat} {_submitted} today)", 0.60))
 
         # 9. Fixed Dollar 1R Risk Parity with Dynamic Daily Budget Governor & Ticker De-Risking
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
@@ -2639,8 +2235,36 @@ class RiskManager:
                 _quality_mult = max(ALLOCATION_FLOOR, _quality_mult * 0.5)
         except Exception:
             pass
-        signal.quality_multiplier = round(_quality_mult, 3)
-        risk_amount *= _quality_mult
+        _appetite, _appetite_reasons = self.appetite_breakdown(ctx, signal, now)
+        _overflow_factor = 1.0
+        for _name, _f in _overflow:
+            _overflow_factor *= _f
+        _overflow_factor = max(float(getattr(cfg, "risk_appetite_floor", 0.30) or 0.30),
+                               _overflow_factor)
+        _dyn = float(getattr(signal, "dynamic_size_multiplier", 1.0) or 1.0)
+        _dyn = max(0.05, min(1.0, _dyn))
+        _top_quality = (
+            float(getattr(signal, "confidence", 0.0) or 0.0)
+            >= float(getattr(cfg, "soft_capacity_min_confidence", 0.65) or 0.65)
+            or _quality_mult >= 1.0)
+        if _overflow and not _top_quality:
+            return RiskDecision(
+                False,
+                "soft capacity: " + "; ".join(n for n, _ in _overflow)
+                + " -- overflow reserved for top-expectancy setups "
+                  "(dynamic selection; bot keeps evaluating other setups)")
+        if _appetite < 0.999 or _overflow or _dyn < 0.999:
+            applog.info(
+                "risk",
+                f"{symbol}: dynamic sizing appetite {_appetite:.2f}x"
+                + (f" ({'; '.join(_appetite_reasons)})" if _appetite_reasons else "")
+                + (f", soft-capacity {_overflow_factor:.2f}x "
+                   f"({'; '.join(n for n, _ in _overflow)})" if _overflow else "")
+                + (f", engine derisk {_dyn:.2f}x" if _dyn < 0.999 else ""))
+        signal.quality_multiplier = round(
+            _quality_mult * _appetite * _overflow_factor * _dyn, 3)
+        _size_factor = _appetite * _overflow_factor * _dyn
+        risk_amount *= _quality_mult * _size_factor
         max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
         # =============================================================================
         # [MODIFIED 2026-10-07]: 15% Execution Slippage Buffer on Dollar Risk Ceiling
@@ -2698,7 +2322,9 @@ class RiskManager:
 
         risk_amount = risk_amount * strat_edge_mult * conviction_mult
         if max_dollar_risk > 0:
-            slippage_buffered_risk = max_dollar_risk * 0.85 * strat_edge_mult * conviction_mult
+            # Cap scales with appetite too, else it masks the derisk.
+            slippage_buffered_risk = (max_dollar_risk * 0.85 * strat_edge_mult
+                                      * conviction_mult * _size_factor)
             risk_amount = min(risk_amount, slippage_buffered_risk)
         if _is_chop_scalp:
             risk_amount *= 0.5  # sub-1R geometry: half risk, tight target
@@ -2806,61 +2432,10 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
-        max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
-        # True daily P&L gate (not streak): lock only when the symbol is
-        # actually net-negative today by enough, or repeatedly losing AND
-        # net-negative. A win between losses no longer resets the damage;
-        # two scratches after a big win no longer lock a green symbol.
-        _sym_day_pnl = self.symbol_daily_pnl.get(symbol, 0.0)
-        _sym_loss_count = self.symbol_daily_loss_count.get(symbol, 0)
-        _dollar_limit = float(getattr(cfg, "symbol_max_daily_loss_dollars", 0.0) or 0.0)
-        if _dollar_limit <= 0 and max_dollar_risk > 0:
-            _dollar_limit = 2.0 * max_dollar_risk
-        if _dollar_limit > 0 and _sym_day_pnl <= -_dollar_limit:
-            return RiskDecision(
-                False,
-                f"{symbol} maximum daily loss limit: net daily P&L ${_sym_day_pnl:,.2f} "
-                f"<= -${_dollar_limit:,.2f} -- locked out for session",
-            )
-        if _sym_loss_count >= max_ticker_losses and _sym_day_pnl < 0:
-            return RiskDecision(
-                False,
-                f"{symbol} reached maximum daily losses ({_sym_loss_count} losses today, "
-                f"net daily P&L ${_sym_day_pnl:,.2f}; maximum daily loss limit "
-                f"{max_ticker_losses}) -- locked out for session",
-            )
-        # =============================================================================
-        # =============================================================================
-
-        symbol_daily_trades_count = self.symbol_daily_trades.get(symbol, 0)
-        max_ticker_trades = getattr(cfg, "symbol_max_daily_trades", 6)
-        if symbol_daily_trades_count >= max_ticker_trades:
-            return RiskDecision(
-                False,
-                f"{symbol} reached maximum daily trade limit ({symbol_daily_trades_count} trades today >= limit {max_ticker_trades}) -- locked out for session",
-            )
-        # =============================================================================
-        # =============================================================================
-        # [MODIFIED 2026-10-11]: Wire Repeat-Loss Risk Halving to cfg.enable_ticker_derisking
-        # ORIGINAL INTENT (2026-10-07): Unconditionally cut risk in half after a loss on the same ticker.
-        # PREVIOUS CHANGE (2026-10-09): Hard-removed 0.5x halving to prevent $20-$30 churn, but left
-        # enable_ticker_derisking field orphaned and broke regression test contract.
-        # REASON FOR CHANGE: Check cfg.enable_ticker_derisking. When False (default in production and .env),
-        # full planned sizing is maintained so re-entries don't produce tiny crumbs. When True,
-        # 0.5x de-risk cap is applied as configured.
-        # SAFE ROLLBACK: Remove the enable_ticker_derisking conditional check below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if symbol_losses >= 1:
-        #     if not bars.empty and "vwap" in bars.columns:
-        #         vwap_val = float(bars["vwap"].iloc[-1])
-        #         if pd.notna(vwap_val) and vwap_val > 0:
-        #             if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
-        #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading below VWAP ({price:.2f} < {vwap_val:.2f})")
-        #             if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
-        #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
+        # No-halt: symbol daily P&L / loss-count / trade-count former
+        # lockouts are appetite factors (see appetite_breakdown) -- the
+        # symbol sizes down and other symbols carry the flow; it is never
+        # locked out for the session.
         if symbol_losses >= 1:
             if getattr(cfg, "enable_ticker_derisking", False):
                 de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
@@ -2868,10 +2443,11 @@ class RiskManager:
             if not bars.empty and "vwap" in bars.columns:
                 vwap_val = float(bars["vwap"].iloc[-1])
                 if pd.notna(vwap_val) and vwap_val > 0:
-                    if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
-                        return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading below VWAP ({price:.2f} < {vwap_val:.2f})")
-                    if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
-                        return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
+                    if (signal.action == SignalAction.ENTER_LONG and price < vwap_val) or (
+                            signal.action == SignalAction.ENTER_SHORT and price > vwap_val):
+                        # Former re-entry veto -> derisk: thesis not yet
+                        # reclaimed, so this symbol trades smaller.
+                        risk_amount *= 0.65
         # =============================================================================
 
         # =============================================================================
@@ -2949,7 +2525,7 @@ class RiskManager:
             risk_amount = risk_amount * float(ai_mult)
         qty = int(risk_amount / stop_distance)
         # =============================================================================
-        max_notional = ctx.equity * cfg.max_position_pct / 100.0
+        max_notional = ctx.equity * cfg.max_position_pct / 100.0 * _size_factor
         # =============================================================================
         # [MODIFIED 2026-10-13]: Respect max_position_pct for Sub-$5 when Unconstrained
         # ORIGINAL INTENT: Capped sub-$5 stocks to max 10% of equity.
@@ -3166,17 +2742,38 @@ class RiskManager:
             _total_heat = sum(_open_risk(p) for p in ctx.positions) + _pend_total
             _dir_heat = (sum(_open_risk(p) for p in ctx.positions if p.side == sig_side)
                          + (_pend_long if sig_side == "long" else _pend_short))
-            if _heat_cap > 0 and _total_heat + actual_dollar_risk > ctx.equity * _heat_cap / 100.0:
-                return RiskDecision(False, f"portfolio heat cap: open stop risk ${_total_heat:,.0f} + new ${actual_dollar_risk:,.0f} exceeds {_heat_cap:g}% of equity")
-            if _dir_cap > 0 and _dir_heat + actual_dollar_risk > ctx.equity * _dir_cap / 100.0:
-                return RiskDecision(False, f"same-direction heat cap: {sig_side} stop risk ${_dir_heat:,.0f} + new ${actual_dollar_risk:,.0f} exceeds {_dir_cap:g}% of equity")
-        min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
-        effective_min_risk = min(min_dollar_risk, 15.0) if price < 5.0 else min_dollar_risk
-        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
-            return RiskDecision(
-                False,
-                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents small-dollar return churn",
-            )
+            # Soft heat caps (no-halt): scale the new entry down to the
+            # remaining nominal heat; if none remains, a top-expectancy
+            # setup still enters at exploration-floor size (bounded by
+            # buying power above), a weak one is dynamically skipped.
+            for _cap_pct, _heat, _label in (
+                    (_heat_cap, _total_heat, "portfolio"),
+                    (_dir_cap, _dir_heat, f"same-direction {sig_side}")):
+                if _cap_pct <= 0:
+                    continue
+                _cap_dollars = ctx.equity * _cap_pct / 100.0
+                if _heat + actual_dollar_risk <= _cap_dollars:
+                    continue
+                _remaining = _cap_dollars - _heat
+                if _remaining >= stop_distance:
+                    qty = max(1, int(_remaining / stop_distance))
+                elif _top_quality:
+                    qty = max(1, int(qty * float(
+                        getattr(cfg, "risk_appetite_floor", 0.30) or 0.30)))
+                else:
+                    return RiskDecision(
+                        False,
+                        f"soft {_label} heat cap: open stop risk ${_heat:,.0f} at "
+                        f"{_cap_pct:g}% of equity -- overflow reserved for "
+                        "top-expectancy setups (dynamic selection)")
+                actual_dollar_risk = round(qty * stop_distance, 2)
+                applog.info(
+                    "risk",
+                    f"{symbol}: soft {_label} heat cap -- sized down to "
+                    f"{qty} sh (${actual_dollar_risk:,.0f} stop risk)")
+        # No-halt: a derisked exploration-size trade below the old
+        # minimum-viable-risk floor still trades (>= 1 share, bounded by
+        # buying power); the floor no longer vetoes reduced-size entries.
         # =============================================================================
         # =============================================================================
 
@@ -3391,9 +2988,13 @@ class RiskManager:
 
     def status(self) -> dict:
         return {
-            "hard_halted": self.hard_halted,
-            "hard_halt_reason": self.hard_halt_reason,
+            "hard_halted": False,
+            "hard_halt_reason": "",
+            "manual_kill_switch": self.manual_kill_switch,
+            "manual_kill_reason": self.manual_kill_reason,
             "daily_halted": False,
+            "risk_appetite": round(self._last_appetite, 3),
+            "risk_appetite_reasons": list(self._last_appetite_reasons),
             "consecutive_losses": self.consecutive_losses,
             "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
             "config": self.config.model_dump(),

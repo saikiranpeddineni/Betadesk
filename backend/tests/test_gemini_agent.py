@@ -612,7 +612,7 @@ def test_gemini_catalyst_opening_window_exemption():
     # 09:35 ET (inside 09:30-09:45 window)
     now_0935 = datetime(2026, 10, 6, 13, 35, tzinfo=UTC)
 
-    # 1. Generic signal without Gemini catalyst approval -> BLOCKED
+    # 1. Generic signal: opening window derisks, never blocks (no-halt)
     generic_sig = Signal(
         symbol="APUS",
         action=SignalAction.ENTER_LONG,
@@ -621,8 +621,8 @@ def test_gemini_catalyst_opening_window_exemption():
         reason="EMA cross",
     )
     d1 = rm.is_entry_permitted(generic_sig, now=now_0935)
-    assert not d1.approved
-    assert "inside blocked entry window" in d1.reason
+    assert d1.approved
+    assert rm.risk_appetite(None, generic_sig, now_0935) < 1.0
 
     # 2. Gemini-approved catalyst with LOW trap risk -> PERMITTED
     catalyst_sig = Signal(
@@ -638,7 +638,7 @@ def test_gemini_catalyst_opening_window_exemption():
     d2 = rm.is_entry_permitted(catalyst_sig, now=now_0935)
     assert d2.approved, f"Expected catalyst to be permitted but got: {d2.reason}"
 
-    # 3. Gemini-approved catalyst with MEDIUM trap risk -> BLOCKED as potential opening trap noise
+    # 3. MEDIUM trap risk: still permitted, derisked more than LOW catalyst
     trap_sig = Signal(
         symbol="TRAP",
         action=SignalAction.ENTER_LONG,
@@ -650,8 +650,9 @@ def test_gemini_catalyst_opening_window_exemption():
         ai_confidence=0.85,
     )
     d3 = rm.is_entry_permitted(trap_sig, now=now_0935)
-    assert not d3.approved
-    assert "inside blocked entry window" in d3.reason
+    assert d3.approved
+    assert (rm.risk_appetite(None, trap_sig, now_0935)
+            < rm.risk_appetite(None, catalyst_sig, now_0935))
 
 
 # =============================================================================
