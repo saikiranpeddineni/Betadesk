@@ -4310,7 +4310,7 @@ class TradingEngine:
                 # selected-out setup still generates learning evidence
                 # (the rejection reasons promise this; previously only
                 # pipeline conflict losers were actually shadow-booked).
-                if (decision.reason or "").startswith(("selection:", "economics:")):
+                if (decision.reason or "").startswith("selection:"):
                     try:
                         self.pipeline.shadow_book.record(
                             sig, "selection", decision.reason, now=now)

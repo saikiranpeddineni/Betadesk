@@ -243,7 +243,9 @@ class SignalPipeline:
         # One entry per symbol: highest composite score wins -- with
         # probe fairness: a strategy still owed probe slots today
         # (submitted < 2) wins over a dominant incumbent (submitted
-        # >= 10) when its score is at least half the incumbent's.
+        # >= 10) when its score is at least 3/4 the incumbent's
+        # (scores are uncalibrated across strategies; half was too loose)
+        # and it trades the same direction.
         # Otherwise a high-frequency strategy (trend_pullback emits
         # near-continuously) can conflict-starve rare-event peers
         # (rsi2/relative_strength) forever despite probe machinery.
@@ -255,8 +257,9 @@ class SignalPipeline:
                 if _sub.get((winner.strategy or "").lower(), 0) >= 10:
                     for _cand in entries[1:]:
                         if (_sub.get((_cand.strategy or "").lower(), 0) < 2
+                                and _cand.action == winner.action
                                 and (_cand.score or 0.0)
-                                >= 0.5 * (winner.score or 0.0)):
+                                >= 0.75 * (winner.score or 0.0)):
                             entries.remove(_cand)
                             entries.insert(0, _cand)
                             winner = _cand

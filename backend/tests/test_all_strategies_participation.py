@@ -203,6 +203,7 @@ def test_shadow_book_resolves_virtual_outcome():
     out = book.update("AAPL", 105.0)                 # target hit: +2.5R
     assert out and out[0]["shadow_r"] == 2.5
     assert resolved == [("bb_squeeze", 2.5)]
+    book.expire_eod()  # new session: daily shadow dedupe resets
     book.record(_sig("bb_squeeze", 100.0, 98.0, 105.0), "orb", "lost conflict")
     out = book.update("AAPL", 97.0)                  # stop hit: -1R
     assert out[0]["shadow_r"] == -1.0

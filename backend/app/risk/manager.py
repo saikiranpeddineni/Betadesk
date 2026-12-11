@@ -2442,14 +2442,11 @@ class RiskManager:
         # once probes were filled, letting one strategy take ~60% of
         # daily trades (Run 4 trend_pullback 280/469 legs). Reserved
         # probes additionally protect the last daily slots.
-        if _submitted >= PROBE_SLOTS_PER_STRATEGY and (
-                _submitted >= _soft_cap
-                or (_reserved > 0
-                    and ctx.day_trades_today >= cfg.max_daily_trades - _reserved)):
-            # No-halt: crowded strategy yields size, not its right to
-            # trade; under-participating peers keep their probe advantage
-            # through allocation_multiplier / expectancy.
-            _overflow.append((f"allocation soft cap ({_strat} {_submitted} today)", 0.60))
+        # Dominance is priced by allocation crowding trim (inside
+        # quality) + share-based selection below. A third soft-cap
+        # overflow derisk (pre-2026-12-11 regression fix) double-applied
+        # via the capacity notional cap and penalized the exceptional
+        # survivors selection had just approved, so it was removed.
 
         # 9. Fixed Dollar 1R Risk Parity with Dynamic Daily Budget Governor & Ticker De-Risking
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
@@ -2462,19 +2459,28 @@ class RiskManager:
         _quality_mult = self.learned_quality_multiplier(
             signal, bars, _now_et,
             weekday=(_aware(now).astimezone(ET).weekday() if now is not None else None), now=now)
-        _quality_mult = _fin(_quality_mult * self.reentry_factor(signal.symbol), ALLOCATION_FLOOR)
+        _reentry_factor = self.reentry_factor(signal.symbol)
+        _quality_mult = _fin(_quality_mult * _reentry_factor, ALLOCATION_FLOOR)
         _quality_mult = max(ALLOCATION_FLOOR, min(ALLOCATION_CAP, _quality_mult))
         # Per-strategy heat soft cap: if this strategy already holds >40% of
         # open stop-risk while peers are under their probe slots, halve size
         # instead of rejecting (dynamic yield, never a hard ban).
         try:
+            _strat_positions = [p for p in ctx.positions
+                                if (p.strategy or "").lower() == _strat and p.stop_loss]
             _strat_heat = sum(abs(p.qty) * abs(p.avg_entry_price - p.stop_loss)
-                              for p in ctx.positions
-                              if (p.strategy or "").lower() == _strat and p.stop_loss)
+                              for p in _strat_positions)
             _total_heat0 = sum(abs(p.qty) * abs(p.avg_entry_price - p.stop_loss)
                                for p in ctx.positions if p.stop_loss)
-            if _total_heat0 > 0 and _strat_heat / _total_heat0 > 0.40:
-                _quality_mult = max(ALLOCATION_FLOOR, _quality_mult * 0.5)
+            # Real crowding only: with 1-2 positions open any incumbent
+            # is trivially >40% of heat, so the old unconditional rule
+            # halved whoever traded first. Derisk via overflow (sizing
+            # only), never by halving quality -- that triple-counted
+            # into selection bars and economics eligibility.
+            if (len(ctx.positions) >= 3 and len(_strat_positions) >= 2
+                    and _total_heat0 >= 0.005 * max(ctx.equity, 1.0)
+                    and _strat_heat / _total_heat0 > 0.40):
+                _overflow.append((f"strategy heat share ({_strat})", 0.60))
         except Exception:
             pass
         _appetite, _appetite_reasons = self.appetite_breakdown(ctx, signal, now)
@@ -2496,7 +2502,7 @@ class RiskManager:
         _cap_factors = [_fin(_f, 0.50) for _name, _f in _overflow
                         if any(k in _name for k in (
                             "beyond nominal", "tiered capacity", "sector",
-                            "allocation soft cap", "losing"))]
+                            "losing"))]
         if _cap_factors:
             _capacity_factor = max(0.50, min(_cap_factors))
         _dyn_raw = getattr(signal, "dynamic_size_multiplier", 1.0)
@@ -2532,7 +2538,17 @@ class RiskManager:
         # (Run 4 trend_pullback: confidence ignores its derisks).
         # sqrt() avoids double-counting vs combined sizing, where dyn
         # already applies in full.
-        _eff_quality = _quality_mult * math.sqrt(_dyn)
+        # State penalties already inside _quality_mult (re-entry factor;
+        # allocation crowding) must not be counted again by the bars
+        # that price that same state -- combined trend share+re-entry
+        # pass rate was ~0.3%, a ban not selection. Divide the
+        # re-entry factor back out for selection quality (sizing keeps
+        # it). Bars below are calibrated to the eff-quality scale
+        # (typical sqrt(dyn)~0.8): overflow 0.60, exceptional 0.72,
+        # share ramp 0.60->0.80 -- carrying old quality-scale bars
+        # (0.75/0.90/1.00) over verbatim made the top bars
+        # mathematically unreachable at low dyn (quality cap 1.60).
+        _eff_quality = (_quality_mult / max(_reentry_factor, 1e-9)) * math.sqrt(_dyn)
         _is_probe_sel = _submitted < PROBE_SLOTS_PER_STRATEGY
         # Honest denominator: day_trades_today counts completed
         # episodes and lags open positions/partial legs, so selection
@@ -2550,37 +2566,37 @@ class RiskManager:
         if (not _is_probe_sel and _nominal_trades > 0
                 and _entries_today >= _nominal_trades):
             _overflow_budget = int(_nominal_trades * 1.5)
-            if _entries_today >= _overflow_budget and _eff_quality < 0.90:
+            if _entries_today >= _overflow_budget and _eff_quality < 0.72:
                 return RiskDecision(
                     False,
                     f"selection: {_entries_today} entries today beyond "
                     f"overflow budget {_overflow_budget}; effective quality "
-                    f"{_eff_quality:.2f} below exceptional 0.90")
-            if _eff_quality < 0.75:
+                    f"{_eff_quality:.2f} below exceptional 0.72")
+            if _eff_quality < 0.60:
                 return RiskDecision(
                     False,
                     f"selection: {_entries_today} entries today beyond "
                     f"nominal {_nominal_trades}; effective quality "
-                    f"{_eff_quality:.2f} below overflow bar 0.75")
+                    f"{_eff_quality:.2f} below overflow bar 0.60")
         _nominal_pos = int(getattr(cfg, "max_open_positions", 0) or 0)
         if (not _is_probe_sel and _nominal_pos > 0
                 and len(ctx.positions) >= _nominal_pos
-                and _eff_quality < 0.75):
+                and _eff_quality < 0.60):
             return RiskDecision(
                 False,
                 f"selection: {len(ctx.positions)} positions beyond nominal "
                 f"{_nominal_pos}; effective quality {_eff_quality:.2f} "
-                "below overflow bar 0.75")
+                "below overflow bar 0.60")
         # Per-strategy share selection: beyond the soft cap (35% of
         # nominal daily trades) a dominant strategy's marginal trades
-        # must clear a quality bar that ramps with dominance (0.75 at
-        # the cap -> 1.00 at 2x cap). Exceptional setups still trade;
+        # must clear a quality bar that ramps with dominance (0.60 at
+        # the cap -> 0.80 at 2x cap, eff-quality scale). Exceptional setups still trade;
         # mediocre volume is selected out and shadow-scored. Applies
         # to every strategy (ORB included), probe slots exempt.
         # Justified by DB history (trend_pullback -$889, marginal
         # high-frequency trades ~breakeven-minus-costs), not Run 4 P&L.
         if not _is_probe_sel and _submitted >= _soft_cap:
-            _share_bar = 0.75 + 0.25 * min(
+            _share_bar = 0.60 + 0.20 * min(
                 1.0, (_submitted - _soft_cap) / max(1, _soft_cap))
             if _eff_quality < _share_bar:
                 return RiskDecision(
@@ -2596,7 +2612,7 @@ class RiskManager:
         # sizing down (reentry_factor) and churning.
         _sym_entries = self.entries_today_by_symbol.get(symbol, 0)
         if not _is_probe_sel and _sym_entries >= 2:
-            _reentry_bar = 0.90 if _sym_entries >= 4 else 0.75
+            _reentry_bar = 0.72 if _sym_entries >= 4 else 0.60
             if _eff_quality < _reentry_bar:
                 return RiskDecision(
                     False,
@@ -3161,7 +3177,9 @@ class RiskManager:
         # and a weak strategy earns real size back via expectancy.
         _econ_floor_pct = _fin(getattr(cfg, "min_economic_risk_pct", 0.10), 0.10)
         _econ_floor = ctx.equity * _econ_floor_pct / 100.0 if _econ_floor_pct > 0 else 0.0
-        _econ_bar = _fin(getattr(cfg, "economic_quality_bar", 0.60), 0.60)
+        # cfg bar is on the learned-quality scale; eff quality runs
+        # ~0.8x that (typical sqrt(dyn)), so scale the bar to match.
+        _econ_bar = 0.8 * _fin(getattr(cfg, "economic_quality_bar", 0.60), 0.60)
         _is_probe = _submitted < PROBE_SLOTS_PER_STRATEGY
         _stop_bps = stop_distance / price * 10_000.0
         _cost_frac_r = (_cost_bps_rt / _stop_bps) if _stop_bps > 0 else 1.0

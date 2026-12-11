@@ -138,7 +138,7 @@ def test_pipeline_probe_fairness_vs_dominant_incumbent():
     bars = _bars()
     price = float(bars["close"].iloc[-1])
     dominant = _sig(price, strategy="trend_pullback", conf=0.9)
-    probe = _sig(price, strategy="rsi2_reversion", conf=0.7)
+    probe = _sig(price, strategy="rsi2_reversion", conf=0.85)  # >=0.75 score ratio
     accepted, rejected = pipe.process(
         "AAPL", bars, [dominant, probe], Regime.TREND_UP)
     assert accepted and accepted[0].strategy == "rsi2_reversion"
@@ -216,3 +216,53 @@ def test_episode_metrics_aggregate_legs():
     assert m["episode_win_rate"] == 50.0
     assert m["episode_avg_win"] == 72.0
     assert m["episode_avg_loss"] == -98.0
+
+
+# ---- 2026-12-11 regression: eff-quality bars were calibrated to the
+# old quality scale (share ramp to 1.00 unreachable at low dyn),
+# heat halving fired trivially with 1-2 positions, and shadow
+# re-arming let fictional outcomes dominate expectancy. ----
+
+def test_share_bar_reachable_for_typical_setup(risk_config, open_clock):
+    # Typical aligned setup: quality ~0.95, dyn 0.55 -> eff ~0.70.
+    # Just past soft cap it must trade (bar 0.60), not be banned.
+    risk_config.max_daily_trades = 100
+    rm = RiskManager(risk_config, open_clock)
+    rm.participation.submitted_today["trend_pullback"] = 36
+    rm.learned_quality_multiplier = lambda *a, **k: 0.95
+    bars = _bars()
+    price = float(bars["close"].iloc[-1])
+    sig = _sig(price, dynamic_size_multiplier=0.55)
+    dec = rm.evaluate_entry(sig, _ctx(), bars, now=MID_SESSION)
+    assert "share bar" not in dec.reason
+
+
+def test_single_position_heat_does_not_halve_quality(risk_config, open_clock):
+    # One open orb position = 100% of heat trivially; next orb entry
+    # must not be quality-halved (old rule penalized whoever traded
+    # first and triple-counted into selection/economics).
+    from app.core.domain import Position
+    risk_config.max_daily_trades = 100
+    rm = RiskManager(risk_config, open_clock)
+    rm.participation.submitted_today["orb"] = 5
+    bars = _bars()
+    price = float(bars["close"].iloc[-1])
+    ctx = _ctx()
+    ctx.positions = [Position(symbol="MSFT", qty=100, avg_entry_price=100.0,
+                              market_price=100.0, stop_loss=98.0,
+                              strategy="orb")]
+    sig = _sig(price, strategy="orb", dynamic_size_multiplier=0.55)
+    dec = rm.evaluate_entry(sig, ctx, bars, now=MID_SESSION)
+    assert "selection:" not in dec.reason and "economics:" not in dec.reason
+
+
+def test_shadow_book_one_per_setup_per_session():
+    book = ShadowBook()
+    sig = _sig(100.0)
+    book.record(sig, "selection", "selection: share bar")
+    book.update("AAPL", 97.0)  # resolves at stop
+    book.record(sig, "selection", "selection: share bar")  # same session
+    assert len(book.open) == 0  # no serial re-count of one setup
+    book.expire_eod()
+    book.record(sig, "selection", "selection: share bar")  # next session
+    assert len(book.open) == 1

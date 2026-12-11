@@ -451,6 +451,7 @@ class ShadowBook:
         self.max_open = max_open
         self.on_resolve = on_resolve      # callable(strategy, is_long, r)
         self.last_prices: dict[str, float] = {}
+        self._seen_today: set[tuple] = set()
 
     def record(self, signal, winner_strategy: str, reason: str,
                now: datetime | None = None) -> dict:
@@ -468,12 +469,17 @@ class ShadowBook:
         # condition holds; one open shadow per strategy+symbol+
         # direction is the learning unit, not one per minute.
         from app.core.domain import SignalAction as _SA
-        if signal.action in (_SA.ENTER_LONG, _SA.ENTER_SHORT) and any(
-                sh.strategy == signal.strategy
-                and sh.symbol == signal.symbol.upper()
-                and sh.is_long == (signal.action == _SA.ENTER_LONG)
-                for sh in self.open):
+        _key = (signal.strategy, signal.symbol.upper(),
+                signal.action == _SA.ENTER_LONG)
+        if signal.action in (_SA.ENTER_LONG, _SA.ENTER_SHORT) and (
+                _key in self._seen_today or any(
+                    sh.strategy == signal.strategy
+                    and sh.symbol == signal.symbol.upper()
+                    and sh.is_long == (signal.action == _SA.ENTER_LONG)
+                    for sh in self.open)):
             return rec
+        if signal.action in (_SA.ENTER_LONG, _SA.ENTER_SHORT):
+            self._seen_today.add(_key)
         self.suppressed_log.append(rec)
         # Only entries shadow-trade. EXIT / SCALE_OUT_HALF are not shorts:
         # treating every non-long as a short invented losing "short"
@@ -547,6 +553,7 @@ class ShadowBook:
             if self.on_resolve:
                 _resolve_shadow(self.on_resolve, sh)
         self.open = []
+        self._seen_today = set()
         # Last prices are session-scoped: carrying them into the next
         # session would expire tomorrow's shadows at yesterday's prices.
         self.last_prices = {}
