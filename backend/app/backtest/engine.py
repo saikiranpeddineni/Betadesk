@@ -641,7 +641,7 @@ async def _run_backtest_replay(
         engine.risk.participation.note_shadow_outcome(strategy, r)
         engine.risk.expectancy.record(
             strategy, is_long, r, entry_at=entry_time, symbol=symbol,
-            weight=0.5, now=engine.clock.now())
+            weight=0.5, now=engine.clock.now)
 
     from app.core.participation import ShadowBook
 

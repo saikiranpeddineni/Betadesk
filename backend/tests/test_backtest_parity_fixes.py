@@ -129,3 +129,18 @@ def test_selection_tightens_beyond_nominal_daily_trades(risk_config, open_clock)
     decision = rm.evaluate_entry(sig, ctx, bars, now=MID_SESSION)
     assert not decision.approved
     assert "selection:" in decision.reason
+
+
+def test_replay_clock_now_is_datetime_attribute_not_callable():
+    """Regression: shadow resolve in replay called engine.clock.now() —
+    ReplayClock.now is a datetime attribute, so every shadow resolution
+    raised "'datetime.datetime' object is not callable" (caught and
+    logged as 'shadow observe failed', silently dropping shadow learning
+    in backtests)."""
+    from app.backtest.engine import ReplayClock
+
+    clock = ReplayClock()
+    assert isinstance(clock.now, datetime)
+    tracker = ExpectancyTracker()
+    tracker.record("orb", True, 1.0, entry_at=clock.now, symbol="AAPL",
+                   weight=0.5, now=clock.now)
