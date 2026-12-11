@@ -78,6 +78,20 @@ class RiskConfig(BaseModel):
     # widening/rounding, stale-bar and true symbol daily-P&L lockout.
     max_spread_pct: float = Field(1.0, ge=0.0, description="Max quoted bid-ask spread as % of mid; 0=disabled. Only applied when a real quote exists")
     max_spread_atr_mult: float = Field(0.75, ge=0.0, description="Reject only if spread also exceeds this x ATR14; 0=spread%% alone decides")
+    # Cost-aware trade economics (2026-12-11): Run 4 replay showed median
+    # 1R ~$72 with ~$11 round-trip costs (5bps slippage each way +
+    # $0.0035/sh commission) -- costs ~15% of R and ~100% of typical
+    # |PnL| at tiny-R exits. A trade must be economically meaningful:
+    # stop distance at least min_stop_cost_multiple x round-trip cost
+    # (cushioned wider, sizing adjusts), and dollar risk at least
+    # min_economic_risk_pct of equity for quality/probe setups (sized
+    # up within caps); weak setups below the floor are selected out
+    # (shadow-scored by participation) instead of churning tiny trades.
+    economics_slippage_bps: float = Field(5.0, ge=0.0, le=100.0, description="Assumed slippage bps per leg for cost-economics sizing; matches honest replay default")
+    economics_commission_per_share: float = Field(0.0035, ge=0.0, le=1.0, description="Assumed commission $/share per fill for cost-economics sizing")
+    min_stop_cost_multiple: float = Field(6.0, ge=0.0, le=50.0, description="Minimum stop distance as multiple of round-trip cost bps; 0 disables the economic stop cushion")
+    min_economic_risk_pct: float = Field(0.10, ge=0.0, le=5.0, description="Minimum economically meaningful dollar risk as % of equity ($100 on $100k); quality/probe setups size up to it within caps, weak setups below it are selected out; 0 disables")
+    economic_quality_bar: float = Field(0.60, ge=0.0, le=2.0, description="Learned-quality at/above which a setup is sized up to the economic risk floor instead of selected out")
     # (min_reward_risk defined once above with le=10.0; fix branch had a
     # duplicate definition whose later, unbounded Field silently won.)
     max_bar_age_minutes: float = Field(10.0, ge=0.0, description="Reject entries on intraday bars older than this vs evaluation time; 0=disabled")

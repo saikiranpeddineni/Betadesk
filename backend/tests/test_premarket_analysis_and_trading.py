@@ -456,7 +456,13 @@ def test_risk_manager_ai_size_multiplier():
     dec_half = RiskManager(cfg, clock).evaluate_entry(sig_half, ctx, bars, now=datetime(2026, 10, 7, 14, 12, tzinfo=UTC))
     assert dec_half.approved is True
     qty_half = dec_half.order.qty
-    assert abs(qty_half - qty_full * 0.5) <= 1  # AI 0.5x multiplier halves size
+    # De-stacked sizing (2026-12-11): AI derisk folds into dyn as a
+    # min-cap inside the combined floor instead of a post-cap x0.5
+    # fifth layer, so the ratio vs full size is ~0.5/0.85 (geometry
+    # derisk already in the baseline), not exactly 0.5. Contract:
+    # AI DERISK materially shrinks size, never to churn.
+    assert qty_half < qty_full
+    assert 0.4 <= qty_half / qty_full <= 0.75
     # =============================================================================
 
 

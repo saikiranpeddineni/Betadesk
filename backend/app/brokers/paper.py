@@ -832,16 +832,34 @@ class PaperBroker(Broker):
         #     ...
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # Proof gate + trail-distance floor (2026-12-11 cost economics):
+        # this broker trail previously armed on bar 1 with watermark at
+        # entry, jumping the stop from -45bps to ~-1.25xATR1m (12-25bps)
+        # inside initial risk -- ordinary noise then exited at
+        # -0.4R..+0.3R labeled stop_loss, gross move below round-trip
+        # costs. It also bypassed the engine's gated ratchet (two
+        # trailing systems). Now: no tightening until favorable
+        # excursion >= 0.75R, and trail distance floored at 0.8R.
+        _risk = getattr(pos, "initial_risk", None)
+        if not _risk and pos.stop_loss:
+            _risk = abs(pos.avg_entry_price - pos.stop_loss)
+        _dist = pos.trail_stop_dist
+        if _risk and _risk > 0:
+            _dist = max(_dist, 0.80 * _risk)
         if pos.qty > 0:  # long — trail stop rises with new highs
             new_high = max(pos.trail_high or pos.avg_entry_price, h)
             pos.trail_high = new_high
-            trail_stop = round(new_high - pos.trail_stop_dist, 2)
+            if _risk and _risk > 0 and (new_high - pos.avg_entry_price) < 0.75 * _risk:
+                return
+            trail_stop = round(new_high - _dist, 2)
             if pos.stop_loss is None or trail_stop > pos.stop_loss:
                 pos.stop_loss = trail_stop
         else:  # short — trail stop falls with new lows
             new_low = min(pos.trail_high or pos.avg_entry_price, low)  # reuse field for shorts
             pos.trail_high = new_low
-            trail_stop = round(new_low + pos.trail_stop_dist, 2)
+            if _risk and _risk > 0 and (pos.avg_entry_price - new_low) < 0.75 * _risk:
+                return
+            trail_stop = round(new_low + _dist, 2)
             if pos.stop_loss is None or trail_stop < pos.stop_loss:
                 pos.stop_loss = trail_stop
         # =============================================================================

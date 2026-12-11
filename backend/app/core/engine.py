@@ -2381,7 +2381,12 @@ class TradingEngine:
         # On strong parabolic expansion (> 2.0R), compress trailing distance to 0.75x to bank 80-85% of peak gains
         # [MODIFIED 2026-10-15]: compress from 2.0R (was 3.0R) — the 2–3R fade is the most
         # common giveback zone (forensic: +1.0–1.1R banks round-tripping). One-line change.
-        effective_dist = dist * 0.75 if peak_r >= 2.0 else dist
+        # Trail distance floor vs initial risk: a trail tighter than
+        # ~0.8R converts ordinary noise into +/-0.1R churn exits
+        # (labeled stop_loss) whose gross move is below round-trip
+        # costs. Only compress once the trade has proven >=2R.
+        effective_dist = (max(dist * 0.75, 0.50 * risk) if peak_r >= 2.0
+                          else max(dist, 0.80 * risk))
 
         # =============================================================================
         # [MODIFIED 2026-10-12]: Multi-Stage Profit Lock & Breakeven Ratchet
@@ -2443,10 +2448,11 @@ class TradingEngine:
                 be_stop = round(position.avg_entry_price + (direction * 1.25 * risk), 2)
             elif peak_r >= 1.5:
                 be_stop = round(position.avg_entry_price + (direction * 0.75 * risk), 2)
-            elif peak_r >= 0.70:
-                be_stop = round(position.avg_entry_price + (direction * 0.05 * risk), 2)
-            elif peak_r >= 0.50:
-                be_stop = round(position.avg_entry_price - (direction * 0.35 * risk), 2)
+            elif peak_r >= 1.0:
+                # +0.20R lock: breakeven+0.05R still loses net of
+                # ~0.15R round-trip costs; sub-1R peaks get no
+                # ratchet inside the initial stop (noise churn).
+                be_stop = round(position.avg_entry_price + (direction * 0.20 * risk), 2)
             # =============================================================================
         # =============================================================================
 
@@ -2483,9 +2489,12 @@ class TradingEngine:
             # During incubation window (first 5 minutes) or until peak_r reaches proof_r (0.75R),
             # DO NOT trail -- let the initial structural stop protect the trade without choking on wicks,
             # UNLESS breakeven / profit lock has already activated!
-            if peak_r < proof_r and be_stop is None:
+            # Proof gate has no breakeven bypass: previously a 0.5R
+            # peak armed be_stop and skipped both proof and incubation,
+            # ratcheting the stop inside initial risk within 1-2 bars.
+            if peak_r < max(proof_r, 0.75):
                 return None
-            if trade_age_mins < incubation_mins and peak_r < 1.0 and be_stop is None:
+            if trade_age_mins < incubation_mins and peak_r < 1.0:
                 return None
 
         if position.qty > 0:

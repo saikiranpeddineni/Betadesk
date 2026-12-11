@@ -2368,13 +2368,36 @@ class RiskManager:
         #         stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # Cost-economics stop cushion: round-trip cost (slippage both
+        # legs + commission both fills + quoted spread when known) must
+        # be a small fraction of 1R. Cost/R depends on stop distance in
+        # bps, NOT on size -- sizing up cannot dilute it. Cushion the
+        # stop wider (risk-parity sizing then takes fewer shares, same
+        # $R, lower $cost) instead of letting noise+costs stop the
+        # trade out at a fraction of R. Capped at 2% of price so a
+        # pathological spread cannot fabricate an absurd stop; the
+        # economics gate below selects out weak setups still too tight.
+        _econ_slip_bps = _fin(getattr(cfg, "economics_slippage_bps", 5.0), 5.0)
+        _econ_comm = _fin(getattr(cfg, "economics_commission_per_share", 0.0035), 0.0035)
+        _spread_bps = 0.0
+        if _bid and _ask and _ask >= _bid > 0:
+            _spread_bps = (float(_ask) - float(_bid)) / price * 10_000.0
+        _cost_bps_rt = (2.0 * max(0.0, _econ_slip_bps)
+                        + 2.0 * max(0.0, _econ_comm) / price * 10_000.0
+                        + _spread_bps)
+        _stop_cost_multiple = _fin(getattr(cfg, "min_stop_cost_multiple", 6.0), 6.0)
+        _econ_min_dist = 0.0
+        if _stop_cost_multiple > 0 and _cost_bps_rt > 0:
+            _econ_min_dist = price * min(
+                0.02, _stop_cost_multiple * _cost_bps_rt / 10_000.0)
+        _msp2 = getattr(cfg, "min_stop_pct", None)
+        min_floor_frac = (_fin(_msp2) / 100.0) if _msp2 is not None else 0.0045  # 0 disables
+        min_noise = max(price * min_floor_frac, _econ_min_dist, 0.01)
         if atr is not None and atr > 0:
-            _msp2 = getattr(cfg, "min_stop_pct", None)
-            min_floor_frac = (_fin(_msp2) / 100.0) if _msp2 is not None else 0.0045  # 0 disables
-            min_noise = max(0.60 * atr, price * min_floor_frac, 0.01)
-            if stop_distance < min_noise:
-                stop_distance = min_noise
-                stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
+            min_noise = max(min_noise, 0.60 * atr)
+        if stop_distance < min_noise:
+            stop_distance = min_noise
+            stop_loss = round(price - stop_distance, 4) if signal.action == SignalAction.ENTER_LONG else round(price + stop_distance, 4)
         # =============================================================================
         # =============================================================================
         min_distance = max(price * 0.0005, 0.01)
@@ -2452,15 +2475,41 @@ class RiskManager:
         except Exception:
             pass
         _appetite, _appetite_reasons = self.appetite_breakdown(ctx, signal, now)
+        # De-stacked derisks (2026-12-11): the overflow factors largely
+        # re-measure the same weakness already in quality/appetite/dyn
+        # (capacity, geometry, VWAP, time). Multiplying ~25 correlated
+        # factors collapsed size to the floor routinely (Run 4: median
+        # 1R ~$72, costs ~15% of R). Overflow is now the single most
+        # severe factor (min, floored 0.50), not the product.
         _overflow_factor = 1.0
-        for _name, _f in _overflow:
-            _overflow_factor *= _f
-        _of_cfg = getattr(cfg, "risk_appetite_floor", 0.30)
-        _overflow_factor = max(0.30 if _of_cfg is None else _fin(_of_cfg, 0.30),
-                               _fin(_overflow_factor, 0.30))
+        if _overflow:
+            _overflow_factor = max(0.50, min(_fin(_f, 0.50) for _name, _f in _overflow))
+        # Capacity-only factor (positions/trades/sector/tiered/allocation):
+        # applied to the notional cap so crowded-capacity derisk still
+        # differentiates when the position-% cap binds, without the old
+        # product-of-everything double-apply that shrank notionals to
+        # ~$10k. Geometry/time/VWAP factors do not touch the cap.
+        _capacity_factor = 1.0
+        _cap_factors = [_fin(_f, 0.50) for _name, _f in _overflow
+                        if any(k in _name for k in (
+                            "beyond nominal", "tiered capacity", "sector",
+                            "allocation soft cap", "losing"))]
+        if _cap_factors:
+            _capacity_factor = max(0.50, min(_cap_factors))
         _dyn_raw = getattr(signal, "dynamic_size_multiplier", 1.0)
         _dyn = 1.0 if _dyn_raw is None else _fin(_dyn_raw, 0.30)
         _dyn = max(0.30, min(1.0, _dyn))
+        # AI/Gemini and ticker derisks fold into dyn as min-caps instead
+        # of post-cap multipliers that bypassed the combined floor
+        # (AI DERISK x0.5 after the cap was a fifth stacked layer).
+        _ai_mult = getattr(signal, "ai_size_multiplier", None)
+        if (getattr(cfg, "enable_ai_size_multiplier", False)
+                and isinstance(_ai_mult, (int, float))
+                and (not math.isfinite(float(_ai_mult)) or 0.0 < _ai_mult < 1.0)):
+            _dyn = min(_dyn, max(0.30, _fin(_ai_mult, 0.30)))
+        if (getattr(cfg, "enable_ticker_derisking", False)
+                and self.symbol_loss_streaks.get(symbol, 0) >= 1):
+            _dyn = min(_dyn, 0.65)
         _top_quality = (
             float(getattr(signal, "confidence", 0.0) or 0.0)
             >= float(getattr(cfg, "soft_capacity_min_confidence", 0.65) or 0.65)
@@ -2503,14 +2552,20 @@ class RiskManager:
                 + (f", soft-capacity {_overflow_factor:.2f}x "
                    f"({'; '.join(n for n, _ in _overflow)})" if _overflow else "")
                 + (f", engine derisk {_dyn:.2f}x" if _dyn < 0.999 else ""))
-        # Combined exploration floor: each layer floors at 0.30, but the
-        # product could collapse to ~0.01x (tiny churn trades where costs
-        # dominate). The stated floor applies to the combined multiplier.
-        _combined = _quality_mult * _appetite * _overflow_factor * _dyn
-        # 0.10 combined floor (not 0.30: typical stacks already sit near
-        # 0.30, and flooring there erases derisk differentiation).
-        _floor = min(0.10, _fin(getattr(cfg, "risk_appetite_floor", 0.30), 0.30))
-        _combined = max(_floor, _combined)
+        # De-stacked combined sizing: quality (edge) x the single most
+        # severe state/capacity/dynamic derisk. Appetite, overflow and
+        # dyn substantially re-measure evidence already inside quality
+        # (confidence/ML/regime/VWAP/time/symbol losses), so multiplying
+        # all four routinely collapsed to the old 0.10 floor and
+        # produced tiny churn trades where round-trip costs (~11bps)
+        # were ~15% of 1R and ~100% of typical |PnL|. Floor 0.20 of
+        # base risk keeps probes economically meaningful ($100 on the
+        # preset's $500 base) while good setups still size to the cap;
+        # selection beyond nominal capacity (above) and heat/BP caps
+        # (below) bound aggregate risk. No halt: weak setups trade
+        # small-but-viable, or are selected out by the economics gate.
+        _combined = _quality_mult * min(_appetite, _overflow_factor, _dyn)
+        _combined = max(0.20, min(1.60, _combined))
         signal.quality_multiplier = round(_combined, 3)
         risk_amount *= _combined
         max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
@@ -2678,23 +2733,11 @@ class RiskManager:
         #     )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
-        # No-halt: symbol daily P&L / loss-count / trade-count former
-        # lockouts are appetite factors (see appetite_breakdown) -- the
-        # symbol sizes down and other symbols carry the flow; it is never
-        # locked out for the session.
-        if symbol_losses >= 1:
-            if getattr(cfg, "enable_ticker_derisking", False):
-                de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
-                risk_amount = min(risk_amount, de_risk_cap)
-            if not bars.empty and "vwap" in bars.columns:
-                vwap_val = float(bars["vwap"].iloc[-1])
-                if pd.notna(vwap_val) and vwap_val > 0:
-                    if (signal.action == SignalAction.ENTER_LONG and price < vwap_val) or (
-                            signal.action == SignalAction.ENTER_SHORT and price > vwap_val):
-                        # Former re-entry veto -> derisk: thesis not yet
-                        # reclaimed, so this symbol trades smaller.
-                        risk_amount *= 0.65
+        # Ticker derisk folded into _dyn above (min-cap 0.65): symbol
+        # losses were previously counted here as a post-cap dollar cap
+        # AND a VWAP x0.65, on top of expectancy symbol bucket,
+        # appetite streak/cooldown/PnL factors and re-entry factor --
+        # 5-6 layers for one piece of evidence.
         # =============================================================================
 
         # =============================================================================
@@ -2765,16 +2808,18 @@ class RiskManager:
         # if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and (not math.isfinite(float(ai_mult)) or 0.0 < ai_mult < 1.0):
-        # =============================================================================
-        # =============================================================================
-        # =============================================================================
-            risk_amount = risk_amount * max(0.30, _fin(ai_mult, 0.30))
+        # AI size multiplier folded into _dyn above (min-cap, inside the
+        # combined floor) -- no post-cap fifth layer.
         if not math.isfinite(risk_amount) or risk_amount <= 0 or not math.isfinite(stop_distance) or stop_distance <= 0:
             return RiskDecision(False, "invalid/non-finite sizing inputs")
         qty = int(risk_amount / stop_distance)
-        # =============================================================================
-        max_notional = ctx.equity * cfg.max_position_pct / 100.0 * _overflow_factor  # capacity derisk only
+        # Mechanical qty caps, tracked so the economics floor below can
+        # size a quality/probe setup back up only within real bounds.
+        _qty_caps: list[int] = []
+        # Position-% cap scaled only by the capacity factor (above),
+        # not by the full overflow product that shrank notionals to
+        # ~$10k / ~$72 1R in Run 4.
+        max_notional = ctx.equity * cfg.max_position_pct / 100.0 * _capacity_factor
         # =============================================================================
         # [MODIFIED 2026-10-13]: Respect max_position_pct for Sub-$5 when Unconstrained
         # ORIGINAL INTENT: Capped sub-$5 stocks to max 10% of equity.
@@ -2791,7 +2836,8 @@ class RiskManager:
             max_notional = min(max_notional, ctx.equity * 0.10)
         # =============================================================================
 
-        qty = min(qty, int(max_notional / price))
+        _qty_caps.append(int(max_notional / price))
+        qty = min(qty, _qty_caps[-1])
 
         # =============================================================================
         # [MODIFIED 2026-10-06]: Share ceiling and volume participation floor for sub-$2.00 penny stocks
@@ -2817,6 +2863,7 @@ class RiskManager:
         elif price < 5.0:
             max_shares = max(max_shares, 10000)
         if max_shares > 0:
+            _qty_caps.append(int(max_shares))
             qty = min(qty, max_shares)
         # =============================================================================
 
@@ -2852,6 +2899,7 @@ class RiskManager:
                 med_vol = float(recent_vol.median())
                 if med_vol > 0:
                     vol_cap = max(1, int(med_vol * part_pct))
+                    _qty_caps.append(vol_cap)
                     if qty > vol_cap:
                         applog.info(
                             "risk",
@@ -2905,7 +2953,8 @@ class RiskManager:
         avail_bp = max(0.0, avail_bp - _pending_notional)
         if avail_bp > 0:
             bp_cushion = 0.75 if signal.action == SignalAction.ENTER_SHORT else 0.90
-            qty = min(qty, int((avail_bp * bp_cushion) / price))
+            _qty_caps.append(int((avail_bp * bp_cushion) / price))
+            qty = min(qty, _qty_caps[-1])
         else:
             # No buying power (or fully reserved): fail closed for BOTH sides.
             # Shorts previously skipped this branch and were approved naked
@@ -3011,11 +3060,13 @@ class RiskManager:
                     continue
                 _remaining = _cap_dollars - _heat
                 if _remaining >= stop_distance:
-                    qty = min(qty, max(1, int(_remaining / stop_distance)))  # never INCREASE past cap
+                    _qty_caps.append(max(1, int(_remaining / stop_distance)))
+                    qty = min(qty, _qty_caps[-1])  # never INCREASE past cap
                 else:
                     # Heat overflow derisks to floor for every setup; never rejects.
                     _hf = getattr(cfg, "risk_appetite_floor", 0.30)
                     qty = min(qty, max(1, int(qty * (0.30 if _hf is None else _fin(_hf, 0.30)))))
+                    _qty_caps.append(int(qty))
                 actual_dollar_risk = round(qty * stop_distance, 2)
                 applog.info(
                     "risk",
@@ -3036,9 +3087,56 @@ class RiskManager:
         # By omitting auto-synthesis on runner strategies (take_profit remains None), Alpaca submits
         # an OTO (stop-loss only) order. Downside risk is 100% protected by the broker stop-loss,
         # while upside remains completely uncapped so positions can compound into +3R, +5R, and +10R runners.
+        # ---- Cost-aware economic floor / selection -------------------
+        # A trade whose 1R is ~$50-70 paying ~$11 round-trip costs, or
+        # whose stop is <6x round-trip cost bps, cannot overcome its
+        # own friction at tiny-R exits (Run 4 churn). Quality setups
+        # and each strategy's first probe slots size UP to the
+        # economic risk floor within mechanical caps (notional/shares/
+        # volume/BP/heat/dollar cap); weak non-probe setups below the
+        # floor are selected out dynamically (participation shadow
+        # scoring still learns from them) instead of churning. This is
+        # selection, not a halt: other setups/strategies keep trading,
+        # and a weak strategy earns real size back via expectancy.
+        _econ_floor_pct = _fin(getattr(cfg, "min_economic_risk_pct", 0.10), 0.10)
+        _econ_floor = ctx.equity * _econ_floor_pct / 100.0 if _econ_floor_pct > 0 else 0.0
+        _econ_bar = _fin(getattr(cfg, "economic_quality_bar", 0.60), 0.60)
+        _is_probe = _submitted < PROBE_SLOTS_PER_STRATEGY
+        _stop_bps = stop_distance / price * 10_000.0
+        _cost_frac_r = (_cost_bps_rt / _stop_bps) if _stop_bps > 0 else 1.0
+        if _econ_floor > 0 and actual_dollar_risk < _econ_floor:
+            if _quality_mult >= _econ_bar or _is_probe:
+                _target_qty = int(math.ceil(_econ_floor / stop_distance))
+                _cap_qty = min(_qty_caps) if _qty_caps else _target_qty
+                if max_dollar_risk > 0:
+                    _cap_qty = min(_cap_qty, int(max_dollar_risk * 0.85 / stop_distance))
+                if _cap_qty > qty:
+                    qty = min(_target_qty, _cap_qty)
+                    actual_dollar_risk = round(qty * stop_distance, 2)
+                    applog.info(
+                        "risk",
+                        f"{symbol}: economics floor -- sized up to {qty} sh "
+                        f"(${actual_dollar_risk:,.0f} stop risk, cost "
+                        f"{_cost_frac_r:.0%} of R)")
+            if actual_dollar_risk < _econ_floor and not _is_probe \
+                    and _quality_mult < _econ_bar:
+                return RiskDecision(
+                    False,
+                    f"economics: sized risk ${actual_dollar_risk:,.0f} below "
+                    f"economic floor ${_econ_floor:,.0f} at quality "
+                    f"{_quality_mult:.2f} (cost {_cost_frac_r:.0%} of R) -- "
+                    f"weak setup selected out, shadow-scored")
+        if (_stop_cost_multiple > 0 and _cost_bps_rt > 0
+                and _stop_bps < _stop_cost_multiple * _cost_bps_rt
+                and not _is_probe and _quality_mult < _econ_bar):
+            return RiskDecision(
+                False,
+                f"economics: stop {_stop_bps:.0f}bps < {_stop_cost_multiple:g}x "
+                f"round-trip cost {_cost_bps_rt:.0f}bps at quality "
+                f"{_quality_mult:.2f} -- weak setup selected out, shadow-scored")
+
         side = OrderSide.BUY if signal.action == SignalAction.ENTER_LONG else OrderSide.SELL
         take_profit = signal.take_profit
-        _rr_factor_applied = 1.0
         if take_profit is None and not signal.omit_take_profit and signal.scale_out_target is None:
             # (2026-10-15: restored — bear_momentum.py:426 and orb.py:398,461 DO set
             # omit_take_profit=True; bear_momentum is outside runner_strategies so the
@@ -3059,13 +3157,11 @@ class RiskManager:
             # Min reward:risk geometry: a hard target closer than the stop
             # (VWAP-reversion class: target=VWAP, stop=max(1 ATR, 0.45%))
             # needs >50% win rate just to break even before costs.
-            min_rr = getattr(cfg, "min_reward_risk", 0.0) or 0.0
-            _rr_factor_applied = 1.0
-            if take_profit is not None and min_rr > 0 and stop_distance > 0:
-                reward = abs(take_profit - price)
-                if reward < min_rr * stop_distance:
-                    _rr_factor_applied = max(0.30, reward / (min_rr * stop_distance))
-                    qty = max(1, int(qty * _rr_factor_applied))
+            # Geometry R:R already derisked ONCE in the overflow factor
+            # above (req 1.4-1.5 by strategy); a second post-qty min-RR
+            # cut here squared the same fact and shrank trades into
+            # cost-dominated churn. min_reward_risk remains the
+            # documented floor the geometry reqs are calibrated against.
             # =============================================================================
             # [MODIFIED 2026-11-25]: Omit Hard Broker Take-Profit on Runner Strategies
             # ORIGINAL INTENT: Only omitted auto-synthesis when signal.take_profit was None.
@@ -3094,6 +3190,12 @@ class RiskManager:
             # shadowed it and raised UnboundLocalError at predicted_peak
             # whenever this branch was not taken (backtest endpoint 500).
             scale_out_target = estimate_peak(price, atr, bars, side == OrderSide.BUY)
+            if scale_out_target is not None and abs(scale_out_target - price) < stop_distance:
+                # Synthesized scale-out floor 1R: banking half at
+                # ~0.2R pays round-trip costs to manufacture churn
+                # records. Strategy-supplied targets are untouched.
+                scale_out_target = (price + stop_distance if side == OrderSide.BUY
+                                    else price - stop_distance)
             if scale_out_target is not None:
                 applog.info("risk", f"[PeakEstimate] {symbol} {'long' if side == OrderSide.BUY else 'short'} "
                                     f"entry={price:.2f} predicted_peak={scale_out_target:.2f} atr={atr:.2f}")
@@ -3124,18 +3226,8 @@ class RiskManager:
         _exec_risk = abs(price - executable_stop)
         if _exec_risk < _tick:
             return RiskDecision(False, "executable stop distance below one tick after rounding")
-        # R:R recheck AFTER stop widening + rounding (widening silently
-        # degraded 2R plans below 1R before this check existed).
-        _min_rr = float(getattr(cfg, "min_reward_risk", 0.0) or 0.0)
-        if _min_rr > 0 and take_profit is not None:
-            _reward = abs(take_profit - price)
-            if _reward < _min_rr * _exec_risk:
-                # Recheck vs widened effective stop: apply only the
-                # INCREMENTAL derisk beyond the factor already applied
-                # above (same geometry fact must not be squared).
-                _target_factor = max(0.30, _reward / (_min_rr * _exec_risk))
-                _incremental = min(1.0, _target_factor / _rr_factor_applied) if _rr_factor_applied > 0 else _target_factor
-                qty = max(1, int(qty * _incremental))
+        # No second R:R qty cut after widening/rounding: geometry was
+        # derisked once in overflow using the widened stop.
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Premarket Order Type & Slippage Discipline

@@ -89,7 +89,12 @@
     "iex_volume_fraction": 0.5,
     "enable_conviction_sizing": false,
     "enable_native_bracket_targets": false,
-    "symbol_max_daily_loss_dollars": 600.0
+    "symbol_max_daily_loss_dollars": 600.0,
+    "economics_slippage_bps": 5.0,
+    "economics_commission_per_share": 0.0035,
+    "min_stop_cost_multiple": 6.0,
+    "min_economic_risk_pct": 0.1,
+    "economic_quality_bar": 0.6
   },
   "strategies": {
     "bb_squeeze": {
@@ -266,5 +271,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "ae49eb54b63154cb"
+  "content_hash": "c87799e53facf6da"
 }
