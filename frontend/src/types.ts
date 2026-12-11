@@ -43,46 +43,174 @@ export interface ParticipationRow {
   gate_rejections: Record<string, number>;
 }
 
+export interface StarvationWarning {
+  strategy: string;
+  sessions_without_trade: number;
+  signals: number;
+  top_gate_rejections: Record<string, number>;
+  warning: string;
+}
+
 export interface ParticipationSummary {
   strategies: Record<string, ParticipationRow>;
   sessions_seen: number;
-  starvation_warnings: string[];
-  allocation?: Record<string, unknown>;
+  starvation_warnings: StarvationWarning[];
+  allocation?: {
+    floor: number;
+    cap: number;
+    probe_slots_per_strategy: number;
+    soft_cap_share: number;
+  };
+}
+
+export interface SuppressedSignal {
+  strategy: string;
+  symbol: string;
+  action: string;
+  price: number;
+  stop_loss: number | null;
+  target: number | null;
+  score: number | null;
+  winner: string;
+  reason: string;
+  ts: string | null;
 }
 
 export interface ShadowSummary {
   open: number;
   suppressed_total: number;
   resolved_by_strategy: Record<string, { n: number; avg_r: number }>;
-  recent_suppressed: unknown[];
+  recent_suppressed: SuppressedSignal[];
+}
+
+export interface OvernightCandidate {
+  session: string;
+  symbol: string;
+  strategy: string;
+  side: string;
+  qty: number;
+  entry_price: number;
+  eod_price: number;
+  risk_per_share: number;
+  cur_r: number;
+  peak_r: number;
+  recorded_at: string | null;
+  next_open_price: number | null;
+  next_open_r: number | null;
+  next_day_last_price: number | null;
+  next_day_r: number | null;
+  overnight_mfe_r: number | null;
+  overnight_mae_r: number | null;
+  scored_session: string | null;
 }
 
 export interface OvernightShadowSummary {
   open_candidates: number;
+  evicted_count?: number;
+  evicted_unscored?: number;
   scored: number;
   avg_next_open_r: number | null;
   avg_next_day_r: number | null;
   next_open_win_rate: number | null;
   by_strategy: Record<string, { n: number; avg_next_open_r: number | null; avg_next_day_r: number | null }>;
-  recent: unknown[];
+  recent: OvernightCandidate[];
+}
+
+/** Self-improve ParamSet: bounded numeric tuning parameters. */
+export type ParamSetRecord = Record<string, number>;
+
+export interface ShadowVariantSummary {
+  name: string;
+  role: string;
+  params: ParamSetRecord;
+  fingerprint: string;
+  n_seen: number;
+  n_taken: number;
+  total_r: number;
+  expectancy_r: number;
+  win_rate: number;
+  max_drawdown_r: number;
+  oos_edge_r: number | null;
+  created_at: string;
+}
+
+export interface SelfImproveProposal {
+  id: string;
+  kind: string;
+  title: string;
+  rationale: string;
+  params: ParamSetRecord | null;
+  requires_human_approval: boolean;
+  status: string;
+  evidence: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface DriftReport {
+  n_reference: number;
+  n_current: number;
+  expectancy_reference_r: number;
+  expectancy_current_r: number;
+  win_rate_reference: number;
+  win_rate_current: number;
+  capture_reference: number | null;
+  capture_current: number | null;
+  feature_psi: Record<string, number>;
+  feature_mean_shift: Record<string, number>;
+  drifted: boolean;
+  reasons: string[];
+  suggested_prior_strength: number | null;
+}
+
+export interface OptimizationScore {
+  n_candidates: number;
+  n_taken: number;
+  total_r: number;
+  expectancy_r: number;
+  taken_expectancy_r: number;
+  win_rate: number;
+  profit_factor: number | null;
+  max_drawdown_r: number;
+  score: number;
+}
+
+export interface OptimizationSummary {
+  best: ParamSetRecord;
+  train: OptimizationScore;
+  oos: OptimizationScore;
+  champion_oos: OptimizationScore;
+  walk_forward: OptimizationScore;
+  champion_walk_forward: OptimizationScore;
+  oos_edge_r: number;
+  n_train: number;
+  n_oos: number;
+  candidates_evaluated: number;
+  replay: OptimizationScore | null;
+}
+
+export interface SelfImproveEvent {
+  ts: string;
+  kind: string;
+  detail: string;
+  [key: string]: unknown;
 }
 
 export interface SelfImproveStatus {
   enabled: boolean;
   mode: string;
   auto_promote_allowed: boolean;
-  champion: Record<string, unknown>;
-  previous_champion: Record<string, unknown> | null;
-  shadows: Record<string, unknown>[];
-  proposals: Record<string, unknown>[];
-  drift: Record<string, unknown> | null;
+  champion: ParamSetRecord;
+  previous_champion: ParamSetRecord | null;
+  shadows: ShadowVariantSummary[];
+  proposals: SelfImproveProposal[];
+  drift: DriftReport | null;
   retrain_requested: boolean;
   buffered_trades: number;
   total_trades_seen: number;
   trades_since_retune: number;
   last_retune_at: string | null;
-  last_optimization: Record<string, unknown> | null;
-  events: Record<string, unknown>[];
+  last_optimization: OptimizationSummary | null;
+  events: SelfImproveEvent[];
 }
 
 export interface PremarketTradePlan {

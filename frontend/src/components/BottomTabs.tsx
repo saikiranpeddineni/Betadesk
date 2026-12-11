@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import { fmtDateTime, fmtMoney, fmtPct, fmtQty, fmtSigned, fmtTime, pnlClass } from "../format";
 import { useStore } from "../store";
+import { ShadowAnalysis } from "./ShadowAnalysis";
 
-type Tab = "positions" | "orders" | "trades" | "logs";
+type Tab = "positions" | "orders" | "trades" | "logs" | "shadow";
 
 export function BottomTabs() {
   const [tab, setTab] = useState<Tab>("positions");
@@ -14,7 +15,7 @@ export function BottomTabs() {
   return (
     <div className="panel">
       <div className="tabs" role="tablist">
-        {(["positions", "orders", "trades", "logs"] as Tab[]).map((t) => (
+        {(["positions", "orders", "trades", "logs", "shadow"] as Tab[]).map((t) => (
           <button key={t} type="button" role="tab" aria-selected={tab === t}
             className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
             {t[0].toUpperCase() + t.slice(1)}
@@ -41,6 +42,7 @@ export function BottomTabs() {
             ))}
           </div>
         )}
+        {tab === "shadow" && <ShadowAnalysis />}
       </div>
     </div>
   );

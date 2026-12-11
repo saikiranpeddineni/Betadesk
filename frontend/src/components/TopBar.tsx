@@ -129,43 +129,9 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
           Appetite {status.risk.risk_appetite.toFixed(2)}×
         </span>
       )}
-      {status?.risk?.manual_kill_switch && (
-        <span className="badge" style={{ color: "var(--red)" }} title={status.risk.manual_kill_reason || ""}>
-          Kill switch ON
-        </span>
-      )}
-      {status?.strategies_enabled && (
-        <span className="badge" title={status.strategies_enabled.join(", ")}>
-          {status.strategies_enabled.length} strategies
-        </span>
-      )}
-      {status?.participation?.starvation_warnings?.length ? (
-        <span className="badge" style={{ color: "var(--amber)" }}
-          title={status.participation.starvation_warnings.join("\n")}>
-          ⚠ {status.participation.starvation_warnings.length} starved
-        </span>
-      ) : null}
-      {status?.shadow && (
-        <span className="badge" title="Suppressed signals being shadow-scored">
-          Shadow {status.shadow.open} open
-        </span>
-      )}
-      {status?.overnight_shadow && (
-        <span className="badge" title="Shadow overnight candidates (positions still flatten at EOD)">
-          Overnight {status.overnight_shadow.open_candidates}
-        </span>
-      )}
-      {status?.self_improve && (
-        <span className="badge" title={`Self-improve ${status.self_improve.mode}; buffered ${status.self_improve.buffered_trades} trades`}>
-          Self-improve {status.self_improve.enabled ? status.self_improve.mode : "off"}
-        </span>
-      )}
-      {status?.last_error && (
-        <span className="badge" style={{ color: "var(--red)" }} title={status.last_error}>
-          ⚠ error
-        </span>
-      )}
-
+      {/* Strategies / starved / shadow / overnight / self-improve /
+          kill-switch / error badges moved to the Shadow tab (BottomTabs)
+          to keep the top bar clean. */}
       <div className="top-stats">
         <div className="stat">
           <span className="label">Equity</span>
