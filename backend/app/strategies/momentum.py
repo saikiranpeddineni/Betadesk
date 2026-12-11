@@ -318,10 +318,6 @@ class MomentumCross(Strategy):
                 is_bnf_panic = True
 
         open_px = float(last["open"])
-        low_px = float(last["low"])
-        high_px = float(last["high"])
-        ema9_val = float(last["ema9"])
-        ema20_val = float(last["ema20"])
 
         # =============================================================================
         # [MODIFIED 2026-10-13]: Restore High-Conviction Clean EMA9/EMA20 Crosses

@@ -13,6 +13,8 @@ Exit signals always pass: the pipeline never blocks risk reduction.
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 
 from app.ai.features import latest_feature_row
@@ -58,10 +60,20 @@ class SignalPipeline:
     # def __init__(self, model: SignalModel, ml_threshold: float = 0.55) -> None:
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    def __init__(self, model: SignalModel, ml_threshold: float = 0.48) -> None:
+    def __init__(self, model: SignalModel, ml_threshold: float = 0.48,
+                 expectancy_fn=None, participation=None, shadow_book=None) -> None:
     # =============================================================================
         self.model = model
         self.ml_threshold = ml_threshold
+        # All-strategies participation (2026-12-11): conflict score =
+        # learned expectancy x setup quality; suppressed signals are
+        # shadow-scored so losing a conflict still produces learning.
+        self.expectancy_fn = expectancy_fn      # fn(signal, df) -> float mult
+        self.participation = participation      # ParticipationTracker | None
+        if shadow_book is None:
+            from app.core.participation import ShadowBook
+            shadow_book = ShadowBook()
+        self.shadow_book = shadow_book
 
     def regime_weight(self, strategy: str, regime: Regime) -> float:
         weights = REGISTRY.get(strategy)
@@ -75,7 +87,8 @@ class SignalPipeline:
             return 0.0
         cls = REGISTRY.get(strategy)
         per_strategy = getattr(cls, "ml_threshold", 0.0) if cls else 0.0
-        return max(self.ml_threshold, float(per_strategy))
+        per_strategy = float(per_strategy) if math.isfinite(float(per_strategy)) else 0.0
+        return max(self.ml_threshold, per_strategy)
 
     def process(
         self,
@@ -119,9 +132,9 @@ class SignalPipeline:
             # threshold = self._effective_threshold(sig.strategy)
             # if threshold > 0.0 and ml < threshold:
             #     rejected.append((sig, f"ML confidence {ml:.2f} below threshold {threshold:.2f}"))
-            # elif MIN_COMPOSITE_SCORE > 0.0 and sig.score < MIN_COMPOSITE_SCORE:
+            # elif MIN_COMPOSITE_SCORE > 0.0 and setup < MIN_COMPOSITE_SCORE:
             #     rejected.append(
-            #         (sig, f"composite score {sig.score:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
+            #         (sig, f"composite score {setup:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
             #               f"(regime weight {weight:.2f})")
             #     )
             # else:
@@ -129,37 +142,57 @@ class SignalPipeline:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             weight = self.regime_weight(sig.strategy, regime)
-            if weight <= 0.0:
+            if not math.isfinite(weight) or weight <= 0.0:
                 rejected.append(
                     (sig, f"regime {regime.value if regime else 'UNKNOWN'} incompatible with strategy '{sig.strategy}' (weight 0.0)")
                 )
                 continue
             ml = self.model.score_action(features, sig.action)
-            # =============================================================================
-            # [MODIFIED 2026-11-11]: Warmup Signal Confirmation Guard
-            # ORIGINAL INTENT: During warmup before indicator stabilization, SignalModel.score_action
-            # defaults to 0.5 uncalibrated prior, allowing low-confidence signals to slip through.
-            # REASON FOR CHANGE: Require signal confidence >= 0.65 when ML features are None (warmup).
-            # SAFE ROLLBACK: Previous lines preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # sig.ml_probability = round(ml, 4)
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
+            if not math.isfinite(ml):
+                # NaN comparisons are all False: a NaN score used to pass
+                # both the ML threshold and the composite floor.
+                rejected.append((sig, "ML score non-finite; fail-closed"))
+                continue
+            ml = max(0.0, min(1.0, ml))
+            # Master parity warmup guard: features None => ML is an
+            # uncalibrated 0.5 prior, so require higher signal confidence.
             if features is None and sig.confidence < 0.65:
                 rejected.append(
                     (sig, f"warmup uncalibrated ML (features None); confidence {sig.confidence:.2f} below warmup floor 0.65")
                 )
                 continue
             sig.ml_probability = round(ml, 4)
-            # =============================================================================
-            sig.score = round(sig.confidence * weight * ml, 4)
+            setup = sig.confidence * weight * ml
+            # Volume/VWAP setup quality from the frame tail.
+            try:
+                last = df.iloc[-1]
+                vol_z = float(last.get("vol_z", 0.0) or 0.0)
+                setup *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
+                vwap = float(last.get("vwap", 0.0) or 0.0)
+                px = float(last.get("close", 0.0) or 0.0)
+                if vwap > 0 and px > 0 and sig.strategy != "vwap_reversion":
+                    aligned = px > vwap if sig.action == SignalAction.ENTER_LONG else px < vwap
+                    setup *= 1.1 if aligned else 0.8
+            except Exception:
+                pass
+            exp_mult = 1.0
+            if self.expectancy_fn is not None:
+                try:
+                    exp_mult = float(self.expectancy_fn(sig, df))
+                    if not math.isfinite(exp_mult):
+                        exp_mult = 1.0
+                except Exception:
+                    exp_mult = 1.0
+            # Conflict resolution score = learned expectancy x setup quality;
+            # the composite floor below applies to `setup` alone so a high
+            # expectancy multiplier cannot inflate a weak setup past it.
+            sig.score = round(exp_mult * setup, 4)
             threshold = self._effective_threshold(sig.strategy)
             if threshold > 0.0 and ml < threshold:
                 rejected.append((sig, f"ML confidence {ml:.2f} below threshold {threshold:.2f}"))
-            elif MIN_COMPOSITE_SCORE > 0.0 and sig.score < MIN_COMPOSITE_SCORE:
+            elif MIN_COMPOSITE_SCORE > 0.0 and setup < MIN_COMPOSITE_SCORE:
                 rejected.append(
-                    (sig, f"composite score {sig.score:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
+                    (sig, f"composite score {setup:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
                           f"(regime weight {weight:.2f})")
                 )
             else:
@@ -172,5 +205,17 @@ class SignalPipeline:
             winner = entries[0]
             accepted.append(winner)
             for loser in entries[1:]:
-                rejected.append((loser, f"lost conflict to {winner.strategy} (score {winner.score:.2f})"))
+                why = (f"lost conflict to {winner.strategy} "
+                       f"(score {loser.score:.2f} vs {winner.score:.2f}; "
+                       f"expectancy x setup quality)")
+                rejected.append((loser, why))
+                # Shadow-score the suppressed signal: virtual outcome
+                # tracking so it still learns / proves itself.
+                try:
+                    self.shadow_book.record(loser, winner.strategy, why)
+                except Exception:
+                    pass
+                if self.participation is not None:
+                    self.participation.note_suppressed(loser.strategy)
+                    self.participation.note_gate_rejection(loser.strategy, "conflict: " + why)
         return accepted, rejected

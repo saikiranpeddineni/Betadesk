@@ -486,7 +486,7 @@ class BacktestBody(BaseModel):
     start: str | None = None
     end: str | None = None
     starting_cash: float = Field(default=100_000.0, gt=0)
-    commission_per_share: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    commission_per_share: float = Field(default=0.0035, ge=0.0, allow_inf_nan=False)
     use_ml_gate: bool = True
     disable_scanner: bool = True
     strategies: dict[str, dict] | None = None

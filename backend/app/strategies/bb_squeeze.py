@@ -89,8 +89,9 @@ class BollingerBandSqueeze(Strategy):
     # [NEW CODE]:
     default_params = {
         "width_percentile_lookback": 100,
-        "width_percentile_threshold": 0.15,  # AlphaBot standard: extreme compression coil only
+        "width_percentile_threshold": 0.15,  # AlphaBot standard: extreme compression coil only (stricter than fix-branch 0.20)
         "vol_z_min": 1.0,                    # AlphaBot standard: institutional volume expansion
+        "short_vol_z_min": 1.5,  # bb shorts -$1,826 vs longs +$1,094 (fix-branch asymmetry)
         "atr_stop_mult": 2.0,
         "reward_risk": 2.5,                  # AlphaBot standard: 2.5R target expansion
         "min_profit_pct": 0.035,             # AlphaBot standard: 3.5% minimum profit target floor
@@ -98,7 +99,7 @@ class BollingerBandSqueeze(Strategy):
         "min_target_atr": 0.5,               # AlphaBot standard: economic gate (target >= 0.5 ATR)
         "min_price": 5.0,                    # AlphaBot standard: reject microcaps/penny stocks
         "use_trend_filter": True,
-        "min_minutes_since_open": 15,        # 15m established range
+        "min_minutes_since_open": 30,  # fix-branch: avoid toxic 09:30 bucket (stricter than master 15m)
         "block_lunch": False,
         "max_ext_vwap_atr": 2.5,             # anti-chase: reject breakouts already extended > 2.5 ATR from VWAP
         "event_window_bars": EVENT_WINDOW_BARS,
@@ -299,7 +300,17 @@ class BollingerBandSqueeze(Strategy):
             return None
 
         vwap_px = float(last.get("vwap", 0.0))
-        session_open = float(df["open"].iloc[0]) if ("open" in df.columns and len(df) > 0) else None
+        # Session open = first bar of *today* (ET); df.iloc[0] can be a prior
+        # session in the engine's rolling window.
+        session_open = None
+        if "open" in df.columns and len(df) > 0:
+            try:
+                from zoneinfo import ZoneInfo as _ZI
+                _et_dates = df.index.tz_convert(_ZI("America/New_York")).date
+                _today_df = df[_et_dates == _et_dates[-1]]
+                session_open = float(_today_df["open"].iloc[0]) if not _today_df.empty else float(df["open"].iloc[0])
+            except Exception:
+                session_open = float(df["open"].iloc[0])
         is_gainer = getattr(ctx, "mover_bias", None) == "gainer" or getattr(ctx, "is_gainer", False)
         is_loser = getattr(ctx, "mover_bias", None) == "loser" or getattr(ctx, "is_loser", False)
 
@@ -367,6 +378,14 @@ class BollingerBandSqueeze(Strategy):
 
             # Skip volatile regime (high false-positive rate for breakouts)
             if ctx.regime == Regime.VOLATILE:
+                return None
+
+        # VWAP confirmation: breakout must hold the right side of VWAP;
+        # shorts additionally need institutional volume (forensic asymmetry).
+        if vwap_val > 0:
+            if confirmed_long and close < vwap_val:
+                return None
+            if confirmed_short and (close > vwap_val or vol_z < float(p.get("short_vol_z_min", 1.5))):
                 return None
 
         confidence = min(0.85, 0.55 + 0.08 * max(0.0, vol_z))

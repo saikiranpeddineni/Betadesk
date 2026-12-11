@@ -33,6 +33,7 @@ def test_orb_noon_option2_idiosyncratic_mover_passes():
     lows[:15] = [50.0] * 15
     
     # Breakout at 12:10 ET (bar 159) above 52.0 to 54.0
+    closes[-2] = 52.5  # acceptance above OR high (long-confirmation)
     closes[-1] = 54.0
     highs[-1] = 54.5
     lows[-1] = 53.5
@@ -43,9 +44,9 @@ def test_orb_noon_option2_idiosyncratic_mover_passes():
         "high": highs,
         "low": lows,
         "close": closes,
-        "vwap": [51.0] * 160,
+        "vwap": [53.0] * 160,
         "atr14": [0.5] * 160,
-        "vol_z": [1.8] * 160,  # High idiosyncratic volume!
+        "vol_z": [1.8] * 159 + [2.5],  # institutional volume
         "volume": [100000.0] * 160,
     }, index=dates)
 

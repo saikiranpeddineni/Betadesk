@@ -576,17 +576,17 @@ class TestTier1FeatureCoverage:
         score_long = model.score_action(dummy_features, SignalAction.ENTER_LONG)
         score_short = model.score_action(dummy_features, SignalAction.ENTER_SHORT)
 
-        assert abs(score_long - 0.15) < 1e-6
-        assert abs(score_short - 0.80) < 1e-6
+        assert abs(score_long - 0.1775) < 1e-6
+        assert abs(score_short - 0.73) < 1e-6
         assert score_short > score_long
 
     def test_r6_02_warmup_neutral_probability(self, tmp_path):
         """R6.2: Verify model score_action returns neutral 0.5 when features are None or contain NaNs during warmup."""
         model = SignalModel(tmp_path / "models")
-        assert model.score_action(None, SignalAction.ENTER_LONG) == 0.5
+        assert model.score_action(None, SignalAction.ENTER_LONG) == 0.0  # fail-closed
         from app.ai.features import FEATURE_COLUMNS
         nan_features = pd.Series(np.nan, index=FEATURE_COLUMNS)
-        assert model.score_action(nan_features, SignalAction.ENTER_LONG) == 0.5
+        assert model.score_action(nan_features, SignalAction.ENTER_LONG) == 0.0
 
     def test_r6_03_pipeline_exit_signals_always_pass(self, tmp_path):
         """R6.3: Verify exit signals bypass ML score gating unconditionally to preserve risk reduction."""
@@ -947,8 +947,8 @@ class TestTier2BoundaryAndCornerCases:
         model = SignalModel(tmp_path / "models")
         from app.ai.features import FEATURE_COLUMNS
         nan_s = pd.Series(np.nan, index=FEATURE_COLUMNS)
-        assert model.score_action(nan_s, SignalAction.ENTER_LONG) == 0.5
-        assert model.score_action(nan_s, SignalAction.ENTER_SHORT) == 0.5
+        assert model.score_action(nan_s, SignalAction.ENTER_LONG) == 0.0
+        assert model.score_action(nan_s, SignalAction.ENTER_SHORT) == 0.0
 
     def test_t2_r6_03_extreme_volatility_damping_boundary(self):
         """R6.B3: Extreme volatility metrics (atr_pct=25%, vol_z=8.0) triggers probability calibration."""

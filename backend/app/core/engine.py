@@ -17,7 +17,7 @@ import asyncio
 import os
 from collections import deque
 from collections.abc import Callable
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -28,7 +28,7 @@ from app.ai.model import SignalModel
 from app.ai.regime import detect_regime, DynamicMarketRegimeEngine
 from app.backtest.metrics import compute_metrics
 from app.brokers.alpaca import AlpacaBroker
-from app.brokers.base import Broker, make_broker
+from app.brokers.base import Broker, StopUpdateResult, StopUpdateStatus, make_broker
 from app.brokers.paper import PaperBroker
 from app.config import DATA_DIR, MODELS_DIR, RiskConfig, Settings
 from app.core.clock import MarketClock
@@ -46,6 +46,7 @@ from app.core.domain import (
     utcnow,
 )
 from app.core.logging import applog
+from app.core.peak import harvest_action, momentum_decay_score
 from app.core.premarket import PremarketEngine
 from app.core.scanner import CANDIDATE_POOL, MarketScanner, ScannerOutcome
 from app.data.manager import DataManager, make_provider
@@ -108,6 +109,7 @@ class TradingEngine:
         )
         # =============================================================================
         self._last_thesis_check: dict[str, datetime] = {}
+        self._gemini_veto_state: dict[tuple, dict] = {}
 
         # =============================================================================
         # [MODIFIED 2026-10-16]: Seed or sync settings from version-controlled preset
@@ -168,48 +170,25 @@ class TradingEngine:
         self.portfolio: PortfolioTracker | None = None
         self.pipeline: SignalPipeline | None = None
         self.strategies: list[Strategy] = create_strategies(db.get_setting("strategies", mode=settings.mode))
+        # Strategy windows/params come from preset/DB and are clamped to
+        # each strategy's hard entry window in Strategy.__init__. Engine
+        # init previously overwrote start_time=09:30 / cutoffs=15:58 for
+        # every strategy, silently defeating preset windows (loss-logic
+        # wiring bug: configured cutoffs never took effect live).
         for s in self.strategies:
-            if "start_time" in s.params:
-                s.params["start_time"] = "09:30"
-            # =============================================================================
-            # [MODIFIED 2026-11-10]: Calibrate ORB Cutoff to 11:00 AM ET & Enable Lunch Block
-            # ORIGINAL INTENT: On 2026-10-12, ORB cutoff was extended to 14:30 and block_lunch=False
-            # to seek afternoon continuation runners.
-            # REASON FOR CHANGE: Empirical 5-session audit (Nov 4-10) proved ORB entries after 11:00 AM ET
-            # lost -$2,202.01 with 0 trades achieving +1.0R, causing severe midday profit giveback.
-            # Restoring ORB cutoff to 11:00 AM ET and activating block_lunch=True protects morning peak PnL.
-            # SAFE ROLLBACK: Previous settings preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # if "entry_cutoff_time" in s.params:
-            #     if s.name == "orb":
-            #         s.params["entry_cutoff_time"] = "14:30"
-            #     elif s.name == "gap_and_go":
-            #         s.params["entry_cutoff_time"] = "15:00"
-            #     else:
-            #         s.params["entry_cutoff_time"] = "15:58"
-            # if "end_time" in s.params:
-            #     s.params["end_time"] = "15:58"
-            # if "min_minutes_since_open" in s.params:
-            #     s.params["min_minutes_since_open"] = 0
-            # if "block_lunch" in s.params:
-            #     s.params["block_lunch"] = False
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            if "entry_cutoff_time" in s.params:
-                if s.name == "orb":
-                    s.params["entry_cutoff_time"] = "11:00"
-                elif s.name == "gap_and_go":
-                    s.params["entry_cutoff_time"] = "11:30"
-                else:
-                    s.params["entry_cutoff_time"] = "15:58"
-            if "end_time" in s.params:
-                s.params["end_time"] = "15:58"
-            if "min_minutes_since_open" in s.params:
-                s.params["min_minutes_since_open"] = 0
+            _caps = {"orb": "11:00", "gap_and_go": "11:30"}
+            if s.name in _caps:
+                for _key in ("entry_cutoff_time", "end_time"):
+                    if s.params.get(_key):
+                        s.params[_key] = min(str(s.params[_key]), _caps[s.name])
             if "block_lunch" in s.params:
                 s.params["block_lunch"] = True
-            # =============================================================================
+            s._clamp_params()
+        # All-strategies participation (2026-12-11): per-strategy entry
+        # windows/params from the preset are respected as-is. The old loop
+        # forced start 09:30 / cutoff 15:58 on every strategy, destroying
+        # forensic entry-window fixes (09:30 bucket toxic, ORB cutoff, ...).
+        self._spy_vwap_bias: str | None = None
 
         # Dynamic market scanner & Premarket Decision Engine — disabled in demo mode
         self.scanner: MarketScanner | None = None
@@ -379,9 +358,33 @@ class TradingEngine:
             raise PermissionError("Refusing to run live mode on the paper simulator")
         await self.broker.connect()
 
-        self.risk = RiskManager(self.risk_config, self.clock)
+        self.risk = RiskManager(self.risk_config, self.clock, mode=mode)
+        self.risk.enabled_strategies = [s.name for s in self.strategies if s.enabled]
+        self.risk.participation.note_session(self.clock.session_date())
         self.portfolio = PortfolioTracker()
-        self.pipeline = SignalPipeline(self.model, self.risk_config.ml_confidence_threshold)
+
+        def _expectancy_fn(sig, df):
+            try:
+                ts = df.index[-1]
+                from zoneinfo import ZoneInfo as _ZI
+                et = ts.astimezone(_ZI("America/New_York"))
+                return self.risk.expectancy.multiplier(
+                    sig.strategy, sig.action == SignalAction.ENTER_LONG,
+                    et.time(), weekday=et.weekday(), symbol=sig.symbol)
+            except Exception:
+                return 1.0
+
+        def _shadow_resolved(strategy, is_long, r):
+            # Suppressed strategies learn from virtual outcomes.
+            self.risk.participation.note_shadow_outcome(strategy, r)
+            self.risk.expectancy.record(strategy, is_long, r)
+
+        from app.core.participation import ShadowBook
+        self.pipeline = SignalPipeline(
+            self.model, self.risk_config.ml_confidence_threshold,
+            expectancy_fn=_expectancy_fn,
+            participation=self.risk.participation,
+            shadow_book=ShadowBook(on_resolve=_shadow_resolved))
         for s in self.strategies:
             s.reset()
         self._regimes.clear()
@@ -416,6 +419,19 @@ class TradingEngine:
         except Exception:
             self.state = EngineState.STOPPED
             raise
+
+        # Self-improvement loop: seed the optimizer buffer from stored
+        # trades (history only, not shadow evidence) and apply any
+        # previously promoted champion parameters.
+        try:
+            if self.risk is not None and not self.risk.self_improve.buffer:
+                seeded = self.risk.self_improve.seed_history(
+                    self.db.recent_trades(mode, limit=600))
+                if seeded:
+                    applog.info("self_improve", f"seeded {seeded} stored trades for tuning")
+            self._apply_self_improve_params()
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("self_improve", f"startup seeding failed: {exc}")
 
         self.state = EngineState.RUNNING
         self._task = asyncio.create_task(self._run_loop(), name="trading-engine")
@@ -561,16 +577,16 @@ class TradingEngine:
             if t.exit_at.astimezone(ET).date() == today:
                 self.portfolio.day_realized_pnl += t.pnl
                 self.portfolio.day_trades_today += 1
-                # =============================================================================
-                # [MODIFIED 2026-11-04]: Restore Ground-Truth Symbol Daily Profits on Startup
-                # ORIGINAL INTENT: symbol_daily_profits was only restored from serialized risk_state,
-                # which omits trades executed prior to setting checkpointing.
-                # REASON FOR CHANGE: Ensure every closed trade from today directly populates RiskManager's
-                # symbol_daily_profits so banked winners (>= $100) are never ignored or forgotten on restart.
-                # SAFE ROLLBACK: Remove the symbol_daily_profits update block below.
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
-                if hasattr(self, "risk") and self.risk is not None and hasattr(self.risk, "symbol_daily_profits"):
+                if hasattr(self, "risk") and self.risk is not None:
+                    _sym = t.symbol.upper()
+                    self.risk.symbol_daily_pnl[_sym] = (
+                        self.risk.symbol_daily_pnl.get(_sym, 0.0) + float(t.pnl))
+                    if t.pnl < 0:
+                        self.risk.symbol_daily_loss_count[_sym] = (
+                            self.risk.symbol_daily_loss_count.get(_sym, 0) + 1)
+                    elif t.pnl > 0 and hasattr(self.risk, "symbol_daily_profits"):
+                        self.risk.symbol_daily_profits[_sym] = (
+                            self.risk.symbol_daily_profits.get(_sym, 0.0) + float(t.pnl))
                     sym_upper = t.symbol.upper()
                     self.risk.symbol_daily_profits[sym_upper] = self.risk.symbol_daily_profits.get(sym_upper, 0.0) + t.pnl
                 # =============================================================================
@@ -1260,6 +1276,10 @@ class TradingEngine:
                 continue
             try:
                 df = await self.data.history(symbol, "1Day", now - timedelta(days=45), now)
+                if df is not None and not df.empty:
+                    # Exclude the current ET day: live it is a forming bar,
+                    # in replay it is the day's FINAL bar (lookahead).
+                    df = df[df.index.tz_convert(ET).date < today]
                 if df is not None and len(df) >= 5:
                     sma = float(df["close"].tail(20).mean())
                     self._daily_sma20[symbol] = (today, sma)
@@ -1278,7 +1298,7 @@ class TradingEngine:
             flatten = isinstance(self.broker, PaperBroker)  # clean slate for the sim
         if self.broker is not None and flatten:
             try:
-                await self.broker.flatten_all(reason="engine stop")
+                await self._flatten_with_retry("engine stop")
                 await self._drain_fills(utcnow())
             except Exception as exc:  # noqa: BLE001
                 applog.error("engine", f"flatten on stop failed: {exc}")
@@ -1486,6 +1506,9 @@ class TradingEngine:
                         )
                     }
                     self.risk.live_mover_symbols = live
+                    _meta = getattr(self.scanner, "asset_metadata", None)
+                    if isinstance(_meta, dict) and _meta:
+                        self.risk.asset_metadata.update(_meta)
                     if live:
                         applog.info("engine", f"[Scanner] Live movers (size-filters exempt): {sorted(live)}")
                 await self._refresh_daily_sma20(now)
@@ -1536,6 +1559,45 @@ class TradingEngine:
             }
         # =============================================================================
         self._mover_meta = meta
+
+    def _apply_self_improve_params(self) -> None:
+        """Apply champion ORB params when the champion actually changes.
+
+        Inert while the champion equals the defaults, so manual ORB
+        settings are never stomped by an unpromoted loop. Quality
+        threshold / prior strength are read live by the risk manager and
+        harvest params at the harvest call site.
+        """
+        risk = getattr(self, "risk", None)
+        if risk is None or not getattr(risk, "self_improve", None):
+            return
+        from app.core.self_improve import ParamSet
+
+        champion = risk.self_improve.champion
+        fingerprint = champion.fingerprint()
+        applied = getattr(self, "_self_improve_applied_fp", None)
+        if fingerprint == applied:
+            return
+        if applied is None and fingerprint == ParamSet.defaults().fingerprint():
+            self._self_improve_applied_fp = fingerprint
+            return
+        for strat in getattr(self, "strategies", []):
+            if strat.name == "orb":
+                strat.params["min_vol_z"] = champion.orb_min_vol_z
+                strat.params["max_ext_vwap_atr"] = champion.orb_max_ext_vwap_atr
+                strat.params["max_ext_vwap_atr_long"] = champion.orb_max_ext_vwap_atr
+        self._self_improve_applied_fp = fingerprint
+        applog.info("self_improve", f"applied champion params {champion.to_dict()}")
+
+    def _self_improve_periodic_check(self, now: datetime) -> None:
+        """Cheap cadence gate; the heavy retune runs only when due."""
+        risk = getattr(self, "risk", None)
+        if risk is None or not hasattr(risk, "self_improve_periodic_check"):
+            return
+        outcome = risk.self_improve_periodic_check(now=now)
+        if outcome:
+            applog.info("self_improve", f"periodic check: {outcome.get('status')}")
+        self._apply_self_improve_params()
 
     async def _run_loop(self) -> None:
         interval = self.settings.demo_bar_seconds if self.mode == "demo" else self.settings.poll_interval_sec
@@ -1596,6 +1658,8 @@ class TradingEngine:
         assert self.data and self.broker and self.risk and self.portfolio and self.pipeline
         self._tick_count += 1
         now = now or utcnow()
+        if self._tick_count % 60 == 0 and self.mode in ("demo", "paper", "live"):
+            self._self_improve_periodic_check(now)
 
         # Periodically refresh the watchlist via dynamic scanner (both live and backtest)
         if self.scanner is not None and self.mode != "demo":
@@ -1671,7 +1735,7 @@ class TradingEngine:
 
         # 1b. Arm breakeven/trailing on any winner that has banked >= +1R,
         # regardless of strategy -- unrealized profit must never fully revert.
-        await self._protect_open_winners(positions, new_closed)
+        await self._protect_open_winners(positions, new_closed, now=now)
 
         # 1b2. In-memory synthetic stop guard: enforce stop_loss immediately if broker order lags/fails
         if await self._check_synthetic_stops(positions, new_closed, now):
@@ -1694,11 +1758,13 @@ class TradingEngine:
             self._persist_runtime_state()
             if hasattr(self, "_last_thesis_check"):
                 self._last_thesis_check.clear()
+            if hasattr(self, "_gemini_veto_state"):
+                self._gemini_veto_state.clear()
             self.insights.on_performance(self.portfolio.stats(), 0.0)
             self._flattened_sessions.clear()
 
         # 2b. ratchet trailing stops on newly closed bars universally across all brokers
-        await self._ratchet_trails(new_closed, positions)
+        await self._ratchet_trails(new_closed, positions, now=now)
 
         # =============================================================================
         # [MODIFIED 2026-10-14]: Populate session_peak_equity, rolling_day_trades, & pending symbols in _tick (P0-7 / P1-18)
@@ -1722,10 +1788,15 @@ class TradingEngine:
         # )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        pending_orders_list = []
+        pending_unknown = False
         try:
-            pending_symbols = [o.symbol.upper() for o in await self.broker.open_orders()]
-        except Exception:
+            pending_orders_list = await self.broker.open_orders()
+            pending_symbols = [o.symbol.upper() for o in pending_orders_list]
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("engine", f"open-orders query failed, entries fail closed: {exc}")
             pending_symbols = []
+            pending_unknown = True
 
         ctx = AccountContext(
             equity=account.equity,
@@ -1737,14 +1808,16 @@ class TradingEngine:
             peak_equity=self.portfolio.peak_equity,
             session_peak_equity=getattr(self.portfolio, "session_peak_equity", self.portfolio.peak_equity) or account.equity,
             day_trades_today=self.portfolio.day_trades_today,
-            rolling_day_trades=self._rolling_day_trades(utcnow()),
+            rolling_day_trades=self._rolling_day_trades(now),
             is_paper=self.broker.is_paper,
             pending_entry_symbols=pending_symbols,
+            pending_orders=pending_orders_list,
+            pending_unknown=pending_unknown,
         )
         # =============================================================================
         halt = self.risk.check_halts(ctx, now=now)
         if halt == "hard":
-            await self.broker.flatten_all(reason="max drawdown kill switch")
+            await self._flatten_with_retry("max drawdown kill switch")
             await self._drain_fills(now)
             self.state = EngineState.HALTED
             positions = await self.broker.positions()
@@ -1752,27 +1825,28 @@ class TradingEngine:
                 "Kill switch tripped", self.risk.hard_halt_reason, severity="danger"
             )
             self.publish("status", self.status())
-        # =============================================================================
-        # [MODIFIED 2026-11-06]: Remove daily halt branch in _on_tick
-        # ORIGINAL INTENT: Flattened all positions when halt == "daily".
-        # REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
-        # SAFE ROLLBACK: Previous halt == "daily" branch preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # elif halt == "daily":
-        #     reason = getattr(self.risk, "daily_halt_reason", "") or "daily loss halt"
-        #     await self.broker.flatten_all(reason=reason)
-        #     await self._drain_fills(now)
-        #     positions = await self.broker.positions()
-        #     is_profit_lock = "profit" in reason.lower()
-        #     self.insights.on_risk_event(
-        #         "Daily profit locked" if is_profit_lock else "Daily loss limit hit",
-        #         f"Preserving gains: {reason}." if is_profit_lock else f"Trading paused until the next session (day P&L {ctx.day_pnl:+,.2f}).",
-        #         severity="warning" if is_profit_lock else "danger",
-        #     )
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]: (daily halt flatten branch disabled per user directive)
-        # =============================================================================
+        elif halt == "daily":
+            reason = getattr(self.risk, "daily_halt_reason", "") or ""
+            if "profit" in reason.lower():
+                await self._flatten_with_retry(reason)
+                await self._drain_fills(now)
+                positions = await self.broker.positions()
+                self.insights.on_risk_event(
+                    "Daily profit locked",
+                    f"Preserving gains: {reason}.",
+                    severity="warning",
+                )
+            # else: daily-loss halt flatten decommissioned (master);
+            # entries are gated in risk, positions keep their stops.
+
+        # 3b. Halted but still holding (flatten failed earlier): keep retrying.
+        if (self.risk.hard_halted or self.risk.daily_halted) and positions and halt is None:
+            applog.error("engine",
+                         f"Halt active but {len(positions)} position(s) still open -- retrying flatten")
+            await self._flatten_with_retry(
+                self.risk.hard_halt_reason or self.risk.daily_halt_reason or "halt flatten retry")
+            await self._drain_fills(now)
+            positions = await self.broker.positions()
 
         # 4. end-of-day flatten
         if (
@@ -1811,65 +1885,42 @@ class TradingEngine:
             #     )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            # =============================================================================
-            # [MODIFIED 2026-11-11]: EOD Flatten Quiescence Window (Cancel-Before-Close) (R4)
-            # ORIGINAL INTENT: Called flatten_all directly without prior cancellation confirmation,
-            # risking dual-fill races with resting bracket legs or rejections due to held shares.
-            # REASON FOR CHANGE: Deterministic Cancel-Before-Close sequence:
-            # a. Cancel open bracket/OTO legs first.
-            # b. Await cancellation confirmation (quiescence polling with bounded timeout).
-            # c. Drain in-flight fills to synchronize position tracking.
-            # d. Dispatch market close orders for confirmed residual positions.
-            # SAFE ROLLBACK: Previous flatten block preserved above as comments.
-            # -----------------------------------------------------------------------------
-            applog.info("engine", "End-of-day window -- initiating deterministic Cancel-Before-Close quiescence sequence")
+            applog.info("engine", "End-of-day window -- Cancel-Before-Close quiescence, then verified flatten")
             try:
-                # Step a: Cancel open bracket/OTO legs first
-                if hasattr(self.broker, "cancel_all"):
-                    res = self.broker.cancel_all()
-                    if asyncio.iscoroutine(res):
-                        await res
-                elif hasattr(self.broker, "cancel_orders"):
-                    res = self.broker.cancel_orders()
-                    if asyncio.iscoroutine(res):
-                        await res
-
-                # Step b: Await cancellation confirmation (quiescence polling with bounded timeout)
+                # Step a: cancel resting bracket/OTO/entry legs first
+                _cancel = getattr(self.broker, "cancel_all", None) or getattr(self.broker, "cancel_orders", None)
+                if _cancel is not None:
+                    _res = _cancel()
+                    if asyncio.iscoroutine(_res):
+                        await _res
+                # Step b: await cancellation confirmation (bounded)
                 if hasattr(self.broker, "open_orders"):
-                    quiescence_start = asyncio.get_running_loop().time()
-                    while (asyncio.get_running_loop().time() - quiescence_start) < 2.0:
-                        res = self.broker.open_orders()
-                        open_ords = (await res) if asyncio.iscoroutine(res) else res
-                        if not open_ords:
+                    _q_start = asyncio.get_running_loop().time()
+                    while (asyncio.get_running_loop().time() - _q_start) < 2.0:
+                        _res = self.broker.open_orders()
+                        _open = (await _res) if asyncio.iscoroutine(_res) else _res
+                        if not _open:
                             break
                         await asyncio.sleep(0.05)
                 await asyncio.sleep(0.1)
-
-                # Step c: Drain in-flight fills to synchronize position tracking
+                # Step c: drain in-flight fills
                 await self._drain_fills(now)
-
-                # Step d: Dispatch market close orders for confirmed residual positions
-                res_pos = self.broker.positions()
-                residual_positions = (await res_pos) if asyncio.iscoroutine(res_pos) else res_pos
-                for pos in residual_positions:
-                    if abs(pos.qty) > 0:
-                        if hasattr(self, "_close_position_and_record"):
-                            await self._close_position_and_record(pos.symbol, reason="end of day")
-                        elif hasattr(self.broker, "close_position"):
-                            res = self.broker.close_position(pos.symbol, reason="end of day")
-                            if asyncio.iscoroutine(res):
-                                await res
-                        elif hasattr(self.broker, "flatten_all"):
-                            res = self.broker.flatten_all(reason="end of day")
-                            if asyncio.iscoroutine(res):
-                                await res
-
+            except Exception as exc:  # noqa: BLE001 - flatten must still run
+                applog.error("engine", f"EOD quiescence failed (flattening anyway): {exc}")
+            # Step d: close confirmed residuals per-symbol (master), then
+            # verified flatten retry for anything still open (fix).
+            try:
+                for _pos in await self.broker.positions():
+                    if abs(_pos.qty) > 0:
+                        await self._close_position_and_record(_pos.symbol, reason="end of day")
+            except Exception as exc:  # noqa: BLE001
+                applog.error("engine", f"EOD per-symbol close failed: {exc}")
+            await self._drain_fills(now)
+            remaining_positions = await self.broker.positions()
+            if remaining_positions and hasattr(self.broker, "flatten_all"):
+                await self._flatten_with_retry("end of day")
                 await self._drain_fills(now)
-            except Exception as exc:
-                applog.error("engine", f"EOD quiescent flatten failed: {exc}")
-
-            res_pos = self.broker.positions()
-            remaining_positions = (await res_pos) if asyncio.iscoroutine(res_pos) else res_pos
+                remaining_positions = await self.broker.positions()
             if not remaining_positions:
                 self._flattened_sessions.add(session)
                 applog.info("engine", "EOD quiescent flatten complete -- all positions flat for overnight")
@@ -1947,7 +1998,7 @@ class TradingEngine:
         if not self.silent:
             self._broadcast_tick(account, now, new_closed)
 
-    def _trail_candidate(self, position, bar_high: float, bar_low: float) -> float | None:
+    def _trail_candidate(self, position, bar_high: float, bar_low: float, now: datetime | None = None) -> float | None:
         """Improved trailing-stop level for a position from the latest bar, if any."""
         import os
 
@@ -2086,7 +2137,7 @@ class TradingEngine:
 
             trade_age_mins = 0.0
             if lot is not None and lot.entry_ts is not None:
-                trade_age_mins = (utcnow() - lot.entry_ts).total_seconds() / 60.0
+                trade_age_mins = ((now or utcnow()) - lot.entry_ts).total_seconds() / 60.0
 
             # During incubation window (first 5 minutes) or until peak_r reaches proof_r (0.75R),
             # DO NOT trail -- let the initial structural stop protect the trade without choking on wicks,
@@ -2118,7 +2169,88 @@ class TradingEngine:
                 return cand
         return None
 
-    async def _ratchet_trails(self, new_closed: dict, positions: list) -> None:  # noqa: ANN001
+    async def _update_stop_typed(self, symbol: str, stop_price: float,
+                                 attempts: int = 3) -> StopUpdateResult:
+        """Stop update with retry + typed result, tolerant of bool brokers."""
+        broker = self.broker
+        if isinstance(broker, Broker):
+            return await broker.update_stop_loss_with_retry(symbol, stop_price, attempts=attempts)
+        last = None
+        for attempt in range(1, attempts + 1):
+            try:
+                res = broker.update_stop_loss(symbol, stop_price)
+                if asyncio.iscoroutine(res):
+                    res = await res
+            except Exception as exc:  # noqa: BLE001
+                res = StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                                       stop_price, hedged=False, detail=str(exc))
+            if isinstance(res, bool):
+                res = StopUpdateResult(res, StopUpdateStatus.UPDATED if res
+                                       else StopUpdateStatus.FAILED,
+                                       symbol, stop_price, hedged=res)
+            if not isinstance(res, StopUpdateResult):
+                res = StopUpdateResult(bool(res), StopUpdateStatus.UPDATED if res
+                                       else StopUpdateStatus.FAILED,
+                                       symbol, stop_price, hedged=bool(res))
+            res.attempts = attempt
+            last = res
+            if res.ok or not res.retryable:
+                return res
+            if attempt < attempts:
+                await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+        return last
+
+    async def _flatten_with_retry(self, reason: str, max_attempts: int = 3) -> bool:
+        """Flatten until verified flat or max_attempts, with escalation.
+
+        Returns True only when the broker confirms zero positions. A single
+        flatten_all call that partially failed previously left positions
+        open overnight / through a halt with no retry.
+        """
+        import asyncio as _asyncio
+        for attempt in range(1, max_attempts + 1):
+            try:
+                before = await self.broker.positions()
+            except Exception as exc:  # noqa: BLE001
+                applog.error("engine", f"flatten({reason}): positions query failed: {exc}")
+                before = None
+            if before is not None and not before:
+                return True
+            try:
+                if hasattr(self.broker, "flatten_all"):
+                    await self.broker.flatten_all(reason=reason)
+                else:
+                    for _pos in before or []:
+                        await self._close_position_and_record(_pos.symbol, reason=reason)
+            except Exception as exc:  # noqa: BLE001
+                applog.error("engine", f"flatten({reason}) attempt {attempt}/{max_attempts} raised: {exc}")
+            try:
+                remaining = await self.broker.positions()
+            except Exception as exc:  # noqa: BLE001
+                applog.error("engine", f"flatten({reason}): verify query failed: {exc}")
+                remaining = before or [object()]  # unknown != flat
+            if not remaining:
+                if attempt > 1:
+                    applog.info("engine", f"flatten({reason}) verified flat on attempt {attempt}")
+                return True
+            applog.error(
+                "engine",
+                f"CRITICAL: flatten({reason}) attempt {attempt}/{max_attempts} left "
+                f"{len(remaining)} position(s) open: "
+                f"{[getattr(p, 'symbol', '?') for p in remaining]}")
+            if attempt < max_attempts:
+                await _asyncio.sleep(0.3 * attempt)
+        try:
+            self.publish("insight", self.insights.on_risk_event(
+                "Flatten incomplete",
+                f"Positions remain open after {max_attempts} flatten attempts ({reason}). "
+                f"Manual intervention may be required.",
+                severity="danger").model_dump(mode="json"))
+        except Exception:  # noqa: BLE001 - alerting must not mask the result
+            pass
+        return False
+
+    async def _ratchet_trails(self, new_closed: dict, positions: list, now: datetime | None = None) -> None:  # noqa: ANN001
         by_symbol = {p.symbol.upper(): p for p in positions}
         alpaca = isinstance(getattr(self, "broker", None), AlpacaBroker)
         for symbol, bars in new_closed.items():
@@ -2151,12 +2283,24 @@ class TradingEngine:
                     continue
             # =============================================================================
             last = bars.iloc[-1]
-            cand = self._trail_candidate(pos, float(last["high"]), float(last["low"]))
+            cand = self._trail_candidate(pos, float(last["high"]), float(last["low"]), now=now)
             if cand is not None:
-                updated = await self.broker.update_stop_loss(symbol, cand)
-                if updated:
-                    pos.stop_loss = cand
-                    self._active_stops[symbol.upper()] = cand
+                res = await self._update_stop_typed(symbol, cand)
+                if res.ok:
+                    # ALREADY_BETTER carries the broker's better stop price.
+                    effective = res.stop_price if res.stop_price else cand
+                    pos.stop_loss = effective
+                    self._active_stops[symbol.upper()] = effective
+                elif not res.hedged:
+                    applog.error("engine",
+                                 f"CRITICAL: {symbol} trailing-stop update failed and "
+                                 f"position is UNHEDGED ({res.detail}) -- emergency exit")
+                    await self._close_position_and_record(
+                        symbol, reason="emergency_unhedged_stop_failure")
+                else:
+                    applog.warning("engine",
+                                   f"{symbol}: stop ratchet failed ({res.detail}); "
+                                   f"old stop remains live")
 
     def _rolling_day_trades(self, now: datetime) -> int:
         """Day trades closed within the rolling 5-business-day PDT window."""
@@ -2193,13 +2337,18 @@ class TradingEngine:
         return len(day_trades)
         # =============================================================================
 
-    async def _build_entry_ctx(self) -> AccountContext:
+    async def _build_entry_ctx(self, now: datetime | None = None) -> AccountContext:
         assert self.broker and self.portfolio and self.risk
         account = await self.broker.account()
+        pending_orders_list = []
+        pending_unknown = False
         try:
-            pending = [o.symbol.upper() for o in await self.broker.open_orders()]
-        except Exception:  # noqa: BLE001
+            pending_orders_list = await self.broker.open_orders()
+            pending = [o.symbol.upper() for o in pending_orders_list]
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("engine", f"open-orders query failed, entries fail closed: {exc}")
             pending = []
+            pending_unknown = True
         # =============================================================================
         # [MODIFIED 2026-10-14]: Populate session_peak_equity in _build_entry_ctx (P0-7 / Finding 5.1)
         # ORIGINAL INTENT: AccountContext only passed all-time peak_equity.
@@ -2232,9 +2381,11 @@ class TradingEngine:
             peak_equity=self.portfolio.peak_equity,
             session_peak_equity=getattr(self.portfolio, "session_peak_equity", self.portfolio.peak_equity) or account.equity,
             day_trades_today=self.portfolio.day_trades_today,
-            rolling_day_trades=self._rolling_day_trades(utcnow()),
+            rolling_day_trades=self._rolling_day_trades(now or utcnow()),
             is_paper=self.broker.is_paper,
             pending_entry_symbols=pending,
+            pending_orders=pending_orders_list,
+            pending_unknown=pending_unknown,
         )
         # =============================================================================
 
@@ -2262,6 +2413,84 @@ class TradingEngine:
         self._last_exits = exits
         self._session_trade_cache = (key, out)
         return out
+
+    # ------------------------------------------------------------------
+    # Gemini exit-veto budget
+    # ------------------------------------------------------------------
+    def _gemini_veto_limits(self) -> tuple[int, float]:
+        cfg = getattr(self, "risk_config", None) or getattr(getattr(self, "risk", None), "config", None)
+        settings = getattr(self, "settings", None)
+        def _pick(env_name: str, attr: str, default):
+            raw = os.environ.get(env_name)
+            if raw is not None:
+                try:
+                    return type(default)(raw)
+                except (TypeError, ValueError):
+                    pass
+            for src in (cfg, settings):
+                val = getattr(src, attr, None) if src is not None else None
+                if val is not None:
+                    return val
+            return default
+        try:
+            max_vetoes = int(_pick("BOT_GEMINI_EXIT_VETO_MAX", "gemini_exit_veto_max", 5))
+        except (TypeError, ValueError):
+            max_vetoes = 5
+        try:
+            max_minutes = float(_pick("BOT_GEMINI_EXIT_VETO_MAX_MINUTES", "gemini_exit_veto_max_minutes", 20.0))
+        except (TypeError, ValueError):
+            max_minutes = 20.0
+        if max_minutes != max_minutes:  # NaN would disable the time cap
+            max_minutes = 20.0
+        return max(0, min(50, max_vetoes)), max(0.0, min(240.0, max_minutes))
+
+    def _gemini_exit_veto_allowed(self, symbol: str, position, now: datetime, cur_r: float) -> bool:
+        """Bounded veto budget per position (count AND elapsed time).
+
+        Previously ``not should_exit and cur_r > -0.5`` vetoed strategy
+        exits forever: a position hovering at -0.4R could be held all
+        session against repeated strategy exit signals. Now a veto streak
+        is capped (default 5 vetoes / 20 minutes, configurable via
+        RiskConfig/Settings/env; 0 disables vetoes). A streak that
+        improves cur_r by >=0.25R from its best resets -- a runner proving
+        the veto right earns a fresh budget, so healthy runners are not
+        decapitated by the cap.
+        """
+        max_vetoes, max_minutes = self._gemini_veto_limits()
+        if max_vetoes <= 0 or max_minutes <= 0:
+            return False
+        state = getattr(self, "_gemini_veto_state", None)
+        if state is None:
+            state = self._gemini_veto_state = {}
+        qty = getattr(position, "qty", 0) or 0
+        entry_px = getattr(position, "avg_entry_price", 0.0) or 0.0
+        key = (symbol.upper(), 1 if qty > 0 else -1, round(float(entry_px), 4))
+        cur = float(cur_r) if cur_r is not None and cur_r == cur_r else 0.0
+        entry = state.get(key)
+        if entry is not None and cur >= entry["best_r"] + 0.25:
+            entry = None  # thesis improving: fresh budget
+        if entry is None:
+            state[key] = {"count": 1, "first": now, "best_r": cur}
+            return True
+        elapsed_min = (now - entry["first"]).total_seconds() / 60.0
+        if entry["count"] >= max_vetoes or elapsed_min >= max_minutes:
+            applog.warning(
+                "engine",
+                f"{symbol}: Gemini exit-veto budget exhausted "
+                f"({entry['count']} vetoes over {elapsed_min:.1f}m, cap "
+                f"{max_vetoes}/{max_minutes:.0f}m) -- honoring exit at {cur:.2f}R",
+            )
+            state.pop(key, None)
+            return False
+        entry["count"] += 1
+        entry["best_r"] = max(entry["best_r"], cur)
+        return True
+
+    def _clear_gemini_veto(self, symbol: str) -> None:
+        state = getattr(self, "_gemini_veto_state", None)
+        if state:
+            for key in [k for k in state if k[0] == symbol.upper()]:
+                state.pop(key, None)
 
     async def _evaluate_symbol(self, symbol: str, position, equity: float, now: datetime) -> None:  # noqa: ANN001
         assert self.data and self.broker and self.risk and self.pipeline
@@ -2295,6 +2524,7 @@ class TradingEngine:
             spy_vwap = float(last_spy.get("vwap", spy_close))
             if spy_vwap > 0:
                 spy_vwap_bias = "above" if spy_close >= spy_vwap else "below"
+                self._spy_vwap_bias = spy_vwap_bias
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Inject Premarket Auction Intelligence into StrategyContext
@@ -2445,6 +2675,15 @@ class TradingEngine:
 
         exits = [s for s in signals if s.action in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF)]
         entries = [s for s in signals if s.action not in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF)]
+        # Hard per-strategy entry windows (preset/DB params cannot widen):
+        # toxic 09:30 bucket and post-15:30 entries into the EOD flatten.
+        _now_et_t = now.astimezone(ET).time()
+        _pm_ok = bool(getattr(getattr(self, "settings", None), "enable_premarket_trading", False)) and sctx.is_premarket
+        if not _pm_ok:
+            _strat_by_name = {st.name: st for st in self.strategies}
+            entries = [s for s in entries
+                       if _strat_by_name.get(s.strategy) is None
+                       or _strat_by_name[s.strategy].entry_window_ok(_now_et_t)]
 
         # Dynamic Market Regime Strategy Edge Routing:
         # Quarantine new entries for strategies that historically underperform in this macro regime.
@@ -2589,7 +2828,7 @@ class TradingEngine:
                     any(k in sig.reason.lower() for k in ["profit", "target", "normalization", "exhaustion", "scaled out", "harvest"])
                 )
 
-                if not is_eod and trade_age_mins < incubation_min:
+                if not is_eod and trade_age_mins < incubation_min and cur_r > -0.3:
                     if is_profit_target_exit:
                         applog.info(
                             "engine",
@@ -2715,148 +2954,14 @@ class TradingEngine:
                         continue
 
                     # Case 2: Pre-profit consolidation guard
-                    # =============================================================================
-                    # [MODIFIED 2026-10-29]: Calibrate VWAP Consolidation Cushion (0.35 -> 1.0 ATR)
-                    # ORIGINAL INTENT: Guarded pre-profit positions (cur_r < 0.20) from panic exits
-                    # with a 0.35 ATR cushion around VWAP.
-                    # REASON FOR CHANGE: 0.35 ATR was only 1.4 cents on SOFI ($17.35 vs VWAP $17.41),
-                    # triggering an indicator dump right before a +3.36R surge. Expanding cushion to
-                    # 1.0 ATR (or 0.8% of price) and extending coverage to cur_r < 0.50 ensures positions
-                    # with intact structural stops are given breathing room during opening consolidation.
-                    # SAFE ROLLBACK: Previous lines preserved below as comments.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if cur_r < 0.20:
-                    #     last_row = df.iloc[-1] if df is not None and not df.empty else None
-                    #     if last_row is not None:
-                    #         vwap_val = float(last_row.get("vwap", 0.0))
-                    #         atr_val = float(last_row.get("atr14", 0.0))
-                    #         market_px = position.market_price or float(last_row.get("close", 0.0))
-                    #         dir_mult = 1.0 if position.qty > 0 else -1.0
-                    #         cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
-                    #
-                    #         holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                     #                           (dir_mult < 0 and market_px <= (vwap_val + cushion))
-                    #         stop_intact = True
-                    #         if position.stop_loss is not None:
-                    #             stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or                     #                           (dir_mult < 0 and market_px < position.stop_loss)
-                    #
-                    #         if vwap_val > 0 and holding_support and stop_intact:
-                    #             _sl_str = f"{position.stop_loss:.2f}" if position.stop_loss is not None else "N/A"
-                    #             applog.info(
-                    #                 "engine",
-                    #                 f"{symbol}: suppressing premature panic exit ('{sig.reason}') -- trade in consolidation "
-                    #                 f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported above VWAP "
-                    #                 f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
-                    #             )
-                    #             continue
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
-                    # =============================================================================
-                    # [MODIFIED 2026-11-06]: Honor Momentum Faded VWAP Exits & Prevent Trapped Stop-Outs
-                    # ORIGINAL INTENT: Suppressed all exits if cur_r < 0.50 and within 1.0 ATR of VWAP.
-                    # REASON FOR CHANGE: Trapped failed breakouts that triggered 'Momentum faded (Close < VWAP)',
-                    # preventing timely scratches and forcing trades all the way down to full stop losses (-1.05R to -1.30R).
-                    # Restoring cur_r < 0.20, cushion = 0.35 * atr, and exempting explicit momentum faded exits
-                    # allows timely capital preservation while still protecting valid consolidating positions.
-                    # SAFE ROLLBACK: Previous lines preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if cur_r < 0.50:
-                    #     last_row = df.iloc[-1] if df is not None and not df.empty else None
-                    #     if last_row is not None:
-                    #         vwap_val = float(last_row.get("vwap", 0.0))
-                    #         atr_val = float(last_row.get("atr14", 0.0))
-                    #         market_px = position.market_price or float(last_row.get("close", 0.0))
-                    #         dir_mult = 1.0 if position.qty > 0 else -1.0
-                    #         cushion = max(1.0 * atr_val if atr_val > 0 else 0.0, market_px * 0.008)
-                    #         holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or (dir_mult < 0 and market_px <= (vwap_val + cushion))
-                    #         stop_intact = True
-                    #         if position.stop_loss is not None:
-                    #             stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or (dir_mult < 0 and market_px < position.stop_loss)
-                    #         if vwap_val > 0 and holding_support and stop_intact:
-                    #             continue
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
-                    # =============================================================================
-                    # [MODIFIED 2026-11-06]: Restore 1.0 ATR Consolidation Cushion (Benchmark Parity)
-                    # ORIGINAL INTENT: Exemption of is_vwap_cross_exit and tight 0.35 ATR cushion.
-                    # REASON FOR CHANGE: Prematurely dumped 74 positions across Run 1 and 80 across Run 3,
-                    # costing -$18,000+ in aggregate profit. Restoring 1.0 ATR cushion protects consolidating trades.
-                    # SAFE ROLLBACK: Previous lines preserved below as comments.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # is_vwap_cross_exit = ("close < vwap" in (sig.reason or "").lower()) or ("close > vwap" in (sig.reason or "").lower())
-                    # if cur_r < 0.50 and not is_vwap_cross_exit:
-                    #     last_row = df.iloc[-1] if df is not None and not df.empty else None
-                    #     if last_row is not None:
-                    #         vwap_val = float(last_row.get("vwap", 0.0))
-                    #         atr_val = float(last_row.get("atr14", 0.0))
-                    #         market_px = position.market_price or float(last_row.get("close", 0.0))
-                    #         dir_mult = 1.0 if position.qty > 0 else -1.0
-                    #         cushion = 0.35 * (atr_val if atr_val > 0 else (market_px * 0.01))
-                    #         holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                     #                           (dir_mult < 0 and market_px <= (vwap_val + cushion))
-                    #         stop_intact = True
-                    #         if position.stop_loss is not None:
-                    #             stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or                     #                           (dir_mult < 0 and market_px < position.stop_loss)
-                    #         if vwap_val > 0 and holding_support and stop_intact:
-                    #             _sl_str = f"{position.stop_loss:.2f}" if position.stop_loss is not None else "N/A"
-                    #             applog.info(
-                    #                 "engine",
-                    #                 f"{symbol}: suppressing premature panic exit ('{sig.reason}') -- trade in consolidation "
-                    #                 f"({cur_r:.2f}R), structural stop intact ({_sl_str}), supported above VWAP "
-                    #                 f"({vwap_val:.2f}). Holding position to avoid whipsaw panic exit.",
-                    #             )
-                    #             continue
-                    # -----------------------------------------------------------------------------
-                    # =============================================================================
-                    # [MODIFIED 2026-11-06]: Restore VWAP Cross Invalidation Exit & Calibrate Consolidation Cushion
-                    # ORIGINAL INTENT: Unconditionally suppressed all exits if cur_r < 0.50 and within 1.0 ATR of VWAP.
-                    # REASON FOR CHANGE: Trapped failed breakouts that triggered 'Momentum faded (Close < VWAP)' or
-                    # 'Momentum faded (Close > VWAP)', preventing timely scratches and forcing losing trades all the way
-                    # down to full stop losses (-1.05R to -1.30R), clustering consecutive losses and locking out strategies.
-                    # Exempting explicit VWAP cross exits (is_vwap_cross_exit) and applying 0.35 ATR cushion for cur_r < 0.20
-                    # restores timely capital preservation while protecting true consolidating positions.
-                    # SAFE ROLLBACK: Previous unconditional 1.0 ATR suppression preserved below as comments.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if cur_r < 0.50:
-                    #     last_row = df.iloc[-1] if df is not None and not df.empty else None
-                    #     if last_row is not None:
-                    #         vwap_val = float(last_row.get("vwap", 0.0))
-                    #         atr_val = float(last_row.get("atr14", 0.0))
-                    #         market_px = position.market_price or float(last_row.get("close", 0.0))
-                    #         dir_mult = 1.0 if position.qty > 0 else -1.0
-                    #         cushion = max(1.0 * atr_val if atr_val > 0 else 0.0, market_px * 0.008)
-                    #         holding_support = (dir_mult > 0 and market_px >= (vwap_val - cushion)) or                     #                           (dir_mult < 0 and market_px <= (vwap_val + cushion))
-                    #         stop_intact = True
-                    #         if position.stop_loss is not None:
-                    #             stop_intact = (dir_mult > 0 and market_px > position.stop_loss) or                     #                           (dir_mult < 0 and market_px < position.stop_loss)
-                    #         if vwap_val > 0 and holding_support and stop_intact:
-                    #             continue
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
                     is_vwap_cross_exit = ("close < vwap" in (sig.reason or "").lower()) or ("close > vwap" in (sig.reason or "").lower())
-                    # =============================================================================
-                    # [MODIFIED 2026-11-25]: Alpha-Bot Anti-Panic Consolidation Guard
-                    # ORIGINAL INTENT: Exempted is_vwap_cross_exit unconditionally and capped
-                    # consolidation protection at cur_r < 0.20 with a 0.35 ATR cushion.
-                    # REASON FOR CHANGE: Alpha-Bot Master has ZERO VWAP/EMA cross panic exits.
-                    # When enable_anti_panic_mode is True, protect up to cur_r < 0.50 and prevent
-                    # is_vwap_cross_exit from panic-dumping intact trades unless cur_r <= -0.35.
-                    # SAFE ROLLBACK: Set enable_anti_panic_mode=False; previous line preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if cur_r < 0.20 and not is_vwap_cross_exit:
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
                     anti_panic_mode = bool(
                         getattr(getattr(self, "risk_config", None), "enable_anti_panic_mode", False)
                         or getattr(getattr(self, "settings", None), "enable_anti_panic_mode", False)
                     )
                     guard_r_cap = 0.50 if anti_panic_mode else 0.20
                     allow_vwap_dump = (cur_r <= -0.35) if anti_panic_mode else True
-                    if cur_r < guard_r_cap and (not is_vwap_cross_exit or not allow_vwap_dump):
-                    # =============================================================================
+                    if -0.3 < cur_r < guard_r_cap and (not is_vwap_cross_exit or not allow_vwap_dump):
                         last_row = df.iloc[-1] if df is not None and not df.empty else None
                         if last_row is not None:
                             vwap_val = float(last_row.get("vwap", 0.0))
@@ -2922,12 +3027,17 @@ class TradingEngine:
                             trap_risk="HIGH" if exit_dec.should_exit else "LOW",
                         ).model_dump(mode="json"),
                     )
-                    if not exit_dec.should_exit:
+                    if not exit_dec.should_exit and cur_r > -0.5 and self._gemini_exit_veto_allowed(symbol, position, now, cur_r):
                         applog.info(
                             "engine",
                             f"GEMINI VETOED {symbol} strategy exit ({sig.reason}): {exit_dec.reason} (conf: {exit_dec.confidence:.2f}) -- holding runner",
                         )
                         continue
+                    elif not exit_dec.should_exit:
+                        applog.info(
+                            "engine",
+                            f"{symbol}: Gemini veto not honored (cur_r {cur_r:.2f}R / veto budget) -- honoring strategy exit ({sig.reason})",
+                        )
                     else:
                         applog.info(
                             "engine",
@@ -3025,8 +3135,12 @@ class TradingEngine:
                         strategy_reason=f"Scale-out proposed: {sig.reason}",
                     )
                     if not exit_dec.should_exit:
-                        applog.info("engine", f"GEMINI VETOED {symbol} scale-out ({sig.reason}): {exit_dec.reason} -- holding full position")
-                        continue
+                        if self._gemini_exit_veto_allowed(symbol, position, now, cur_r):
+                            applog.info("engine", f"GEMINI VETOED {symbol} scale-out ({sig.reason}): {exit_dec.reason} -- holding full position")
+                            continue
+                        # Veto budget exhausted: honor the original scale-out
+                        # (half) below, not a full harvest Gemini never asked for.
+                        applog.info("engine", f"{symbol}: Gemini scale-out veto budget exhausted -- executing strategy scale-out")
                     else:
                         applog.info("engine", f"GEMINI CONFIRMED {symbol} full harvest on scale-out signal: {exit_dec.reason}")
                         # =============================================================================
@@ -3093,9 +3207,16 @@ class TradingEngine:
             # against the protective stop, so a reducing sell submitted first
             # is rejected 40310000 "insufficient qty available" (2026-08-25 RXRX).
             try:
-                await self.broker.resize_protective_orders(symbol, pos_qty - scale_qty)
+                _resized = await self.broker.resize_protective_orders(symbol, pos_qty - scale_qty)
             except Exception as exc:  # noqa: BLE001
+                _resized = False
                 applog.warning("engine", f"{symbol}: protective resize before scale-out failed: {exc}")
+            if _resized is False:
+                # Selling against shares held by the stop leg only earns a
+                # qty-held rejection; keep full protection and retry later.
+                applog.error("engine", f"{symbol}: scale-out deferred, protective resize failed")
+                self._scaled_out_symbols.discard(symbol.upper())
+                continue
             req = OrderRequest(
                 symbol=symbol,
                 side=OrderSide.SELL if position.qty > 0 else OrderSide.BUY,
@@ -3231,6 +3352,7 @@ class TradingEngine:
 
     async def _close_position_and_record(self, symbol: str, reason: str = "exit") -> Order | None:
         """Centralized position close supervisor ensuring order persistence and recent_orders tracking."""
+        self._clear_gemini_veto(symbol)
         order = await self.broker.close_position(symbol, reason=reason)
         if order is not None:
             self.recent_orders.appendleft(order)
@@ -3244,8 +3366,20 @@ class TradingEngine:
         self, symbol: str, entries: list[Signal], df, regime: Regime, now: datetime  # noqa: ANN001
     ) -> None:
         session = self.clock.session_date(now)
+        if getattr(self, "risk", None) is not None:
+            self.risk.participation.note_session(session)
+            for _sig in entries:
+                self.risk.participation.note_signal(_sig.strategy)
+        # Resolve shadow (suppressed) signals at the latest price.
+        try:
+            if df is not None and not df.empty:
+                self.pipeline.shadow_book.update(symbol, float(df.iloc[-1]["close"]))
+        except Exception:
+            pass
         accepted, rejected = self.pipeline.process(symbol, df, list(entries), regime)
         for sig, why in rejected:
+            if getattr(self, "risk", None) is not None and "lost conflict" not in why:
+                self.risk.participation.note_gate_rejection(sig.strategy, why)
             self.publish(
                 "insight",
                 self.insights.on_signal(sig, gated=True, gate_reason=why).model_dump(mode="json"),
@@ -3331,57 +3465,8 @@ class TradingEngine:
                         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
                         continue
 
-                # =============================================================================
-                # [MODIFIED 2026-10-26]: Resolve NameError: spy_vwap_bias in _handle_entries
-                # ORIGINAL INTENT: Block short entries when SPY is above VWAP or in TREND_UP.
-                # REASON FOR CHANGE: spy_vwap_bias was not defined in _handle_entries scope
-                # (it was only a local variable in _evaluate_symbol), causing a NameError crash
-                # as soon as enable_macro_spy_gate was set to True. Now cleanly extracts SPY
-                # VWAP bias directly from latest SPY bars via self.data.frame.
-                # SAFE ROLLBACK: Previous check preserved below.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # # Macro SPY Trend Gate: Block all shorts if the broad market is bullish
-                # if getattr(risk_cfg, "enable_macro_spy_gate", False):
-                #     spy_reg = self._regimes.get("SPY")
-                #     if spy_vwap_bias == "above" or spy_reg == Regime.TREND_UP:
-                #         reason = f"Short entry blocked by Macro SPY Gate: broad market is bullish (SPY {spy_vwap_bias} VWAP, regime {spy_reg})"
-                #         applog.info("engine", f"{sym_key}: {reason}")
-                #         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                #         continue
-                # -----------------------------------------------------------------------------
-                # =============================================================================
-                # [MODIFIED 2026-10-27]: Permanently Decommission Macro SPY Gate to Prevent Accidental Activation
-                # ORIGINAL INTENT: Block all short entries if SPY was above VWAP or in TREND_UP.
-                # REASON FOR CHANGE: Forensic audit revealed this blunt index-level gate caused massive alpha destruction,
-                # blocking 65 profitable trades (-$2,437.82 PnL) on high-beta relative strength leaders (COHR +$1,128, AAOI +$1,300)
-                # whenever SPY consolidated below VWAP. Counter-trend low-volume shorts are now surgically filtered
-                # by Gemini vol_z < 0.0 checks. Decommissioned permanently per user directive so it cannot be accidentally enabled.
-                # SAFE ROLLBACK: Preserved below as comments.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # if getattr(risk_cfg, "enable_macro_spy_gate", False):
-                #     spy_reg = self._regimes.get("SPY")
-                #     spy_vwap_bias = None
-                #     try:
-                #         spy_df = self.data.frame("SPY", "1Min", limit=10)
-                #         if not spy_df.empty:
-                #             last_spy = spy_df.iloc[-1]
-                #             spy_close = float(last_spy["close"])
-                #             spy_vwap = float(last_spy.get("vwap", spy_close))
-                #             if spy_vwap > 0:
-                #                 spy_vwap_bias = "above" if spy_close >= spy_vwap else "below"
-                #     except Exception:
-                #         pass
-                #     if spy_vwap_bias == "above" or spy_reg == Regime.TREND_UP:
-                #         reason = f"Short entry blocked by Macro SPY Gate: broad market is bullish (SPY {spy_vwap_bias} VWAP, regime {spy_reg})"
-                #         applog.info("engine", f"{sym_key}: {reason}")
-                #         self.publish("insight", self.insights.on_signal(sig, gated=True, gate_reason=reason).model_dump(mode="json"))
-                #         continue
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
-                # Decommissioned: Macro SPY Gate is disabled permanently; individual relative strength drives execution.
-                # =============================================================================
+                # Decommissioned: Macro SPY Gate is disabled permanently;
+                # individual relative strength drives execution.
 
                 # =============================================================================
                 # [MODIFIED 2026-10-27]: Decommission Leveraged Bull ETF Short Gate
@@ -3621,7 +3706,7 @@ class TradingEngine:
                 continue
             # =============================================================================
 
-            ctx = await self._build_entry_ctx()
+            ctx = await self._build_entry_ctx(now=now)
 
             # --- Pre-sanitize signal stop loss with institutional risk geometry ---
             # WHY ARE WE MAKING THIS CHANGE:
@@ -3641,8 +3726,12 @@ class TradingEngine:
                     eff_stop = self.risk.compute_effective_stop(sig, entry_px, df)
                     if eff_stop is not None and isinstance(eff_stop, (int, float)) and eff_stop > 0:
                         sig.stop_loss = float(eff_stop)
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    applog.warning(
+                        "engine",
+                        f"{symbol}: effective-stop computation failed ({type(exc).__name__}: {exc}); "
+                        "council will evaluate the raw strategy stop",
+                    )
 
             # --- Gemini AI Agent Council Primary Gatekeeper ---
             gemini_council = getattr(self, "gemini_council", None)
@@ -3744,6 +3833,8 @@ class TradingEngine:
                         ).model_dump(mode="json"),
                     )
                 if ai_dec.verdict == "REJECTED":
+                    if getattr(self, "risk", None) is not None:
+                        self.risk.participation.note_gate_rejection(sig.strategy, f"gemini: {ai_dec.reason}")
                     if not self.silent:
                         applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason} (Trap risk: {ai_dec.trap_risk})")
                     continue
@@ -3771,8 +3862,23 @@ class TradingEngine:
                 )
                 # =============================================================================
 
+            # Propagate scanner quote/asset metadata into the signal so the
+            # spread + shortability gates see real data where it exists.
+            _cand = {}
+            if getattr(self, "scanner", None) is not None:
+                _cand = getattr(self.scanner, "_last_candidates", {}).get(sym_key, {}) or {}
+            if getattr(sig, "bid", None) is None:
+                sig.bid = _cand.get("bid")
+            if getattr(sig, "ask", None) is None:
+                sig.ask = _cand.get("ask")
+            if getattr(sig, "shortable", None) is None:
+                sig.shortable = _cand.get("shortable")
+            if getattr(sig, "easy_to_borrow", None) is None:
+                sig.easy_to_borrow = _cand.get("easy_to_borrow")
             decision = self.risk.evaluate_entry(sig, ctx, df, now=now)
             if not decision.approved or decision.order is None:
+                if getattr(self, "risk", None) is not None:
+                    self.risk.participation.note_gate_rejection(sig.strategy, decision.reason)
                 applog.info("engine", f"{symbol}: risk rejected {sig.strategy} -- {decision.reason}")
                 self.publish(
                     "insight",
@@ -3976,6 +4082,10 @@ class TradingEngine:
             if not self.portfolio.has_lot(sym):
                 self._peak_r.pop(sym, None)
             trade = self.portfolio.on_fill(fill)
+            if trade is None and getattr(self, "risk", None) is not None:
+                _strat = getattr(order, "strategy", None) or getattr(fill, "strategy", None)
+                if _strat:
+                    self.risk.participation.note_filled(_strat)
             # =============================================================================
             # [MODIFIED 2026-11-05]: Immediate note_stop and _active_stops Seed on Entry Fill
             # ORIGINAL INTENT: Only called note_stop down inside poll_fills under specific broker conditions,
@@ -4058,7 +4168,8 @@ class TradingEngine:
                         # -----------------------------------------------------------------------------
                         # [NEW CODE]:
                         try:
-                            ok = await self.broker.update_stop_loss(fill.symbol, new_stop)
+                            _res = await self._update_stop_typed(fill.symbol, new_stop)
+                            ok = _res.ok
                             if not ok and not isinstance(self.broker, PaperBroker):
                                 applog.error(
                                     "engine",
@@ -4110,12 +4221,10 @@ class TradingEngine:
                 sym = trade.symbol.upper()
                 if hasattr(self, "_peak_r") and sym in self._peak_r:
                     trade.peak_r = round(float(self._peak_r[sym]), 2)
-                # [MODIFIED 2026-12-09]: Risk receives the new execution only.
-                # The stored trade can include partials already sent to risk.
-                # self.risk.on_trade_closed(trade, now=now)
                 execution = self.portfolio.last_close_execution or trade
-                # self.risk.on_trade_closed(execution, now=now)
-                counted_loss = self.risk.on_trade_closed(execution, now=now)
+                counted_loss = self.risk.on_trade_closed(
+                    execution, now=now,
+                    episode_complete=not self.portfolio.has_lot(fill.symbol))
                 self.db.save_trade(trade, self.mode)
                 self.publish("trade", trade.model_dump(mode="json"))
                 # =============================================================================
@@ -4369,7 +4478,14 @@ class TradingEngine:
 
                     if self.broker is not None and not isinstance(self.broker, PaperBroker):
                         try:
-                            ok = await self.broker.update_stop_loss(fill.symbol, stop)
+                            _res = await self._update_stop_typed(fill.symbol, stop)
+                            ok = _res.ok or _res.hedged
+                            if not _res.ok and _res.hedged:
+                                applog.warning(
+                                    "engine",
+                                    f"{fill.symbol}: stop update not applied ({_res.status}: "
+                                    f"{_res.detail}) but existing broker stop remains live -- "
+                                    f"no emergency exit")
                             if not ok:
                                 applog.error(
                                     "engine",
@@ -4409,6 +4525,16 @@ class TradingEngine:
                     # =============================================================================
 
                 self.portfolio.note_stop(fill.symbol, stop)
+                for _o in list(getattr(self, "recent_orders", [])):
+                    if (getattr(_o, "symbol", "") or "").upper() == fill.symbol.upper() and getattr(_o, "leg", "entry") == "entry":
+                        self.portfolio.note_telemetry(fill.symbol, {
+                            "ai_verdict": getattr(_o, "ai_verdict", None),
+                            "ai_confidence": getattr(_o, "ai_confidence", None),
+                            "ml_probability": getattr(_o, "ml_probability", None),
+                            "quality_multiplier": getattr(_o, "quality_multiplier", None),
+                            "predicted_peak": getattr(_o, "predicted_peak", None),
+                        })
+                        break
         if fills:
             self._persist_runtime_state()
         self.publish("orders", self.orders_payload())
@@ -4439,12 +4565,22 @@ class TradingEngine:
             if not long_pos and floor <= pos.market_price:
                 return False
 
-        updated = await self.broker.update_stop_loss(symbol, floor)
-        if updated or cur is None:
-            pos.stop_loss = floor
-        self._trail_water.setdefault(symbol.upper(), be)
-        applog.info("engine", f"{symbol}: breakeven lock armed (stop {floor:.2f})")
-        return True
+        res = await self._update_stop_typed(symbol, floor)
+        if res.ok:
+            pos.stop_loss = res.stop_price if res.stop_price else floor
+            self._trail_water.setdefault(symbol.upper(), be)
+            applog.info("engine", f"{symbol}: breakeven lock armed (stop {pos.stop_loss:.2f})")
+            return True
+        if not res.hedged and not isinstance(self.broker, PaperBroker):
+            applog.error("engine",
+                         f"CRITICAL: {symbol} breakeven lock failed and position UNHEDGED "
+                         f"({res.detail}) -- emergency exit")
+            await self._close_position_and_record(
+                symbol, reason="emergency_unhedged_stop_failure")
+        else:
+            applog.warning("engine",
+                           f"{symbol}: breakeven lock not applied ({res.detail}); old stop live")
+        return False
 
     async def _apply_runner_protection(self, symbol: str, now: datetime) -> None:
         """After banking half at target: lock the runner at breakeven and trail it.
@@ -4464,7 +4600,7 @@ class TradingEngine:
             risk = abs(pos.avg_entry_price - pos.stop_loss)
         await self._arm_runner(symbol, pos, risk)
 
-    async def _protect_open_winners(self, positions: list, new_closed: dict) -> None:  # noqa: ANN001
+    async def _protect_open_winners(self, positions: list, new_closed: dict, now: datetime | None = None) -> None:  # noqa: ANN001
         """Three-Stage Peak Harvest & Parabolic Profit Ratchet.
 
         Leg 1: Bank 50% at +1.0R (Buffett Cash-Flow Lock) & Move Stop to Entry + 0.15R.
@@ -4501,6 +4637,10 @@ class TradingEngine:
             last_harvest_eval = self._last_harvest_eval_r = {}
         for stale in [k for k in list(last_harvest_eval) if k not in positioned]:
             del last_harvest_eval[stale]
+        decay_harvested = getattr(self, "_decay_harvested", None)
+        if decay_harvested is not None:
+            for stale in [k for k in list(decay_harvested) if k not in positioned]:
+                decay_harvested.discard(stale)
         harvested = getattr(self, "_exhaustion_harvested", None)
         if harvested is None:
             harvested = self._exhaustion_harvested = set()
@@ -4715,6 +4855,8 @@ class TradingEngine:
             self._peak_r[sym] = peak_r
             if hasattr(self.portfolio, "update_peak_r"):
                 self.portfolio.update_peak_r(sym, peak_r)
+            if hasattr(self.portfolio, "update_excursion"):
+                self.portfolio.update_excursion(sym, cur_r)
 
             # =============================================================================
             # [MODIFIED 2026-10-06]: Dynamic breakeven arm threshold
@@ -4806,6 +4948,76 @@ class TradingEngine:
                 be_arm_r = float(os.environ.get("BOT_BE_ARM_R", str(be_arm_r_def)))
             except ValueError:
                 be_arm_r = 1.0 if settings is None else 1.35
+            # Peak-harvest intelligence (2026-12-11): momentum-decay +
+            # giveback guard. DB median capture was 0.42 and 101 trades
+            # peaked >=0.5R then closed red; bank a tranche when decay is
+            # high, exit/scratch when thesis is broken. Healthy runners
+            # (low decay) are untouched.
+            # Decay harvest runs in silent replay too (parity): it was
+            # gated off in backtests AND dead live, because new_closed
+            # carries only the fresh bar(s) -- len < 10 almost always.
+            # Pull the rolling frame for the decay window instead.
+            _decay_bars = bars
+            if _decay_bars is None or len(_decay_bars) < 10:
+                try:
+                    _hist = self.data.frame(sym, "1Min", limit=60) if self.data else None
+                except Exception:  # noqa: BLE001
+                    _hist = None
+                if _hist is not None and len(_hist) >= 10:
+                    _decay_bars = _hist
+            if _decay_bars is not None and len(_decay_bars) >= 10:
+                _decay = momentum_decay_score(_decay_bars, direction > 0)
+                _age = 0.0
+                if lot is not None and getattr(lot, "entry_ts", None):
+                    try:
+                        _age = ((now or utcnow()) - lot.entry_ts).total_seconds() / 60.0
+                    except Exception:
+                        _age = 0.0
+                _si = getattr(getattr(self, "risk", None), "self_improve", None)
+                _champion = _si.champion if _si else None
+                _action = harvest_action(
+                    cur_r, peak_r, _decay, _age,
+                    giveback_peak_r=_champion.harvest_giveback_peak_r if _champion else 0.5,
+                    giveback_frac=_champion.harvest_giveback_frac if _champion else 0.5,
+                    decay_harvest=_champion.harvest_decay_harvest if _champion else 0.75,
+                    scratch_minutes=_champion.scratch_minutes if _champion else 15.0,
+                    scratch_peak_r=_champion.scratch_peak_r if _champion else 0.25,
+                )
+                _harvested = getattr(self, "_decay_harvested", None)
+                if _harvested is None:
+                    _harvested = self._decay_harvested = set()
+                if _action == "harvest_tranche" and sym not in _harvested and abs(pos.qty) >= 2:
+                    _harvested.add(sym)
+                    _qty = float(int(abs(pos.qty) // 2))
+                    applog.info("engine", f"{sym}: decay harvest tranche {_qty:g} sh at {cur_r:+.2f}R (peak {peak_r:.2f}R, decay {_decay:.2f}) -- runner rides")
+                    try:
+                        _resized = await self.broker.resize_protective_orders(sym, abs(pos.qty) - _qty)
+                    except Exception as exc:  # noqa: BLE001
+                        _resized = False
+                        applog.warning("engine", f"{sym}: protective resize before decay harvest failed: {exc}")
+                    if _resized is False:
+                        applog.error("engine", f"{sym}: decay harvest deferred, protective resize failed")
+                        _harvested.discard(sym)
+                    else:
+                        _req = OrderRequest(
+                            symbol=sym,
+                            side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
+                            qty=_qty, order_type=OrderType.MARKET,
+                            strategy=(lot.strategy if lot else "manual"),
+                            reason=f"Decay harvest tranche (peak {peak_r:.2f}R, decay {_decay:.2f})",
+                        )
+                        _order = await self.broker.submit(_req)
+                        self.recent_orders.appendleft(_order)
+                        if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                            self.db.save_order(_order, getattr(self, "mode", "paper"))
+                        await self._drain_fills(now or utcnow())
+                        continue
+                if _action in ("exit", "scratch"):
+                    applog.info("engine", f"{sym}: {_action} at {cur_r:+.2f}R (peak {peak_r:.2f}R, decay {_decay:.2f}, age {_age:.0f}m)")
+                    await self._close_position_and_record(
+                        sym, reason=f"Decay {_action} (peak {peak_r:.2f}R, decay {_decay:.2f})")
+                    await self._drain_fills(now or utcnow())
+                    continue
             if peak_r < be_arm_r:
                 continue
             # =============================================================================
@@ -5257,53 +5469,61 @@ class TradingEngine:
 
                         if bank_qty >= 1:
                             self._scaled_out_symbols.add(sym)
+                            _resized = True
                             try:
                                 res = self.broker.resize_protective_orders(sym, pos_qty - bank_qty)
                                 if asyncio.iscoroutine(res):
-                                    await res
+                                    res = await res
+                                _resized = res is not False
                             except Exception as exc:  # noqa: BLE001
+                                _resized = False
                                 applog.warning("engine", f"{sym}: protective resize before ladder bank failed: {exc}")
-                            bank_reason = f"Ladder Rung +{target_rung:.1f}R: {rung_desc} ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})"
-                            req = OrderRequest(
-                                symbol=sym,
-                                side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
-                                qty=bank_qty,
-                                order_type=OrderType.MARKET,
-                                strategy=(lot.strategy if lot else lot_strat),
-                                reason=bank_reason,
-                            )
-                            res = self.broker.submit(req)
-                            order = await res if asyncio.iscoroutine(res) else res
-                            # =============================================================================
-                            # [MODIFIED 2026-10-22]: Rejection Guard on Ladder Partial Banks
-                            # ORIGINAL INTENT: Marked rung hit unconditionally before checking order status.
-                            # REASON FOR CHANGE: If order is explicitly rejected by broker (e.g. bracket collision),
-                            # keep rung active. If order is None (in mock tests) or submitted/filled, mark bank.
-                            # SAFE ROLLBACK: Preserved below.
-                            # -----------------------------------------------------------------------------
-                            # [PREVIOUS CODE - PRESERVED]:
-                            # if order is not None and getattr(order, "status", None) != OrderStatus.REJECTED:
-                            #     self.recent_orders.appendleft(order)
-                            #     if hasattr(self, "db") and hasattr(self.db, "save_order"):
-                            #         self.db.save_order(order, getattr(self, "mode", "paper"))
-                            #     sym_rungs.add(target_rung)
-                            #     self._banked_1r.add(sym)
-                            #     applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
-                            # else:
-                            #     applog.warning("engine", f"{sym}: ladder bank order at +{peak_r:.1f}R failed or rejected -- rung {target_rung:.1f}R remains active")
-                            # -----------------------------------------------------------------------------
-                            # [NEW CODE]:
-                            if order is not None and getattr(order, "status", None) == OrderStatus.REJECTED:
-                                applog.warning("engine", f"{sym}: ladder bank order at +{peak_r:.1f}R was rejected by broker -- rung {target_rung:.1f}R remains active")
+                            if not _resized:
+                                applog.error("engine", f"{sym}: ladder bank deferred, protective resize failed -- rung remains active")
+                                self._scaled_out_symbols.discard(sym)
                             else:
-                                if order is not None:
-                                    self.recent_orders.appendleft(order)
-                                    if hasattr(self, "db") and hasattr(self.db, "save_order"):
-                                        self.db.save_order(order, getattr(self, "mode", "paper"))
-                                sym_rungs.add(target_rung)
-                                self._banked_1r.add(sym)
-                                applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
-                            # =============================================================================
+                                bank_reason = f"Ladder Rung +{target_rung:.1f}R: {rung_desc} ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})"
+                                req = OrderRequest(
+                                    symbol=sym,
+                                    side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
+                                    qty=bank_qty,
+                                    order_type=OrderType.MARKET,
+                                    strategy=(lot.strategy if lot else lot_strat),
+                                    reason=bank_reason,
+                                )
+                                res = self.broker.submit(req)
+                                order = await res if asyncio.iscoroutine(res) else res
+                                # =============================================================================
+                                # [MODIFIED 2026-10-22]: Rejection Guard on Ladder Partial Banks
+                                # ORIGINAL INTENT: Marked rung hit unconditionally before checking order status.
+                                # REASON FOR CHANGE: If order is explicitly rejected by broker (e.g. bracket collision),
+                                # keep rung active. If order is None (in mock tests) or submitted/filled, mark bank.
+                                # SAFE ROLLBACK: Preserved below.
+                                # -----------------------------------------------------------------------------
+                                # [PREVIOUS CODE - PRESERVED]:
+                                # if order is not None and getattr(order, "status", None) != OrderStatus.REJECTED:
+                                #     self.recent_orders.appendleft(order)
+                                #     if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                                #         self.db.save_order(order, getattr(self, "mode", "paper"))
+                                #     sym_rungs.add(target_rung)
+                                #     self._banked_1r.add(sym)
+                                #     applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                                # else:
+                                #     applog.warning("engine", f"{sym}: ladder bank order at +{peak_r:.1f}R failed or rejected -- rung {target_rung:.1f}R remains active")
+                                # -----------------------------------------------------------------------------
+                                # [NEW CODE]:
+                                if order is not None and getattr(order, "status", None) == OrderStatus.REJECTED:
+                                    applog.warning("engine", f"{sym}: ladder bank order at +{peak_r:.1f}R was rejected by broker -- rung {target_rung:.1f}R remains active")
+                                    self._scaled_out_symbols.discard(sym)
+                                else:
+                                    if order is not None:
+                                        self.recent_orders.appendleft(order)
+                                        if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                                            self.db.save_order(order, getattr(self, "mode", "paper"))
+                                    sym_rungs.add(target_rung)
+                                    self._banked_1r.add(sym)
+                                    applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                                # =============================================================================
                     # =============================================================================
 
             # Leg 2: Statistical Exhaustion Harvest (Selling directly into Parabolic Blow-offs)
@@ -5362,23 +5582,30 @@ class TradingEngine:
                             continue
                         harvest_qty = float(int(abs(cur_pos.qty) // 2))
                         try:
-                            await self.broker.resize_protective_orders(sym, abs(cur_pos.qty) - harvest_qty)
+                            _resized = await self.broker.resize_protective_orders(sym, abs(cur_pos.qty) - harvest_qty)
                         except Exception as exc:  # noqa: BLE001
+                            _resized = False
                             applog.warning("engine", f"{sym}: protective resize before peak harvest failed: {exc}")
-                        req = OrderRequest(
-                            symbol=sym,
-                            side=OrderSide.SELL if cur_pos.qty > 0 else OrderSide.BUY,
-                            qty=harvest_qty,
-                            order_type=OrderType.MARKET,
-                            strategy=(lot.strategy if lot else lot_strat),
-                            reason=f"Exhaustion Peak Harvest (RSI2={rsi2:.0f}, {vwap_dist:.1f}x ATR VWAP stretch)",
-                        )
-                        order = await self.broker.submit(req)
-                        self.recent_orders.appendleft(order)
-                        if hasattr(self, "db") and hasattr(self.db, "save_order"):
-                            self.db.save_order(order, getattr(self, "mode", "paper"))
-                        harvested.add(sym)
-                        applog.info("engine", f"{sym}: banked {harvest_qty:.0f} sh on peak exhaustion (RSI2={rsi2:.0f}, {peak_r:.1f}R)")
+                        if _resized is False:
+                            applog.error("engine", f"{sym}: peak harvest deferred, protective resize failed")
+                        else:
+                            req = OrderRequest(
+                                symbol=sym,
+                                side=OrderSide.SELL if cur_pos.qty > 0 else OrderSide.BUY,
+                                qty=harvest_qty,
+                                order_type=OrderType.MARKET,
+                                strategy=(lot.strategy if lot else lot_strat),
+                                reason=f"Exhaustion Peak Harvest (RSI2={rsi2:.0f}, {vwap_dist:.1f}x ATR VWAP stretch)",
+                            )
+                            order = await self.broker.submit(req)
+                            self.recent_orders.appendleft(order)
+                            if hasattr(self, "db") and hasattr(self.db, "save_order"):
+                                self.db.save_order(order, getattr(self, "mode", "paper"))
+                            if getattr(order, "status", None) == OrderStatus.REJECTED:
+                                applog.warning("engine", f"{sym}: peak harvest order rejected -- not marked harvested")
+                            else:
+                                harvested.add(sym)
+                            applog.info("engine", f"{sym}: banked {harvest_qty:.0f} sh on peak exhaustion (RSI2={rsi2:.0f}, {peak_r:.1f}R)")
 
             # =============================================================================
             # [MODIFIED 2026-10-06]: Dynamic Parabolic Profit Ratchet Floor & Frictionless Breakeven
@@ -5744,10 +5971,10 @@ class TradingEngine:
                         applog.error("engine", f"{sym}: profit floor close failed: {exc}")
                     continue
 
-            updated = await self.broker.update_stop_loss(sym, floor)
-            if updated:
-                pos.stop_loss = floor
-                active_stops[sym] = floor
+            _res = await self._update_stop_typed(sym, floor)
+            if _res.ok:
+                pos.stop_loss = _res.stop_price if _res.stop_price else floor
+                active_stops[sym] = pos.stop_loss
                 applog.info(
                     "engine",
                     f"{sym}: profit floor confirmed ({floor:.2f}, peak {peak_r:.1f}R)",
@@ -5756,7 +5983,7 @@ class TradingEngine:
                 active_stops[sym] = floor
                 applog.warning(
                     "engine",
-                    f"{sym}: broker stop update failed -- in-memory synthetic stop guard armed at {floor:.2f} (peak {peak_r:.1f}R)",
+                    f"{sym}: broker stop update failed ({_res.detail}, hedged={_res.hedged}) -- in-memory synthetic stop guard armed at {floor:.2f} (peak {peak_r:.1f}R)",
                 )
             self._trail_water.setdefault(sym, be)
         if positions:
@@ -6030,12 +6257,14 @@ class TradingEngine:
                             peak_r=peak_r,
                             strategy_reason=f"{cut_type} thesis review",
                         )
-                        if not exit_dec.should_exit:
+                        if not exit_dec.should_exit and self._gemini_exit_veto_allowed(sym, pos, now, cur_r):
                             applog.info(
                                 "engine",
                                 f"GEMINI VETOED {sym} {cut_type}: {exit_dec.reason} (conf: {exit_dec.confidence:.2f}) -- holding position",
                             )
                             continue
+                        elif not exit_dec.should_exit:
+                            reason = f"Gemini veto budget exhausted; {cut_type}"
                         else:
                             reason = f"Gemini-Confirmed {cut_type}: {exit_dec.reason}"
                     else:
@@ -6547,11 +6776,17 @@ class TradingEngine:
             "pinned_symbols": sorted(self.pinned_symbols),
             "risk": self.risk.status() if self.risk else {"config": self.risk_config.model_dump()},
             "model": self.model.info(),
+            "self_improve": (self.risk.self_improve.status()
+                             if getattr(self.risk, "self_improve", None) else None),
             "gemini": gemini_info,
             "live_trading_enabled": self.settings.enable_live_trading,
             "has_alpaca_keys": self.settings.has_alpaca_keys,
             "tick": self._tick_count,
             "last_error": self.last_error,
+            "strategies_enabled": [s.name for s in self.strategies if s.enabled],
+            "participation": (self.risk.participation.summary(
+                [s.name for s in self.strategies if s.enabled]) if self.risk else None),
+            "shadow": (self.pipeline.shadow_book.summary() if getattr(self,"pipeline",None) else None),
         }
 
     # ------------------------------------------------------------------
@@ -6586,7 +6821,7 @@ class TradingEngine:
     async def flatten(self) -> None:
         if self.broker is None:
             raise RuntimeError("Engine is not running")
-        await self.broker.flatten_all(reason="manual flatten")
+        await self._flatten_with_retry("manual flatten")
         await self._drain_fills(utcnow())
         await self._publish_positions()
 
@@ -6762,6 +6997,7 @@ class TradingEngine:
                     f"Unknown params for {name}: {unknown}. Valid: {sorted(strat.default_params)}"
                 )
             strat.params.update(params)
+            strat._clamp_params()
         overrides = self.db.get_setting("strategies", mode=self.mode) or {}
         overrides[name] = {"enabled": strat.enabled, "params": strat.params}
         self.db.set_setting("strategies", overrides, mode=self.mode)
@@ -6778,6 +7014,8 @@ class TradingEngine:
         except Exception as exc:
             applog.error("engine", f"Preset export failed on strategy update: {exc}")
         # =============================================================================
+        if self.risk is not None:
+            self.risk.enabled_strategies = [s.name for s in self.strategies if s.enabled]
         applog.info("engine", f"Strategy {name}: enabled={strat.enabled}")
         return strat.describe()
 

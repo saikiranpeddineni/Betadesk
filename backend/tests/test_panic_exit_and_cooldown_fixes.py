@@ -221,12 +221,15 @@ async def test_engine_anti_panic_exit_guard_on_consolidation():
     now = datetime(2026, 10, 6, 15, 20, tzinfo=UTC)
     # Trade age: 20 mins (past 15m incubation)
     opened_at = now - timedelta(minutes=20)
-    # Entry at 29.69, stop at 29.39 ($0.30 risk). Market price is 29.54 (-0.50R, in minor pullback)
+    # Entry 29.69, stop 29.39 ($0.30 risk), market 29.63 (-0.20R minor
+    # consolidation). Stale-test update (2026-12-11): original -0.50R
+    # fixture now exits deliberately; guard boundary is -0.3R
+    # (thesis-break pass-through, commit 4c53179).
     pos = Position(
         symbol="HIMS",
         qty=300,
         avg_entry_price=29.69,
-        market_price=29.54,
+        market_price=29.63,
         stop_loss=29.39,
         opened_at=opened_at,
     )
@@ -245,7 +248,7 @@ async def test_engine_anti_panic_exit_guard_on_consolidation():
         confidence=0.8,
         strategy="momentum",
         reason="EMA9 crossed back below EMA20 -- momentum faded",
-        price=29.54,
+        price=29.63,
     )
     mock_strat.on_bar = MagicMock(return_value=fade_sig)
     eng.strategies = [mock_strat]
@@ -298,7 +301,7 @@ async def test_restore_state_rebuilds_session_ticker_losses_and_peak_r():
         stop_loss=241.40,
         strategy="orb",
         status=OrderStatus.FILLED,
-        placed_at=datetime.now(UTC) - timedelta(hours=2),
+        placed_at=datetime.combine(today_date, datetime.min.time(), tzinfo=UTC) + timedelta(hours=17),
     )
     eng.db.equity_history = MagicMock(return_value=[])
     eng.db.recent_orders = MagicMock(return_value=[json.loads(nbis_entry_order.model_dump_json())])
@@ -310,8 +313,8 @@ async def test_restore_state_rebuilds_session_ticker_losses_and_peak_r():
         qty=136,
         entry_price=158.73,
         exit_price=157.67,
-        entry_at=datetime.now(UTC) - timedelta(hours=2),
-        exit_at=datetime.now(UTC) - timedelta(hours=1),
+        entry_at=datetime.combine(today_date, datetime.min.time(), tzinfo=UTC) + timedelta(hours=17),
+        exit_at=datetime.combine(today_date, datetime.min.time(), tzinfo=UTC) + timedelta(hours=18),
         pnl=-144.16,
         pnl_pct=-0.67,
         r_multiple=-1.0,
@@ -384,13 +387,13 @@ async def test_alpaca_update_stop_loss_monotonic_ratchet():
 
     # Case A: Attempting to downgrade stop to 250.81 must be REFUSED and return True without calling replace
     result_lower = await broker.update_stop_loss("NBIS", 250.81)
-    assert result_lower is True
+    assert result_lower.ok and result_lower.status.value == 'already_better'
     broker._client.replace_order_by_id.assert_not_called()
 
     # Case B: Upgrading stop to 251.80 is accepted and replaces order
     broker._client.replace_order_by_id.return_value = SimpleNamespace(id="stop-456")
     result_higher = await broker.update_stop_loss("NBIS", 251.80)
-    assert result_higher is True
+    assert result_higher.ok
     broker._client.replace_order_by_id.assert_called_once()
 
 
@@ -399,6 +402,9 @@ def test_risk_manager_locks_out_symbol_after_max_daily_losses():
     cfg = RiskConfig(symbol_max_daily_losses=2)
     rm = RiskManager(cfg, MarketClock(always_open=True))
     rm.symbol_loss_streaks["MU"] = 2
+    # True daily P&L semantics (sweep B): lockout needs net-negative day.
+    rm.symbol_daily_loss_count["MU"] = 2
+    rm.symbol_daily_pnl["MU"] = -450.0
 
     sig = Signal(symbol="MU", action=SignalAction.ENTER_LONG, price=100.0, stop_loss=98.0, strategy="momentum", confidence=0.8)
     ctx = AccountContext(
@@ -409,7 +415,7 @@ def test_risk_manager_locks_out_symbol_after_max_daily_losses():
 
     dec = rm.evaluate_entry(sig, ctx, df)
     assert dec.approved is False
-    assert "maximum daily loss limit" in dec.reason
+    assert "maximum daily losses" in dec.reason
 
 
 def test_repeat_ticker_loss_structural_reentry_unlock():

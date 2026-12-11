@@ -32,7 +32,8 @@ def make_provider(name: str, settings) -> DataProvider:  # noqa: ANN001
     if name == "alpaca":
         from app.data.alpaca_data import AlpacaDataProvider
 
-        return AlpacaDataProvider(settings.alpaca_api_key, settings.alpaca_api_secret)
+        return AlpacaDataProvider(settings.alpaca_api_key, settings.alpaca_api_secret,
+                                  feed=getattr(settings, "alpaca_data_feed", "iex"))
     raise ValueError(f"Unknown data provider {name!r}")
 
 
@@ -152,6 +153,23 @@ class DataManager:
             df = df.iloc[-limit:]
         return df
 
+    def last_bar_age_minutes(self, symbol: str, now: datetime | None = None) -> float | None:
+        df = self._frames.get(symbol.upper())
+        if df is None or df.empty:
+            return None
+        last = df.index[-1]
+        last = last.tz_localize(UTC) if last.tzinfo is None else last.tz_convert(UTC)
+        ref = now or datetime.now(UTC)
+        ref = ref.replace(tzinfo=UTC) if ref.tzinfo is None else ref
+        return (pd.Timestamp(ref) - last).total_seconds() / 60.0
+
+    def is_stale(self, symbol: str, max_age_minutes: float = 10.0,
+                 now: datetime | None = None) -> bool:
+        if self.is_synthetic:
+            return False
+        age = self.last_bar_age_minutes(symbol, now)
+        return age is not None and age > max_age_minutes
+
     def last_price(self, symbol: str) -> float | None:
         df = self._frames.get(symbol.upper())
         if df is None or df.empty:
@@ -178,7 +196,11 @@ class DataManager:
             if symbol not in quotes:
                 price = self.last_price(symbol)
                 if price is not None:
-                    quotes[symbol] = Quote(symbol=symbol, price=round(price, 2))
+                    frame = self._frames.get(symbol.upper())
+                    ts = frame.index[-1].to_pydatetime() if frame is not None and not frame.empty else datetime.now(UTC)
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=UTC)
+                    quotes[symbol] = Quote(symbol=symbol, price=round(price, 4), ts=ts)
         return quotes
 
     # ---- deep history (backtests / ML training) ----

@@ -11,7 +11,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -42,7 +42,7 @@ class RiskConfig(BaseModel):
     # =============================================================================
 
     # --- Core Risk ---
-    risk_per_trade_pct: float = Field(0.50, ge=0.001)
+    risk_per_trade_pct: float = Field(0.50, ge=0.001, le=10.0)
     # =============================================================================
     # [MODIFIED 2026-10-07]: RiskConfig Default vs Runtime Settings Ceiling
     # ORIGINAL INTENT: max_dollar_risk in base model is 0.0 (disabled) so pure percentage-sizing
@@ -58,9 +58,21 @@ class RiskConfig(BaseModel):
     # [NEW CODE]:
     max_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled in base model; seeded to $300 by Settings / .env")
     # =============================================================================
+    min_reward_risk: float = Field(1.0, ge=0.0, le=10.0, description="Min take-profit reward / executable stop risk after widening+rounding for signals carrying a hard take-profit; 0 disables. Scale-out tranches/runner targets exempt")
     min_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to $200 in production/paper config to prevent single/double-digit churn)")
     max_position_pct: float = Field(35.0, ge=0.01, le=500.0)
     max_open_positions: int = Field(4, ge=1, le=10000)
+    max_portfolio_heat_pct: float = Field(0.0, ge=0.0, le=100.0, description='Cap on total open stop risk as % of equity; 0=disabled')
+    max_same_direction_heat_pct: float = Field(0.0, ge=0.0, le=100.0, description='Cap on same-direction open stop risk as % of equity; 0=disabled')
+    # Execution-safety gates (sweep B): quoted-spread, reward:risk after stop
+    # widening/rounding, stale-bar and true symbol daily-P&L lockout.
+    max_spread_pct: float = Field(1.0, ge=0.0, description="Max quoted bid-ask spread as % of mid; 0=disabled. Only applied when a real quote exists")
+    max_spread_atr_mult: float = Field(0.75, ge=0.0, description="Reject only if spread also exceeds this x ATR14; 0=spread%% alone decides")
+    # (min_reward_risk defined once above with le=10.0; fix branch had a
+    # duplicate definition whose later, unbounded Field silently won.)
+    max_bar_age_minutes: float = Field(10.0, ge=0.0, description="Reject entries on intraday bars older than this vs evaluation time; 0=disabled")
+    symbol_max_daily_loss_dollars: float = Field(0.0, ge=0.0, description="Lock symbol for session when true net daily P&L <= -this; 0=derive 2x max_dollar_risk if set, else disabled")
+    rejection_cooldown_minutes: float = Field(15.0, ge=0.0, description="Base decaying cooldown after non-shortable / insufficient-buying-power broker rejection (doubles per repeat, capped 4h)")
     # =============================================================================
     # [ADDED 2026-11-18]: Sector Correlation Guard Capacity Limit (Trader-Risk)
     # ORIGINAL INTENT: No sector capacity ceiling existed; allowed unlimited concurrent trades in same sector.
@@ -353,8 +365,19 @@ class RiskConfig(BaseModel):
     # =============================================================================
 
     # --- ML & Gemini AI Council Gate ---
-    ml_confidence_threshold: float = Field(0.0, ge=0.0, le=1.0)
+    # Default must not be 0.0: SignalPipeline treats <=0 as "ML gate
+    # disabled" (explicit backtest opt-out), so a 0.0 default silently
+    # disabled the ML gate -- including per-strategy thresholds -- on any
+    # install that had not synced the preset (which sets 0.5).
+    ml_confidence_threshold: float = Field(0.48, ge=0.0, le=1.0)
     enable_ai_agent_gate: bool = Field(True, description="Enable Gemini AI Agent Council gate")
+    # Gemini exit-veto budget per position: after this many vetoes (or this
+    # many minutes since the first veto, whichever comes first) the
+    # strategy/dead-money exit executes even above -0.5R. A veto streak
+    # that improves cur_r by >=0.25R resets the budget (runner proving
+    # itself). 0 disables vetoes entirely.
+    gemini_exit_veto_max: int = Field(5, ge=0, le=50, description="Max consecutive Gemini exit vetoes per position")
+    gemini_exit_veto_max_minutes: float = Field(20.0, ge=0.0, le=240.0, description="Max minutes a Gemini exit veto streak may hold a position")
     # =============================================================================
     # [ADDED 2026-11-06]: Explicit RiskConfig field for enable_ai_size_multiplier
     # ORIGINAL INTENT: Field was omitted from RiskConfig model, causing Pydantic to discard it.
@@ -406,6 +429,7 @@ class RiskConfig(BaseModel):
     # [NEW CODE]:
     enable_native_bracket_targets: bool = Field(False, description="Allow hard broker take_profit caps on runner strategies (False = uncapped OTO runners)")
     enable_anti_panic_mode: bool = Field(True, description="Protect consolidating positions from premature 10m VWAP cuts and green time-stop cutouts")
+    enable_pullback_rearm: bool = Field(True, description="Allow pullback-rearm strategy entries (master preset carries this key)")
     # =============================================================================
 
     # =============================================================================
@@ -465,6 +489,47 @@ class RiskConfig(BaseModel):
         description="Optional symbols excluded from ORB breakout entries (empty by default; dynamic smart ORB rules govern all symbols)",
     )
     # =============================================================================
+
+    @field_validator("strategy_risk_multipliers")
+    @classmethod
+    def _validate_strategy_multipliers(cls, v: dict) -> dict:
+        import math
+        for name, mult in (v or {}).items():
+            if not isinstance(mult, (int, float)) or isinstance(mult, bool) \
+                    or not math.isfinite(float(mult)) or float(mult) <= 0:
+                raise ValueError(f"strategy_risk_multipliers[{name!r}] must be finite and > 0")
+        return v
+
+    @field_validator("entry_block_windows")
+    @classmethod
+    def _validate_block_windows(cls, v: str) -> str:
+        from datetime import time as _t
+        for part in (v or "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            a, _, b = part.partition("-")
+            try:
+                start, end = _t.fromisoformat(a.strip()), _t.fromisoformat(b.strip())
+            except ValueError as exc:
+                raise ValueError(f"entry_block_windows: bad window {part!r}") from exc
+            if end <= start:
+                raise ValueError(f"entry_block_windows: end <= start in {part!r}")
+        return v
+
+    # --- Safe self-improvement loop (2026-12-11, docs/SELF_IMPROVE.md) ---
+    # Bounded parameter tuning with OOS + shadow promotion gates and
+    # auto-rollback. Enabled by default in paper; live auto-promotion
+    # requires the explicit opt-in below.
+    self_improve_enabled: bool = Field(True, description="Enable champion/challenger self-tuning loop")
+    self_improve_auto_promote_paper: bool = Field(True, description="Auto-promote challengers in paper/demo after OOS+shadow gates")
+    self_improve_auto_promote_live: bool = Field(False, description="Auto-promote in live mode (explicit opt-in; default shadow-only)")
+    self_improve_promotion_margin_r: float = Field(0.05, ge=0.0, le=1.0, description="Required OOS and shadow expectancy edge (R/trade) to promote")
+    self_improve_min_oos_trades: int = Field(40, ge=5, le=10000, description="Minimum held-out trades for OOS validation")
+    self_improve_min_shadow_trades: int = Field(30, ge=5, le=10000, description="Minimum fresh shadow trades before promotion")
+    self_improve_rollback_threshold_r: float = Field(-0.15, ge=-2.0, le=0.0, description="Post-promotion expectancy floor that triggers auto-rollback")
+    self_improve_retune_every_trades: int = Field(50, ge=5, le=100000, description="Retune cadence in closed trades")
+    self_improve_retune_every_hours: float = Field(24.0, ge=0.25, le=24 * 30, description="Retune cadence in hours")
 
     model_config = {"validate_assignment": True}
 
@@ -532,6 +597,11 @@ class Settings(BaseSettings):
     alpaca_api_key: str = Field("", validation_alias="ALPACA_API_KEY")
     alpaca_api_secret: str = Field("", validation_alias="ALPACA_API_SECRET")
     alpaca_paper: bool = Field(True, validation_alias="ALPACA_PAPER")
+    # Market-data feed: "iex" (free plan, single-exchange volume) or "sip"
+    # (paid plan, consolidated tape -- fuller volume/spread picture). Default
+    # iex so a free-plan account never hard-fails; set ALPACA_DATA_FEED=sip
+    # only with an Algo Trader Plus (or equivalent) subscription.
+    alpaca_data_feed: str = Field("iex", validation_alias="ALPACA_DATA_FEED")
 
     enable_live_trading: bool = Field(False, validation_alias="ENABLE_LIVE_TRADING")
 
@@ -918,12 +988,14 @@ class Settings(BaseSettings):
 
 
     # AI
-    ml_confidence_threshold: float = Field(0.0, validation_alias="ML_CONFIDENCE_THRESHOLD")
+    ml_confidence_threshold: float = Field(0.48, validation_alias="ML_CONFIDENCE_THRESHOLD")
     ml_horizon_bars: int = Field(15, validation_alias="ML_HORIZON_BARS")
     anthropic_api_key: str = Field("", validation_alias="ANTHROPIC_API_KEY")
     gemini_api_key: str = Field("", validation_alias="GEMINI_API_KEY")
     gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
     enable_ai_agent_gate: bool = Field(True, validation_alias="ENABLE_AI_AGENT_GATE")
+    gemini_exit_veto_max: int = Field(5, ge=0, le=50, validation_alias=AliasChoices("GEMINI_EXIT_VETO_MAX", "BOT_GEMINI_EXIT_VETO_MAX"))
+    gemini_exit_veto_max_minutes: float = Field(20.0, ge=0.0, le=240.0, validation_alias=AliasChoices("GEMINI_EXIT_VETO_MAX_MINUTES", "BOT_GEMINI_EXIT_VETO_MAX_MINUTES"))
     # =============================================================================
     # [MODIFIED 2026-10-07]: Enable short trades in Settings per explicit user directive
     # ORIGINAL INTENT: Set to False (Long-Only) to block asymmetric short squeeze losses.
@@ -964,7 +1036,38 @@ class Settings(BaseSettings):
     # [NEW CODE]:
     max_correlated_entries_per_window: int = Field(2, ge=1, le=20, validation_alias=AliasChoices("MAX_CORRELATED_ENTRIES_PER_WINDOW", "BOT_MAX_CORRELATED_ENTRIES"))
     max_unresolved_directional_losses: int = Field(3, ge=1, le=20, validation_alias=AliasChoices("MAX_UNRESOLVED_DIRECTIONAL_LOSSES", "BOT_MAX_UNRESOLVED_LOSSES"))
+    max_portfolio_heat_pct: float = Field(0.0, ge=0.0, validation_alias="MAX_PORTFOLIO_HEAT_PCT")
+    max_same_direction_heat_pct: float = Field(0.0, ge=0.0, validation_alias="MAX_SAME_DIRECTION_HEAT_PCT")
+    max_spread_pct: float = Field(1.0, ge=0.0, validation_alias="MAX_SPREAD_PCT")
+    max_spread_atr_mult: float = Field(0.75, ge=0.0, validation_alias="MAX_SPREAD_ATR_MULT")
+    min_reward_risk: float = Field(1.0, ge=0.0, validation_alias="MIN_REWARD_RISK")
+    max_bar_age_minutes: float = Field(10.0, ge=0.0, validation_alias="MAX_BAR_AGE_MINUTES")
+    symbol_max_daily_loss_dollars: float = Field(600.0, ge=0.0, validation_alias="SYMBOL_MAX_DAILY_LOSS_DOLLARS")
+    rejection_cooldown_minutes: float = Field(15.0, ge=0.0, validation_alias="REJECTION_COOLDOWN_MINUTES")
+    # Master RiskConfig-only fields get Settings producers (defaults equal
+    # RiskConfig defaults, so behavior-neutral) so env/preset values are
+    # not silently reset by Settings.risk_config() construction.
+    max_correlated_sector_positions: int = Field(4, ge=1, le=100, validation_alias="MAX_CORRELATED_SECTOR_POSITIONS")
+    enable_strategy_risk_multipliers: bool = Field(False, validation_alias="ENABLE_STRATEGY_RISK_MULTIPLIERS")
+    strategy_risk_multipliers: dict[str, float] = Field(
+        default_factory=lambda: {"news_breakout": 1.25, "bear_momentum": 1.15, "orb": 1.0, "rsi2_reversion": 0.85},
+        validation_alias="STRATEGY_RISK_MULTIPLIERS")
+    enable_ai_size_multiplier: bool = Field(False, validation_alias="ENABLE_AI_SIZE_MULTIPLIER")
+    enable_conviction_sizing: bool = Field(False, validation_alias="ENABLE_CONVICTION_SIZING")
+    enable_pullback_rearm: bool = Field(True, validation_alias="ENABLE_PULLBACK_REARM")
     # =============================================================================
+
+
+    # Safe self-improvement loop (docs/SELF_IMPROVE.md)
+    self_improve_enabled: bool = Field(True, validation_alias="SELF_IMPROVE_ENABLED")
+    self_improve_auto_promote_paper: bool = Field(True, validation_alias="SELF_IMPROVE_AUTO_PROMOTE_PAPER")
+    self_improve_auto_promote_live: bool = Field(False, validation_alias="SELF_IMPROVE_AUTO_PROMOTE_LIVE")
+    self_improve_promotion_margin_r: float = Field(0.05, ge=0.0, le=1.0, validation_alias="SELF_IMPROVE_PROMOTION_MARGIN_R")
+    self_improve_min_oos_trades: int = Field(40, ge=5, validation_alias="SELF_IMPROVE_MIN_OOS_TRADES")
+    self_improve_min_shadow_trades: int = Field(30, ge=5, validation_alias="SELF_IMPROVE_MIN_SHADOW_TRADES")
+    self_improve_rollback_threshold_r: float = Field(-0.15, ge=-2.0, le=0.0, validation_alias="SELF_IMPROVE_ROLLBACK_THRESHOLD_R")
+    self_improve_retune_every_trades: int = Field(50, ge=5, validation_alias="SELF_IMPROVE_RETUNE_EVERY_TRADES")
+    self_improve_retune_every_hours: float = Field(24.0, ge=0.25, validation_alias="SELF_IMPROVE_RETUNE_EVERY_HOURS")
 
     # Storage
     db_path: str = Field("", validation_alias="ALPHADESK_DB_PATH")
@@ -976,6 +1079,8 @@ class Settings(BaseSettings):
             raise ValueError(f"DATA_PROVIDER must be one of {VALID_PROVIDERS}, got {self.data_provider!r}")
         if self.broker not in VALID_BROKERS:
             raise ValueError(f"BROKER must be one of {VALID_BROKERS}, got {self.broker!r}")
+        if str(self.alpaca_data_feed).lower() not in ("iex", "sip"):
+            raise ValueError(f"ALPACA_DATA_FEED must be 'iex' or 'sip', got {self.alpaca_data_feed!r}")
 
     @property
     def has_alpaca_keys(self) -> bool:
@@ -1055,6 +1160,8 @@ class Settings(BaseSettings):
             # =============================================================================
             ml_confidence_threshold=self.ml_confidence_threshold,
             enable_ai_agent_gate=self.enable_ai_agent_gate,
+            gemini_exit_veto_max=getattr(self, "gemini_exit_veto_max", 5),
+            gemini_exit_veto_max_minutes=getattr(self, "gemini_exit_veto_max_minutes", 20.0),
             # =============================================================================
             # [MODIFIED 2026-10-14]: Forward Complete Settings into RiskConfig (Audit Finding 2.2)
             # ORIGINAL INTENT: Settings.risk_config() omitted multiple fields, causing runtime
@@ -1084,7 +1191,7 @@ class Settings(BaseSettings):
             max_volume_participation_pct=self.max_volume_participation_pct,
             symbol_cooldown_escalation=self.symbol_cooldown_escalation,
             symbol_max_daily_losses=self.symbol_max_daily_losses,
-            symbol_max_daily_trades=getattr(self, "symbol_max_daily_trades", 2),
+            symbol_max_daily_trades=getattr(self, "symbol_max_daily_trades", 6),
             midday_liquidity_gate=self.midday_liquidity_gate,
             midday_min_confidence=self.midday_min_confidence,
             min_price=self.min_price,
@@ -1093,7 +1200,30 @@ class Settings(BaseSettings):
             bot_incubation_minutes=self.bot_incubation_minutes,
             enable_native_bracket_targets=self.enable_native_bracket_targets,
             enable_anti_panic_mode=self.enable_anti_panic_mode,
+            max_correlated_sector_positions=getattr(self, "max_correlated_sector_positions", 4),
+            enable_strategy_risk_multipliers=getattr(self, "enable_strategy_risk_multipliers", False),
+            strategy_risk_multipliers=getattr(self, "strategy_risk_multipliers", None) or {"news_breakout": 1.25, "bear_momentum": 1.15, "orb": 1.0, "rsi2_reversion": 0.85},
+            enable_ai_size_multiplier=getattr(self, "enable_ai_size_multiplier", False),
+            enable_conviction_sizing=getattr(self, "enable_conviction_sizing", False),
+            enable_pullback_rearm=getattr(self, "enable_pullback_rearm", True),
             max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
+            max_portfolio_heat_pct=getattr(self, "max_portfolio_heat_pct", 0.0),
+            max_same_direction_heat_pct=getattr(self, "max_same_direction_heat_pct", 0.0),
+            max_spread_pct=getattr(self, "max_spread_pct", 1.0),
+            max_spread_atr_mult=getattr(self, "max_spread_atr_mult", 0.75),
+            min_reward_risk=getattr(self, "min_reward_risk", 1.0),
+            max_bar_age_minutes=getattr(self, "max_bar_age_minutes", 10.0),
+            symbol_max_daily_loss_dollars=getattr(self, "symbol_max_daily_loss_dollars", 0.0),
+            rejection_cooldown_minutes=getattr(self, "rejection_cooldown_minutes", 15.0),
+            self_improve_enabled=self.self_improve_enabled,
+            self_improve_auto_promote_paper=self.self_improve_auto_promote_paper,
+            self_improve_auto_promote_live=self.self_improve_auto_promote_live,
+            self_improve_promotion_margin_r=self.self_improve_promotion_margin_r,
+            self_improve_min_oos_trades=self.self_improve_min_oos_trades,
+            self_improve_min_shadow_trades=self.self_improve_min_shadow_trades,
+            self_improve_rollback_threshold_r=self.self_improve_rollback_threshold_r,
+            self_improve_retune_every_trades=self.self_improve_retune_every_trades,
+            self_improve_retune_every_hours=self.self_improve_retune_every_hours,
             # =============================================================================
             # [MODIFIED 2026-11-11]: Update max_unresolved_directional_losses fallback to 3
             # ORIGINAL INTENT: max_unresolved_directional_losses=getattr(self, "max_unresolved_directional_losses", 2),

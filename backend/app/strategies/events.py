@@ -48,18 +48,19 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     atr = float(last.get("atr14", close * 0.01))
 
     dist_vwap = (close / vwap - 1.0) * 100.0 if vwap else 0.0
-    dist_open = (close / open_px - 1.0) * 100.0 if open_px else 0.0
-
-    # Gap
-    et_dates = df.index.tz_convert(ET).date
-    today = et_dates[-1]
-    prev_days = df[et_dates < today]
+    # Slice today/prev by ET-midnight boundary (tz_convert().date arrays
+    # per bar were a measurable backtest hotspot).
+    _today = df.index[-1].tz_convert(ET).date()
+    _lo = int(df.index.searchsorted(pd.Timestamp(_today, tz=ET), side="left"))
+    today_df = df.iloc[_lo:]
+    prev_days = df.iloc[:_lo]
+    _day_open = float(today_df.iloc[0]["open"]) if not today_df.empty else open_px
+    dist_open = (close / _day_open - 1.0) * 100.0 if _day_open else 0.0
     gap_pct = 0.0
-    if not prev_days.empty:
+    if not prev_days.empty and not today_df.empty:
         prev_close = float(prev_days.iloc[-1]["close"])
-        today_open = float(df[et_dates == today].iloc[0]["open"])
         if prev_close > 0:
-            gap_pct = (today_open - prev_close) / prev_close * 100.0
+            gap_pct = (_day_open - prev_close) / prev_close * 100.0
 
     # =============================================================================
     # [MODIFIED 2026-11-04]: Isolate Opening Range Calculation to Regular Trading Hours (09:30-16:00 ET)
@@ -113,7 +114,8 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     # or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    today_df = df[et_dates == today]
+    # Merge note: today_df above is the fix-branch ET-midnight searchsorted
+    # slice; master's final first-15-bars OR calculation below is unchanged.
     or_high = float(today_df["high"].iloc[:15].max()) if len(today_df) >= 15 else None
     or_low = float(today_df["low"].iloc[:15].min()) if len(today_df) >= 15 else None
     # =============================================================================

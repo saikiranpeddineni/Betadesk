@@ -54,7 +54,10 @@ def test_position_sizing_from_stop_distance(rm: RiskManager, bars):
     decision = rm.evaluate_entry(long_signal(price=price, stop=stop), ctx(), bars, now=MID_SESSION)
     assert decision.approved, decision.reason
     notional_cap = int(100_000 * rm.config.max_position_pct / 100.0 / price)
-    assert decision.order.qty == min(500, notional_cap)
+    # Adaptive quality sizing (2026-12-11): base 1% risk scaled by quality.
+    from datetime import time as _time
+    quality = rm.learned_quality_multiplier(long_signal(price=price, stop=stop), bars, _time(10, 30), weekday=MID_SESSION.weekday(), now=MID_SESSION)
+    assert decision.order.qty == min(int(1000 * quality / 2.0), notional_cap)
     assert decision.order.stop_loss == pytest.approx(stop, abs=0.01)
     assert decision.order.take_profit > price
 

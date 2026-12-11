@@ -21,6 +21,8 @@ ET = ZoneInfo("America/New_York")
 @register
 class VwapReversion(Strategy):
     name = "vwap_reversion"  # Keeping internal name same so settings still match
+    hard_entry_start = time(9,50)
+    hard_entry_end = time(15,30)
     description = "Trades REVERSAL events from extreme displacements."
     # =============================================================================
     # [MODIFIED 2026-10-14]: Normalize R:R and Risk Parameters (P1-16)
@@ -94,6 +96,9 @@ class VwapReversion(Strategy):
         "skip_volatile_regime": True,   # knife-catch protection
         "require_stabilization": True,  # higher-low (long) / lower-high (short)
         "max_entry_vol_z": 6.0,         # volume climax = falling blade; stand aside
+        "min_reward_risk": 1.2,         # VWAP target must pay vs the stop
+        "short_min_target_atr": 2.0,  # shorts -$691 vs longs +$1,358
+        "end_time": "14:30",
     }
     # =============================================================================
     # =============================================================================
@@ -113,7 +118,7 @@ class VwapReversion(Strategy):
     # enabled_by_default: bool = False
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    enabled_by_default: bool = True
+    enabled_by_default: bool = True  # all-10 participation + master RANGE-only re-enable
     # =============================================================================
 
     from app.core.domain import Regime
@@ -328,9 +333,16 @@ class VwapReversion(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if abs(close - vwap) < self.params.get("min_target_atr", 0.5) * atr:
+        if abs(close - vwap) < self.params.get("min_target_atr", 1.5) * atr:
             return None
-
+        # Dead params rewired: skip_volatile_regime / max_entry_vol_z were
+        # defined but never enforced (the checks were commented out).
+        if self.params.get("skip_volatile_regime", True) and ctx.regime == Regime.VOLATILE:
+            return None
+        _vol_z = float(last.get("vol_z", 0.0) or 0.0)
+        _max_vol_z = self.params.get("max_entry_vol_z")
+        if _max_vol_z is not None and _vol_z > float(_max_vol_z):
+            return None
         # Stacked EMA Trend Filter (AlphaBot Parity): Avoid buying into bearish stacks or shorting into bullish stacks
         ema9 = float(last.get("ema9", 0.0))
         ema20 = float(last.get("ema20", 0.0))
@@ -393,6 +405,10 @@ class VwapReversion(Strategy):
             # [NEW CODE]:
             min_cushion_long = close * 0.0045
             stop_dist_long = max(self.params["atr_stop_mult"] * atr, min_cushion_long)
+            # R:R geometry: target is VWAP; when ATR is small vs price the
+            # 0.45% cushion makes the stop >> target (inverted payoff).
+            if (vwap - close) < float(self.params.get("min_reward_risk", 1.2)) * stop_dist_long:
+                return None
             stop_51c = close - stop_dist_long
             # =============================================================================
             return Signal(
@@ -407,7 +423,8 @@ class VwapReversion(Strategy):
             )
 
         # Short Entry: Upside displacement + exhaustion + losing local level + upper wick rejection
-        if dist_vwap > 0 and is_red and upper_wick_ratio >= 0.15 and stabilized_short:
+        if (dist_vwap > 0 and is_red and upper_wick_ratio >= 0.15 and stabilized_short
+                and abs(close - vwap) >= self.params.get("short_min_target_atr", 2.0) * atr):
             is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
             if not is_sound:
                 return None
@@ -423,6 +440,8 @@ class VwapReversion(Strategy):
             # [NEW CODE]:
             min_cushion_short = close * 0.0045
             stop_dist_short = max(self.params["atr_stop_mult"] * atr, min_cushion_short)
+            if (close - vwap) < float(self.params.get("min_reward_risk", 1.2)) * stop_dist_short:
+                return None
             stop_short_51c = close + stop_dist_short
             # =============================================================================
             return Signal(

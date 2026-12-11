@@ -10,7 +10,7 @@ AI feature pipeline. It is idempotent and safe on short frames (NaN warmup).
 
 from __future__ import annotations
 
-from datetime import date, time
+from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -54,19 +54,29 @@ def extract_premarket_levels(df: pd.DataFrame, session_date: date | None = None)
         return empty_result
 
     try:
-        if idx.tz is None:
-            et_idx = idx.tz_localize("UTC").tz_convert(ET)
+        idx_utc = idx.tz_localize("UTC") if idx.tz is None else idx
+        target_date = session_date or idx_utc[-1].tz_convert(ET).date()
+        if isinstance(target_date, str):
+            target_date = date.fromisoformat(target_date)
+        # Binary-search the premarket window instead of building .date/.time
+        # object arrays over the whole frame: this runs per symbol per tick
+        # and was the backtest/live hot spot on multi-thousand-bar frames.
+        start = pd.Timestamp(datetime.combine(target_date, time(4, 0)), tz=ET)
+        end = pd.Timestamp(datetime.combine(target_date, time(9, 30)), tz=ET)
+        if idx_utc.is_monotonic_increasing:
+            lo = idx_utc.searchsorted(start.tz_convert(idx_utc.tz))
+            hi = idx_utc.searchsorted(end.tz_convert(idx_utc.tz))
+            pm_df = df.iloc[lo:hi]
         else:
-            et_idx = idx.tz_convert(ET)
+            et_idx = idx_utc.tz_convert(ET)
+            minutes = et_idx.hour * 60 + et_idx.minute
+            pm_mask = (
+                (et_idx.normalize() == pd.Timestamp(target_date, tz=ET))
+                & (minutes >= 4 * 60) & (minutes < 9 * 60 + 30)
+            )
+            pm_df = df[pm_mask]
     except Exception:
         return empty_result
-
-    target_date = session_date or et_idx[-1].date()
-    et_dates = et_idx.date
-    et_times = et_idx.time
-
-    pm_mask = (et_dates == target_date) & (et_times >= time(4, 0)) & (et_times < time(9, 30))
-    pm_df = df[pm_mask]
 
     if pm_df.empty:
         return empty_result
@@ -82,6 +92,12 @@ def extract_premarket_levels(df: pd.DataFrame, session_date: date | None = None)
 
     typical = (high + low + close) / 3.0
     pm_vwap = float((typical * vol).sum() / pm_vol) if pm_vol > 0 else (float(close.iloc[-1]) if not close.empty else None)
+    if pm_vwap is not None and not np.isfinite(pm_vwap):
+        pm_vwap = None
+    if pm_high is not None and not np.isfinite(pm_high):
+        pm_high = None
+    if pm_low is not None and not np.isfinite(pm_low):
+        pm_low = None
 
     return {
         "pm_high": pm_high,

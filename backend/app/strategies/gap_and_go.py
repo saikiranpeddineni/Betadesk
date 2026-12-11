@@ -25,6 +25,8 @@ ET = ZoneInfo("America/New_York")
 @register
 class GapAndGo(Strategy):
     name = "gap_and_go"
+    hard_entry_start = time(9,30)
+    hard_entry_end = time(15,30)
     description = "Pre-market catalyst continuation (Gap & Go)"
 
     # =============================================================================
@@ -51,7 +53,7 @@ class GapAndGo(Strategy):
     # enabled_by_default = False
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    enabled_by_default = True
+    enabled_by_default = True  # all-10 participation + master morning-drive re-enable (end_time 10:45)
     # =============================================================================
 
     is_breakout = True

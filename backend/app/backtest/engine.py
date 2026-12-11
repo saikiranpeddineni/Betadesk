@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from copy import copy
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from typing import Any
 
 import pandas as pd
@@ -34,9 +35,12 @@ class BacktestParams(BaseModel):
     start: datetime
     end: datetime
     starting_cash: float = 100_000.0
-    slippage_bps: float = 2.0
-    # Explicit fee input for fee-aware replays; historical defaults are zero.
-    commission_per_share: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    # Honest-cost defaults (fix branch): 5 bps slippage + per-share
+    # commission, so replays do not flatter fills. Master added explicit
+    # fee input with validation bounds -- keep the bounds, keep the honest
+    # defaults; callers may still pass 0.0 for fee-free parity replays.
+    slippage_bps: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
+    commission_per_share: float = Field(default=0.0035, ge=0.0, allow_inf_nan=False)
     use_ml_gate: bool = True
     # =============================================================================
     # [MODIFIED 2026-11-11]: Default disable_scanner to True to Prevent Un-Scoped Candidate Pool Freeze
@@ -94,6 +98,7 @@ class ReplayDataManager:
         self.all_ts = sorted(set().union(*[df.index for df in frames.values()]))
         self.current_idx = 0
         self.current_ts: pd.Timestamp | None = None
+        self._daily_completed: dict[tuple[str, object], pd.DataFrame] = {}
 
     async def poll(self, symbols: list[str]) -> dict[str, pd.DataFrame]:
         if self.current_idx >= len(self.all_ts):
@@ -117,10 +122,11 @@ class ReplayDataManager:
         # Resolution-safe cutoff: searchsorted handles ns/us index dtypes and
         # tz-aware comparisons natively (asi8/value mixes break on us-indexes).
         pos = int(df.index.searchsorted(self.current_ts, side="right"))
-        df_up_to = df.iloc[:pos]
         if limit:
-            return df_up_to.iloc[-limit:]
-        return df_up_to
+            # Slice only the tail: copying the full history per call made
+            # per-tick frame(limit=60) decay-harvest checks O(history).
+            return df.iloc[max(0, pos - limit):pos]
+        return df.iloc[:pos]
 
     async def warmup(self, symbols: list[str], lookback_bars: int = 800) -> None:
         pass
@@ -134,8 +140,66 @@ class ReplayDataManager:
         limit: int | None = None,
         prefer_cache: bool = True,
     ) -> pd.DataFrame:
-        """Delegate history calls (like the scanner's 1Day request) to the real data manager."""
-        return await self.real_data.history(symbol, timeframe, start, end, prefer_cache=prefer_cache)
+        """Delegate history, clamped to replay time (no scanner lookahead).
+
+        Scanner requests daily bars through 23:59 on the replay date; without
+        clamping, morning selection used that day's eventual close/volume.
+        """
+        if self.current_ts is not None:
+            cutoff = self.current_ts.to_pydatetime()
+            if end is None or end > cutoff:
+                end = cutoff
+        if timeframe == "1Day" and self.current_ts is not None:
+            # Completed daily bars are static within a session: fetch once
+            # per (symbol, day), synthesize today's partial bar per call.
+            # (Scanner re-scans every 5 replay-minutes; refetching daily
+            # history for the whole pool each scan dominated backtest time.)
+            et = ZoneInfo("America/New_York")
+            today = self.current_ts.tz_convert(et).date()
+            key = (symbol.upper(), today)
+            completed = self._daily_completed.get(key)
+            if completed is None:
+                raw = await self.real_data.history(
+                    symbol, timeframe, start, end, prefer_cache=prefer_cache)
+                if raw is None or raw.empty:
+                    completed = pd.DataFrame(
+                        columns=["open", "high", "low", "close", "volume"])
+                else:
+                    completed = raw[raw.index.tz_convert(et).date < today]
+                self._daily_completed[key] = completed
+            return self._partial_daily(symbol, completed)
+        df = await self.real_data.history(symbol, timeframe, start, end, prefer_cache=prefer_cache)
+        if df is not None and not df.empty and self.current_ts is not None:
+            df = df[df.index <= self.current_ts]
+        return df
+
+    def _partial_daily(self, symbol: str, df: pd.DataFrame) -> pd.DataFrame:
+        """Replace today's FINAL daily bar with a partial bar built from
+        replay 1-minute bars up to current_ts.
+
+        Daily bars are timestamped at/before the session open, so the
+        index<=current_ts clamp alone let the scanner/SMA see today's
+        eventual close and full-day volume in the morning (lookahead).
+        Live, today's daily bar is forming -- synthesize the same thing.
+        """
+        et = ZoneInfo("America/New_York")
+        today = self.current_ts.tz_convert(et).date()
+        if df is None or df.empty:
+            df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+        intraday = self.frame(symbol.upper(), limit=1500)  # covers premarket+session
+        if intraday is None or intraday.empty:
+            return df
+        day_start = pd.Timestamp(today, tz=et)
+        lo = int(intraday.index.searchsorted(day_start, side="left"))
+        day = intraday.iloc[lo:]
+        if day.empty:
+            return df
+        out = df.copy()
+        out.loc[day.index[0].normalize(), ["open", "high", "low", "close", "volume"]] = [
+            float(day["open"].iloc[0]), float(day["high"].max()),
+            float(day["low"].min()), float(day["close"].iloc[-1]),
+            float(day["volume"].sum())]
+        return out.sort_index()
 
     def last_prices(self, symbols: list[str]) -> dict[str, float]:
         out = {}
@@ -322,7 +386,7 @@ async def run_backtest(
     # engine.risk = RiskManager(risk_cfg, engine.clock)
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    engine.risk = RiskManager(risk_cfg, engine.clock)
+    engine.risk = RiskManager(risk_cfg, engine.clock, mode="backtest")  # self-improve shadow-only in backtests
     engine.risk_config = risk_cfg
     # =============================================================================
     # Only exempt requested symbols from volume filters if scanner is disabled (static backtest).

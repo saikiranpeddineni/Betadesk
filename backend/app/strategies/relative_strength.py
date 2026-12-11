@@ -35,6 +35,12 @@ class RelativeStrength(Strategy):
         "reward_risk": 2.5,
         "vol_z_min": 1.0,               # lag catching up needs participation
         "skip_volatile_regime": True,   # divergence fades in panic tapes
+        "long_rs_min": 0.85,            # RS longs -$1,283 vs shorts +$444
+        "short_rs_max": 0.20,
+        "long_vol_z_min": 1.5,
+        "long_vwap_tolerance_atr": 0.5,  # near-reclaim ok, deep lag below VWAP no
+        "start_time": "10:00",
+        "end_time": "13:30",
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -95,6 +101,10 @@ class RelativeStrength(Strategy):
         # [NEW CODE]:
         if not self._entry_allowed(ctx, symbol, today):
             return None
+        # Log-driven cutoff 2026-12-11: no late-morning/midday entries.
+        _end = self.params.get("end_time") or self.params.get("entry_cutoff_time")
+        if _end and now_time >= time.fromisoformat(str(_end)):
+            return None
         # =============================================================================
 
         if ctx.event_type != EventType.RELATIVE_LAG:
@@ -135,7 +145,15 @@ class RelativeStrength(Strategy):
         local_low = float(local_df["low"].min())
 
         # Long setup (Sector strong, stock lagged but is breaking out)
-        if ctx.rs_score is not None and ctx.rs_score > 0.8 and dist_vwap < 0 and close_px > local_high:
+        _start = self.params.get("start_time")
+        if _start and now_time < time.fromisoformat(str(_start)):
+            return None
+        # Long fix: require VWAP reclaim (not catching a lagging fall below
+        # VWAP), stronger RS and volume than the short side.
+        _vwap_now = float(last_row.get("vwap", close_px))
+        if (ctx.rs_score is not None and ctx.rs_score > float(self.params.get("long_rs_min", 0.85))
+                and close_px >= _vwap_now - float(self.params.get('long_vwap_tolerance_atr', 0.5)) * atr and close_px > local_high
+                and (vol_z is None or vol_z >= float(self.params.get("long_vol_z_min", 1.5)))):
             vwap_val = float(last_row.get("vwap", close_px))
             is_sound, _ = _entry_location_assessment(symbol, close_px, vwap_val, atr, OrderSide.BUY, max_stretch_atr=3.5)
             if not is_sound:
@@ -164,7 +182,8 @@ class RelativeStrength(Strategy):
             )
 
         # Short setup (Sector weak, stock lagged but is breaking down)
-        if ctx.rs_score is not None and ctx.rs_score < 0.2 and dist_vwap > 0 and close_px < local_low:
+        if (ctx.rs_score is not None and ctx.rs_score < float(self.params.get("short_rs_max", 0.2))
+                and dist_vwap > 0 and close_px < local_low):
             vwap_val = float(last_row.get("vwap", close_px))
             is_sound, _ = _entry_location_assessment(symbol, close_px, vwap_val, atr, OrderSide.SELL, max_stretch_atr=3.5)
             if not is_sound:

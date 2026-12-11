@@ -140,9 +140,16 @@ async def test_gemini_entry_derisk(sample_df):
 
 @pytest.mark.asyncio
 async def test_gemini_timeout_fail_safe(sample_df):
-    """Network timeout fails safe without crashing or blocking."""
+    """Network timeout fails safe without crashing or blocking.
+
+    Sweep-A change (justified): a strong setup may still trade in degraded
+    mode, but never at full size on an APPROVED verdict -- the outage
+    fallback must clear the deterministic quality bar and size down to
+    DERISK 0.5x. The old assertion (APPROVED, implicitly 1.0x) encoded the
+    rubber-stamp fallback this sweep removes.
+    """
     council = GeminiAgentCouncil(api_key="mock_key", enabled=True, timeout_sec=0.01)
-    sig = Signal(symbol="AMD", action=SignalAction.ENTER_LONG, confidence=0.80, strategy="momentum", reason="Cross", price=101.5)
+    sig = Signal(symbol="AMD", action=SignalAction.ENTER_LONG, confidence=0.80, strategy="momentum", reason="Cross", price=101.5, stop_loss=100.0)
 
     async def slow_post(*args, **kwargs):
         await asyncio.sleep(0.05)
@@ -150,7 +157,8 @@ async def test_gemini_timeout_fail_safe(sample_df):
 
     with patch("httpx.AsyncClient.post", slow_post):
         decision = await council.evaluate_entry(sig, "AMD", sample_df)
-        assert decision.verdict == "APPROVED"
+        assert decision.verdict == "DERISK"
+        assert decision.recommended_size_multiplier == 0.5
         assert "timeout" in decision.reason.lower()
     await council.close()
 

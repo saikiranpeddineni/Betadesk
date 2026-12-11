@@ -92,12 +92,18 @@ class YahooProvider(DataProvider):
                 try:
                     info = yf.Ticker(symbol).fast_info
                     price = float(info["last_price"])
+                    if price <= 0:
+                        continue
+                    _bid = info.get("bid")
+                    _ask = info.get("ask")
                     prev = float(info.get("previous_close") or price)
                     quotes[symbol.upper()] = Quote(
                         symbol=symbol.upper(),
                         price=round(price, 2),
                         change_pct=round((price / prev - 1.0) * 100.0, 3) if prev else 0.0,
                         volume=float(info.get("last_volume") or 0.0),
+                        bid=float(_bid) if _bid else None,
+                        ask=float(_ask) if _ask else None,
                         ts=datetime.now(UTC),
                     )
                 except Exception as exc:  # noqa: BLE001

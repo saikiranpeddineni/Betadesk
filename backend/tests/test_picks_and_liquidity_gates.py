@@ -113,9 +113,9 @@ def test_live_mover_illiquid_volume_rejected():
     assert dec_illiquid.approved is False
     assert "illiquid" in dec_illiquid.reason
 
-    # 2. NVAX-style early mover: 780 shares/min * $10 = $7,800/min (>= $5k mover floor) -> APPROVED
+    # 2. Early mover $7,800/min: no mover exemption since 2026-12-11 -> REJECTED
     bars_early_mover = _make_bars(n=40, base_px=10.0, volume=780.0)
-    assert rm.evaluate_entry(sig, ctx, bars_early_mover).approved is True
+    assert rm.evaluate_entry(sig, ctx, bars_early_mover).approved is False
 
     # 3. Liquid mover: 3,000 shares/min * $10 = $30,000/min -> APPROVED
     bars_liquid = _make_bars(n=40, base_px=10.0, volume=3000.0)

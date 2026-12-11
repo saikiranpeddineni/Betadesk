@@ -21,7 +21,7 @@ import re
 from decimal import Decimal
 from datetime import UTC, datetime, time, timedelta
 
-from app.brokers.base import Broker, Fill
+from app.brokers.base import Broker, Fill, StopUpdateResult, StopUpdateStatus, valid_price
 # =============================================================================
 # [MODIFIED 2026-10-24]: Import utcnow for AccountSnapshot generation
 # ORIGINAL INTENT: Imported domain models without utcnow.
@@ -467,6 +467,54 @@ class AlpacaBroker(Broker):
                 strategy=req.strategy,
                 reason=f"{req.reason} | rejected: {req.qty:g} rounds below 1 whole share",
             )
+        # --- pre-submit validation (fail closed, never send garbage) ---
+        def _reject(why: str) -> Order:
+            applog.error("broker.alpaca", f"Rejected {req.symbol} {req.side} {qty}: {why}")
+            return Order(
+                client_order_id=req.client_order_id, symbol=req.symbol.upper(),
+                side=req.side, qty=qty, order_type=req.order_type,
+                limit_price=req.limit_price, status=OrderStatus.REJECTED,
+                strategy=req.strategy, reason=f"{req.reason} | rejected: {why}")
+        if not valid_price(req.qty):
+            return _reject("invalid qty")
+        if req.order_type == OrderType.LIMIT and not valid_price(req.limit_price):
+            return _reject("limit order without valid limit_price")
+        for _name, _val in (("stop_loss", req.stop_loss), ("take_profit", req.take_profit)):
+            if _val is not None and not valid_price(_val):
+                return _reject(f"invalid {_name}")
+        if req.limit_price and req.stop_loss:
+            if req.side == OrderSide.BUY and req.stop_loss >= req.limit_price:
+                return _reject("long stop_loss >= limit_price (geometry)")
+            if req.side == OrderSide.SELL and req.stop_loss <= req.limit_price:
+                return _reject("short stop_loss <= limit_price (geometry)")
+        if req.limit_price and req.take_profit:
+            if req.side == OrderSide.BUY and req.take_profit <= req.limit_price:
+                return _reject("long take_profit <= limit_price (geometry)")
+            if req.side == OrderSide.SELL and req.take_profit >= req.limit_price:
+                return _reject("short take_profit >= limit_price (geometry)")
+        # Buying-power precheck for entries (bracket/OTO = entry; plain sells
+        # may be exits and are never blocked here). A failed account fetch
+        # does not block submission -- the broker remains the authority --
+        # but a confirmed shortfall is rejected locally instead of burning a
+        # broker rejection + cooldown cycle.
+        if req.stop_loss is not None:
+            ref_px = req.limit_price or req.take_profit or req.stop_loss
+            if ref_px and ref_px > 0:
+                try:
+                    acct = await asyncio.to_thread(self._client.get_account)
+                    _bp_raw = acct.buying_power
+                    if not isinstance(_bp_raw, (int, float, str)):
+                        raise TypeError("buying_power not numeric")
+                    bp = float(_bp_raw)
+                    margin_mult = 1.33 if req.side == OrderSide.SELL else 1.0
+                    required = qty * float(ref_px) * margin_mult
+                    if bp >= 0 and required > bp:
+                        return _reject(
+                            f"insufficient buying power precheck: need ${required:,.0f} "
+                            f"> buying_power ${bp:,.0f}")
+                except Exception as bp_exc:  # noqa: BLE001
+                    applog.warning("broker.alpaca",
+                                   f"{req.symbol}: buying-power precheck unavailable ({bp_exc}); submitting")
         if req.trail_stop_dist is not None:
             applog.info(
                 "broker.alpaca",
@@ -610,6 +658,18 @@ class AlpacaBroker(Broker):
                     else:  # Long entry -> Stop must be <= base_price - 0.01
                         new_stop = min(round(req.stop_loss, dec), round(base_price - max(intended_risk, min_risk_step), dec))
 
+                    # R:R recheck after widening: a stop pushed far from entry
+                    # can turn a 2R plan into <1R. Abort rather than submit
+                    # negative-expectancy geometry.
+                    if new_stop > 0 and req.take_profit:
+                        _risk = abs(new_stop - base_price)
+                        _reward = abs(req.take_profit - base_price)
+                        if _risk > 0 and _reward < _risk:
+                            applog.error(
+                                "broker.alpaca",
+                                f"{req.symbol}: widened stop {new_stop:.4f} makes reward:risk "
+                                f"{_reward / _risk:.2f} < 1.0 -- aborting entry")
+                            new_stop = 0
                     if new_stop > 0:
                         applog.warning(
                             "broker.alpaca",
@@ -624,7 +684,8 @@ class AlpacaBroker(Broker):
                             retry_request = MarketOrderRequest(**kwargs)
                         try:
                             retry_raw = await asyncio.to_thread(self._client.submit_order, retry_request)
-                        except Exception as retry_exc:
+                        except Exception as retry_exc:  # noqa: BLE001
+                            _retry_exc_saved = retry_exc  # except-vars are deleted at block exit
                             retry_error = str(retry_exc)
                             applog.warning(
                                 "broker.alpaca",
@@ -737,6 +798,12 @@ class AlpacaBroker(Broker):
             self._trail_meta[req.symbol.upper()] = float(req.trail_stop_dist)
         # =============================================================================
         order = self._to_order(raw, stop_loss=effective_stop, take_profit=req.take_profit)
+        order.ai_verdict = getattr(req, "ai_verdict", None)
+        order.ai_confidence = getattr(req, "ai_confidence", None)
+        order.ai_reason = getattr(req, "ai_reason", None)
+        order.ml_probability = getattr(req, "ml_probability", None)
+        order.quality_multiplier = getattr(req, "quality_multiplier", None)
+        order.predicted_peak = getattr(req, "predicted_peak", None)
         applog.trade("broker.alpaca", f"Submitted {req.side.upper()} {qty} {req.symbol} ({req.strategy})")
         return order
 
@@ -933,79 +1000,113 @@ class AlpacaBroker(Broker):
             return False
 
     async def close_position(self, symbol: str, reason: str = "manual") -> Order | None:
-        try:
-            from alpaca.trading.enums import QueryOrderStatus
-            from alpaca.trading.requests import GetOrdersRequest
-            req = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()])
-            open_orders = await asyncio.to_thread(self._client.get_orders, req)
-            for o in open_orders:
-                await asyncio.to_thread(self._client.cancel_order_by_id, o.id)
+        """Cancel protective legs (verified) then close; retry the pair.
 
-            raw = await asyncio.to_thread(self._client.close_position, symbol.upper())
-            self._meta[str(raw.id)] = ("engine", reason)
-            self._emitted_qty.setdefault(str(raw.id), 0.0)
-            applog.trade("broker.alpaca", f"Closing {symbol} ({reason})")
-            return self._to_order(raw)
-        except Exception as exc:  # noqa: BLE001
-            applog.warning("broker.alpaca", f"close {symbol} failed: {exc}")
-            return None
+        Previously cancel failures were ignored and the close then failed
+        with 'insufficient qty available' (shares held by the stop leg),
+        silently returning None while the position stayed open.
+        """
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        last_exc: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                req = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()])
+                open_orders = await asyncio.to_thread(self._client.get_orders, req)
+                cancel_failed = []
+                for o in open_orders:
+                    try:
+                        await asyncio.to_thread(self._client.cancel_order_by_id, o.id)
+                    except Exception as c_exc:  # noqa: BLE001
+                        cancel_failed.append(str(o.id))
+                        applog.warning("broker.alpaca",
+                                       f"close {symbol}: cancel {o.id} failed (attempt {attempt}): {c_exc}")
+                if cancel_failed:
+                    await asyncio.sleep(0.15 * attempt)
+                raw = await asyncio.to_thread(self._client.close_position, symbol.upper())
+                self._meta[str(raw.id)] = ("engine", reason)
+                self._emitted_qty.setdefault(str(raw.id), 0.0)
+                applog.trade("broker.alpaca", f"Closing {symbol} ({reason})")
+                return self._to_order(raw)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                # Position already flat is success, not failure.
+                try:
+                    pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+                    if pos is None or abs(float(pos.qty)) < 1e-9:
+                        return None
+                except Exception:  # noqa: BLE001 - 404 => flat
+                    return None
+                applog.warning("broker.alpaca",
+                               f"close {symbol} attempt {attempt}/3 failed: {exc}")
+                await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+        applog.error("broker.alpaca",
+                     f"CRITICAL: close {symbol} failed after 3 attempts: {last_exc} -- position may still be open")
+        return None
 
     async def flatten_all(self, reason: str = "flatten") -> list[Order]:
-        placeholders: list[Order] = []
+        """Flatten and VERIFY flat, retrying per-symbol for stragglers.
+
+        Previously placeholder 'submitted' orders were returned even when
+        close_all_positions raised, so callers believed the account was flat.
+        """
+        # Cancel-before-close quiescence (master): resting bracket legs
+        # filling concurrently with the flatten burst could flip a position.
         try:
-            # =============================================================================
-            # [MODIFIED 2026-11-11]: EOD Flatten Quiescence Window (Cancel-Before-Close)
-            # ORIGINAL INTENT: Dispatched close_all_positions concurrently with open bracket orders.
-            # REASON FOR CHANGE: If bracket legs fill on exchange concurrently during the flatten burst,
-            # both the bracket and market flatten orders execute, flipping the position overnight.
-            # Explicitly cancelling resting orders and pausing for 0.35s quiescence eliminates the race.
-            # SAFE ROLLBACK: Remove the pre-cancel and sleep below.
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
+            await asyncio.to_thread(self._client.cancel_orders)
+            await asyncio.sleep(0.35)
+        except Exception as c_exc:  # noqa: BLE001
+            applog.debug("broker.alpaca", f"Pre-flatten cancel exception: {c_exc}")
+        orders: list[Order] = []
+        for attempt in range(1, 4):
             try:
-                await asyncio.to_thread(self._client.cancel_orders)
-                await asyncio.sleep(0.35)
-            except Exception as c_exc:  # noqa: BLE001
-                applog.debug("broker.alpaca", f"Pre-flatten cancel exception: {c_exc}")
-            # =============================================================================
-            for pos in await self.positions():
-                placeholders.append(
-                    Order(
-                        id=new_id(),
-                        symbol=pos.symbol,
-                        side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
-                        qty=abs(pos.qty),
-                        order_type="market",
-                        status=OrderStatus.SUBMITTED,
-                        strategy=pos.strategy,
-                        reason=reason,
-                        leg="exit",
-                    )
-                )
-            # =============================================================================
-            # [MODIFIED 2026-10-14]: Sliced EOD Flatten for Large Positions (P0-8)
-            # ORIGINAL INTENT: close_all_positions dumped 100% of all symbols simultaneously with market orders.
-            # REASON FOR CHANGE: Slices large positions (>= 500 sh) to minimize market impact and slippage at EOD.
-            # SAFE ROLLBACK: Original close_all_positions call preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # await asyncio.to_thread(self._client.close_all_positions, cancel_orders=True)
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            has_large = any(abs(pos.qty) >= 500 for pos in await self.positions())
-            if has_large and reason == "end of day":
-                for pos in await self.positions():
-                    try:
-                        await self.close_position(pos.symbol, reason=reason)
-                    except Exception as p_exc:
-                        applog.warning("broker.alpaca", f"Sliced EOD close for {pos.symbol} fallback: {p_exc}")
-            else:
-                await asyncio.to_thread(self._client.close_all_positions, cancel_orders=True)
-            # =============================================================================
-            applog.trade("broker.alpaca", f"Flattened all positions ({reason})")
-        except Exception as exc:  # noqa: BLE001
-            applog.error("broker.alpaca", f"flatten failed: {exc}")
-        return placeholders
+                positions = await self.positions()
+            except Exception as exc:  # noqa: BLE001
+                applog.error("broker.alpaca", f"flatten: positions query failed (attempt {attempt}): {exc}")
+                await asyncio.sleep(0.25 * attempt)
+                continue
+            if not positions:
+                if attempt > 1:
+                    applog.trade("broker.alpaca", f"Flatten verified flat ({reason})")
+                return orders
+            has_large = any(abs(pos.qty) >= 500 for pos in positions)
+            try:
+                if has_large and reason == "end of day":
+                    for pos in positions:
+                        o = await self.close_position(pos.symbol, reason=reason)
+                        if o is not None:
+                            orders.append(o)
+                elif attempt == 1:
+                    await asyncio.to_thread(self._client.close_all_positions, cancel_orders=True)
+                    orders.extend(
+                        Order(id=new_id(), symbol=pos.symbol,
+                              side=OrderSide.SELL if pos.qty > 0 else OrderSide.BUY,
+                              qty=abs(pos.qty), order_type=OrderType.MARKET,
+                              status=OrderStatus.SUBMITTED, strategy=pos.strategy,
+                              reason=reason, leg="exit")
+                        for pos in positions)
+                else:
+                    # Retry stragglers individually (one bad symbol must not
+                    # block the rest, and qty-held legs get cancelled first).
+                    for pos in positions:
+                        o = await self.close_position(pos.symbol, reason=reason)
+                        if o is not None:
+                            orders.append(o)
+            except Exception as exc:  # noqa: BLE001
+                applog.error("broker.alpaca", f"flatten attempt {attempt}/3 failed: {exc}")
+            await asyncio.sleep(0.3 * attempt)
+            try:
+                remaining = await self.positions()
+            except Exception:  # noqa: BLE001
+                remaining = positions
+            if not remaining:
+                applog.trade("broker.alpaca", f"Flattened all positions ({reason})")
+                return orders
+            applog.error("broker.alpaca",
+                         f"CRITICAL: flatten attempt {attempt}/3 ({reason}) left "
+                         f"{[p.symbol for p in remaining]} open -- retrying")
+        return orders
 
     def _own_working_entries(self, raw_orders: list) -> set[str]:  # noqa: ANN001
         """Ids of our own still-working ENTRY orders (must not be resized as legs)."""
@@ -1014,527 +1115,414 @@ class AlpacaBroker(Broker):
             if str(o.id) in self._working_entry_ids and "stop" not in _resolve_type(o.type)
         }
 
-    async def resize_protective_orders(self, symbol: str, new_qty: float) -> None:
-        """Surgically resize open stop-loss/take-profit legs when scaling out."""
-        from alpaca.trading.enums import OrderSide as ASide, QueryOrderStatus, TimeInForce
-        from alpaca.trading.requests import GetOrdersRequest, ReplaceOrderRequest, StopOrderRequest
+    async def _place_protective(self, symbol: str, qty: int, exit_side,  # noqa: ANN001
+                                stop_price: float, take_price: float | None,
+                                attempts: int = 3) -> tuple[bool, float, str]:
+        """Place a stop (or OCO stop+take) with retries + geometry healing.
 
-        whole_qty = int(new_qty)
-        if whole_qty < 1:
-            return
+        Returns (placed, stop_used, detail). Never raises.
+        """
+        from alpaca.trading.enums import TimeInForce
+        from alpaca.trading.requests import StopLossRequest, StopOrderRequest
 
-        try:
-            raw = await asyncio.to_thread(
-                self._client.get_orders,
-                GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()]),
-            )
-            own_entries = self._own_working_entries(raw)
-            protective_orders = [
-                o for o in raw
-                if str(o.id) not in own_entries and ("stop" in _resolve_type(o.type) or "limit" in _resolve_type(o.type))
-            ]
-            if not protective_orders:
-                return
-
-            # Check if all orders match whole_qty already
-            if all(int(float(o.qty or 0)) == whole_qty for o in protective_orders):
-                return
-
-            # Try simple replace first
-            needs_bracket_unlock = False
-            for o in protective_orders:
+        is_long_exit = str(getattr(exit_side, "value", exit_side)).lower().endswith("sell")
+        stop = float(stop_price)
+        detail = ""
+        for attempt in range(1, attempts + 1):
+            dec = 4 if stop < 1.0 else 2
+            if take_price is not None and take_price > 0:
                 try:
-                    req = ReplaceOrderRequest(qty=whole_qty)
-                    await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
-                    applog.info("broker.alpaca", f"Resized leg {str(o.id)[:8]} for {symbol} to {whole_qty} shares")
-                except Exception as e:  # noqa: BLE001
-                    if "advanced orders" in str(e).lower() or "42210000" in str(e):
-                        needs_bracket_unlock = True
-                        break
-                    raise
+                    from alpaca.trading.enums import OrderClass
+                    from alpaca.trading.requests import LimitOrderRequest
+                    oco_req = LimitOrderRequest(
+                        symbol=symbol.upper(), qty=qty, side=exit_side,
+                        time_in_force=TimeInForce.DAY, order_class=OrderClass.OCO,
+                        limit_price=round(float(take_price), 4 if take_price < 1.0 else 2),
+                        stop_loss=StopLossRequest(stop_price=round(stop, dec)),
+                    )
+                    new_order = await asyncio.to_thread(self._client.submit_order, oco_req)
+                    self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
+                    return True, stop, "oco placed"
+                except Exception as oco_exc:  # noqa: BLE001
+                    detail = f"OCO failed: {oco_exc}"
+                    applog.warning("broker.alpaca",
+                                   f"{symbol}: OCO placement failed (attempt {attempt}), "
+                                   f"falling back to stop-only: {oco_exc}")
+            try:
+                req = StopOrderRequest(
+                    symbol=symbol.upper(), qty=qty, side=exit_side,
+                    time_in_force=TimeInForce.DAY, stop_price=round(stop, dec))
+                new_order = await asyncio.to_thread(self._client.submit_order, req)
+                self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
+                return True, stop, "stop placed"
+            except Exception as exc:  # noqa: BLE001
+                detail = str(exc)
+                m_px = re.search(r'"market_price":\s*"([0-9.]+)"', detail)
+                if "42210000" in detail and m_px:
+                    live = float(m_px.group(1))
+                    healed = round(live - 0.05 if is_long_exit else live + 0.05,
+                                   4 if live < 1.0 else 2)
+                    if healed > 0 and healed != stop:
+                        applog.warning("broker.alpaca",
+                                       f"{symbol}: stop {stop:.4f} clashed with market "
+                                       f"{live:.4f}; healing to {healed:.4f}")
+                        stop = healed
+                        continue
+                applog.warning("broker.alpaca",
+                               f"{symbol}: protective stop placement attempt "
+                               f"{attempt}/{attempts} failed: {exc}")
+            if attempt < attempts:
+                await asyncio.sleep(0.15 * (2 ** (attempt - 1)))
+        return False, stop, detail
 
-            if needs_bracket_unlock:
-                # Advanced bracket order: cancel ALL protective legs to free held shares,
-                # then place a clean runner stop (or OCO if take leg exists) so bank order has available shares.
-                current_stop = None
-                current_take = None
-                exit_side = ASide.SELL
-                for o in protective_orders:
-                    o_type = _resolve_type(o.type)
-                    if "stop" in o_type:
-                        if getattr(o, "stop_price", None):
-                            current_stop = float(o.stop_price)
-                        exit_side = ASide.BUY if _resolve_side(o.side) == "buy" else ASide.SELL
-                    elif "limit" in o_type and getattr(o, "limit_price", None):
-                        current_take = float(o.limit_price)
+    async def _cancel_legs_verified(self, legs: list) -> tuple[list, list]:  # noqa: ANN001
+        """Cancel legs; return (cancelled, failed). Never raises."""
+        cancelled, failed = [], []
+        for o in legs:
+            try:
+                await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
+                cancelled.append(o)
+            except Exception as exc:  # noqa: BLE001
+                failed.append(o)
+                applog.warning("broker.alpaca", f"cancel leg {o.id} failed: {exc}")
+        if cancelled:
+            await asyncio.sleep(0.15)  # let held_for_orders release
+        return cancelled, failed
 
-                for o in protective_orders:
-                    try:
-                        await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
-                    except Exception:  # noqa: BLE001
-                        pass
-                await asyncio.sleep(0.15)  # allow matching engine to release held_for_orders
+    async def resize_protective_orders(self, symbol: str, new_qty: float) -> bool:
+        """Resize open stop/take legs after a scale-out. Returns success.
 
-                if current_stop is not None and whole_qty >= 1:
-                    placed = False
-                    if current_take is not None and current_take > 0:
-                        try:
-                            # =============================================================================
-                            # [MODIFIED 2026-10-14]: Use LimitOrderRequest for Alpaca OCO Bracket (P0-2)
-                            # ORIGINAL INTENT: Used MarketOrderRequest with OrderClass.OCO which is invalid in Alpaca.
-                            # REASON FOR CHANGE: Alpaca requires LimitOrderRequest for OCO orders, where limit_price
-                            # is the primary take profit leg and stop_loss is the secondary leg.
-                            # SAFE ROLLBACK: Previous MarketOrderRequest preserved below as comments.
-                            # -----------------------------------------------------------------------------
-                            # [PREVIOUS CODE - PRESERVED]:
-                            # from alpaca.trading.enums import OrderClass
-                            # from alpaca.trading.requests import TakeProfitRequest
-                            # oco_req = MarketOrderRequest(
-                            #     symbol=symbol.upper(),
-                            #     qty=whole_qty,
-                            #     side=exit_side,
-                            #     time_in_force=TimeInForce.DAY,
-                            #     order_class=OrderClass.OCO,
-                            #     take_profit=TakeProfitRequest(limit_price=round(current_take, 2)),
-                            #     stop_loss=StopLossRequest(stop_price=round(current_stop, 2)),
-                            # )
-                            # -----------------------------------------------------------------------------
-                            # [NEW CODE]:
-                            from alpaca.trading.enums import OrderClass
-                            from alpaca.trading.requests import LimitOrderRequest
-                            oco_req = LimitOrderRequest(
-                                symbol=symbol.upper(),
-                                qty=whole_qty,
-                                side=exit_side,
-                                time_in_force=TimeInForce.DAY,
-                                order_class=OrderClass.OCO,
-                                limit_price=round(current_take, 2),
-                                stop_loss=StopLossRequest(stop_price=round(current_stop, 2)),
-                            )
-                            # =============================================================================
-                            new_order = await asyncio.to_thread(self._client.submit_order, oco_req)
-                            self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
-                            placed = True
-                            applog.info(
-                                "broker.alpaca",
-                                f"Unlocked bracket and placed clean OCO runner for {symbol}: {whole_qty} sh (stop: {current_stop:.2f}, take: {current_take:.2f})",
-                            )
-                        except Exception as oco_exc:
-                            applog.debug("broker.alpaca", f"OCO placement fallback to stop: {oco_exc}")
-                    if not placed:
-                        new_req = StopOrderRequest(
-                            symbol=symbol.upper(),
-                            qty=whole_qty,
-                            side=exit_side,
-                            time_in_force=TimeInForce.DAY,
-                            stop_price=round(current_stop, 2),
-                        )
-                        new_order = await asyncio.to_thread(self._client.submit_order, new_req)
-                        self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
-                        applog.info(
-                            "broker.alpaca",
-                            f"Unlocked bracket and placed clean runner stop for {symbol}: {whole_qty} sh @ {current_stop:.2f}",
-                        )
-        except Exception as exc:  # noqa: BLE001
-            applog.error("broker.alpaca", f"Failed to resize protective orders for {symbol}: {exc}")
+        Safety: qty is clamped to shares actually held (qty-held rejections),
+        cancels are verified, and if replacement placement fails the ORIGINAL
+        protective legs are restored -- never cancel-all-then-fail naked.
+        """
+        from alpaca.trading.enums import OrderSide as ASide, QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest, ReplaceOrderRequest
 
-    async def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
-        """Ratchet the protective stop of an open position to a better price."""
-        from alpaca.trading.enums import OrderSide as ASide, QueryOrderStatus, TimeInForce
-        from alpaca.trading.requests import GetOrdersRequest, ReplaceOrderRequest, StopOrderRequest
-
+        if not valid_price(new_qty):
+            return False
         try:
             raw = await asyncio.to_thread(
                 self._client.get_orders,
                 GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()]),
             )
             own_entries = self._own_working_entries(raw)
-            stop_orders = [
+            protective = [
                 o for o in raw
-                if str(o.id) not in own_entries and "stop" in _resolve_type(o.type)
+                if str(o.id) not in own_entries
+                and ("stop" in _resolve_type(o.type) or "limit" in _resolve_type(o.type))
             ]
-            all_protective = [
-                o for o in raw
-                if str(o.id) not in own_entries and ("stop" in _resolve_type(o.type) or "limit" in _resolve_type(o.type))
-            ]
-
-            # Query live position to determine current quantity, side, and current market price
-            # =============================================================================
-            # [MODIFIED 2026-11-11]: Eliminate Partial Fill Desynchronization in Stop Replacement
-            # ORIGINAL INTENT: Used qty = int(float(stop_orders[0].qty)) if stop_orders else int(abs(float(pos.qty))),
-            # which read the stale original order quantity from stop_orders[0].
-            # REASON FOR CHANGE: If a take-profit leg partially fills, pos.qty decreases immediately.
-            # Reading stop_orders[0].qty submits a replacement stop for the original larger quantity,
-            # risking an unintended flipped reverse position on stop fill. Authoritatively sizing to
-            # int(abs(float(pos.qty))) guarantees the replacement stop exactly covers current open shares.
-            # SAFE ROLLBACK: Previous lines preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # pos = None
-            # try:
-            #     pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
-            #     qty = int(float(stop_orders[0].qty)) if stop_orders else int(abs(float(pos.qty)))
-            #     is_long = float(pos.qty) > 0
-            #     exit_side = ASide.SELL if is_long else ASide.BUY
-            #     current_price = float(pos.current_price) if getattr(pos, "current_price", None) else None
-            # except Exception:  # noqa: BLE001
-            #     qty = int(float(stop_orders[0].qty)) if stop_orders else 0
-            #     is_long = _resolve_side(stop_orders[0].side) == "sell" if stop_orders else True
-            #     exit_side = ASide.BUY if (stop_orders and not is_long) else ASide.SELL
-            #     current_price = None
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            pos = None
+            if not protective:
+                applog.error("broker.alpaca",
+                             f"{symbol}: resize requested but NO protective legs found -- position may be unhedged")
+                return False
+            held = None
             try:
                 pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
-                live_qty = int(abs(float(pos.qty)))
-                # Sizing to live_qty prevents re-submitting stale pre-partial-fill quantities
-                qty = live_qty if live_qty > 0 else (int(float(stop_orders[0].qty)) if stop_orders else 0)
+                held = int(abs(float(pos.qty)))
+            except Exception:  # noqa: BLE001 - position gone/unknown
+                held = None
+            whole_qty = int(new_qty)
+            if held is not None:
+                if held < 1:
+                    applog.warning("broker.alpaca", f"{symbol}: resize skipped, position flat")
+                    return False
+                if whole_qty > held:
+                    applog.warning("broker.alpaca",
+                                   f"{symbol}: resize qty {whole_qty} > held {held}; clamping")
+                    whole_qty = held
+            if whole_qty < 1:
+                return False
+            if all(int(float(o.qty or 0)) == whole_qty for o in protective):
+                return True
+
+            needs_unlock = False
+            for o in protective:
+                try:
+                    await asyncio.to_thread(self._client.replace_order_by_id, str(o.id),
+                                            ReplaceOrderRequest(qty=whole_qty))
+                    applog.info("broker.alpaca",
+                                f"Resized leg {str(o.id)[:8]} for {symbol} to {whole_qty} shares")
+                except Exception as e:  # noqa: BLE001
+                    if "advanced orders" in str(e).lower() or "42210000" in str(e):
+                        needs_unlock = True
+                        break
+                    applog.warning("broker.alpaca",
+                                   f"{symbol}: leg replace failed ({e}); trying bracket unlock")
+                    needs_unlock = True
+                    break
+            if not needs_unlock:
+                return True
+
+            current_stop = current_take = None
+            exit_side = ASide.SELL
+            orig_qty = whole_qty
+            for o in protective:
+                o_type = _resolve_type(o.type)
+                orig_qty = int(float(o.qty or whole_qty)) or whole_qty
+                if "stop" in o_type:
+                    if getattr(o, "stop_price", None):
+                        current_stop = float(o.stop_price)
+                    exit_side = ASide.BUY if _resolve_side(o.side) == "buy" else ASide.SELL
+                elif "limit" in o_type and getattr(o, "limit_price", None):
+                    current_take = float(o.limit_price)
+            if current_stop is None:
+                applog.error("broker.alpaca",
+                             f"{symbol}: bracket unlock aborted, no stop leg to preserve")
+                return False
+            cancelled, failed = await self._cancel_legs_verified(protective)
+            stop_cancelled = any("stop" in _resolve_type(o.type) for o in cancelled)
+            if failed and not stop_cancelled:
+                applog.error("broker.alpaca",
+                             f"{symbol}: bracket unlock aborted, stop leg cancel failed; "
+                             f"original stop remains live")
+                return False
+            placed, _used, detail = await self._place_protective(
+                symbol, whole_qty, exit_side, current_stop, current_take)
+            if placed:
+                applog.info("broker.alpaca",
+                            f"Unlocked bracket, runner protection for {symbol}: "
+                            f"{whole_qty} sh stop {current_stop:.4f}")
+                return True
+            # Restore original protection at original qty -- do not leave naked.
+            applog.error("broker.alpaca",
+                         f"CRITICAL: {symbol} replacement protection failed ({detail}); "
+                         f"restoring original stop {current_stop:.4f} x{orig_qty}")
+            restored, _u, r_detail = await self._place_protective(
+                symbol, min(orig_qty, held or orig_qty), exit_side, current_stop, current_take)
+            if not restored:
+                applog.error("broker.alpaca",
+                             f"CRITICAL: {symbol} is UNHEDGED -- restore also failed: {r_detail}")
+            return False
+        except Exception as exc:  # noqa: BLE001
+            applog.error("broker.alpaca", f"Failed to resize protective orders for {symbol}: {exc}")
+            return False
+
+    async def update_stop_loss(self, symbol: str, stop_price: float) -> StopUpdateResult:
+        """Ratchet the protective stop; typed result, never leaves naked silently."""
+        from alpaca.trading.enums import OrderSide as ASide, QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest, ReplaceOrderRequest
+
+        symbol = symbol.upper()
+        if not valid_price(stop_price):
+            return StopUpdateResult(False, StopUpdateStatus.REJECTED_GEOMETRY, symbol,
+                                    stop_price, hedged=False, detail="invalid stop price")
+        try:
+            raw = await asyncio.to_thread(
+                self._client.get_orders,
+                GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol]),
+            )
+            own_entries = self._own_working_entries(raw)
+            stop_orders = [o for o in raw if str(o.id) not in own_entries
+                           and "stop" in _resolve_type(o.type)]
+            all_protective = [o for o in raw if str(o.id) not in own_entries
+                              and ("stop" in _resolve_type(o.type)
+                                   or "limit" in _resolve_type(o.type))]
+
+            pos_qty = None
+            is_long = True
+            current_price = None
+            try:
+                pos = await asyncio.to_thread(self._client.get_open_position, symbol)
+                pos_qty = int(abs(float(pos.qty)))
                 is_long = float(pos.qty) > 0
-                exit_side = ASide.SELL if is_long else ASide.BUY
                 current_price = float(pos.current_price) if getattr(pos, "current_price", None) else None
             except Exception:  # noqa: BLE001
-                qty = int(float(stop_orders[0].qty)) if stop_orders else 0
-                is_long = _resolve_side(stop_orders[0].side) == "sell" if stop_orders else True
-                exit_side = ASide.BUY if (stop_orders and not is_long) else ASide.SELL
-                current_price = None
-            # =============================================================================
+                if stop_orders:
+                    is_long = _resolve_side(stop_orders[0].side) == "sell"
+            if pos_qty is not None and pos_qty < 1:
+                return StopUpdateResult(False, StopUpdateStatus.NO_POSITION, symbol, stop_price)
+            # Qty actually held wins over leg qty (partial fills / scale-outs
+            # otherwise produce 'insufficient qty available' rejections).
+            leg_qty = int(float(stop_orders[0].qty)) if stop_orders and stop_orders[0].qty else None
+            qty = pos_qty if pos_qty else (leg_qty or 0)
+            exit_side = ASide.SELL if is_long else ASide.BUY
+            hedged = bool(stop_orders)
 
-            # Exchange market rule validation:
-            # - SELL STOP (long exit) requires stop_price < current_price
-            # - BUY STOP (short exit) requires stop_price > current_price
             if current_price is not None and current_price > 0:
-                if is_long and stop_price >= current_price:
-                    applog.warning(
-                        "broker.alpaca",
-                        f"Refusing to update stop for long {symbol}: stop {stop_price:.2f} >= current price {current_price:.2f}",
-                    )
-                    return False
-                if not is_long and stop_price <= current_price:
-                    applog.warning(
-                        "broker.alpaca",
-                        f"Refusing to update stop for short {symbol}: stop {stop_price:.2f} <= current price {current_price:.2f}",
-                    )
-                    return False
+                if (is_long and stop_price >= current_price) or \
+                        (not is_long and stop_price <= current_price):
+                    applog.warning("broker.alpaca",
+                                   f"Refusing stop for {'long' if is_long else 'short'} {symbol}: "
+                                   f"stop {stop_price:.4f} vs market {current_price:.4f}")
+                    return StopUpdateResult(False, StopUpdateStatus.REJECTED_GEOMETRY,
+                                            symbol, stop_price, hedged=hedged,
+                                            detail="stop on wrong side of market")
 
-            # =============================================================================
-            # [MODIFIED 2026-10-07]: Strict Monotonic Ratchet Guard
-            # ORIGINAL INTENT: Only checked if current_stop == stop_price. Did not prevent lowering
-            # a long stop or raising a short stop if a lower/worse floor was passed by caller.
-            # REASON FOR CHANGE: Forensic audit proved that during process restarts, NBIS's stop on
-            # Alpaca was downgraded from $251.54 to $250.81, surrendering $150 of peak gains.
-            # Stops must ONLY ratchet in the trader's favor (upwards for longs, downwards for shorts).
-            # SAFE ROLLBACK: Original equality check preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # # Case 1: Existing stop order already at requested price
-            # for o in stop_orders:
-            #     current_stop = float(o.stop_price) if getattr(o, "stop_price", None) else None
-            #     if current_stop is not None and abs(current_stop - stop_price) < 0.01:
-            #         return True
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            # Case 1: Existing stop order already at or more favorable than requested price
             for o in stop_orders:
                 current_stop = float(o.stop_price) if getattr(o, "stop_price", None) else None
-                if current_stop is not None:
-                    if abs(current_stop - stop_price) < 0.01:
-                        return True
-                    # Refuse downgrades: never lower a long stop, never raise a short stop
-                    if is_long and stop_price < current_stop - 0.01:
-                        applog.warning(
-                            "broker.alpaca",
-                            f"{symbol}: Refusing to downgrade stop for long: requested {stop_price:.2f} < existing active {current_stop:.2f}. Retaining higher stop.",
-                        )
-                        return True
-                    elif not is_long and stop_price > current_stop + 0.01:
-                        applog.warning(
-                            "broker.alpaca",
-                            f"{symbol}: Refusing to downgrade stop for short: requested {stop_price:.2f} > existing active {current_stop:.2f}. Retaining lower stop.",
-                        )
-                        return True
-            # =============================================================================
+                if current_stop is None:
+                    continue
+                tol = 0.0001 if current_stop < 1.0 else 0.01
+                if abs(current_stop - stop_price) < tol:
+                    return StopUpdateResult(True, StopUpdateStatus.ALREADY_BETTER, symbol,
+                                            current_stop, hedged=True, detail="already at stop")
+                if (is_long and stop_price < current_stop - tol) or \
+                        (not is_long and stop_price > current_stop + tol):
+                    applog.warning("broker.alpaca",
+                                   f"{symbol}: refusing stop downgrade {current_stop:.4f} -> "
+                                   f"{stop_price:.4f}; retaining better stop")
+                    return StopUpdateResult(True, StopUpdateStatus.ALREADY_BETTER, symbol,
+                                            current_stop, hedged=True, detail="downgrade refused")
 
-            # =============================================================================
-            # [MODIFIED 2026-10-22]: Auto-Heal 42210000 Stop Price Geometry Rejections on Replacement
-            # ORIGINAL INTENT: Caught all exceptions from replace_order_by_id, logged a warning,
-            # and broke out to bracket unlock with the same invalid stop price.
-            # REASON FOR CHANGE: When fast-moving short trades (e.g. UAL / DELL) had stops ratcheted,
-            # live market price fluctuated above stop_price, triggering Alpaca 42210000:
-            # "stop price must be greater than current price".
-            # Parsing the live market_price returned in Alpaca's error JSON, clamping stop_price (+0.05 for short,
-            # -0.05 for long), and retrying immediately auto-heals the stop order.
-            # SAFE ROLLBACK: Original try-except block preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # for o in stop_orders:
-            #     try:
-            #         req = ReplaceOrderRequest(stop_price=round(stop_price, 2))
-            #         res = await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
-            #         if res and hasattr(res, "id"):
-            #             self._meta[str(res.id)] = ("alpaca", "stop_loss")
-            #         return True
-            #     except Exception as e:  # noqa: BLE001
-            #         applog.warning("broker.alpaca", f"replace_order_by_id for {symbol} ({o.id}) failed: {e}")
-            #         needs_bracket_unlock = True
-            #         break
-            # -----------------------------------------------------------------------------
-            # =============================================================================
-            # [MODIFIED 2026-10-27]: Pre-initialize needs_bracket_unlock in update_stop_loss
-            # ORIGINAL INTENT: needs_bracket_unlock was only assigned inside the for o in stop_orders loop.
-            # REASON FOR CHANGE: If stop_orders was empty, line 902 threw UnboundLocalError, failing broker stop updates.
-            # SAFE ROLLBACK: Previous lines preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # for o in stop_orders:
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            needs_bracket_unlock = False
+            dec = 4 if stop_price < 1.0 else 2
+            needs_unlock = not stop_orders
+            needs_bracket_unlock = needs_unlock
             for o in stop_orders:
             # =============================================================================
                 try:
-                    req = ReplaceOrderRequest(stop_price=round(stop_price, 2))
-                    res = await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req)
-                    if res and hasattr(res, "id"):
+                    res = await asyncio.to_thread(
+                        self._client.replace_order_by_id, str(o.id),
+                        ReplaceOrderRequest(stop_price=round(stop_price, dec),
+                                            qty=qty if qty >= 1 else None))
+                    if res is not None and hasattr(res, "id"):
                         self._meta[str(res.id)] = ("alpaca", "stop_loss")
-                    return True
+                    return StopUpdateResult(True, StopUpdateStatus.UPDATED, symbol,
+                                            stop_price, hedged=True)
                 except Exception as e:  # noqa: BLE001
                     err_s = str(e)
-                    if "42210000" in err_s and ("greater than current price" in err_s or "less than current price" in err_s):
-                        import re
-                        m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', err_s)
-                        if m_px:
-                            live_mkt = float(m_px.group(1))
-                            healed_stop = round(live_mkt + 0.05 if not is_long else live_mkt - 0.05, 2)
-                            try:
-                                req2 = ReplaceOrderRequest(stop_price=healed_stop)
-                                res2 = await asyncio.to_thread(self._client.replace_order_by_id, str(o.id), req2)
-                                if res2 and hasattr(res2, "id"):
-                                    self._meta[str(res2.id)] = ("alpaca", "stop_loss")
-                                applog.info("broker.alpaca", f"Auto-healed stop price geometry for {symbol} ({o.id}) to {healed_stop:.2f} (market: {live_mkt:.2f})")
-                                return True
-                            except Exception:
-                                stop_price = healed_stop
-                    applog.warning("broker.alpaca", f"replace_order_by_id for {symbol} ({o.id}) failed: {e}")
-                    needs_bracket_unlock = True
+                    m_px = re.search(r'"market_price":\s*"([0-9.]+)"', err_s)
+                    if "42210000" in err_s and m_px:
+                        live = float(m_px.group(1))
+                        healed = round(live - 0.05 if is_long else live + 0.05,
+                                       4 if live < 1.0 else 2)
+                        try:
+                            res2 = await asyncio.to_thread(
+                                self._client.replace_order_by_id, str(o.id),
+                                ReplaceOrderRequest(stop_price=healed))
+                            if res2 is not None and hasattr(res2, "id"):
+                                self._meta[str(res2.id)] = ("alpaca", "stop_loss")
+                            applog.info("broker.alpaca",
+                                        f"Auto-healed stop for {symbol} to {healed:.4f} "
+                                        f"(market {live:.4f})")
+                            return StopUpdateResult(True, StopUpdateStatus.UPDATED, symbol,
+                                                    healed, hedged=True, detail="geometry healed")
+                        except Exception:  # noqa: BLE001
+                            stop_price = healed
+                    applog.warning("broker.alpaca",
+                                   f"replace stop for {symbol} ({o.id}) failed: {e}; unlocking bracket")
+                    needs_unlock = True
                     break
-            # =============================================================================
 
-            # Case 3: Advanced bracket, already replaced, or missing stop -> verify or cancel all protective legs to unlock held shares
-            if needs_bracket_unlock or not stop_orders:
-                # Re-query open orders: check if a replacement order already landed at target stop_price
+            if needs_unlock:
+                # A replacement may already have landed; re-check before cancelling.
                 try:
-                    fresh_raw = await asyncio.to_thread(
+                    fresh = await asyncio.to_thread(
                         self._client.get_orders,
-                        GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()]),
-                    )
-                    fresh_stops = [
-                        fo for fo in fresh_raw
-                        if str(fo.id) not in own_entries and "stop" in _resolve_type(fo.type)
-                    ]
-                    for fo in fresh_stops:
+                        GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol]))
+                    for fo in fresh:
+                        if str(fo.id) in own_entries or "stop" not in _resolve_type(fo.type):
+                            continue
                         fo_stop = float(fo.stop_price) if getattr(fo, "stop_price", None) else None
                         if fo_stop is not None and abs(fo_stop - stop_price) < 0.01:
-                            applog.info(
-                                "broker.alpaca",
-                                f"{symbol}: stop order already active at requested price {stop_price:.2f} ({fo.id})",
-                            )
-                            return True
-                    # If not already at stop_price, refresh all_protective to cleanly cancel and replace
-                    all_protective = [
-                        fo for fo in fresh_raw
-                        if str(fo.id) not in own_entries and ("stop" in _resolve_type(fo.type) or "limit" in _resolve_type(fo.type))
-                    ]
-                except Exception:
-                    pass
+                            return StopUpdateResult(True, StopUpdateStatus.ALREADY_BETTER,
+                                                    symbol, fo_stop, hedged=True,
+                                                    detail="replacement already live")
+                    all_protective = [fo for fo in fresh if str(fo.id) not in own_entries
+                                      and ("stop" in _resolve_type(fo.type)
+                                           or "limit" in _resolve_type(fo.type))]
+                    stop_orders = [fo for fo in all_protective
+                                   if "stop" in _resolve_type(fo.type)]
+                except Exception as exc:  # noqa: BLE001
+                    applog.warning("broker.alpaca", f"{symbol}: stop re-query failed: {exc}")
 
                 current_take = None
+                orig_stop = None
                 for o in all_protective:
                     if "limit" in _resolve_type(o.type) and getattr(o, "limit_price", None):
                         current_take = float(o.limit_price)
-
-                # =============================================================================
-                # [MODIFIED 2026-11-04]: Cancel Stale Partially-Filled Entry Remnants to Unlock Shares
-                # ORIGINAL INTENT: Only cancelled all_protective orders, strictly excluding own_entries.
-                # REASON FOR CHANGE: If an entry order was PARTIALLY_FILLED (e.g. PLTR 111 of 125 filled),
-                # Alpaca held all filled shares against the open remnant order, rejecting all stop placement
-                # attempts with "insufficient qty available for order". Cancelling partially filled entry
-                # remnants unencumbers the filled shares so broker stops land immediately.
-                # SAFE ROLLBACK: Previous cancellation loop preserved below as comments.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # for o in all_protective:
-                #     try:
-                #         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
-                #     except Exception:  # noqa: BLE001
-                #         pass
-                # await asyncio.sleep(0.15)
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
-                # [MODIFIED 2026-12-09]: The old delay gave cancellations
-                # time to release reserved shares but did not confirm release.
-                # Wait for terminal broker states and re-read size so a fill
-                # during cancellation cannot leave an oversized replacement.
-                # The native replace path above bypasses this fallback.
-                # for o in all_protective:
-                #     try:
-                #         await asyncio.to_thread(self._client.cancel_order_by_id, str(o.id))
-                #     except Exception:  # noqa: BLE001
-                #         pass
-                # # Also cancel any partially filled entry orders that hold position shares
-                # for eo in raw:
-                #     eo_status = str(getattr(eo, "status", "")).lower()
-                #     if "partially" in eo_status:
-                #         applog.info("broker.alpaca", f"{symbol}: Cancelling stale partially filled entry ({eo.id}) to unencumber position shares for protective stop")
-                #         try:
-                #             await asyncio.to_thread(self._client.cancel_order_by_id, str(eo.id))
-                #         except Exception:  # noqa: BLE001
-                #             pass
-                # await asyncio.sleep(0.15)
-                pending_ids = {str(order.id) for order in all_protective}
-                pending_ids.update(
-                    str(order.id) for order in raw
-                    if str(order.id) in own_entries
-                    and str(getattr(order, "status", "")).lower().endswith("partially_filled")
-                )
-                for order_id in sorted(pending_ids):
-                    try:
-                        await asyncio.to_thread(self._client.cancel_order_by_id, order_id)
-                    except Exception as exc:  # noqa: BLE001
-                        applog.warning("broker.alpaca", f"{symbol}: cancel request for {order_id}: {exc}")
-
+                    if "stop" in _resolve_type(o.type) and getattr(o, "stop_price", None):
+                        orig_stop = float(o.stop_price)
+                if qty < 1:
+                    return StopUpdateResult(False, StopUpdateStatus.NO_POSITION, symbol,
+                                            stop_price, hedged=bool(stop_orders),
+                                            detail="no held qty for stop")
+                # Partially-filled entry remnants hold filled shares against
+                # the open remnant; cancel them too or stop placement is
+                # rejected "insufficient qty available" (master).
+                remnants = [
+                    o for o in raw
+                    if str(o.id) in own_entries
+                    and str(getattr(o, "status", "")).lower().endswith("partially_filled")
+                ]
+                cancelled, failed = await self._cancel_legs_verified(all_protective)
+                remnant_cancelled, _remnant_failed = await self._cancel_legs_verified(remnants)
+                stop_cancelled = any("stop" in _resolve_type(o.type) for o in cancelled)
+                if failed and not stop_cancelled and stop_orders:
+                    applog.error("broker.alpaca",
+                                 f"{symbol}: stop unlock aborted, cancel failed; old stop remains")
+                    return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                                            stop_price, hedged=True,
+                                            detail="cancel of old stop failed; old stop live")
+                # Wait for terminal cancel states so held shares are
+                # actually released (master), bounded; on timeout the
+                # placement attempt below is still broker-guarded.
+                pending_ids = {str(o.id) for o in cancelled + remnant_cancelled}
                 terminal = {"canceled", "filled", "expired", "rejected", "replaced"}
                 for attempt in range(6):
                     if not pending_ids:
                         break
                     for order_id in sorted(pending_ids):
-                        status_order = await asyncio.to_thread(self._client.get_order_by_id, order_id)
-                        status = str(status_order.status).split(".")[-1].lower()
+                        try:
+                            status_order = await asyncio.to_thread(
+                                self._client.get_order_by_id, order_id)
+                            status = str(status_order.status).split(".")[-1].lower()
+                        except Exception:  # noqa: BLE001 - unknown != terminal
+                            continue
                         if status in terminal:
-                            pending_ids.remove(order_id)
+                            pending_ids.discard(order_id)
                     if pending_ids and attempt < 5:
                         await asyncio.sleep(0.15)
                 if pending_ids:
-                    applog.warning("broker.alpaca", f"{symbol}: protective order cancellations still pending")
-                    return False
-
-                pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
-                position_qty = float(pos.qty)
-                if position_qty == 0 or (position_qty > 0) != is_long:
-                    return False
-                qty = int(abs(position_qty))
-                available = getattr(pos, "qty_available", None)
-                if available is not None and abs(float(available)) < qty:
-                    applog.warning("broker.alpaca", f"{symbol}: shares still reserved after cancellation")
-                    return False
-
-                # =============================================================================
-
-                if qty >= 1:
-                    placed = False
-                    if current_take is not None and current_take > 0:
-                        try:
-                            # =============================================================================
-                            # [MODIFIED 2026-10-14]: Use LimitOrderRequest for Alpaca OCO Bracket (P0-2)
-                            # ORIGINAL INTENT: Used MarketOrderRequest with OrderClass.OCO which is invalid in Alpaca.
-                            # REASON FOR CHANGE: Alpaca requires LimitOrderRequest for OCO orders, where limit_price
-                            # is the primary take profit leg and stop_loss is the secondary leg.
-                            # SAFE ROLLBACK: Previous MarketOrderRequest preserved below as comments.
-                            # -----------------------------------------------------------------------------
-                            # [PREVIOUS CODE - PRESERVED]:
-                            # from alpaca.trading.enums import OrderClass
-                            # from alpaca.trading.requests import TakeProfitRequest, MarketOrderRequest
-                            # oco_req = MarketOrderRequest(
-                            #     symbol=symbol.upper(),
-                            #     qty=qty,
-                            #     side=exit_side,
-                            #     time_in_force=TimeInForce.DAY,
-                            #     order_class=OrderClass.OCO,
-                            #     take_profit=TakeProfitRequest(limit_price=round(current_take, 2)),
-                            #     stop_loss=StopLossRequest(stop_price=round(stop_price, 2)),
-                            # )
-                            # -----------------------------------------------------------------------------
-                            # [NEW CODE]:
-                            from alpaca.trading.enums import OrderClass
-                            from alpaca.trading.requests import LimitOrderRequest
-                            oco_req = LimitOrderRequest(
-                                symbol=symbol.upper(),
-                                qty=qty,
-                                side=exit_side,
-                                time_in_force=TimeInForce.DAY,
-                                order_class=OrderClass.OCO,
-                                limit_price=round(current_take, 2),
-                                stop_loss=StopLossRequest(stop_price=round(stop_price, 2)),
-                            )
-                            # =============================================================================
-                            new_order = await asyncio.to_thread(self._client.submit_order, oco_req)
-                            self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
-                            placed = True
-                            applog.info(
-                                "broker.alpaca",
-                                f"Set clean OCO bracket for {symbol}: {qty} shares (stop: {stop_price:.2f}, take: {current_take:.2f})",
-                            )
-                            return True
-                        except Exception as oco_exc:
-                            applog.debug("broker.alpaca", f"OCO replacement fallback to stop: {oco_exc}")
-                    # =============================================================================
-                    # [MODIFIED 2026-10-22]: Auto-Heal 42210000 Stop Price Geometry Rejections on Placement
-                    # ORIGINAL INTENT: Submitted StopOrderRequest directly without auto-healing live price clashes.
-                    # REASON FOR CHANGE: If price moved while cancelling old bracket legs, StopOrderRequest
-                    # failed with 42210000. Catching and re-adjusting against live market_price ensures stop placement.
-                    # SAFE ROLLBACK: Original new_order submission preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if not placed:
-                    #     new_req = StopOrderRequest(
-                    #         symbol=symbol.upper(),
-                    #         qty=qty,
-                    #         side=exit_side,
-                    #         time_in_force=TimeInForce.DAY,
-                    #         stop_price=round(stop_price, 2),
-                    #     )
-                    #     new_order = await asyncio.to_thread(self._client.submit_order, new_req)
-                    #     self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
-                    #     applog.info(
-                    #         "broker.alpaca",
-                    #         f"Set clean protective stop for {symbol}: {qty} shares @ {stop_price:.2f}",
-                    #     )
-                    #     return True
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
-                    if not placed:
-                        new_req = StopOrderRequest(
-                            symbol=symbol.upper(),
-                            qty=qty,
-                            side=exit_side,
-                            time_in_force=TimeInForce.DAY,
-                            stop_price=round(stop_price, 2),
-                        )
-                        try:
-                            new_order = await asyncio.to_thread(self._client.submit_order, new_req)
-                        except Exception as sub_err:
-                            sub_s = str(sub_err)
-                            if "42210000" in sub_s and ("greater than current price" in sub_s or "less than current price" in sub_s):
-                                import re
-                                m_px = re.search(r'"market_price":\s*"([0-9\.]+)"', sub_s)
-                                if m_px:
-                                    live_mkt = float(m_px.group(1))
-                                    healed_stop = round(live_mkt + 0.05 if not is_long else live_mkt - 0.05, 2)
-                                    new_req.stop_price = healed_stop
-                                    new_order = await asyncio.to_thread(self._client.submit_order, new_req)
-                                    applog.info("broker.alpaca", f"Auto-healed submitted stop price for {symbol} to {healed_stop:.2f} (market: {live_mkt:.2f})")
-                                else:
-                                    raise
-                            else:
-                                raise
-                        self._meta[str(new_order.id)] = ("alpaca", "stop_loss")
-                        applog.info(
-                            "broker.alpaca",
-                            f"Set clean protective stop for {symbol}: {qty} shares @ {new_req.stop_price:.2f}",
-                        )
-                        return True
-                    # =============================================================================
-            return False
+                    applog.warning("broker.alpaca",
+                                   f"{symbol}: protective cancellations still pending {sorted(pending_ids)}")
+                # Re-read live size: a fill during cancellation must not
+                # leave an oversized/undersized replacement (master).
+                try:
+                    pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+                    position_qty = float(pos.qty)
+                    if position_qty == 0 or (position_qty > 0) != is_long:
+                        return StopUpdateResult(False, StopUpdateStatus.NO_POSITION, symbol,
+                                                stop_price, hedged=False,
+                                                detail="position flat/flipped during stop unlock")
+                    qty = int(abs(position_qty))
+                    available = getattr(pos, "qty_available", None)
+                    if available is not None and abs(float(available)) < qty:
+                        applog.warning("broker.alpaca",
+                                       f"{symbol}: shares still reserved after cancellation "
+                                       f"(available {available} of {qty}); attempting placement anyway")
+                        if abs(float(available)) >= 1:
+                            qty = int(abs(float(available)))
+                except Exception as exc:  # noqa: BLE001 - keep prior qty
+                    applog.warning("broker.alpaca", f"{symbol}: position re-read failed: {exc}")
+                placed, used, detail = await self._place_protective(
+                    symbol, qty, exit_side, stop_price, current_take)
+                if placed:
+                    applog.info("broker.alpaca",
+                                f"Set clean protective stop for {symbol}: {qty} sh @ {used:.4f}")
+                    return StopUpdateResult(True, StopUpdateStatus.UPDATED, symbol, used,
+                                            hedged=True, detail=detail)
+                if orig_stop is not None:
+                    applog.error("broker.alpaca",
+                                 f"CRITICAL: {symbol} new stop failed ({detail}); "
+                                 f"restoring original stop {orig_stop:.4f}")
+                    restored, _u, r_detail = await self._place_protective(
+                        symbol, qty, exit_side, orig_stop, current_take)
+                    if restored:
+                        return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                                                stop_price, hedged=True,
+                                                detail=f"placement failed, original restored: {detail}")
+                    applog.error("broker.alpaca",
+                                 f"CRITICAL: {symbol} UNHEDGED -- restore failed: {r_detail}")
+                    return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                                            stop_price, hedged=False, detail=r_detail)
+                applog.error("broker.alpaca",
+                             f"CRITICAL: {symbol} UNHEDGED -- stop placement failed: {detail}")
+                return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                                        stop_price, hedged=False, detail=detail)
+            return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol, stop_price,
+                                    hedged=hedged, detail="no stop path succeeded")
         except Exception as exc:  # noqa: BLE001
-            applog.error("broker.alpaca", f"update_stop_loss {symbol} -> {stop_price:.2f} failed: {exc}")
-            return False
+            applog.error("broker.alpaca", f"update_stop_loss {symbol} -> {stop_price} failed: {exc}")
+            return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol, stop_price,
+                                    hedged=False, detail=str(exc))

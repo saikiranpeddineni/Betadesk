@@ -125,7 +125,11 @@ class InsightEngine:
         if not self.anthropic_api_key:
             return None
         try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
+            try:
+                client_ctx = httpx.AsyncClient(timeout=20.0)
+            except Exception:  # noqa: BLE001 - malformed proxy env, see gemini_agent
+                client_ctx = httpx.AsyncClient(timeout=20.0, trust_env=False)
+            async with client_ctx as client:
                 resp = await client.post(
                     "https://api.anthropic.com/v1/messages",
                     headers={
@@ -151,7 +155,10 @@ class InsightEngine:
                 )
                 resp.raise_for_status()
                 data = resp.json()
-                text = "".join(b.get("text", "") for b in data.get("content", []))
+                blocks = data.get("content") if isinstance(data, dict) else None
+                text = "".join(
+                    b.get("text", "") for b in blocks if isinstance(b, dict)
+                ) if isinstance(blocks, list) else ""
                 if text:
                     self._add(
                         InsightItem(kind="narrative", title="Analyst note", detail=text.strip(), severity="info")

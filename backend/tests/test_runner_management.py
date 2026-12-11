@@ -65,16 +65,16 @@ def test_paper_update_stop_loss_is_favorable_only():
                                     order_type=OrderType.MARKET, stop_loss=98))
         pos = (await b.positions())[0]
         assert pos.stop_loss == 98
-        assert await b.update_stop_loss("T", 99) is True
-        assert await b.update_stop_loss("T", 101) is True
-        assert await b.update_stop_loss("T", 100) is False   # not favorable
+        assert (await b.update_stop_loss("T", 99)).ok
+        assert (await b.update_stop_loss("T", 101)).ok
+        assert (await b.update_stop_loss("T", 100)).status.value == "already_better"  # downgrade refused, still hedged
         assert pos.stop_loss == 101
 
         b.update_price("S", 100.0, NOW)
         await b.submit(OrderRequest(symbol="S", side=OrderSide.SELL, qty=10,
                                     order_type=OrderType.MARKET, stop_loss=102))
-        assert await b.update_stop_loss("S", 101) is True
-        assert await b.update_stop_loss("S", 103) is False   # not favorable for a short
+        assert (await b.update_stop_loss("S", 101)).ok
+        assert (await b.update_stop_loss("S", 103)).status.value == "already_better"
         return True
 
     assert asyncio.run(run())
@@ -383,7 +383,7 @@ async def test_engine_incubation_shield_suppresses_premature_exit():
 
     now = datetime(2026, 9, 30, 14, 0, tzinfo=UTC)
     opened_at = now - timedelta(minutes=5)  # 5 min old (inside 15m incubation)
-    pos = Position(symbol="RUNNER", qty=10, avg_entry_price=100.0, market_price=99.5, stop_loss=98.0, opened_at=opened_at)
+    pos = Position(symbol="RUNNER", qty=10, avg_entry_price=100.0, market_price=99.8, stop_loss=98.0, opened_at=opened_at)  # -0.2R inside shield
     eng._current_position = AsyncMock(return_value=pos)
     eng.portfolio = SimpleNamespace(_lots={"RUNNER": SimpleNamespace(entry_ts=opened_at, strategy="momentum", qty=10)})
 

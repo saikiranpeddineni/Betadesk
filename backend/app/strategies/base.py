@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time as dt_time
 
 import pandas as pd
 
@@ -132,6 +132,12 @@ class Strategy(ABC):
 
     # --- Self-describing strategy traits (read by the pipeline and engine) ---
     is_breakout: bool = False                   # True for breakout-style entries
+    # Hard ET entry window: preset/DB params may narrow it, never widen it.
+    # 09:30-09:45 was the toxic bucket in the DB forensic; entries after
+    # 15:30 run into the 15:55 flatten with no time to work.
+    hard_entry_start: dt_time = dt_time(9, 45)
+    hard_entry_end: dt_time = dt_time(15, 30)
+    min_reward_risk: float = 1.2
     # =============================================================================
     # [MODIFIED 2026-10-12]: Calibrate Strategy Default ML Threshold to 0.48
     # ORIGINAL INTENT: ml_threshold=0.53 required model probability > 53%.
@@ -158,6 +164,33 @@ class Strategy(ABC):
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         self.params: dict = {**self.default_params, **(params or {})}
         self.enabled = enabled
+        self._clamp_params()
+
+    def _clamp_params(self) -> None:
+        """Preset/DB params cannot widen the hard window or invert R:R."""
+        for key in ("start_time",):
+            if self.params.get(key):
+                try:
+                    t = dt_time.fromisoformat(str(self.params[key]))
+                except ValueError:
+                    t = self.hard_entry_start
+                self.params[key] = max(t, self.hard_entry_start).isoformat(timespec="minutes")
+        for key in ("end_time", "entry_cutoff_time"):
+            if self.params.get(key):
+                try:
+                    t = dt_time.fromisoformat(str(self.params[key]))
+                except ValueError:
+                    t = self.hard_entry_end
+                self.params[key] = min(t, self.hard_entry_end).isoformat(timespec="minutes")
+        for key in ("reward_risk", "chop_reward_risk"):
+            if self.params.get(key) is not None:
+                try:
+                    self.params[key] = max(float(self.params[key]), self.min_reward_risk)
+                except (TypeError, ValueError):
+                    self.params[key] = self.min_reward_risk
+
+    def entry_window_ok(self, now_time: dt_time) -> bool:
+        return self.hard_entry_start <= now_time <= self.hard_entry_end
 
     @abstractmethod
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:

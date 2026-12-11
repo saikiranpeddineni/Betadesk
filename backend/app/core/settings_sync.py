@@ -1,12 +1,26 @@
 """Settings synchronization and version-controlled preset management.
 
-Allows trading configurations (risk, strategies, pinned symbols, AI settings)
-to be tracked in Git via JSON presets, ensuring multiple bot instances or
-deployments remain strictly synchronized without database drift.
+Integrity rules (2026-12-11 sweep; DB settings silently overriding the
+preset was a root cause of the loss forensic -- live DB ran 20 positions /
+100 trades/day / 0.1 min price while the preset said 12/60/$5):
+
+- Every preset carries a content hash over (mode, risk, strategies,
+  pinned, gemini). Export stamps it; import verifies it when present and
+  warns on mismatch (hand-edited / corrupted file).
+- Import validates risk ranges through RiskConfig and strategy structure
+  BEFORE writing anything; an invalid preset changes nothing.
+- Import refuses a mode mismatch (a demo preset must never land in paper).
+- Export refuses demo mode: tests/demo runs used to clobber the git-tracked
+  paper preset with empty demo settings.
+- On startup, DB-vs-preset drift is detected by hash and logged loudly
+  with the differing risk keys. Auto-sync (preset wins) happens only when
+  AUTO_SYNC_SETTINGS_FROM_PRESET is explicitly true, or the DB is empty;
+  otherwise DB wins but never silently.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -20,6 +34,8 @@ if TYPE_CHECKING:
 
 PRESET_DIR = Path(__file__).resolve().parent.parent / "presets"
 DEFAULT_PRESET_FILE = PRESET_DIR / "active_settings.json"
+PRESET_VERSION = "2.0"
+_HASH_KEYS = ("mode", "risk_config", "strategies", "pinned_symbols", "gemini_settings")
 
 
 def get_preset_path() -> Path:
@@ -29,121 +45,173 @@ def get_preset_path() -> Path:
     return DEFAULT_PRESET_FILE
 
 
-def export_active_preset(db: Database, mode: str, path: Path | None = None) -> dict[str, Any]:
-    """Export active risk, strategy, and watchlist configurations from DB to a JSON file."""
-    # =============================================================================
-    # [MODIFIED 2026-11-12]: Bypass Preset Export in Demo Mode (Prevent Test Preset Corruption)
-    # ORIGINAL INTENT: Unconditionally exported DB configurations into active_settings.json regardless of mode.
-    # REASON FOR CHANGE: Demo mode is strictly for offline unit tests and simulation. Calling
-    # update_risk_config/update_strategy during unit tests overwrote the version-controlled
-    # active_settings.json with empty/dummy test parameters, corrupting the repository preset.
-    # SAFE ROLLBACK: Remove the mode == 'demo' guard below.
-    # -----------------------------------------------------------------------------
-    # [PREVIOUS CODE - PRESERVED]:
-    # target_path = path or get_preset_path()
-    # target_path.parent.mkdir(parents=True, exist_ok=True)
-    # -----------------------------------------------------------------------------
-    # [NEW CODE]:
-    if mode == "demo":
-        return {}
+def preset_hash(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        {k: payload.get(k) for k in _HASH_KEYS}, sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
-    target_path = path or get_preset_path()
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    # =============================================================================
 
-    risk_cfg = db.get_setting("risk_config", mode=mode)
-    strategies = db.get_setting("strategies", mode=mode)
-    pinned = db.get_setting("pinned_symbols", mode=mode)
-    gemini = db.get_setting("gemini_settings", mode=mode)
+def validate_preset(data: dict[str, Any]) -> list[str]:
+    """Return validation errors (empty = valid). Ranges via RiskConfig."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["preset is not a JSON object"]
+    risk = data.get("risk_config") or {}
+    if risk:
+        if not isinstance(risk, dict):
+            errors.append("risk_config is not an object")
+        else:
+            from app.config import RiskConfig
+            try:
+                RiskConfig(**risk)
+            except Exception as exc:  # noqa: BLE001 - pydantic ValidationError
+                errors.append(f"risk_config invalid: {exc}")
+            unknown = set(risk) - set(RiskConfig.model_fields)
+            if unknown:
+                errors.append(f"risk_config unknown keys (typos?): {sorted(unknown)}")
+    strategies = data.get("strategies") or {}
+    if strategies:
+        if not isinstance(strategies, dict):
+            errors.append("strategies is not an object")
+        else:
+            for name, cfg in strategies.items():
+                if not isinstance(cfg, dict):
+                    errors.append(f"strategy {name}: config is not an object")
+                    continue
+                if "enabled" in cfg and not isinstance(cfg["enabled"], bool):
+                    errors.append(f"strategy {name}: enabled must be bool")
+                if "params" in cfg and not isinstance(cfg["params"], dict):
+                    errors.append(f"strategy {name}: params must be an object")
+    pinned = data.get("pinned_symbols") or []
+    if pinned and not (isinstance(pinned, list) and all(isinstance(x, str) for x in pinned)):
+        errors.append("pinned_symbols must be a list of strings")
+    return errors
 
-    payload = {
-        "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
-        "version": "1.0",
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+
+def _db_payload(db: Database, mode: str) -> dict[str, Any]:
+    return {
         "mode": mode,
-        "risk_config": risk_cfg or {},
-        "strategies": strategies or {},
-        "pinned_symbols": pinned or [],
-        "gemini_settings": gemini or {},
+        "risk_config": db.get_setting("risk_config", mode=mode) or {},
+        "strategies": db.get_setting("strategies", mode=mode) or {},
+        "pinned_symbols": db.get_setting("pinned_symbols", mode=mode) or [],
+        "gemini_settings": db.get_setting("gemini_settings", mode=mode) or {},
     }
 
+
+def export_active_preset(db: Database, mode: str, path: Path | None = None) -> dict[str, Any]:
+    """Export DB config to the preset file. Demo mode never writes."""
+    payload = {
+        "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
+        "version": PRESET_VERSION,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        **_db_payload(db, mode),
+    }
+    payload["content_hash"] = preset_hash(payload)
+    if mode == "demo":
+        # Master (2026-11-12): demo export is a no-op returning {} so test
+        # runs can never clobber the git-tracked paper preset, and callers
+        # do not mistake an unwritten payload for an exported preset.
+        applog.warning("settings_sync",
+                       "demo mode: preset export skipped (would clobber paper preset)")
+        return {}
+    errors = validate_preset(payload)
+    if errors:
+        applog.error("settings_sync", f"refusing to export invalid preset: {errors}")
+        return payload
+    target_path = path or get_preset_path()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_suffix(".tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
     tmp_path.replace(target_path)
-
-    applog.info("settings_sync", f"Exported active preset to {target_path}")
+    db.set_setting("preset_hash", payload["content_hash"], mode=mode)
+    applog.info("settings_sync", f"Exported active preset to {target_path} "
+                                 f"(hash {payload['content_hash']})")
     return payload
 
 
-def import_active_preset(db: Database, mode: str, path: Path | None = None) -> dict[str, Any] | None:
-    """Import configurations from JSON preset file into DB."""
+def import_active_preset(db: Database, mode: str, path: Path | None = None,
+                         force: bool = False) -> dict[str, Any] | None:
+    """Import preset into DB after hash/mode/range validation."""
     target_path = path or get_preset_path()
     if not target_path.exists():
         return None
-
     try:
-        with open(target_path, "r", encoding="utf-8") as f:
+        with open(target_path, encoding="utf-8") as f:
             data = json.load(f)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         applog.error("settings_sync", f"Failed to read preset {target_path}: {exc}")
         return None
 
-    # [MODIFIED 2026-12-09]: A preset exported in paper mode can contain
-    # settings validated only in paper. The original import below wrote
-    # directly to the requested mode. Validate before every database write;
-    # older presets without mode metadata still use the requested mode.
-    preset_mode = data.get("mode")
-    if preset_mode is not None and preset_mode != mode:
-        applog.warning("settings_sync", f"Preset for {preset_mode!r} cannot be imported into {mode!r}")
+    if data.get("mode") and data["mode"] != mode and not force:
+        applog.error("settings_sync",
+                     f"preset mode {data['mode']!r} != engine mode {mode!r}; refusing import")
         return None
+    errors = validate_preset(data)
+    if errors:
+        applog.error("settings_sync", f"preset validation failed, nothing imported: {errors}")
+        return None
+    stamped = data.get("content_hash")
+    actual = preset_hash(data)
+    if stamped and stamped != actual:
+        applog.warning("settings_sync",
+                       f"preset hash mismatch (file {stamped}, computed {actual}) -- "
+                       "file was hand-edited or corrupted; importing validated content")
+    if not stamped:
+        applog.warning("settings_sync", "preset has no content_hash (legacy v1); "
+                                        "re-export to stamp it")
 
-    if "risk_config" in data and data["risk_config"]:
-        db.set_setting("risk_config", data["risk_config"], mode=mode)
-    if "strategies" in data and data["strategies"]:
-        db.set_setting("strategies", data["strategies"], mode=mode)
-    if "pinned_symbols" in data and data["pinned_symbols"]:
-        db.set_setting("pinned_symbols", data["pinned_symbols"], mode=mode)
-    if "gemini_settings" in data and data["gemini_settings"]:
-        db.set_setting("gemini_settings", data["gemini_settings"], mode=mode)
-
-    applog.info("settings_sync", f"Imported active preset from {target_path} into mode '{mode}'")
+    for key in ("risk_config", "strategies", "pinned_symbols", "gemini_settings"):
+        if data.get(key):
+            db.set_setting(key, data[key], mode=mode)
+    db.set_setting("preset_hash", actual, mode=mode)
+    applog.info("settings_sync", f"Imported active preset from {target_path} into "
+                                 f"mode '{mode}' (hash {actual})")
     return data
 
 
 def seed_or_sync_settings(db: Database, mode: str) -> None:
-    """On engine startup, ensure database is initialized and synchronized from preset."""
-    # =============================================================================
-    # [MODIFIED 2026-10-22]: Bypass Preset Sync in Demo Mode (Unit Test Isolation)
-    # ORIGINAL INTENT: Unconditionally synced active_settings.json into all modes including demo.
-    # REASON FOR CHANGE: Demo mode is strictly for offline unit tests and deterministic simulation.
-    # Overwriting test databases with paper preset configurations broke unit test isolation.
-    # SAFE ROLLBACK: Remove mode == 'demo' guard below.
-    # -----------------------------------------------------------------------------
-    # [PREVIOUS CODE - PRESERVED]:
-    # preset_file = get_preset_path()
-    # existing_risk = db.get_setting("risk_config", mode=mode)
-    # auto_sync = os.environ.get("AUTO_SYNC_SETTINGS_FROM_PRESET", "true").lower() in ("true", "1", "yes")
-    # if preset_file.exists():
-    #     if not existing_risk or auto_sync:
-    #         import_active_preset(db, mode, preset_file)
-    # -----------------------------------------------------------------------------
-    # [NEW CODE]:
+    """Startup: import preset into empty DB; warn loudly on drift.
+
+    AUTO_SYNC_SETTINGS_FROM_PRESET=true  -> preset always wins.
+    unset/false                          -> DB wins, drift is logged with
+                                            the differing risk keys.
+    """
     if mode == "demo":
         return
-
+    if ":memory:" in str(getattr(getattr(db, "engine", None), "url", "")):
+        return  # backtest dummy DB: params are explicit, no preset drift
     preset_file = get_preset_path()
-    # Check if DB already has stored risk config
     existing_risk = db.get_setting("risk_config", mode=mode)
-
-    auto_sync = os.environ.get("AUTO_SYNC_SETTINGS_FROM_PRESET", "true").lower() in ("true", "1", "yes")
-
-    if preset_file.exists():
-        if not existing_risk or auto_sync:
-            # Sync settings from git-tracked preset into database
-            import_active_preset(db, mode, preset_file)
-    # =============================================================================
-    else:
-        # First time: export whatever is in DB to create the active preset file
+    if not preset_file.exists():
         if existing_risk:
             export_active_preset(db, mode, preset_file)
+        return
+    if not existing_risk:
+        import_active_preset(db, mode, preset_file)
+        return
+    try:
+        data = json.loads(preset_file.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        applog.error("settings_sync", f"unreadable preset {preset_file}: {exc}")
+        return
+    file_hash = preset_hash(data)
+    db_hash = preset_hash(_db_payload(db, mode))
+    if file_hash == db_hash:
+        return
+    preset_risk = data.get("risk_config") or {}
+    diff = sorted(k for k in set(preset_risk) | set(existing_risk or {})
+                  if preset_risk.get(k) != (existing_risk or {}).get(k))
+    auto_sync = os.environ.get("AUTO_SYNC_SETTINGS_FROM_PRESET", "").lower() in (
+        "true", "1", "yes")
+    if auto_sync:
+        applog.warning("settings_sync",
+                       f"settings drift (preset {file_hash} vs DB {db_hash}, "
+                       f"risk keys {diff}); AUTO_SYNC on -- preset wins")
+        import_active_preset(db, mode, preset_file)
+    else:
+        applog.warning("settings_sync",
+                       f"SETTINGS DRIFT: DB config (hash {db_hash}) differs from preset "
+                       f"{preset_file} (hash {file_hash}); differing risk keys: {diff}. "
+                       "DB values are live. Set AUTO_SYNC_SETTINGS_FROM_PRESET=true or "
+                       "sync from the preset to apply it -- do not trade on stale settings.")

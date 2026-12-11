@@ -7,6 +7,7 @@ then enters on a rejection wick candle. High R:R (typically 2.5â€“3.5R).
 
 from __future__ import annotations
 
+from datetime import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -21,6 +22,8 @@ ET = ZoneInfo("America/New_York")
 @register
 class TrendPullback(Strategy):
     name = "trend_pullback"
+    hard_entry_start = time(10,15)
+    hard_entry_end = time(15,30)
     description = "Buys pullbacks into the EMA20/50 value zone during established trends"
 
     is_breakout = False
@@ -59,9 +62,9 @@ class TrendPullback(Strategy):
     # [PREVIOUS CODE - PRESERVED]:
     # ml_threshold = 0.48
     # default_params = {
-    #     "min_er20": 0.25,
+    #     "min_er20": 0.35,
     #     "max_vol_z": 1.5,
-    #     "min_wick_ratio": 0.15,
+    #     "min_wick_ratio": 0.25,
     #     "reward_risk": 2.5,
     #     "stop_atr_buffer": 0.75,
     # }
@@ -126,13 +129,14 @@ class TrendPullback(Strategy):
     # REASON FOR CHANGE: Forensic audit of 2026-11-03 showed 0.25 ER and 0.15 wick triggered 5 chop
     # losses (-$869.07). Calibrating to min_er20=0.35, max_vol_z=0.80, min_wick_ratio=0.30 filters noise.
     default_params = {
-        "min_er20": 0.35,         # Efficiency Ratio -- filter out sideways chop
+        "min_er20": 0.35,         # Efficiency Ratio -- filter out sideways chop (master calibration)
         "max_vol_z": 0.80,        # max volume Z on pullback (low-volume digestion)
         "min_wick_ratio": 0.30,   # rejection wick >= 30% of candle range
+        "max_stop_atr": 1.75,     # fix-branch geometry: ema50 stop too far = no nearby invalidation
         "reward_risk": 2.5,       # 2.5R target with dynamic trailing runner
         "stop_atr_buffer": 0.75,  # ATR buffer below swing pivot
         "start_time": "10:15",    # active after morning ORB expansion window
-        "end_time": "15:30",
+        "end_time": "14:30",
     }
     # =============================================================================
 
@@ -469,6 +473,8 @@ class TrendPullback(Strategy):
                             return None
                         confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
                         stop = ema50 - 0.5 * atr14
+                        if close_px - stop > float(p.get("max_stop_atr", 1.75)) * atr14:
+                            return None  # geometry: stop too wide for sane R:R/heat
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.ENTER_LONG,
@@ -498,6 +504,8 @@ class TrendPullback(Strategy):
                             return None
                         confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
                         stop = ema50 + 0.5 * atr14
+                        if stop - close_px > float(p.get("max_stop_atr", 1.75)) * atr14:
+                            return None  # geometry: stop too wide for sane R:R/heat
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.ENTER_SHORT,

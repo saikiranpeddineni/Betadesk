@@ -63,6 +63,9 @@ class SignalModel:
                     self.meta = {"stale": True, "reason": "feature-set mismatch", **{
                         k: v for k, v in meta.items() if k != "features"}}
                     return
+                if not (hasattr(candidate, "predict_proba") and hasattr(candidate, "classes_")):
+                    applog.error("ai.model", "Stored model lacks predict_proba/classes_ -- ignoring it")
+                    return
                 self._model = candidate
                 self.meta = meta
                 applog.info("ai.model", f"Loaded trained model ({self.meta.get('trained_at', '?')})")
@@ -82,24 +85,52 @@ class SignalModel:
             **self.meta,
         }
 
+    @staticmethod
+    def _valid_features(features: pd.Series | None) -> bool:
+        """All contract features present and finite (inf is not finite)."""
+        if features is None:
+            return False
+        try:
+            values = features[FEATURE_COLUMNS].to_numpy(dtype=float)
+        except (KeyError, TypeError, ValueError):
+            return False
+        return bool(np.all(np.isfinite(values)))
+
+    @staticmethod
+    def _calibrate(p: float, n_classes: int) -> float:
+        """Clamp + shrink raw tree probabilities toward uniform.
+
+        HistGradientBoosting probabilities are notoriously overconfident;
+        a raw 0.97 from 300 trees is not a 97% hit rate. Shrinking 15%
+        toward uniform keeps ranking/threshold behavior while stopping
+        the gate treating model output as calibrated certainty.
+        """
+        if not math.isfinite(p):
+            return 0.0
+        p = max(0.0, min(1.0, p))
+        uniform = 1.0 / max(2, n_classes)
+        return 0.85 * p + 0.15 * uniform
+
     def _proba(self, features: pd.Series) -> np.ndarray | None:
         """Model probabilities with a hard feature-contract check."""
-        x = features[FEATURE_COLUMNS].to_numpy(dtype=float).reshape(1, -1)
         try:
-            return self._model.predict_proba(x)[0]
+            x = features[FEATURE_COLUMNS].to_numpy(dtype=float).reshape(1, -1)
+            probas = np.asarray(self._model.predict_proba(x)[0], dtype=float)
         except Exception as exc:  # noqa: BLE001
             applog.error("ai.model", f"Inference failed -- falling back to heuristic: {exc}")
             self._model = None
             return None
+        if probas.ndim != 1 or not np.all(np.isfinite(probas)) or probas.sum() <= 0:
+            applog.error("ai.model", "Inference returned non-finite probabilities -- falling back to heuristic")
+            self._model = None
+            return None
+        return np.clip(probas, 0.0, 1.0)
 
     # ---- inference ----
 
     @staticmethod
     def _heuristic_p_up(f: pd.Series) -> float:
         """Momentum-flavored logistic score used before any model is trained."""
-        import math
-        def _sigmoid(x: float) -> float:
-            return 1.0 / (1.0 + math.exp(-x))
 
         z = (
             0.9 * math.tanh(float(f["ret_5"]) * 300.0)
@@ -118,77 +149,70 @@ class SignalModel:
             # Stock is >2.5% below VWAP (massive structural dumper)
             z -= 2.0  # Strongly dampen counter-trend longs
 
-        return _sigmoid(z)
+        return max(0.02, min(0.98, _sigmoid(z)))
+
     def p_up(self, features: pd.Series) -> float:
-        """Probability of a favorable upward move for the latest bar."""
+        """Probability of a favorable upward move for the latest bar.
+
+        Invalid/missing features return 0.0 (fail closed), matching
+        score_action; this used to raise KeyError or return NaN.
+        """
+        if not self._valid_features(features):
+            return 0.0
         if self.is_trained:
             probas = self._proba(features)
             if probas is not None:
                 classes = list(self._model.classes_)
                 if 1 in classes:
-                    return float(probas[classes.index(1)])
+                    return self._calibrate(float(probas[classes.index(1)]), len(classes))
                 return 0.0
         return self._heuristic_p_up(features)
 
     def score_action(self, features: pd.Series | None, action: SignalAction) -> float:
         """Probability the move is favorable for the proposed action."""
-        if features is None or features[FEATURE_COLUMNS].isna().any():
-            return 0.5  # warmup: neutral, neither boosts nor blocks
+        if action not in (SignalAction.ENTER_LONG, SignalAction.ENTER_SHORT):
+            return 0.0  # heuristic path used to score EXIT as a long
+        if not self._valid_features(features):
+            return 0.0  # fail closed: missing/non-finite features must not pass the ML gate
 
         if self.is_trained:
             probas = self._proba(features)
             if probas is None:
-                return self._heuristic_score(features, action)
+                return 0.0  # corrupt inference fails closed, no heuristic rescue
             classes = list(self._model.classes_)
 
             if -1 not in classes:
                 # Backward compatibility with legacy binary models
                 p_up = float(probas[classes.index(1)]) if 1 in classes else 0.0
+                p_up = self._calibrate(p_up, 2)
                 if action == SignalAction.ENTER_LONG:
                     return p_up
                 elif action == SignalAction.ENTER_SHORT:
                     return 1.0 - p_up
                 return 0.0
 
-            # =============================================================================
-            # [MODIFIED 2026-11-11]: Fix 3-Class Scoring Inversion & Normalize Across All Outcomes
-            # ORIGINAL INTENT: 3-class probability normalization calculated p_success / (p_success + p_fail)
-            # using only class 1 and class 0 for longs, omitting class -1 (severe downside move).
-            # REASON FOR CHANGE: When downside breakdown probability p(-1) spiked (e.g. 0.80) and chop p(0)
-            # collapsed (0.05), a tiny upside probability p(1)=0.15 produced an inflated score 0.15/0.20=75%,
-            # paradoxically triggering high-confidence long buys directly into market dumps.
-            # Normalizing across all outcomes (p_success + p_fail + p_opposite = 1.0) guarantees that high
-            # adverse directional probabilities penalize rather than inflate the action score.
-            # SAFE ROLLBACK: The original code is preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # # New 3-class model logic
-            # if action == SignalAction.ENTER_LONG:
-            #     p_success = float(probas[classes.index(1)]) if 1 in classes else 0.0
-            #     p_fail = float(probas[classes.index(0)]) if 0 in classes else 1.0
-            #     return p_success / (p_success + p_fail) if (p_success + p_fail) > 0 else 0.0
-            # elif action == SignalAction.ENTER_SHORT:
-            #     p_success = float(probas[classes.index(-1)]) if -1 in classes else 0.0
-            #     p_fail = float(probas[classes.index(0)]) if 0 in classes else 1.0
-            #     return p_success / (p_success + p_fail) if (p_success + p_fail) > 0 else 0.0
-            # return 0.0
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            total_prob = sum(float(probas[i]) for i in range(len(classes)))
-            if total_prob <= 0.0:
+            # 3-class logic (both branches fixed the same inversion):
+            # master normalizes p_success across ALL outcomes
+            # (p_success+p_chop+p_opposite); fix branch then calibrates
+            # (shrinks toward uniform). The old p_success/(p_success+p_chop)
+            # excluded the opposite class, so p_short=0.80/p_chop=0.05
+            # scored a long at 0.75 instead of ~0.15.
+            total_prob = float(np.sum(probas))
+            if not math.isfinite(total_prob) or total_prob <= 0.0:
                 return 0.0
             if action == SignalAction.ENTER_LONG:
-                p_success = float(probas[classes.index(1)]) if 1 in classes else 0.0
-                return p_success / total_prob
+                raw = float(probas[classes.index(1)]) if 1 in classes else 0.0
             elif action == SignalAction.ENTER_SHORT:
-                p_success = float(probas[classes.index(-1)]) if -1 in classes else 0.0
-                return p_success / total_prob
-            return 0.0
-            # =============================================================================
+                raw = float(probas[classes.index(-1)]) if -1 in classes else 0.0
+            else:
+                return 0.0
+            return self._calibrate(raw / total_prob, len(classes))
 
         return self._heuristic_score(features, action)
 
     def _heuristic_score(self, features: pd.Series, action: SignalAction) -> float:
+        if action not in (SignalAction.ENTER_LONG, SignalAction.ENTER_SHORT):
+            return 0.0
         p = self._heuristic_p_up(features)
         if action == SignalAction.ENTER_SHORT:
             # We assume a completely flat market gives p=0.5.
@@ -208,15 +232,11 @@ class SignalModel:
         from sklearn.ensemble import HistGradientBoostingClassifier
         from sklearn.metrics import accuracy_score, roc_auc_score
 
-        # [MODIFIED 2026-12-09]: Track when each label becomes knowable.
-        # The previous chronological split used feature timestamps alone,
-        # allowing the final training labels to use validation-period bars.
-        # xs, ys = [], []
-        # for symbol, df in frames.items():
-        #     X, y = build_training_set(df, horizon_bars, threshold_pct)
-        #     if len(X) > 100:
-        #         xs.append(X)
-        #         ys.append(y)
+        # Master (2026-12-09): track when each label becomes knowable.
+        # The chronological split alone let final training labels use
+        # validation-period bars. Label end = bar t+horizon (conservative
+        # upper bound for the fix branch's first-hit/session-limited label).
+        # Computed positionally so duplicate timestamps cannot expand rows.
         xs, ys, label_ends = [], [], []
         for symbol, df in frames.items():
             bars = df.sort_index()
@@ -224,8 +244,13 @@ class SignalModel:
             if len(X) > 100:
                 xs.append(X)
                 ys.append(y)
-                label_end = pd.Series(bars.index, index=bars.index).shift(-horizon_bars)
-                label_ends.append(label_end.loc[X.index])
+                pos = bars.index.get_indexer(X.index)
+                end_pos = pos + horizon_bars
+                ends = pd.Series(
+                    [bars.index[i] if 0 <= i < len(bars) else pd.NaT for i in end_pos],
+                    index=X.index,
+                )
+                label_ends.append(ends)
                 applog.info("ai.model", f"{symbol}: {len(X)} training samples")
         if not xs:
             raise ValueError("Not enough data to train (need >100 samples per symbol)")
@@ -238,15 +263,20 @@ class SignalModel:
         split = int(len(X) * 0.7)
         if split < 200 or len(X) - split < 100:
             raise ValueError(f"Dataset too small to validate ({len(X)} samples)")
-        # X_train, X_val = X.iloc[:split], X.iloc[split:]
-        # y_train, y_val = y.iloc[:split], y.iloc[split:]
+        # Purge (master exact label-end version, replacing the fix
+        # branch's approximate bar-duration cutoff): drop training rows
+        # whose label window reaches the validation start; fail rather
+        # than silently train on leaked labels if too few remain.
         X_val, y_val = X.iloc[split:], y.iloc[split:]
         chronological_label_ends = pd.concat(label_ends).iloc[order]
         pre_validation = chronological_label_ends.iloc[:split]
         train_mask = (pre_validation < X_val.index[0]).to_numpy()
         X_train, y_train = X.iloc[:split].iloc[train_mask], y.iloc[:split].iloc[train_mask]
         if len(X_train) < 200:
-            raise ValueError(f"Dataset too small after excluding overlapping labels ({len(X_train)} training samples)")
+            raise ValueError(
+                f"Dataset too small after excluding overlapping labels ({len(X_train)} training samples)")
+        if y_train.nunique() < 2:
+            raise ValueError("Training labels are single-class; model would be degenerate")
 
         model = HistGradientBoostingClassifier(
             max_iter=300,
@@ -261,7 +291,8 @@ class SignalModel:
         proba = model.predict_proba(X_val.to_numpy())
         try:
             auc = float(roc_auc_score(y_val, proba, multi_class="ovr")) if y_val.nunique() > 1 else float("nan")
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("ai.model", f"Validation AUC unavailable: {exc}")
             auc = float("nan")
 
         preds = model.predict(X_val.to_numpy())
@@ -283,7 +314,12 @@ class SignalModel:
             "validation_label_end": chronological_label_ends.iloc[split:].max().isoformat(),
             "validation_auc": round(auc, 4) if not np.isnan(auc) else None,
             "validation_accuracy": round(acc, 4),
-            "base_rate": round(float(y.mean()), 4),
+            # y is 3-class (-1/0/1): y.mean() was meaningless (a balanced
+            # long/short dataset reported base_rate ~0). Report per-class.
+            "base_rate": round(float((y == 1).mean()), 4),
+            "class_rates": {
+                str(cls): round(float((y == cls).mean()), 4) for cls in (-1, 0, 1)
+            },
             "horizon_bars": horizon_bars,
             "threshold_pct": threshold_pct,
             "symbols": sorted(frames.keys()),

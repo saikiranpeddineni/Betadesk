@@ -8,6 +8,7 @@ system adapts as conditions change.
 
 from __future__ import annotations
 
+import math
 import os
 
 import pandas as pd
@@ -109,28 +110,50 @@ def detect_regime(df: pd.DataFrame, prev_regime: Regime | None = None) -> tuple[
     Returns (regime, details).
     """
     details: dict = {"er": None, "slope_pct": None, "vol_percentile": None}
-    if df.empty or len(df) < 60 or "er20" not in df.columns:
+    # Fix-branch hardening: None/missing-column frames are RANGE, not a
+    # crash; optional ema9/ema50/vwap still default as master intended.
+    if (
+        df is None or df.empty or len(df) < 60
+        or not {"er20", "atr14", "close", "ema20"}.issubset(df.columns)
+    ):
         return Regime.RANGE, details
 
-    close = float(df["close"].iloc[-1])
-    er_raw = df["er20"].iloc[-1]
-    er_val = float(er_raw) if pd.notna(er_raw) else 0.0
+    def _finite(value, default):
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return default
+        return out if math.isfinite(out) else default
 
-    atr_pct = (df["atr14"] / df["close"] * 100.0).tail(390).dropna()
+    close = _finite(df["close"].iloc[-1], float("nan"))
+    if not math.isfinite(close) or close <= 0:
+        return Regime.RANGE, details
+    er_raw = df["er20"].iloc[-1]
+    er_val = _finite(er_raw, 0.0) if pd.notna(er_raw) else 0.0
+    er_val = max(0.0, min(1.0, er_val))  # efficiency ratio is defined on [0, 1]
+
+    atr_pct = (df["atr14"] / df["close"].replace(0.0, float("nan")) * 100.0).tail(390)
+    atr_pct = atr_pct.replace([float("inf"), float("-inf")], float("nan")).dropna()
     current_vol = atr_pct.iloc[-1] if len(atr_pct) else float("nan")
     vol_percentile = (
         float((atr_pct <= current_vol).mean()) if pd.notna(current_vol) and len(atr_pct) else 0.5
     )
 
-    ema9 = float(df["ema9"].iloc[-1]) if "ema9" in df.columns and pd.notna(df["ema9"].iloc[-1]) else close
-    ema20 = float(df["ema20"].iloc[-1]) if "ema20" in df.columns and pd.notna(df["ema20"].iloc[-1]) else close
-    ema50 = float(df["ema50"].iloc[-1]) if "ema50" in df.columns and pd.notna(df["ema50"].iloc[-1]) else ema20
-    vwap = float(df["vwap"].iloc[-1]) if "vwap" in df.columns and pd.notna(df["vwap"].iloc[-1]) else close
+    ema9 = _finite(df["ema9"].iloc[-1], close) if "ema9" in df.columns and pd.notna(df["ema9"].iloc[-1]) else close
+    ema20 = _finite(df["ema20"].iloc[-1], close) if pd.notna(df["ema20"].iloc[-1]) else close
+    ema50 = _finite(df["ema50"].iloc[-1], ema20) if "ema50" in df.columns and pd.notna(df["ema50"].iloc[-1]) else ema20
+    vwap = _finite(df["vwap"].iloc[-1], close) if "vwap" in df.columns and pd.notna(df["vwap"].iloc[-1]) else close
+    if vwap <= 0:
+        vwap = close
 
     ema_s = df["ema20"]
     slope_pct = 0.0
     if len(ema_s) > SLOPE_LOOKBACK and pd.notna(ema_s.iloc[-1]) and pd.notna(ema_s.iloc[-1 - SLOPE_LOOKBACK]):
-        slope_pct = float((ema_s.iloc[-1] / ema_s.iloc[-1 - SLOPE_LOOKBACK] - 1.0) * 100.0)
+        base = _finite(ema_s.iloc[-1 - SLOPE_LOOKBACK], 0.0)
+        if base != 0.0:
+            slope_pct = float((_finite(ema_s.iloc[-1], base) / base - 1.0) * 100.0)
+    if not math.isfinite(slope_pct):
+        slope_pct = 0.0
 
     details = {
         "er": round(er_val, 3),
@@ -338,7 +361,7 @@ class DynamicMarketRegimeEngine:
         #     return "HIGH_VOLATILITY", {"reason": "Offline SPY data; operating in balanced expansion mode"}
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if spy_df.empty or len(spy_df) == 0:
+        if spy_df is None or spy_df.empty or len(spy_df) == 0:
             # If SPY data is unavailable, derive condition directly from watchlist breadth rather than hard shutdown
             if vol_count >= 0.35:
                 return "HIGH_VOLATILITY", {"reason": "Watchlist volatility breadth >= 35%"}
@@ -350,11 +373,19 @@ class DynamicMarketRegimeEngine:
         # =============================================================================
 
         last = spy_df.iloc[-1]
-        close = float(last["close"])
-        open_px = float(spy_df["open"].iloc[0]) if "open" in spy_df.columns else close
-        high_max = float(spy_df["high"].max()) if "high" in spy_df.columns else close
-        low_min = float(spy_df["low"].min()) if "low" in spy_df.columns else close
-        vwap = float(last.get("vwap", close))
+        def _fin(value, default):
+            try:
+                out = float(value)
+            except (TypeError, ValueError):
+                return default
+            return out if math.isfinite(out) else default
+        close = _fin(last.get("close"), 0.0)
+        open_px = _fin(spy_df["open"].iloc[0], close) if "open" in spy_df.columns else close
+        high_max = _fin(spy_df["high"].max(), close) if "high" in spy_df.columns else close
+        low_min = _fin(spy_df["low"].min(), close) if "low" in spy_df.columns else close
+        vwap = _fin(last.get("vwap", close), close)
+        if close <= 0 or open_px <= 0:
+            return "SIDEWAYS_CHOP", {"reason": "SPY tape non-finite/non-positive; defensive SIDEWAYS_CHOP mode"}
 
         p_close = prev_close or open_px
         gap_pct = (open_px - p_close) / p_close * 100.0 if p_close > 0 else 0.0

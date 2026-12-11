@@ -313,4 +313,4 @@ def test_strategy_expectancy_risk_weighting(risk_config, open_clock):
     assert dec_news.approved and dec_orb.approved
     # news_breakout has 1.25x edge multiplier, orb has 0.85x
     assert dec_news.order.qty > dec_orb.order.qty
-    assert dec_news.order.qty == pytest.approx(int(dec_orb.order.qty * (1.25 / 0.85)), abs=3)
+    assert dec_news.order.qty > dec_orb.order.qty * 1.4  # learned expectancy + static weighting

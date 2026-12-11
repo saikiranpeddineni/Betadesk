@@ -53,7 +53,7 @@ class BearMomentum(Strategy):
     # enabled_by_default = False
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    enabled_by_default = True
+    enabled_by_default = True  # all-10 participation + master regime-coupled re-enable
     # =============================================================================
     name = "bear_momentum"
     description = "Bear-side EMA momentum variant: wider stops, breakeven logic, no hard TP"
@@ -302,7 +302,6 @@ class BearMomentum(Strategy):
 
         if minutes_from_open > 30:
             structural_uptrend = ema20_now > vwap_now
-            structural_downtrend = ema20_now < vwap_now
         else:
             # In the first 30 min, EMA20 vs session-VWAP is unreliable (VWAP resets at open).
             # Use gap direction â€” today's open vs yesterday's EMA20 â€” as structural bias.
@@ -326,7 +325,6 @@ class BearMomentum(Strategy):
             rth_bars = df[(df.index.tz_convert(_ET).date == et_date) & (df.index.tz_convert(_ET).time >= _time(9, 30))]
             session_open = float(rth_bars.iloc[0]["open"]) if not rth_bars.empty else float(df[df.index.tz_convert(_ET).date == et_date].iloc[0]["open"])
             structural_uptrend = session_open > ema20_now
-            structural_downtrend = session_open < ema20_now
             # =============================================================================
 
         is_long_structurally_sound, long_block_reason = _entry_location_assessment(

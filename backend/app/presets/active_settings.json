@@ -1,24 +1,24 @@
 {
-  "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
-  "version": "1.0",
-  "updated_at": "2026-12-09T16:25:15.666917+00:00",
+  "_comment": "Version-controlled preset. ALL 10 strategies enabled (2026-12-11): weak strategies fixed/sized-down, never disabled. Sync/reset DB settings from this preset.",
+  "version": "2.0",
+  "updated_at": "2026-12-11T05:03:00+00:00",
   "mode": "paper",
   "risk_config": {
     "entry_order_type": "market",
-    "risk_per_trade_pct": 1.5,
-    "max_dollar_risk": 300.0,
+    "risk_per_trade_pct": 0.5,
+    "max_dollar_risk": 400.0,
     "min_dollar_risk": 50.0,
-    "max_position_pct": 25.0,
-    "max_open_positions": 20,
+    "max_position_pct": 20.0,
+    "max_open_positions": 12,
     "max_correlated_sector_positions": 99,
-    "enable_strategy_risk_multipliers": true,
+    "enable_strategy_risk_multipliers": false,
     "strategy_risk_multipliers": {
       "orb": 0.85
     },
-    "max_daily_loss_pct": 4.0,
+    "max_daily_loss_pct": 3.0,
     "max_drawdown_pct": 15.0,
-    "consecutive_loss_limit": 30,
-    "cooldown_minutes": 0,
+    "consecutive_loss_limit": 6,
+    "cooldown_minutes": 15,
     "symbol_cooldown_minutes": 30,
     "symbol_win_cooldown_minutes": 0,
     "symbol_cooldown_escalation": false,
@@ -27,64 +27,112 @@
     "symbol_quarantine_minutes": 60,
     "strategy_consecutive_loss_limit": 4,
     "strategy_cooldown_minutes": 20,
-    "max_daily_trades": 100,
+    "max_daily_trades": 60,
     "midday_liquidity_gate": true,
-    "midday_min_confidence": 0.5,
-    "no_entry_minutes_before_close": 30,
+    "midday_min_confidence": 0.65,
+    "no_entry_minutes_before_close": 60,
     "flatten_minutes_before_close": 5,
-    "entry_block_windows": "",
-    "min_price": 0.1,
+    "entry_block_windows": "09:30-09:45",
+    "min_price": 5.0,
     "max_price": 0.0,
-    "min_avg_dollar_volume": 15000.0,
+    "min_avg_dollar_volume": 25000.0,
     "min_stop_pct": 0.3,
     "reject_sub_floor_stops": false,
     "max_stop_pct": 0.0,
     "min_stop_range_pct": 25.0,
     "max_stop_atr_mult": 0.0,
     "max_order_shares": 20000,
-    "max_volume_participation_pct": 50.0,
+    "max_volume_participation_pct": 20.0,
     "min_atr_pct": 0.0,
-    "enable_macro_spy_gate": true,
-    "enable_ticker_derisking": false,
-    "enable_daily_profit_lock": false,
-    "daily_profit_lock_arm_pct": 1.2,
-    "daily_profit_lock_arm_dollars": 1000.0,
-    "daily_profit_lock_giveback_pct": 35.0,
-    "daily_profit_target_pct": 0.0,
-    "ml_confidence_threshold": 0.0,
+    "enable_macro_spy_gate": false,
+    "enable_ticker_derisking": true,
+    "enable_daily_profit_lock": true,
+    "daily_profit_lock_arm_pct": 1.5,
+    "daily_profit_lock_arm_dollars": 1500.0,
+    "daily_profit_lock_giveback_pct": 40.0,
+    "daily_profit_target_pct": 2.0,
+    "ml_confidence_threshold": 0.5,
     "enable_ai_agent_gate": true,
-    "enable_ai_size_multiplier": false,
+    "enable_ai_size_multiplier": true,
     "allow_short_trades": true,
-    "bot_incubation_minutes": 10.0,
+    "bot_incubation_minutes": 5.0,
     "enable_premarket_analysis": true,
     "enable_premarket_trading": false,
     "premarket_min_volume": 25000.0,
     "premarket_max_spread_pct": 0.75,
-    "max_correlated_entries_per_window": 2,
+    "max_correlated_entries_per_window": 1,
     "max_unresolved_directional_losses": 2,
     "orb_excluded_symbols": [],
-    "enable_pullback_rearm": true
+    "max_portfolio_heat_pct": 3.0,
+    "max_same_direction_heat_pct": 2.0,
+    "self_improve_enabled": true,
+    "self_improve_auto_promote_paper": true,
+    "self_improve_auto_promote_live": false,
+    "self_improve_promotion_margin_r": 0.05,
+    "self_improve_min_oos_trades": 40,
+    "self_improve_min_shadow_trades": 30,
+    "self_improve_rollback_threshold_r": -0.15,
+    "self_improve_retune_every_trades": 50,
+    "self_improve_retune_every_hours": 24.0
   },
   "strategies": {
+    "bb_squeeze": {
+      "enabled": true,
+      "params": {
+        "width_percentile_lookback": 100,
+        "width_percentile_threshold": 0.2,
+        "vol_z_min": 1.0,
+        "atr_stop_mult": 2.0,
+        "reward_risk": 2.5,
+        "use_trend_filter": true,
+        "min_minutes_since_open": 30,
+        "block_lunch": true,
+        "max_ext_vwap_atr": 2.5,
+        "event_window_bars": 3,
+        "short_vol_z_min": 1.5,
+        "breakout_buffer_atr": 0.2,
+        "min_price": 5.0,
+        "min_profit_pct": 0.035,
+        "min_target_atr": 0.5
+      }
+    },
+    "gap_and_go": {
+      "enabled": true,
+      "params": {
+        "min_gap_pct": 2.0,
+        "vol_z_min": 1.5,
+        "max_ext_vwap_atr": 4.5,
+        "max_dist_high_atr": 1.25,
+        "use_premarket_levels": true,
+        "start_time": "09:45",
+        "end_time": "13:30",
+        "reward_risk": 2.5,
+        "use_daily_drift_filter": true
+      }
+    },
     "orb": {
       "enabled": true,
       "params": {
-        "entry_cutoff_time": "11:00",
+        "entry_cutoff_time": "12:30",
         "atr_stop_mult": 1.5,
         "reward_risk": 2.5,
         "min_risk_atr": 0.0,
         "use_daily_drift_filter": true,
         "drift_buffer_pct": 1.0,
-        "max_ext_vwap_atr": 10.0,
-        "max_ext_vwap_atr_long": 3,
-        "min_vol_z": 0.0,
-        "vwap_fade_atr_mult": 0.85,
-        "max_dist_orb_atr": 0.0,
-        "max_stretch_atr": 10.0,
+        "max_ext_vwap_atr": 2.5,
+        "max_ext_vwap_atr_long": 2.5,
+        "min_vol_z": 1.0,
+        "max_dist_orb_atr": 0.5,
+        "max_stretch_atr": 3.5,
         "require_vwap_alignment": true,
-        "max_rejection_wick_ratio": 0.0,
+        "max_rejection_wick_ratio": 0.35,
         "skip_midday_chop": true,
         "avoid_counter_trend_regime": true,
+        "long_confirmation": true,
+        "long_min_rs_score": 0.45,
+        "institutional_vol_z": 2.0,
+        "early_confirmation_until": "10:00",
+        "vwap_fade_atr_mult": 0.5,
         "allow_idiosyncratic_noon_breakouts": true,
         "noon_min_vol_z": 1.2,
         "short_volume_z_min": 0.5,
@@ -97,22 +145,54 @@
       "enabled": true,
       "params": {
         "atr_stop_mult": 1.25,
-        "reward_risk": 2.0,
-        "entry_cutoff_time": "15:30",
-        "start_time": "09:30",
+        "reward_risk": 2.5,
+        "entry_cutoff_time": "14:30",
+        "start_time": "09:45",
         "max_stretch_atr": 2.0
+      }
+    },
+    "momentum": {
+      "enabled": true,
+      "params": {
+        "rsi_min": 50.0,
+        "rsi_max": 80.0,
+        "vol_z_min": 1.0,
+        "atr_stop_mult": 1.5,
+        "reward_risk": 2.5,
+        "incubation_minutes": 10.0,
+        "entry_cutoff_time": "14:30"
       }
     },
     "trend_pullback": {
       "enabled": true,
       "params": {
-        "min_er20": 0.35,
+        "min_er20": 0.3,
         "max_vol_z": 0.8,
-        "min_wick_ratio": 0.3,
+        "min_wick_ratio": 0.2,
         "reward_risk": 2.5,
         "stop_atr_buffer": 0.75,
         "start_time": "10:15",
-        "end_time": "15:30"
+        "end_time": "14:30",
+        "entry_cutoff_time": "14:30",
+        "max_stop_atr": 1.75
+      }
+    },
+    "rsi2_reversion": {
+      "enabled": true,
+      "params": {
+        "rsi2_entry": 5.0,
+        "rsi2_exit": 80.0,
+        "rsi2_profit_r": 2.0,
+        "scale_out_half": false,
+        "ema_slope_lookback": 15,
+        "atr_stop_mult": 2.0,
+        "min_stop_pct": 0.006,
+        "reward_risk": 2.5,
+        "skip_volatile_regime": true,
+        "require_stabilization": true,
+        "enable_short": false,
+        "start_time": "10:00",
+        "end_time": "14:30"
       }
     },
     "vwap_reversion": {
@@ -123,76 +203,24 @@
         "min_target_atr": 1.5,
         "skip_volatile_regime": true,
         "require_stabilization": true,
-        "max_entry_vol_z": 6.0
-      }
-    },
-    "momentum": {
-      "enabled": true,
-      "params": {
-        "rsi_min": 50.0,
-        "rsi_max": 78.0,
-        "vol_z_min": 1.5,
-        "atr_stop_mult": 1.5,
-        "reward_risk": 3.5,
-        "incubation_minutes": 10.0,
-        "entry_cutoff_time": "15:30"
-      }
-    },
-    "rsi2_reversion": {
-      "enabled": false,
-      "params": {
-        "rsi2_entry": 5.0,
-        "rsi2_exit": 75.0,
-        "rsi2_profit_r": 2.0,
-        "scale_out_half": false,
-        "ema_slope_lookback": 15,
-        "atr_stop_mult": 1.5,
-        "min_stop_pct": 0.006,
-        "reward_risk": 2.0,
-        "skip_volatile_regime": true,
-        "require_stabilization": true,
-        "enable_short": false
-      }
-    },
-    "bb_squeeze": {
-      "enabled": true,
-      "params": {
-        "width_percentile_lookback": 100,
-        "width_percentile_threshold": 0.15,
-        "vol_z_min": 1.0,
-        "atr_stop_mult": 2.0,
-        "reward_risk": 2.5,
-        "use_trend_filter": true,
-        "min_minutes_since_open": 15,
-        "block_lunch": false,
-        "max_ext_vwap_atr": 2.5,
-        "event_window_bars": 3,
-        "min_profit_pct": 0.035,
-        "breakout_buffer_atr": 0.2,
-        "min_target_atr": 0.5,
-        "min_price": 5.0
+        "max_entry_vol_z": 6.0,
+        "short_min_target_atr": 2.0,
+        "end_time": "14:30"
       }
     },
     "relative_strength": {
-      "enabled": false,
-      "params": {
-        "reward_risk": 2.5,
-        "vol_z_min": 1.0,
-        "skip_volatile_regime": true
-      }
-    },
-    "gap_and_go": {
       "enabled": true,
       "params": {
-        "min_gap_pct": 2.0,
-        "vol_z_min": 1.0,
-        "max_ext_vwap_atr": 4.5,
-        "max_dist_high_atr": 1.25,
-        "use_premarket_levels": true,
-        "start_time": "09:30",
-        "end_time": "10:45",
         "reward_risk": 2.5,
-        "use_daily_drift_filter": true
+        "vol_z_min": 1.0,
+        "skip_volatile_regime": true,
+        "entry_cutoff_time": "13:30",
+        "end_time": "13:30",
+        "long_rs_min": 0.85,
+        "short_rs_max": 0.2,
+        "long_vol_z_min": 1.5,
+        "long_vwap_tolerance_atr": 0.5,
+        "start_time": "10:00"
       }
     },
     "bear_momentum": {
@@ -200,25 +228,10 @@
       "params": {
         "rsi_min": 50.0,
         "rsi_max": 78.0,
-        "vol_z_min": 0.0,
-        "atr_stop_mult": 2.5,
-        "reward_risk": 1.8,
-        "entry_cutoff_time": "14:30"
-      }
-    },
-    "pullback_rearm": {
-      "enabled": true,
-      "params": {
-        "rearm_lookback_bars": 30,
-        "rearm_vol_z_min": 1.0,
-        "min_pullback_bars": 3,
+        "vol_z_min": 0.5,
         "atr_stop_mult": 2.0,
-        "reward_risk": 2.0,
-        "trailing_stop_atr_mult": 1.5,
-        "min_minutes_since_open": 15,
-        "max_entries_per_day": 1,
-        "min_target_atr": 0.5,
-        "enable_pullback_rearm": true
+        "reward_risk": 2.2,
+        "entry_cutoff_time": "14:30"
       }
     }
   },
@@ -229,5 +242,6 @@
   "gemini_settings": {
     "enabled": true,
     "model": "gemini-3.5-flash"
-  }
+  },
+  "content_hash": "ec662404884392e1"
 }

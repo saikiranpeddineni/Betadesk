@@ -17,7 +17,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from app.brokers.base import Broker, Fill
+from app.brokers.base import Broker, Fill, StopUpdateResult, StopUpdateStatus, valid_price
 from app.core.domain import (
     AccountSnapshot,
     Order,
@@ -155,12 +155,22 @@ class PaperBroker(Broker):
             ai_verdict=req.ai_verdict,
             ai_confidence=req.ai_confidence,
             ai_reason=req.ai_reason,
+            ml_probability=getattr(req, "ml_probability", None),
+            quality_multiplier=getattr(req, "quality_multiplier", None),
+            predicted_peak=getattr(req, "predicted_peak", None),
             leg=leg,
         )
         # =============================================================================
         self._orders[order.id] = order
 
         price = self._last_price.get(order.symbol)
+        if not valid_price(req.qty) or (req.order_type == OrderType.LIMIT and not valid_price(req.limit_price)):
+            order.status = OrderStatus.REJECTED
+            order.reason = f"{order.reason} | rejected: invalid qty/limit_price"
+            applog.warning("broker.paper", f"Rejected {order.symbol}: invalid qty/limit_price")
+            return order
+        if price is not None and not valid_price(price):
+            price = None
         if price is None:
             order.status = OrderStatus.REJECTED
             order.reason = f"{order.reason} | rejected: no market price for {order.symbol}"
@@ -496,17 +506,29 @@ class PaperBroker(Broker):
 
     async def flatten_all(self, reason: str = "flatten") -> list[Order]:
         orders = []
-        for oid in list(self._resting):
-            await self.cancel(oid)
-        for symbol in list(self._positions):
-            order = await self.close_position(symbol, reason=reason)
-            if order:
-                orders.append(order)
+        for attempt in range(1, 4):
+            for oid in list(self._resting):
+                await self.cancel(oid)
+            for symbol in list(self._positions):
+                if abs(self._positions[symbol].qty) < 1e-9:
+                    continue
+                order = await self.close_position(symbol, reason=reason)
+                if order:
+                    orders.append(order)
+            remaining = [p.symbol for p in await self.positions()]
+            if not remaining:
+                return orders
+            applog.error("broker.paper",
+                         f"flatten attempt {attempt}/3 left positions open: {remaining} ({reason})")
         return orders
 
-    async def resize_protective_orders(self, symbol: str, new_qty: float) -> None:
-        """Paper broker manages stops internally via Position, so no explicit order resizing is needed."""
-        pass
+    async def resize_protective_orders(self, symbol: str, new_qty: float) -> bool:
+        """Paper broker manages stops internally via Position; nothing to resize.
+
+        Returns True only when the position actually exists (a resize for a
+        flat symbol previously reported silent success)."""
+        pos = self._positions.get(symbol.upper())
+        return bool(pos is not None and abs(pos.qty) > 1e-9 and new_qty > 0)
 
     # =============================================================================
     # [MODIFIED 2026-10-14]: Add market-price guard in paper update_stop_loss (P1-13 / Finding 5.4)
@@ -563,26 +585,40 @@ class PaperBroker(Broker):
     #     return True
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    async def update_stop_loss(self, symbol: str, stop_price: float, validate_market: bool = False) -> bool:
+    async def update_stop_loss(self, symbol: str, stop_price: float, validate_market: bool = False) -> StopUpdateResult:
         """Move a position's stop ONLY in the position's favor (breakeven/trailing)."""
         symbol = symbol.upper()
         pos = self._positions.get(symbol)
         if pos is None or abs(pos.qty) < 1e-9:
-            return False
-        price = round(float(stop_price), 2)
+            return StopUpdateResult(False, StopUpdateStatus.NO_POSITION, symbol, stop_price)
+        if not valid_price(stop_price):
+            return StopUpdateResult(False, StopUpdateStatus.REJECTED_GEOMETRY, symbol,
+                                    stop_price, hedged=pos.stop_loss is not None,
+                                    detail="invalid stop price")
+        # Sub-$1 names need 4dp: cent-rounding a $0.475 stop to $0.48 can put
+        # it through the market / erase the intended risk distance.
+        dec = 4 if float(stop_price) < 1.0 else 2
+        price = round(float(stop_price), dec)
         curr_px = self._last_price.get(symbol, pos.market_price)
+        hedged = pos.stop_loss is not None
         if pos.qty > 0:
             if pos.stop_loss is not None and price < pos.stop_loss:
-                return False
+                return StopUpdateResult(True, StopUpdateStatus.ALREADY_BETTER, symbol,
+                                        pos.stop_loss, hedged=True,
+                                        detail="existing stop is higher")
             if validate_market and curr_px is not None and curr_px > 0 and price >= curr_px:
-                return False
+                return StopUpdateResult(False, StopUpdateStatus.REJECTED_GEOMETRY, symbol,
+                                        price, hedged=hedged, detail="stop >= market")
         else:
             if pos.stop_loss is not None and price > pos.stop_loss:
-                return False
+                return StopUpdateResult(True, StopUpdateStatus.ALREADY_BETTER, symbol,
+                                        pos.stop_loss, hedged=True,
+                                        detail="existing stop is lower")
             if validate_market and curr_px is not None and curr_px > 0 and price <= curr_px:
-                return False
+                return StopUpdateResult(False, StopUpdateStatus.REJECTED_GEOMETRY, symbol,
+                                        price, hedged=hedged, detail="stop <= market")
         pos.stop_loss = price
-        return True
+        return StopUpdateResult(True, StopUpdateStatus.UPDATED, symbol, price, hedged=True)
     # =============================================================================
 
     # ---- market simulation ----
@@ -592,6 +628,9 @@ class PaperBroker(Broker):
         symbol = symbol.upper()
         self._now = ts
         o, h, low, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        if not all(valid_price(v) for v in (o, h, low, c)) or h < low or h < max(o, c) or low > min(o, c):
+            applog.warning("broker.paper", f"{symbol}: ignoring invalid bar O={o} H={h} L={low} C={c}")
+            return
 
         self._fill_resting(symbol, o, h, low)
         self._check_brackets(symbol, o, h, low)  # uses last bar's trail stop
@@ -756,37 +795,24 @@ class PaperBroker(Broker):
         pos = self._positions.get(symbol)
         if pos is None or abs(pos.qty) < 1e-9:
             return
-        if pos.qty > 0:  # long: stop below, target above
-            # 1. Evaluate scale-out target first (banking half on upward expansion)
-            if pos.scale_out_target is not None and h >= pos.scale_out_target:
-                target_px = pos.scale_out_target
-                pos.scale_out_target = None
-                self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
-                # Re-fetch remaining lot after partial fill
-                pos = self._positions.get(symbol)
-                if pos is None or abs(pos.qty) < 1e-9:
-                    return
-
-            # 2. Check full stop loss and take profit for (remaining) position
+        if pos.qty > 0:  # long: stop below, target above; stop wins ambiguous bars
             if pos.stop_loss is not None and low <= pos.stop_loss:
                 self._exit_position(pos, min(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.SELL)
             elif pos.take_profit is not None and h >= pos.take_profit:
                 self._exit_position(pos, max(o, pos.take_profit), "take_profit")
-        else:  # short
-            # 1. Evaluate scale-out target first (banking half on downward expansion)
-            if pos.scale_out_target is not None and low <= pos.scale_out_target:
+            elif pos.scale_out_target is not None and h >= pos.scale_out_target:
                 target_px = pos.scale_out_target
                 pos.scale_out_target = None
-                self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
-                pos = self._positions.get(symbol)
-                if pos is None or abs(pos.qty) < 1e-9:
-                    return
-
-            # 2. Check full stop loss and take profit for (remaining) position
+                self._exit_position(pos, max(o, target_px), "scale_out", scale_factor=0.5)
+        else:  # short: stop wins ambiguous bars
             if pos.stop_loss is not None and h >= pos.stop_loss:
                 self._exit_position(pos, max(o, pos.stop_loss), "stop_loss", slip_side=OrderSide.BUY)
             elif pos.take_profit is not None and low <= pos.take_profit:
                 self._exit_position(pos, min(o, pos.take_profit), "take_profit")
+            elif pos.scale_out_target is not None and low <= pos.scale_out_target:
+                target_px = pos.scale_out_target
+                pos.scale_out_target = None
+                self._exit_position(pos, min(o, target_px), "scale_out", scale_factor=0.5)
     # =============================================================================
 
     def _exit_position(self, pos: Position, price: float, reason: str, slip_side: OrderSide | None = None, scale_factor: float = 1.0) -> None:

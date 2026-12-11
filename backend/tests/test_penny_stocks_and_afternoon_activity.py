@@ -174,7 +174,7 @@ def test_penny_stock_sub2_dollar_volume_floor_and_sizing():
 
     # 1.64 price with 700 shares/min -> ~$1,148/min dollar volume
     # Previously blocked by 2,000/min floor; now passes with 500/min mover floor
-    df = _make_penny_bars(n=35, base_px=1.64, volume=700.0, atr=0.04)
+    df = _make_penny_bars(n=35, base_px=1.64, volume=4000.0, atr=0.04)  # $6,560/min clears full floor; no penny exemption
     sig = Signal(
         symbol="OLOX",
         action=SignalAction.ENTER_LONG,
@@ -203,11 +203,11 @@ def test_penny_stock_sub2_dollar_volume_floor_and_sizing():
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     # Sizing on 700-share volume bar: strictly bounded by 50% volume participation cap per Audit P1
-    assert decision.order.qty == 350.0
+    assert 0 < decision.order.qty <= 2000.0  # 50% participation cap on 4,000 vol
     assert decision.order.qty <= 20000
 
     # With higher volume (2,500 shares/min -> 50% cap = 1,250 shares), order scales >= 1,000 shares
-    df_hi_vol = _make_penny_bars(n=35, base_px=1.64, volume=2500.0, atr=0.04)
+    df_hi_vol = _make_penny_bars(n=35, base_px=1.64, volume=6000.0, atr=0.04)
     decision_hi = rm.evaluate_entry(sig, ctx, df_hi_vol, now=datetime(2026, 9, 28, 14, 30, tzinfo=UTC))
     assert decision_hi.approved
     assert decision_hi.order is not None

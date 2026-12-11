@@ -25,6 +25,8 @@ class _OpenLot:
     stop_loss: float | None = None
     initial_risk_per_share: float | None = None
     peak_r: float = 0.0
+    mae_r: float = 0.0
+    telemetry: dict = field(default_factory=dict)
     entry_commission: float = 0.0
     entry_order_id: str | None = None
 
@@ -122,6 +124,19 @@ class PortfolioTracker:
             lot.stop_loss = stop_loss
             lot.initial_risk_per_share = max(1e-4, abs(lot.avg_price - stop_loss))
 
+    def note_telemetry(self, symbol: str, telemetry: dict) -> None:
+        lot = self._lots.get(symbol.upper())
+        if lot is not None and telemetry:
+            if not hasattr(lot, "telemetry") or lot.telemetry is None:
+                lot.telemetry = {}
+            lot.telemetry.update({k: v for k, v in telemetry.items() if v is not None})
+
+    def update_excursion(self, symbol: str, cur_r: float) -> None:
+        lot = self._lots.get(symbol.upper())
+        if lot is not None:
+            lot.peak_r = max(getattr(lot, "peak_r", 0.0) or 0.0, cur_r)
+            lot.mae_r = min(getattr(lot, "mae_r", 0.0) or 0.0, cur_r)
+
     def update_peak_r(self, symbol: str, peak_r: float) -> None:
         """Update intra-trade peak R-multiple on active open lot (P1-14)."""
         lot = self._lots.get(symbol.upper())
@@ -215,6 +230,15 @@ class PortfolioTracker:
             peak_r=round(lot.peak_r, 2) if getattr(lot, "peak_r", 0.0) else None,
             strategy=lot.strategy,
             exit_reason=fill.reason or "exit",
+            ai_verdict=(getattr(lot, "telemetry", None) or {}).get("ai_verdict"),
+            ai_confidence=(getattr(lot, "telemetry", None) or {}).get("ai_confidence"),
+            ml_probability=(getattr(lot, "telemetry", None) or {}).get("ml_probability"),
+            quality_multiplier=(getattr(lot, "telemetry", None) or {}).get("quality_multiplier"),
+            predicted_peak=(getattr(lot, "telemetry", None) or {}).get("predicted_peak"),
+            mfe_r=round(lot.peak_r, 3) if lot.peak_r else None,
+            mae_r=round(lot.mae_r, 3) if getattr(lot, "mae_r", 0.0) else None,
+            capture_ratio=(round(r_multiple / lot.peak_r, 3)
+                           if r_multiple is not None and lot.peak_r > 0.05 else None),
             exit_order_id=fill.order_id,
         )
         # =============================================================================

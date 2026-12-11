@@ -43,7 +43,7 @@ async def test_alpaca_update_stop_loss_market_price_guard():
 
     # Long stop >= current_price must fail pre-flight validation
     res = await broker.update_stop_loss("XYZ", 50.5)
-    assert res is False
+    assert not res and res.status.value == 'rejected_geometry'
 
     # Short position: current_price is 50.0, stop_price 49.5 (must be > current_price)
     short_pos = SimpleNamespace(qty="-10", current_price="50.0")
@@ -51,7 +51,7 @@ async def test_alpaca_update_stop_loss_market_price_guard():
 
     # Short stop <= current_price must fail pre-flight validation
     res_short = await broker.update_stop_loss("XYZ", 49.5)
-    assert res_short is False
+    assert not res_short
 
 
 @pytest.mark.asyncio
@@ -80,7 +80,7 @@ async def test_alpaca_update_stop_loss_heals_order_already_replaced():
     )
 
     res = await broker.update_stop_loss("HOOD", 113.35)
-    assert res is True, "Failed to auto-heal order already replaced"
+    assert res.ok, 'Failed to auto-heal order already replaced'
 
     # Also test scenario where fresh order query does NOT have 113.35 yet -> cancels & submits clean stop
     unrelated_order = SimpleNamespace(id="old-bracket-1", type="stop", side="buy", qty="33", stop_price="115.00")
@@ -97,7 +97,7 @@ async def test_alpaca_update_stop_loss_heals_order_already_replaced():
     broker._client.submit_order = MagicMock(return_value=SimpleNamespace(id="clean-stop-3"))
 
     res2 = await broker.update_stop_loss("HOOD", 113.35)
-    assert res2 is True
+    assert res2.ok
     broker._client.cancel_order_by_id.assert_called_with("old-bracket-1")
     assert broker._client.get_order_by_id.call_count == 2
     broker._client.submit_order.assert_called_once()
@@ -127,7 +127,7 @@ async def test_alpaca_update_stop_loss_heals_market_price_clash():
     broker._client.replace_order_by_id = MagicMock(side_effect=[err_422, mock_res])
 
     res = await broker.update_stop_loss("UAL", 103.26)
-    assert res is True
+    assert res.ok
     assert broker._client.replace_order_by_id.call_count == 2
     retry_req = broker._client.replace_order_by_id.call_args_list[1][0][1]
     assert retry_req.stop_price >= 103.37  # live 103.32 + 0.05
@@ -588,7 +588,7 @@ async def test_scanner_stage1_filters_illiquid_and_flat_movers():
 
     df_mover = pd.DataFrame({
         "open": [5.0] * 10, "high": [5.5] * 10, "low": [4.9] * 10, "close": [5.2] * 10,
-        "volume": [100_000.0] * 10,
+        "volume": [2_000_000.0] * 10,  # clears unified avg dollar-volume bar (2026-12-11)
     }, index=dates)
 
     async def mock_history(sym, *args, **kwargs):

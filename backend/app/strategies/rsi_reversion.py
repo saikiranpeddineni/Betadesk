@@ -28,7 +28,7 @@ class Rsi2Reversion(Strategy):
     # SAFE ROLLBACK: Set enabled_by_default = True.
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    enabled_by_default: bool = False
+    enabled_by_default: bool = True  # all-10 participation: preset + defaults enable; expectancy floor sizes it
     # =============================================================================
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
@@ -46,7 +46,9 @@ class Rsi2Reversion(Strategy):
         "ema_slope_lookback": 15,
         "atr_stop_mult": 2.0,     # 2.0x ATR breathing room to prevent 1-minute noise shakeouts
         "min_stop_pct": 0.006,    # 0.60% minimum stop cushion
-        "reward_risk": 2.0,       # Target 2.0R for positive asymmetry
+        "reward_risk": 2.5,
+        "start_time": "10:00",  # 09:30 bucket toxic; dip-buy after open settles
+        "end_time": "14:30",       # Target 2.0R for positive asymmetry
         "skip_volatile_regime": True,
         "require_stabilization": True, # Enforce stabilization: reject lower-low knives
         "enable_short": False,  # Long-only by default (canonical Connors RSI2) to avoid fighting upward equity drift
@@ -117,7 +119,9 @@ class Rsi2Reversion(Strategy):
             #     ...
             # if ctx.position.qty > 0:
             #     profit_dist = close - entry_px
-            #     min_dist = max(min_profit_r * atr, entry_px * 0.0075)
+            #     # min_profit_r is in R units: scale by actual risk, not raw ATR
+            # (stop is ~2 ATR, so atr-scaling exited at ~0.9R, not 1.75R)
+            min_dist = max(min_profit_r * risk_unit, entry_px * 0.0075)
             #     if rsi2 >= p["rsi2_exit"] and profit_dist >= min_dist:
             #         ...
             # -----------------------------------------------------------------------------
@@ -283,6 +287,15 @@ class Rsi2Reversion(Strategy):
         # [NEW CODE]:
         if p.get("skip_volatile_regime", True) and ctx.regime == Regime.VOLATILE:
             return None
+        # Counter-regime guard: never dip-buy into a confirmed downtrend.
+        if ctx.regime == Regime.TREND_DOWN:
+            return None
+        from datetime import time as _time
+        _now_t = now_et.time()
+        if _now_t < _time.fromisoformat(str(p.get("start_time", "10:00"))):
+            return None
+        if _now_t > _time.fromisoformat(str(p.get("end_time", "14:30"))):
+            return None
 
         prev_bar = df.iloc[-2] if len(df) >= 2 else last
         stabilized_long = not p.get("require_stabilization", True) or float(last["low"]) >= float(prev_bar["low"])
@@ -305,7 +318,7 @@ class Rsi2Reversion(Strategy):
                 reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal)",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(close + p["reward_risk"] * normal_risk, 4),
+                take_profit=round(close + p["reward_risk"] * (close - stop), 4),  # true R:R vs actual stop
             )
         # =============================================================================
 
@@ -329,7 +342,7 @@ class Rsi2Reversion(Strategy):
         if p.get("enable_short", False):
             short_entry_thresh = 100 - p["rsi2_entry"]
             vwap_stretch_short_ok = (vwap_now - close) <= 1.0 * effective_atr
-            if rsi2 >= short_entry_thresh and close < vwap_now and vwap_stretch_short_ok and not structural_uptrend and is_red:
+            if rsi2 >= short_entry_thresh and close < vwap_now and vwap_stretch_short_ok and not structural_uptrend and is_red and stabilized_short:
                 is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.SELL, max_stretch_atr=3.5)
                 if not is_sound:
                     return None
@@ -343,7 +356,7 @@ class Rsi2Reversion(Strategy):
                     reason=f"RSI(2) {rsi2:.1f} spike below VWAP (Red Reversal)",
                     price=close,
                     stop_loss=round(stop, 4),
-                    take_profit=round(close - p["reward_risk"] * normal_risk, 4),
+                    take_profit=round(close - p["reward_risk"] * (stop - close), 4),  # true R:R vs actual stop
                 )
         # =============================================================================
 
