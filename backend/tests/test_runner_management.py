@@ -190,12 +190,12 @@ def test_ladder_never_arms_below_2r_and_never_loosens(monkeypatch):
         bar30 = _bar(105, 106, 104, 105)
         b.process_bar("T", bar30, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([bar30])})
-        assert pos.stop_loss == pytest.approx(104.8)
+        assert pos.stop_loss == pytest.approx(104.32)
 
         weak = _bar(104.5, 104.8, 104.2, 104.5)
         b.process_bar("T", weak, t0 + timedelta(minutes=3))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([weak])})
-        assert pos.stop_loss == pytest.approx(104.8), "floor must never loosen"
+        assert pos.stop_loss == pytest.approx(104.32), "floor must never loosen"
         return True
 
     assert asyncio.run(run())
@@ -334,7 +334,7 @@ def test_peak_state_resets_between_trades(monkeypatch):
         big = _bar(105, 106, 104, 105)                    # +3R peak -> ladder locks 104.8
         b.process_bar("T", big, t0 + timedelta(minutes=1))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([big])})
-        assert (await b.positions())[0].stop_loss == pytest.approx(104.8)
+        assert (await b.positions())[0].stop_loss == pytest.approx(104.32)
 
         await b.close_position("T", reason="manual")
         await eng._drain_fills(t0 + timedelta(minutes=2))
@@ -516,7 +516,7 @@ async def test_gemini_dynamic_profit_harvest_banks_50():
     assert "WINNER" in eng._banked_1r or eng._harvest_rungs_hit.get("WINNER")
     b.submit.assert_called_once()
     order_req = b.submit.call_args[0][0]
-    assert order_req.qty == 5.0
+    assert order_req.qty == 3.0  # bank 1/3, runner keeps 2/3
     assert order_req.side == OrderSide.SELL
 
 

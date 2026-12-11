@@ -111,7 +111,7 @@ def test_expectancy_load_state_clamps_corrupt():
     tracker = ExpectancyTracker()
     tracker.load_state({"orb|L": [10_000.0, 1e9, 0.0], "bad": ["x", 1, 2]})
     b = tracker.buckets["orb|L"]
-    assert b.n <= 500.0 and b.sum_r <= 3.0 * b.n
+    assert b.n <= 500.0 and b.sum_r <= 5.0 * b.n
     assert "bad" not in tracker.buckets
 
 

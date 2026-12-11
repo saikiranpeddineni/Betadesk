@@ -408,7 +408,7 @@ def test_expectancy_corrupt_state_rejected_and_old_evidence_decays():
         "orb|L": [10.0, 999.0, 9999999999.0],  # sum_r clamped, future ts clamped
     })
     assert "bad|nan" not in tracker.buckets and "bad|neg" not in tracker.buckets
-    assert tracker.buckets["orb|L"].sum_r <= 30.0
+    assert tracker.buckets["orb|L"].sum_r <= 50.0
     assert math.isfinite(tracker.multiplier("orb", True, None, weekday=0))
 
     fresh, stale = ExpectancyTracker(), ExpectancyTracker()

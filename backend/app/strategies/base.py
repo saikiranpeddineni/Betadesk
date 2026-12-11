@@ -274,6 +274,29 @@ class Strategy(ABC):
             elif key in ("end_time", "entry_cutoff_time"):
                 t = min(t, self.hard_entry_end)
             self.params[key] = t.isoformat(timespec="minutes")
+        # Stale DB/benchmark payloads must not reintroduce toxic geometry:
+        # Run 3/4 payloads carried bb/trend reward_risk=3.0 (scale-out never
+        # reached, avg win << avg loss) and vwap atr_stop=1.5/min_target=0.5
+        # (target < stop). Bounds = researched defaults' neighbourhood.
+        _bounds = {
+            "bb_squeeze": {"reward_risk": (1.2, 2.0), "short_reward_risk": (0.8, 1.5),
+                           "atr_stop_mult": (1.0, 2.0)},
+            "trend_pullback": {"reward_risk": (1.2, 2.0), "max_stop_atr": (0.5, 1.75),
+                               "stop_atr_buffer": (0.25, 1.0)},
+            "vwap_reversion": {"atr_stop_mult": (0.5, 1.0), "min_target_atr": (1.4, 3.0),
+                               "short_min_target_atr": (1.8, 3.5),
+                               "min_reward_risk": (1.4, 2.5)},
+            "rsi2_reversion": {"atr_stop_mult": (0.5, 1.5)},
+        }.get(self.name, {})
+        for key, (lo, hi) in _bounds.items():
+            if self.params.get(key) is not None:
+                try:
+                    v = float(self.params[key])
+                    if not math.isfinite(v):
+                        raise ValueError
+                    self.params[key] = max(lo, min(hi, v))
+                except (TypeError, ValueError):
+                    self.params[key] = max(lo, min(hi, float(self.default_params.get(key, lo))))
         for key, floor in (("reward_risk", self.min_reward_risk),
                            ("chop_reward_risk", 0.5)):
             if self.params.get(key) is not None:

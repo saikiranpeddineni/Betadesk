@@ -107,7 +107,7 @@ async def test_standard_non_runner_maintains_tight_chop_ratchet(monkeypatch):
     await eng._protect_open_winners([pos], {"CHOP": df})
 
     # Standard trade at 2.0R peak locks peak_r * 0.70 = 1.40R -> floor = 101.40
-    assert eng._active_stops.get("CHOP") == 101.40
+    assert eng._active_stops.get("CHOP") == 101.24  # 0.62x peak widened runner floor
     assert "CHOP" not in eng._runner_extended_symbols
 
 
@@ -225,6 +225,8 @@ async def test_runner_5r_harvest_cleans_up_state(monkeypatch):
     b._last_price["WIN5R"] = 105.1
     eng = _mk_engine(b)
     eng._close_position_and_record = AsyncMock(return_value=SimpleNamespace(status="filled"))
+    eng._submit_reduction = AsyncMock(return_value=SimpleNamespace(status="filled"))
+    b.resize_protective_orders = AsyncMock(return_value=True)
 
     pos = Position(symbol="WIN5R", qty=20, avg_entry_price=100.0, market_price=105.1, stop_loss=99.0)
     lot = SimpleNamespace(strategy="momentum", initial_risk_per_share=1.0, entry_ts=NOW)
@@ -237,12 +239,11 @@ async def test_runner_5r_harvest_cleans_up_state(monkeypatch):
 
     await eng._protect_open_winners([pos], {"WIN5R": df_5r})
 
-    # Assert 5R harvest was called
-    eng._close_position_and_record.assert_called_once()
-    assert "5R Peak Harvest" in eng._close_position_and_record.call_args[1]["reason"]
-    # Assert runner state was cleaned up
-    assert "WIN5R" not in eng._runner_extended_symbols
-    assert "WIN5R" not in eng._bank_target_r
+    # 5R banks half the runner via reduction; no full close, runner rides
+    eng._close_position_and_record.assert_not_called()
+    eng._submit_reduction.assert_called_once()
+    assert eng._submit_reduction.call_args[0][0].qty == 10.0
+    assert 5.0 in eng._harvest_rungs_hit.get("WIN5R", set())
 
 
 @pytest.mark.asyncio

@@ -1145,14 +1145,14 @@ class RiskManager:
 
         if start_eq > 0 and day_pnl < 0:
             loss_pct = -day_pnl / start_eq * 100.0
-            ref = float(getattr(cfg, "max_daily_loss_pct", 3.0) or 3.0)
+            ref = min(float(getattr(cfg, "max_daily_loss_pct", 3.0) or 3.0), 3.0)
             factors.append((f"day loss {loss_pct:.2f}%",
-                            math.exp(-0.7 * loss_pct / ref)))
+                            math.exp(-1.4 * loss_pct / ref)))
         if peak_eq > 0 and equity > 0 and equity < peak_eq:
             dd_pct = (peak_eq - equity) / peak_eq * 100.0
-            ref = float(getattr(cfg, "max_drawdown_pct", 15.0) or 15.0)
+            ref = min(float(getattr(cfg, "max_drawdown_pct", 15.0) or 15.0), 10.0)
             factors.append((f"drawdown {dd_pct:.1f}%",
-                            math.exp(-0.7 * dd_pct / ref)))
+                            math.exp(-1.2 * dd_pct / ref)))
         # Profit protection without a lock: past target / deep giveback
         # from the session peak sizes down, winners keep running.
         if getattr(cfg, "enable_daily_profit_lock", False) and start_eq > 0:
@@ -2646,6 +2646,13 @@ class RiskManager:
         signal.quality_multiplier = round(_combined, 3)
         risk_amount *= _combined
         max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
+        if (getattr(signal, "strategy", "") or "") in ("vwap_reversion", "rsi2_reversion") \
+                and max_dollar_risk > 0:
+            # Mean-reversion wins are capped at VWAP/RSI exit while losses
+            # run to full stop (Run3/4 avg loss 6-10x avg win): cap the
+            # dollar risk so a loss cannot erase many wins. Probes still
+            # participate at this size; no ban.
+            max_dollar_risk = 0.65 * max_dollar_risk
         # =============================================================================
         # [MODIFIED 2026-10-07]: 15% Execution Slippage Buffer on Dollar Risk Ceiling
         # ORIGINAL INTENT: risk_amount = min(risk_amount, max_dollar_risk) allocated 100% of

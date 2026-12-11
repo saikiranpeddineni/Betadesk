@@ -297,12 +297,12 @@ async def test_progressive_ladder_locks_peak_ratchet_floors():
     await eng._protect_open_winners(await b.positions(), {"MSTR": pd.DataFrame([_bar(103.0, 105.0, 102.5, 105.0)])})
     await eng._drain_fills(t0 + timedelta(minutes=1))
     pos = (await b.positions())[0]
-    assert pos.qty == pytest.approx(5.0), "only the 1R 50% bank may sell below 5R"
+    assert pos.qty == pytest.approx(7.0), "only the 1R 33% bank may sell below 5R"
     assert pos.stop_loss == pytest.approx(102.0), "partial banked -> extended-runner buffer floor at 2.5R"
 
     # +5R peak: full 100% harvest of the remainder (5@$105 bank + 5@$110 runner = +$75)
     b.process_bar("MSTR", _bar(108.0, 110.0, 107.5, 110.0), t0 + timedelta(minutes=2))
     await eng._protect_open_winners(await b.positions(), {"MSTR": pd.DataFrame([_bar(108.0, 110.0, 107.5, 110.0)])})
     await eng._drain_fills(t0 + timedelta(minutes=2))
-    assert len(await b.positions()) == 0, "5R rung must close 100% of the remainder"
-    assert eng.portfolio.realized_pnl == pytest.approx(75.0), "must capture bank + full runner into the peak"
+    assert (await b.positions())[0].qty == pytest.approx(4.0), "5R banks half the runner, rest rides"
+    assert eng.portfolio.realized_pnl == pytest.approx(45.0), "banked tranches; 4-share runner still riding"

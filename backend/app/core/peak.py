@@ -132,6 +132,14 @@ def harvest_action(cur_r: float, peak_r: float, decay: float,
             decay_harvest, decay_exit, scratch_minutes, scratch_peak_r, scratch_exit_r)):
         return None
     decay = max(0.0, min(1.0, decay))
+    # Proven runner (peak >=2R, still >=+1R): decay alone must not bank or
+    # kill it -- 5-10R tails come from letting these ride the widened
+    # trail. Only a deep giveback (<=half the peak) with near-total decay
+    # banks a tranche; never a full exit while solidly green.
+    if peak_r >= 2.0 and cur_r >= 1.0:
+        if decay >= 0.9 and cur_r <= peak_r * 0.5:
+            return "harvest_tranche"
+        return None
     # Giveback guard: had a real peak, retraced most of it, momentum dying.
     if peak_r >= giveback_peak_r and decay >= 0.5:
         if cur_r <= peak_r * (1.0 - giveback_frac):

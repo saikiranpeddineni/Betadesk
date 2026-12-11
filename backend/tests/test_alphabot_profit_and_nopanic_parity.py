@@ -153,11 +153,11 @@ async def test_hold_full_size_until_2r_scale_out(monkeypatch):
     await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([bar_12])})
     assert (await b.positions())[0].qty == pytest.approx(100.0)
 
-    # At +2.1R (104.20): now scales 50% (50 shares, $210 >= $100 floor) at >= 2.0R
+    # At +2.1R (104.20): banks 1/3 (67-share runner rides for tail capture)
     bar_21 = {"open": 103.0, "high": 104.2, "low": 102.8, "close": 104.2, "volume": 10_000, "atr14": 0.5}
     b.process_bar("SYM", bar_21, t0 + timedelta(minutes=2))
     await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([bar_21])})
-    assert (await b.positions())[0].qty == pytest.approx(50.0)
+    assert (await b.positions())[0].qty == pytest.approx(67.0)
     assert 2.0 in eng._harvest_rungs_hit.get("SYM", set())
 
 

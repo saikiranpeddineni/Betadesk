@@ -75,11 +75,11 @@ PARAM_BOUNDS: dict[str, tuple[float, float, float]] = {
     "scratch_minutes": (5.0, 45.0, 15.0),
     "scratch_peak_r": (0.10, 0.60, 0.25),
     "scratch_exit_r": (-0.60, -0.10, -0.30),
-    "expectancy_prior_strength": (5.0, 100.0, 25.0),
+    "expectancy_prior_strength": (5.0, 100.0, 12.0),
 }
 
 #: Reference prior strength at which simulated sizing matches stored sizing.
-_PRIOR_REFERENCE = 25.0
+_PRIOR_REFERENCE = 12.0
 
 
 @dataclass
@@ -95,7 +95,7 @@ class ParamSet:
     scratch_minutes: float = 15.0
     scratch_peak_r: float = 0.25
     scratch_exit_r: float = -0.30
-    expectancy_prior_strength: float = 25.0
+    expectancy_prior_strength: float = 12.0
 
     def __post_init__(self) -> None:
         for name, (lo, hi, default) in PARAM_BOUNDS.items():

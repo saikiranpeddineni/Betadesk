@@ -130,7 +130,7 @@ def test_nan_liquidity_and_multipliers_derisk():
     et = ExpectancyTracker()
     et.record("momentum", True, 1.0, weight=float("nan"))
     assert et.buckets == {}
-    assert et.set_prior_weight(float("nan")) == 25.0
+    assert et.set_prior_weight(float("nan")) == 12.0
 
 
 # 6 zero config disables

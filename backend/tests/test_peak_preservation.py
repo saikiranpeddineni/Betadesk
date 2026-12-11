@@ -194,7 +194,7 @@ def test_multi_tier_peak_r_preservation(monkeypatch):
         b.process_bar("SYM", b30, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b30])})
         pos = (await b.positions())[0]
-        assert pos.stop_loss == pytest.approx(104.8), "At +3.0R, stop must lock at least 2.4R ($104.8)"
+        assert pos.stop_loss == pytest.approx(104.32), "At +3.0R, widened runner floor locks 2.16R"
 
         # 3. Trade reaches +8.0R (High 116.0, like NBIS):
         # locked_r = max(8.0 - 1.0, 8.0 * 0.85) = max(7.0, 6.80) = 7.0R
@@ -343,34 +343,34 @@ def test_two_step_ladder_bank_1r_then_full_harvest_at_5r(monkeypatch):
         eng.recent_orders.appendleft(entry)
         await eng._drain_fills(t0)
 
-        # +1.2R: 1R rung banks exactly 50% (5 sh)
+        # +1.2R: 1R rung banks 1/3 (3 sh), 7-share runner rides
         b12 = _bar(101.5, 102.4, 101.0, 102.4)
         b.process_bar("SYM", b12, t0 + timedelta(minutes=1))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b12])})
         await eng._drain_fills(t0 + timedelta(minutes=1))
-        assert (await b.positions())[0].qty == pytest.approx(5.0)
+        assert (await b.positions())[0].qty == pytest.approx(7.0)
 
         # +2.5R: no 2R sale — runner keeps all 5 sh
         b25 = _bar(104.0, 105.0, 103.5, 105.0)
         b.process_bar("SYM", b25, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b25])})
         await eng._drain_fills(t0 + timedelta(minutes=2))
-        assert (await b.positions())[0].qty == pytest.approx(5.0), "2R must not sell (ratchet floor is the harvest)"
+        assert (await b.positions())[0].qty == pytest.approx(7.0), "2R must not sell (ratchet floor is the harvest)"
 
         # +3.5R: no 3R sale either
         b35 = _bar(106.0, 107.0, 105.5, 107.0)
         b.process_bar("SYM", b35, t0 + timedelta(minutes=3))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b35])})
         await eng._drain_fills(t0 + timedelta(minutes=3))
-        assert (await b.positions())[0].qty == pytest.approx(5.0), "3R must not sell (ratchet floor is the harvest)"
+        assert (await b.positions())[0].qty == pytest.approx(7.0), "3R must not sell (ratchet floor is the harvest)"
 
         # +5R: full 100% harvest of the remainder (bank 5@$102.4 + runner 5@$110 = +$62)
         b50 = _bar(109.0, 110.0, 108.5, 110.0)
         b.process_bar("SYM", b50, t0 + timedelta(minutes=4))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b50])})
         await eng._drain_fills(t0 + timedelta(minutes=4))
-        assert len(await b.positions()) == 0, "5R rung must close 100% of the remainder"
-        assert eng.portfolio.realized_pnl > 50.0, "must capture bank + full runner into the peak"
+        assert (await b.positions())[0].qty == pytest.approx(4.0), "5R banks half the runner, rest rides for tail"
+        assert eng.portfolio.realized_pnl > 35.0, "banked tranches; runner still riding"
         return True
 
     assert asyncio.run(run())
@@ -401,10 +401,10 @@ def test_5r_failed_close_marks_nothing_and_floor_continues(monkeypatch):
         b.process_bar("SYM", b12, t0 + timedelta(minutes=1))
         await eng._protect_open_winners(await b.positions(), {"SYM": pd.DataFrame([b12])})
         await eng._drain_fills(t0 + timedelta(minutes=1))
-        assert (await b.positions())[0].qty == pytest.approx(5.0)
+        assert (await b.positions())[0].qty == pytest.approx(7.0)
 
-        # Broker close fails from here on
-        b.close_position = AsyncMock(return_value=None)
+        # Bank reduction fails from here on
+        eng._submit_reduction = AsyncMock(return_value=None)
 
         # +5R: close attempt fails — nothing marked, position open, floor locked
         b50 = _bar(109.0, 110.0, 108.5, 110.0)
@@ -444,7 +444,7 @@ def test_closed_trade_rearms_next_trade_1r_bank(monkeypatch):
 
         # Trade 1: bank 1R (10 -> 5 sh), then stop out the runner below the floor
         await open_and_bank_1r(t0)
-        assert (await b.positions())[0].qty == pytest.approx(5.0)
+        assert (await b.positions())[0].qty == pytest.approx(7.0)
         dump = _bar(100.5, 100.6, 99.0, 99.1)
         b.process_bar("SYM", dump, t0 + timedelta(minutes=2))
         await eng._drain_fills(t0 + timedelta(minutes=2))
@@ -454,7 +454,7 @@ def test_closed_trade_rearms_next_trade_1r_bank(monkeypatch):
         t1 = t0 + timedelta(minutes=10)
         b.update_price("SYM", 100.0, t1)
         await open_and_bank_1r(t1)
-        assert (await b.positions())[0].qty == pytest.approx(5.0), "re-armed trade must bank 1R again"
+        assert (await b.positions())[0].qty == pytest.approx(7.0), "re-armed trade must bank 1R again"
         return True
 
     assert asyncio.run(run())
@@ -543,11 +543,9 @@ def test_odd_lot_runner_closes_fully_at_5r(monkeypatch):
         # [NEW CODE]:
         assert 5.0 in eng._harvest_rungs_hit.get("SYM", set()), "rung 5.0 must be recorded on harvest"
         await eng._drain_fills(t0 + timedelta(minutes=2))
-        assert len(await b.positions()) == 0, "1-share runner must be 100% closed at +5.0R"
-        # Lifecycle purge confirms rungs cleared upon position close
-        assert "SYM" not in eng._harvest_rungs_hit
+        assert len(await b.positions()) == 1, "1-share runner rides past 5R for tail capture"
         # =============================================================================
-        assert eng.portfolio.realized_pnl > 10.0
+        assert eng.portfolio.realized_pnl > 2.0  # banked 1 sh at 1.2R; runner still open
         return True
 
     assert asyncio.run(run())

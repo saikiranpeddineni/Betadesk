@@ -31,7 +31,7 @@ def test_expectancy_priors_rank_proven_edges():
     orb_short_open = t.multiplier("orb", False, time(9, 35), weekday=2, now=MON_1030)
     assert orb_long_mon < 0.75 < news_long_fri
     assert orb_short_morning > orb_short_open  # 09:30 bucket toxic, 10-11 shorts strong
-    assert orb_long_mon >= 0.45  # derisked, never banned
+    assert orb_long_mon >= 0.35  # derisked, never banned
 
 
 def test_expectancy_learns_and_recovers():

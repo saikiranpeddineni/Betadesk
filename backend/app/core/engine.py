@@ -2385,8 +2385,11 @@ class TradingEngine:
         # ~0.8R converts ordinary noise into +/-0.1R churn exits
         # (labeled stop_loss) whose gross move is below round-trip
         # costs. Only compress once the trade has proven >=2R.
-        effective_dist = (max(dist * 0.75, 0.50 * risk) if peak_r >= 2.0
-                          else max(dist, 0.80 * risk))
+        # Runner maximization: trail WIDENS as peak R grows (was compressed
+        # 0.75x from 2R, strangling 5-10R tails). +15%/R beyond 2R, cap
+        # 1.6x at 6R; be_stop/ladder floors still lock a rising minimum.
+        _widen = 1.0 + 0.15 * min(max(peak_r - 2.0, 0.0), 4.0)
+        effective_dist = max(dist, 0.80 * risk) * _widen
 
         # =============================================================================
         # [MODIFIED 2026-10-12]: Multi-Stage Profit Lock & Breakeven Ratchet
@@ -5479,7 +5482,7 @@ class TradingEngine:
                         and abs(pos.qty) >= 2
                         and ((direction > 0 and pos.market_price >= _so_target)
                              or (direction < 0 and pos.market_price <= _so_target))):
-                    _so_qty = float(int(abs(pos.qty) // 2))
+                    _so_qty = float(int(abs(pos.qty) // 3)) if abs(pos.qty) >= 3 else float(int(abs(pos.qty) // 2))
                     try:
                         _resized = await self.broker.resize_protective_orders(sym, abs(pos.qty) - _so_qty)
                     except Exception as exc:  # noqa: BLE001
@@ -5976,7 +5979,7 @@ class TradingEngine:
                                 bank_qty = 0.0
                                 self._persist_runtime_state()
                             elif target_rung == first_rung_r:
-                                half_qty = float(int(pos_qty // 2))
+                                half_qty = float(int(pos_qty // 3)) if pos_qty >= 3 else float(int(pos_qty // 2))  # bank 1/3, runner keeps 2/3
                                 unrealized_profit_per_share = (pos.market_price - pos.avg_entry_price) if pos.qty > 0 else (pos.avg_entry_price - pos.market_price)
                                 expected_bank_profit = half_qty * unrealized_profit_per_share
                                 min_bank_usd = _env_float("BOT_MIN_BANK_PROFIT_USD", getattr(settings, "min_bank_profit_usd", 0.0) if settings else 0.0)
@@ -5991,33 +5994,15 @@ class TradingEngine:
                                     self._persist_runtime_state()
                                 else:
                                     bank_qty = half_qty
-                                    rung_desc = f"{first_rung_r:g}R Bank (50%)"
+                                    rung_desc = f"{first_rung_r:g}R Bank (33%)"
                             # =============================================================================
-                            else:  # 5.0R: take profit ALL — peak harvest, no decoration stub
-                                order_5r = await self._close_position_and_record(sym, reason=f"5R Peak Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})")
-                                if order_5r is None:
-                                    applog.warning("engine", f"{sym}: 5R peak harvest close failed — rung left unmarked, floor ratchet continues")
+                            else:  # 5.0R: bank half of the runner, rest rides for 10R tail
+                                if pos_qty < 2:
+                                    sym_rungs.add(target_rung)
                                     bank_qty = 0.0
                                 else:
-                                    applog.info(
-                                        "engine",
-                                        f"{sym}: 5R PEAK HARVEST: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Ladder'})",
-                                    )
-                                    sym_rungs.add(target_rung)
-                                    self._banked_1r.add(sym)
-                                    self._scaled_out_symbols.add(sym)
-                                    self._floor_requested.pop(sym, None)
-                                    self._active_stops.pop(sym, None)
-                                    self._trail_water.pop(sym, None)
-                                    self._bank_target_r.pop(sym, None)
-                                    if hasattr(self, "_runner_extended_symbols"):
-                                        self._runner_extended_symbols.discard(sym)
-                                    self._last_harvest_eval_r.pop(sym, None)
-                                    if hasattr(self.broker, "_trail_meta") and isinstance(getattr(self.broker, "_trail_meta", None), dict):
-                                        self.broker._trail_meta.pop(sym, None)
-                                    self._persist_runtime_state()
-                                    continue
-
+                                    bank_qty = float(int(pos_qty // 2))
+                                    rung_desc = "5R Bank (50% of runner)"
                             if bank_qty >= 1:
                                 _resized = True
                                 try:
@@ -6109,7 +6094,7 @@ class TradingEngine:
                                 if _closed is not None:
                                     harvested.add(sym)
                                     continue
-                            harvest_qty = float(int(abs(cur_pos.qty) // 2))
+                            harvest_qty = float(int(abs(cur_pos.qty) // 3)) if abs(cur_pos.qty) >= 3 else float(int(abs(cur_pos.qty) // 2))
                             try:
                                 _resized = await self.broker.resize_protective_orders(sym, abs(cur_pos.qty) - harvest_qty)
                             except Exception as exc:  # noqa: BLE001
@@ -6440,11 +6425,11 @@ class TradingEngine:
                             if peak_r >= 8.0:
                                 locked_r = max(locked_r, peak_r * 0.85)
                             elif peak_r >= 5.0:
-                                locked_r = max(locked_r, peak_r * 0.85)
+                                locked_r = max(locked_r, peak_r * 0.78)
                             elif peak_r >= 3.0:
-                                locked_r = max(locked_r, peak_r * 0.80)
+                                locked_r = max(locked_r, peak_r * 0.72)
                             elif peak_r >= 2.0:
-                                locked_r = max(locked_r, peak_r * 0.70)
+                                locked_r = max(locked_r, peak_r * 0.62)
                             elif peak_r >= 1.5:
                                 locked_r = max(locked_r, peak_r * 0.60)
 

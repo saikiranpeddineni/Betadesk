@@ -53,9 +53,9 @@ TIME_PRIOR_R: dict[tuple[str, bool], float] = {
     ("midday", True): -0.05, ("midday", False): 0.08,
     ("afternoon", True): -0.05, ("afternoon", False): 0.0,
 }
-PRIOR_WEIGHT = 25.0       # pseudo-trades of prior evidence per bucket
+PRIOR_WEIGHT = 12.0       # pseudo-trades of prior evidence per bucket
 DECAY_HALF_LIFE_DAYS = 30.0
-R_TO_MULT = 1.4           # multiplier = 1 + R_TO_MULT * posterior_R
+R_TO_MULT = 1.8           # multiplier = 1 + R_TO_MULT * posterior_R
 
 
 def time_bucket(t: time | None) -> str:
@@ -171,7 +171,7 @@ class ExpectancyTracker:
         post_r = total / total_w if total_w else 0.0
         if not math.isfinite(post_r) or not math.isfinite(self.prior_weight):
             return 0.45  # corrupt state derisks to floor, never NaN/cap sizing
-        return max(0.45, min(1.55, 1.0 + R_TO_MULT * post_r))
+        return max(0.35, min(1.70, 1.0 + R_TO_MULT * post_r))
 
     def record(self, strategy: str, is_long: bool, r_multiple: float | None,
                entry_at: datetime | None = None, symbol: str | None = None,
@@ -196,7 +196,7 @@ class ExpectancyTracker:
         if r_in is None or not math.isfinite(r_in) or not math.isfinite(w_in) or w_in <= 0:
             return  # NaN weight previously poisoned every bucket it touched
         weight = min(w_in, 10.0)
-        r = max(-2.0, min(3.0, float(r_multiple)))
+        r = max(-2.0, min(5.0, float(r_multiple)))  # runner tail counts (5R+ episodes)
         if not math.isfinite(r):
             return
         ts = entry_at or now or datetime.now(ET)
@@ -238,7 +238,7 @@ class ExpectancyTracker:
             if not all(math.isfinite(x) for x in (n, sum_r, last_ts)) or n < 0:
                 continue  # corrupt persisted state must not poison sizing
             n = min(n, 500.0)
-            sum_r = max(-2.0 * n, min(3.0 * n, sum_r))
+            sum_r = max(-2.0 * n, min(5.0 * n, sum_r))
             last_ts = min(max(last_ts, 0.0), now_ts)
             new_buckets[str(k)[:128]] = _Bucket(n=n, sum_r=sum_r, last_ts=last_ts)
         if len(new_buckets) > 2000:  # bound persisted-state growth
