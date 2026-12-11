@@ -118,6 +118,7 @@ def test_selection_tightens_beyond_nominal_daily_trades(risk_config, open_clock)
 
     risk_config.max_daily_trades = 60
     rm = RiskManager(risk_config, open_clock)
+    rm.participation.submitted_today["orb"] = 5  # not a probe slot
     bars = enrich(make_bars(120, price=100.0))
     price = float(bars["close"].iloc[-1])
     sig = Signal(symbol="AAPL", action=SignalAction.ENTER_LONG, confidence=0.7,

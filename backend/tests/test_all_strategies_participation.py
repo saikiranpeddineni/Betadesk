@@ -114,17 +114,21 @@ def test_orb_crowding_yields_to_active_peers_but_not_idle(risk_config, open_cloc
     rm.participation.note_session(date(2026, 1, 6))
     # ORB already submitted past soft cap (35% of 60 = 21).
     rm.participation.submitted_today["orb"] = 25
-    # Peers idle (no signals) -> cap yields, ORB still trades.
+    # Share selection (2026-12-11): beyond the soft cap a dominant
+    # strategy's marginal setups are selected out (shadow-scored)
+    # whether or not peers are idle -- "peers filled probes" used to
+    # switch the cap off and one strategy took ~60% of daily trades.
     d = rm.evaluate_entry(_sig("orb", price, price - 2, price + 5),
                           _ctx(day_trades=25), bars, now=MID_SESSION)
-    assert d.approved, d.reason
-    # Peers actively signalling but under probe slots -> ORB yields.
-    rm.participation.note_signal("rsi2_reversion")
-    rm.participation.note_signal("trend_pullback")
+    assert not d.approved and "share" in d.reason
+    # Exceptional quality still trades past the cap (no halt/ban).
+    rm.learned_quality_multiplier = lambda *a, **k: 1.2
     d2 = rm.evaluate_entry(_sig("orb", price, price - 2, price + 5, symbol="MSFT"),
                            _ctx(day_trades=26), bars, now=MID_SESSION)
-    assert d2.approved, d2.reason  # no-halt: crowded ORB derisks, peers keep probe edge
-    assert d2.order.qty < d.order.qty
+    assert d2.approved, d2.reason
+    del rm.learned_quality_multiplier
+    rm.participation.note_signal("rsi2_reversion")
+    rm.participation.note_signal("trend_pullback")
     # ...while the under-participating peer itself gets its probe trade.
     d3 = rm.evaluate_entry(_sig("rsi2_reversion", price, price - 2, price + 5,
                                 symbol="NVDA"),

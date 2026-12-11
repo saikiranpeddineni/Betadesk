@@ -139,6 +139,7 @@ def test_nominal_position_and_trade_counts_are_soft(bars):
     d = rm.evaluate_entry(_sig(), ctx, bars, now=MID_SESSION)
     assert d.approved, d.reason  # top setup trades beyond nominal capacity
     assert d.order.qty < _baseline_qty(bars)
+    rm.participation.submitted_today["momentum"] = 5  # weak setup is not a probe
     weak = rm.evaluate_entry(_sig(confidence=0.40, symbol="TSLA"), ctx, bars,
                              now=MID_SESSION)
     # Selection tightening (2026-12-11): weak overflow beyond the bounded

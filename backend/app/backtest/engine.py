@@ -305,6 +305,52 @@ class ReplayDataManager:
         return out
 
 
+def _replay_mover_meta(replay_data, symbols, ts) -> dict:
+    """Scanner-off rs_score parity for replay.
+
+    Live, rs_score (intraday-change percentile across the scanned
+    pool) comes from scanner candidates via engine._update_mover_meta.
+    With disable_scanner=True (benchmark payload default) the scanner
+    is None, rs_score stayed None forever, and relative_strength was
+    structurally dead in replay -- zero trades by wiring, not by
+    trigger rarity. Compute the same percentile across the loaded
+    replay universe from bars visible at ts (no lookahead): change
+    vs prior session close, rank/(n-1) exactly as live.
+    """
+    et = ZoneInfo("America/New_York")
+    today = ts.tz_convert(et).date()
+    changes: dict[str, float] = {}
+    for sym in symbols:
+        df = replay_data.frames.get(str(sym).upper())
+        if df is None or df.empty:
+            continue
+        pos = int(df.index.searchsorted(ts, side="right"))
+        if pos <= 0:
+            continue
+        visible = df.iloc[:pos]
+        dates = visible.index.tz_convert(et).date
+        prev = visible[dates < today]
+        if prev.empty:
+            continue
+        prev_close = float(prev["close"].iloc[-1])
+        price = float(visible["close"].iloc[-1])
+        if prev_close > 0 and price > 0:
+            changes[str(sym).upper()] = (price - prev_close) / prev_close * 100.0
+    if not changes:
+        return {}
+    ordered = sorted(changes.values())
+    n = len(ordered)
+    meta = {}
+    for sym, chg in changes.items():
+        rank = sum(1 for x in ordered if x <= chg) - 1
+        meta[sym] = {
+            "change_pct": float(chg),
+            "rs_score": round(rank / max(n - 1, 1), 3),
+            "gap_pct": 0.0, "rvol": 1.0, "source": "replay_universe",
+        }
+    return meta
+
+
 class ReplayClock(MarketClock):
     """Mock MarketClock that yields the current replay time."""
     def __init__(self):
@@ -753,6 +799,17 @@ async def _run_backtest_replay(
 
             engine.clock.now = (ts + timedelta(minutes=1)).to_pydatetime()
 
+            # Scanner-off rs parity (see _replay_mover_meta): refresh
+            # on the live scanner's ~5-minute cadence.
+            if params.disable_scanner and bars_processed % 5 == 0:
+                try:
+                    _meta = _replay_mover_meta(
+                        replay_data, list(replay_data.frames.keys()), ts)
+                    if _meta:
+                        engine._mover_meta = _meta
+                except Exception:
+                    pass
+
             await engine._tick(now=engine.clock.now)
             bars_processed += 1
 
@@ -802,6 +859,17 @@ async def _run_backtest_replay(
             )
 
         metrics = compute_metrics(engine.portfolio.equity_curve, engine.portfolio.trades, params.starting_cash)
+        # Participation telemetry: signals vs submitted vs suppressed
+        # per strategy, so a zero-trade enabled strategy is diagnosable
+        # (never signalled vs conflict-suppressed vs selected out)
+        # instead of invisible. total_trades counts fill legs;
+        # submitted counts entries (episodes started).
+        try:
+            metrics["participation"] = engine.risk.participation.summary(
+                engine.risk.enabled_strategies)
+            metrics["shadow"] = engine.pipeline.shadow_book.summary()
+        except Exception:
+            pass
 
         result = BacktestResult(
             params=params.model_dump(mode="json"),

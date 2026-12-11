@@ -464,6 +464,16 @@ class ShadowBook:
             "score": signal.score, "winner": winner_strategy,
             "reason": reason, "ts": now.isoformat() if now else None,
         }
+        # Dedupe: a stateless setup re-emits every bar while its
+        # condition holds; one open shadow per strategy+symbol+
+        # direction is the learning unit, not one per minute.
+        from app.core.domain import SignalAction as _SA
+        if signal.action in (_SA.ENTER_LONG, _SA.ENTER_SHORT) and any(
+                sh.strategy == signal.strategy
+                and sh.symbol == signal.symbol.upper()
+                and sh.is_long == (signal.action == _SA.ENTER_LONG)
+                for sh in self.open):
+            return rec
         self.suppressed_log.append(rec)
         # Only entries shadow-trade. EXIT / SCALE_OUT_HALF are not shorts:
         # treating every non-long as a short invented losing "short"

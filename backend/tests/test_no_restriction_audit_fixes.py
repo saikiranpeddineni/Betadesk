@@ -63,6 +63,7 @@ def test_soft_capacity_overflow_weak_setup_not_selected(bars):
     positions = [Position(symbol=s, qty=10, avg_entry_price=100,
                           market_price=100, stop_loss=99.0)
                  for s in ("MSFT", "NVDA", "AMD", "TSLA")]
+    rm.participation.submitted_today["momentum"] = 5  # not a probe slot
     d = rm.evaluate_entry(_sig(confidence=0.35), _ctx(positions=positions),
                           bars, now=MID_SESSION)
     # Selection tightening (2026-12-11): beyond nominal positions only

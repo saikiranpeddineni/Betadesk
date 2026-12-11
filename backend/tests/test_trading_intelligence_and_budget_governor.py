@@ -210,7 +210,12 @@ def test_risk_manager_dynamic_daily_budget_governor(open_clock):
         peak_equity=100000.0,
         day_trades_today=3,
     )
-    decision_halted = rm.evaluate_entry(sig, account_ctx_halted, bars, now=MID_SESSION)
+    # Fresh symbol: the two evaluations above already consumed two
+    # AAPL entries, and the same-symbol re-entry ramp (3rd+ entry
+    # needs quality >= 0.75) would select this marginal setup out
+    # for an unrelated reason.
+    sig_halted = Signal(symbol="MSFT", action=SignalAction.ENTER_LONG, price=50.0, stop_loss=48.0, strategy="orb", confidence=0.8)
+    decision_halted = rm.evaluate_entry(sig_halted, account_ctx_halted, bars, now=MID_SESSION)
     # Master removed daily-loss halt/governor per explicit user directive;
     # quality sizing derisks instead (multiplier at exploration floor).
     assert decision_halted.approved is True

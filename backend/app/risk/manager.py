@@ -2436,12 +2436,16 @@ class RiskManager:
         _soft_cap = max(PROBE_SLOTS_PER_STRATEGY + 4,
                         int(cfg.max_daily_trades * SOFT_CAP_SHARE))
         _reserved = self.participation.reserved_probe_slots(_strat, self.enabled_strategies)
-        # Soft cap yields when others are idle (_reserved == 0): only defer a
-        # dominant strategy while active peers still owe probe slots, or when
-        # it would consume the last daily slots reserved for those probes.
-        if _reserved > 0 and _submitted >= PROBE_SLOTS_PER_STRATEGY and (
+        # Dominance derisk applies whether or not peers still owe probe
+        # slots: "peers filled their probes" is not "peers idle" -- the
+        # old _reserved>0 condition switched the soft cap off entirely
+        # once probes were filled, letting one strategy take ~60% of
+        # daily trades (Run 4 trend_pullback 280/469 legs). Reserved
+        # probes additionally protect the last daily slots.
+        if _submitted >= PROBE_SLOTS_PER_STRATEGY and (
                 _submitted >= _soft_cap
-                or ctx.day_trades_today >= cfg.max_daily_trades - _reserved):
+                or (_reserved > 0
+                    and ctx.day_trades_today >= cfg.max_daily_trades - _reserved)):
             # No-halt: crowded strategy yields size, not its right to
             # trade; under-participating peers keep their probe advantage
             # through allocation_multiplier / expectancy.
@@ -2469,8 +2473,7 @@ class RiskManager:
                               if (p.strategy or "").lower() == _strat and p.stop_loss)
             _total_heat0 = sum(abs(p.qty) * abs(p.avg_entry_price - p.stop_loss)
                                for p in ctx.positions if p.stop_loss)
-            if (_total_heat0 > 0 and _strat_heat / _total_heat0 > 0.40
-                    and self.participation.reserved_probe_slots(_strat, self.enabled_strategies) > 0):
+            if _total_heat0 > 0 and _strat_heat / _total_heat0 > 0.40:
                 _quality_mult = max(ALLOCATION_FLOOR, _quality_mult * 0.5)
         except Exception:
             pass
@@ -2521,28 +2524,86 @@ class RiskManager:
         # (learned quality, not raw uncalibrated confidence) are selected,
         # and the overflow budget is bounded. Within nominal capacity
         # every strategy still participates at exploration size.
+        # Effective quality for SELECTION (not sizing): learned quality
+        # discounted by the setup's own dynamic derisk (strategy
+        # self-assessment x pipeline ML/composite x AI). Without this a
+        # setup the strategy itself grades x0.15 passed selection as
+        # "quality 0.9" and could even size UP to the economics floor
+        # (Run 4 trend_pullback: confidence ignores its derisks).
+        # sqrt() avoids double-counting vs combined sizing, where dyn
+        # already applies in full.
+        _eff_quality = _quality_mult * math.sqrt(_dyn)
+        _is_probe_sel = _submitted < PROBE_SLOTS_PER_STRATEGY
+        # Honest denominator: day_trades_today counts completed
+        # episodes and lags open positions/partial legs, so selection
+        # beyond nominal capacity likely never fired in Run 4
+        # (93.8 legs/day vs nominal 100). Submissions are entries.
+        _entries_today = max(
+            int(ctx.day_trades_today or 0),
+            sum(self.participation.submitted_today.values()))
         _nominal_trades = int(getattr(cfg, "max_daily_trades", 0) or 0)
-        if _nominal_trades > 0 and ctx.day_trades_today >= _nominal_trades:
+        # Probe slots exempt from nominal-capacity selection too:
+        # otherwise the probe guarantee only operates in the morning
+        # before the day passes nominal trades (rsi2/RS windows open
+        # at 10:00, by which time a high-frequency peer has filled
+        # the day). Bounded: <=2 probe entries/strategy/day.
+        if (not _is_probe_sel and _nominal_trades > 0
+                and _entries_today >= _nominal_trades):
             _overflow_budget = int(_nominal_trades * 1.5)
-            if ctx.day_trades_today >= _overflow_budget and _quality_mult < 0.90:
+            if _entries_today >= _overflow_budget and _eff_quality < 0.90:
                 return RiskDecision(
                     False,
-                    f"selection: {ctx.day_trades_today} trades today beyond "
-                    f"overflow budget {_overflow_budget}; quality "
-                    f"{_quality_mult:.2f} below exceptional 0.90")
-            if _quality_mult < 0.75:
+                    f"selection: {_entries_today} entries today beyond "
+                    f"overflow budget {_overflow_budget}; effective quality "
+                    f"{_eff_quality:.2f} below exceptional 0.90")
+            if _eff_quality < 0.75:
                 return RiskDecision(
                     False,
-                    f"selection: {ctx.day_trades_today} trades today beyond "
-                    f"nominal {_nominal_trades}; quality {_quality_mult:.2f} "
-                    "below overflow bar 0.75")
+                    f"selection: {_entries_today} entries today beyond "
+                    f"nominal {_nominal_trades}; effective quality "
+                    f"{_eff_quality:.2f} below overflow bar 0.75")
         _nominal_pos = int(getattr(cfg, "max_open_positions", 0) or 0)
-        if (_nominal_pos > 0 and len(ctx.positions) >= _nominal_pos
-                and _quality_mult < 0.75):
+        if (not _is_probe_sel and _nominal_pos > 0
+                and len(ctx.positions) >= _nominal_pos
+                and _eff_quality < 0.75):
             return RiskDecision(
                 False,
                 f"selection: {len(ctx.positions)} positions beyond nominal "
-                f"{_nominal_pos}; quality {_quality_mult:.2f} below overflow bar 0.75")
+                f"{_nominal_pos}; effective quality {_eff_quality:.2f} "
+                "below overflow bar 0.75")
+        # Per-strategy share selection: beyond the soft cap (35% of
+        # nominal daily trades) a dominant strategy's marginal trades
+        # must clear a quality bar that ramps with dominance (0.75 at
+        # the cap -> 1.00 at 2x cap). Exceptional setups still trade;
+        # mediocre volume is selected out and shadow-scored. Applies
+        # to every strategy (ORB included), probe slots exempt.
+        # Justified by DB history (trend_pullback -$889, marginal
+        # high-frequency trades ~breakeven-minus-costs), not Run 4 P&L.
+        if not _is_probe_sel and _submitted >= _soft_cap:
+            _share_bar = 0.75 + 0.25 * min(
+                1.0, (_submitted - _soft_cap) / max(1, _soft_cap))
+            if _eff_quality < _share_bar:
+                return RiskDecision(
+                    False,
+                    f"selection: {_strat} share {_submitted} entries today "
+                    f"beyond soft cap {_soft_cap}; effective quality "
+                    f"{_eff_quality:.2f} below share bar {_share_bar:.2f} "
+                    "-- dominant-strategy marginal setup selected out, "
+                    "shadow-scored")
+        # Same-symbol re-entry ramp: DB evidence -- 2nd same-symbol
+        # entry/day was profitable (+$6,236), 3rd+ lost (-$3,922).
+        # Repeat entries must prove higher quality instead of merely
+        # sizing down (reentry_factor) and churning.
+        _sym_entries = self.entries_today_by_symbol.get(symbol, 0)
+        if not _is_probe_sel and _sym_entries >= 2:
+            _reentry_bar = 0.90 if _sym_entries >= 4 else 0.75
+            if _eff_quality < _reentry_bar:
+                return RiskDecision(
+                    False,
+                    f"selection: {symbol} entry #{_sym_entries + 1} today; "
+                    f"effective quality {_eff_quality:.2f} below re-entry "
+                    f"bar {_reentry_bar:.2f} -- repeat setup selected out, "
+                    "shadow-scored")
         # Soft-capacity overflow NEVER rejects: weak/probe setups enter floored.
         if _appetite < 0.999 or _overflow or _dyn < 0.999:
             applog.info(
@@ -3105,7 +3166,7 @@ class RiskManager:
         _stop_bps = stop_distance / price * 10_000.0
         _cost_frac_r = (_cost_bps_rt / _stop_bps) if _stop_bps > 0 else 1.0
         if _econ_floor > 0 and actual_dollar_risk < _econ_floor:
-            if _quality_mult >= _econ_bar or _is_probe:
+            if _eff_quality >= _econ_bar or _is_probe:
                 _target_qty = int(math.ceil(_econ_floor / stop_distance))
                 _cap_qty = min(_qty_caps) if _qty_caps else _target_qty
                 if max_dollar_risk > 0:
@@ -3119,7 +3180,7 @@ class RiskManager:
                         f"(${actual_dollar_risk:,.0f} stop risk, cost "
                         f"{_cost_frac_r:.0%} of R)")
             if actual_dollar_risk < _econ_floor and not _is_probe \
-                    and _quality_mult < _econ_bar:
+                    and _eff_quality < _econ_bar:
                 return RiskDecision(
                     False,
                     f"economics: sized risk ${actual_dollar_risk:,.0f} below "
@@ -3128,7 +3189,7 @@ class RiskManager:
                     f"weak setup selected out, shadow-scored")
         if (_stop_cost_multiple > 0 and _cost_bps_rt > 0
                 and _stop_bps < _stop_cost_multiple * _cost_bps_rt
-                and not _is_probe and _quality_mult < _econ_bar):
+                and not _is_probe and _eff_quality < _econ_bar):
             return RiskDecision(
                 False,
                 f"economics: stop {_stop_bps:.0f}bps < {_stop_cost_multiple:g}x "

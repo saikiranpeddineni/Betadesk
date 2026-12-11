@@ -4306,6 +4306,17 @@ class TradingEngine:
             if not decision.approved or decision.order is None:
                 if getattr(self, "risk", None) is not None:
                     self.risk.participation.note_gate_rejection(sig.strategy, decision.reason)
+                # Selection/economics rejects are shadow-scored so the
+                # selected-out setup still generates learning evidence
+                # (the rejection reasons promise this; previously only
+                # pipeline conflict losers were actually shadow-booked).
+                if (decision.reason or "").startswith(("selection:", "economics:")):
+                    try:
+                        self.pipeline.shadow_book.record(
+                            sig, "selection", decision.reason, now=now)
+                        self.risk.participation.note_suppressed(sig.strategy)
+                    except Exception:
+                        pass
                 applog.info("engine", f"{symbol}: risk rejected {sig.strategy} -- {decision.reason}")
                 self.publish(
                     "insight",

@@ -240,10 +240,27 @@ class SignalPipeline:
             entries.append(sig)
             # =============================================================================
 
-        # One entry per symbol: highest composite score wins
+        # One entry per symbol: highest composite score wins -- with
+        # probe fairness: a strategy still owed probe slots today
+        # (submitted < 2) wins over a dominant incumbent (submitted
+        # >= 10) when its score is at least half the incumbent's.
+        # Otherwise a high-frequency strategy (trend_pullback emits
+        # near-continuously) can conflict-starve rare-event peers
+        # (rsi2/relative_strength) forever despite probe machinery.
         if entries:
             entries.sort(key=lambda s: s.score or 0.0, reverse=True)
             winner = entries[0]
+            if self.participation is not None and len(entries) > 1:
+                _sub = self.participation.submitted_today
+                if _sub.get((winner.strategy or "").lower(), 0) >= 10:
+                    for _cand in entries[1:]:
+                        if (_sub.get((_cand.strategy or "").lower(), 0) < 2
+                                and (_cand.score or 0.0)
+                                >= 0.5 * (winner.score or 0.0)):
+                            entries.remove(_cand)
+                            entries.insert(0, _cand)
+                            winner = _cand
+                            break
             accepted.append(winner)
             for loser in entries[1:]:
                 why = (f"lost conflict to {winner.strategy} "

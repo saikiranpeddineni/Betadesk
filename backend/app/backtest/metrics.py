@@ -107,7 +107,24 @@ def compute_metrics(
     )
     # =============================================================================
 
+    # Episode aggregation: partial closes (scale-outs, harvest
+    # tranches) are separate TradeRecords, so record-level WR and
+    # avg win/loss are not episode statistics (one winning episode
+    # = two small win records; a stopped trade = one full -1R
+    # record). Group legs by entry identity for honest episode stats.
+    _episodes: dict[tuple, float] = {}
+    for t in trades:
+        _key = (t.symbol, t.strategy, t.entry_at, round(float(t.entry_price), 4))
+        _episodes[_key] = _episodes.get(_key, 0.0) + float(t.pnl)
+    _ep_pnls = list(_episodes.values())
+    _ep_wins = [x for x in _ep_pnls if x > 0]
+    _ep_losses = [x for x in _ep_pnls if x < 0]
+
     return {
+        "episodes": len(_ep_pnls),
+        "episode_win_rate": round(len(_ep_wins) / len(_ep_pnls) * 100.0, 1) if _ep_pnls else 0.0,
+        "episode_avg_win": round(sum(_ep_wins) / len(_ep_wins), 2) if _ep_wins else 0.0,
+        "episode_avg_loss": round(sum(_ep_losses) / len(_ep_losses), 2) if _ep_losses else 0.0,
         "starting_equity": round(starting_equity, 2),
         "final_equity": round(final_equity, 2),
         "total_return_pct": round(total_return_pct, 2),
