@@ -299,7 +299,12 @@ _FETCH_SEM          = 8     # concurrent fetch limit
 # _MIN_PRICE          = 5.0   # minimum stock price (filters out penny stock churn)
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
-_MIN_PRICE          = 0.50  # minimum stock price (allows high-momentum runners >= $0.50)
+# [MERGE 2026-12-11]: Expanded SYMBOL_POOL/discovery kept, but the fix
+# branch's hard $5 entry floor wins over master's $0.50: penny/illiquid
+# movers were a proven loss source and _stage1 treats _MIN_PRICE as the
+# backstop cfg.min_price can never defeat. Sub-$5 names may be discovered
+# but cannot pass Stage 1 / risk entry guards.
+_MIN_PRICE          = 5.0   # minimum stock price (hard floor; filters penny churn)
 # =============================================================================
 _GAP_THRESHOLD_PCT  = 0.5   # gap >= 0.5% -> flagged as gap mover
 _MOVER_THRESHOLD_PCT = 0.5  # intraday move >= 0.5% -> flagged as gainer/loser
@@ -337,10 +342,35 @@ _ALLOWED_EXCHANGES: set[str] = {"AMEX", "ARCA", "BATS", "NYSE", "NASDAQ", "NYSEA
 # SAFE ROLLBACK: Remove this helper or return True unconditionally.
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+def _env_float(name: str, default: float) -> float:
+    """Import-time env parsing must never crash the scanner on a typo."""
+    try:
+        val = float(_os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return val if val == val and abs(val) != float("inf") else float(default)
+
+
+# Full-universe discovery freshness / price floors. A latest trade older
+# than this is a halted/dead name, not a mover; prev close must clear the
+# same $5 hard floor as Stage 1 so discovery cannot inject penny churn.
+_DISCOVERY_STALE_SEC = 900.0        # 15 min without a print = stale
+_DISCOVERY_MIN_PREV_CLOSE = _MIN_PRICE
+
+
 def is_clean_equity_symbol(sym: str) -> bool:
-    """Validate US equity symbology hygiene. Drops warrants, units, preferreds."""
+    """Validate US equity symbology hygiene. Drops warrants, units, preferreds.
+
+    W/U/R are only security-type identifiers as the FIFTH letter of a
+    5-letter Nasdaq symbol (ABCDW warrant, ABCDU unit, ABCDR rights) or
+    after a dot (ABC.W). A blanket endswith() check rejected real
+    operating companies -- SNOW, PLTR, plus 1-letter W (Wayfair) and
+    U (Unity) -- silently removing them from full-universe discovery.
+    WS/RT suffixes are warrant/rights markers only on 5-letter symbols
+    (ABCWS); shorter symbols ending in those letters are ordinary tickers.
+    """
     s = sym.strip().upper()
-    if not (1 <= len(s) <= 5):
+    if not (1 <= len(s) <= 5) or not s.replace(".", "").isalpha():
         return False
     if "$" in s or "+" in s or "=" in s:
         return False
@@ -349,7 +379,7 @@ def is_clean_equity_symbol(sym: str) -> bool:
         if len(parts) == 2 and len(parts[0]) <= 4 and parts[1] in ("A", "B"):
             return True
         return False
-    if s.endswith(("W", "U", "R", "WS", "RT")):
+    if len(s) == 5 and s.endswith(("W", "U", "R", "WS", "RT")):
         return False
     return True
 # =============================================================================
@@ -364,9 +394,9 @@ def is_clean_equity_symbol(sym: str) -> bool:
 # _MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 250_000.0))
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
-_MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 500_000.0))
+_MIN_LIVE_MOVER_DOLLAR_VOL = _env_float("MIN_LIVE_MOVER_DOLLAR_VOL", 500_000.0)
 # =============================================================================
-_MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0.50))
+_MIN_LIVE_MOVER_RANGE_PCT  = _env_float("MIN_LIVE_MOVER_RANGE_PCT", 0.50)
 
 # Broader liquid universe for snapshot-based mover discovery when the Alpaca
 # screener endpoint is unavailable (free data plans return 404 on it). One
@@ -532,6 +562,9 @@ class MarketScanner:
         # Full-universe discovery state (lazy TradingClient + daily asset list)
         self._tclient = None
         self._universe_cache: tuple[object, list[str]] | None = None
+        # symbol -> {shortable, easy_to_borrow, tradable} from asset list;
+        # propagated to candidates -> signal -> risk shortability guard.
+        self.asset_metadata: dict[str, dict] = {}
         self._daily_cache: dict[tuple[str, object], pd.DataFrame] = {}
 
     # ------------------------------------------------------------------
@@ -613,7 +646,7 @@ class MarketScanner:
             #         movers.append({"symbol": sym, "direction": "loser",  "change_pct": change, "price": price})
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            eff_screener_min = getattr(self.risk_config, "min_price", 0.50) if self.risk_config else 0.50
+            eff_screener_min = max(getattr(self.risk_config, "min_price", _MIN_PRICE) if self.risk_config else _MIN_PRICE, _MIN_PRICE)
             for entry in raw_gainers:
                 sym    = str(entry.get("symbol", "")).upper()
                 price  = float(entry.get("price", 0.0) or 0.0)
@@ -706,12 +739,21 @@ class MarketScanner:
         from alpaca.trading.enums import AssetClass, AssetStatus
         from alpaca.trading.requests import GetAssetsRequest
 
-        if self._tclient is None:
-            from app.config import get_settings
-            s = get_settings()
+        from app.config import get_settings
+        s = get_settings()
+        # Paper vs live follows the configured mode/keys, never a hardcoded
+        # paper=True: a live engine must discover the live account's
+        # tradable universe (and a paper engine must not touch live).
+        paper = bool(getattr(s, "alpaca_paper", True)) or str(
+            getattr(s, "mode", "paper")).lower() != "live"
+        if self._tclient is None or (
+                getattr(self, "_tclient_paper", None) is not None
+                and self._tclient_paper != paper):
             if not s.has_alpaca_keys:
                 return []
-            self._tclient = TradingClient(s.alpaca_api_key, s.alpaca_api_secret, paper=True)
+            self._tclient = TradingClient(
+                s.alpaca_api_key, s.alpaca_api_secret, paper=paper)
+            self._tclient_paper = paper
 
         # =============================================================================
         # [MODIFIED 2026-10-12]: Include Long-Only Tradable Assets in Discovery (Audit Finding P1)
@@ -734,24 +776,23 @@ class MarketScanner:
         def _load() -> list[str]:
             assets = self._tclient.get_all_assets(
                 GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
-            # =============================================================================
-            # [MODIFIED 2026-10-26]: Filter Tradable Assets by Clean Equity Symbology
-            # ORIGINAL INTENT: Returned all tradable symbols regardless of suffix.
-            # REASON FOR CHANGE: Enforce is_clean_equity_symbol to drop warrants and units.
-            # SAFE ROLLBACK: Previous line preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # return sorted(
-            #     a.symbol for a in assets
-            #     if a.tradable and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
-            # )
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            return sorted(
-                a.symbol for a in assets
-                if a.tradable and is_clean_equity_symbol(a.symbol) and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
-            )
-            # =============================================================================
+            kept = [
+                a for a in assets
+                if a.tradable and is_clean_equity_symbol(a.symbol)
+                and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
+            ]
+            # Preserve shortable/easy_to_borrow instead of discarding them:
+            # non-shortable names stay in the universe for LONGS, but the
+            # metadata travels with the candidate so shorts are blocked
+            # before submission instead of rejected by the broker.
+            self.asset_metadata = {
+                str(a.symbol).upper(): {
+                    "shortable": bool(getattr(a, "shortable", False)),
+                    "easy_to_borrow": bool(getattr(a, "easy_to_borrow", False)),
+                    "tradable": bool(getattr(a, "tradable", False)),
+                } for a in kept
+            }
+            return sorted(a.symbol for a in kept)
         # =============================================================================
 
         syms = await asyncio.to_thread(_load)
@@ -769,6 +810,8 @@ class MarketScanner:
             return []
         from alpaca.data.enums import DataFeed
         from alpaca.data.requests import StockSnapshotRequest
+        feed_name = str(getattr(self.data.provider, "feed", "iex") or "iex").lower()
+        feed = DataFeed.SIP if feed_name == "sip" else DataFeed.IEX
 
         def _snap_all() -> dict:
             out: dict = {}
@@ -776,7 +819,7 @@ class MarketScanner:
                 chunk = symbols[i:i + _DISCOVERY_CHUNK]
                 try:
                     snap = client.get_stock_snapshot(
-                        StockSnapshotRequest(symbol_or_symbols=chunk, feed=DataFeed.IEX))
+                        StockSnapshotRequest(symbol_or_symbols=chunk, feed=feed))
                 except Exception as exc:  # noqa: BLE001 - one bad chunk must not kill the scan
                     applog.debug("scanner", f"[Discovery] chunk {i // _DISCOVERY_CHUNK} failed: {exc}")
                     continue
@@ -790,27 +833,16 @@ class MarketScanner:
         now_ts = datetime.now(UTC)
         movers: list[dict] = []
         for sym, q in snaps.items():
-            px = float(q.latest_trade.price)
-            pc = float(q.previous_daily_bar.close)
+            px = float(q.latest_trade.price or 0)
+            pc = float(q.previous_daily_bar.close or 0)
+            if px <= 0 or pc <= 0:
+                continue
             ts = q.latest_trade.timestamp
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=UTC)
             if (now_ts - ts).total_seconds() > _DISCOVERY_STALE_SEC:
                 continue  # halted / dead feed
-            # =============================================================================
-            # [MODIFIED 2026-11-25]: Filter Illiquid Ticks in Full-Universe Discovery
-            # ORIGINAL INTENT: Only checked pc < _DISCOVERY_MIN_PREV_CLOSE or px <= 0.
-            # REASON FOR CHANGE: Ultra-illiquid micro-ticks could crowd out the top 20 gainers/losers
-            # slots before Stage 1 dollar-volume filtering. Enforcing _MIN_PRICE and $100k daily
-            # dollar volume (when daily_bar is available) ensures top slots go to real liquid movers.
-            # SAFE ROLLBACK: Previous check preserved below as comments.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # if pc < _DISCOVERY_MIN_PREV_CLOSE or px <= 0:
-            #     continue
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            if pc < _DISCOVERY_MIN_PREV_CLOSE or px < _MIN_PRICE:
+            if pc < max(_DISCOVERY_MIN_PREV_CLOSE, _MIN_PRICE) or px < _MIN_PRICE:
                 continue
             dbar = getattr(q, "daily_bar", None)
             if dbar is not None and float(getattr(dbar, "volume", 0.0) or 0.0) * px < 100_000.0:
@@ -819,11 +851,19 @@ class MarketScanner:
             chg = (px / pc - 1.0) * 100.0
             if abs(chg) < _MOVER_THRESHOLD_PCT:
                 continue
+            lq = getattr(q, "latest_quote", None)
+            bid = float(lq.bid_price) if lq is not None and getattr(lq, "bid_price", None) else None
+            ask = float(lq.ask_price) if lq is not None and getattr(lq, "ask_price", None) else None
+            meta = getattr(self, 'asset_metadata', {}).get(str(sym).upper(), {})
             movers.append({
                 "symbol": sym,
                 "direction": "gainer" if chg > 0 else "loser",
                 "change_pct": chg,
                 "price": px,
+                "bid": bid if bid and bid > 0 else None,
+                "ask": ask if ask and ask > 0 and (not bid or ask >= bid) else None,
+                "shortable": meta.get("shortable"),
+                "easy_to_borrow": meta.get("easy_to_borrow"),
             })
 
         gainers = sorted((m for m in movers if m["direction"] == "gainer"),
@@ -900,11 +940,16 @@ class MarketScanner:
                 if (now_ts - q_ts) > timedelta(minutes=max_stale_mins):
                     continue
             # =============================================================================
+            meta = getattr(self, 'asset_metadata', {}).get(str(sym).upper(), {})
             movers.append({
                 "symbol": sym,
                 "direction": "gainer" if change > 0 else "loser",
                 "change_pct": change,
                 "price": price,
+                "bid": getattr(q, "bid", None),
+                "ask": getattr(q, "ask", None),
+                "shortable": meta.get("shortable"),
+                "easy_to_borrow": meta.get("easy_to_borrow"),
             })
 
         gainers = sorted((m for m in movers if m["direction"] == "gainer"),
@@ -932,8 +977,26 @@ class MarketScanner:
     async def _stage1(self, as_of: datetime) -> list[dict]:
         from app.config import get_settings
         cfg       = self.risk_config or get_settings().risk_config()
-        min_price = min(cfg.min_price, _MIN_PRICE) if _MIN_PRICE > 0 else cfg.min_price
+        # Log-driven fix 2026-12-11: configured min_price must never defeat the
+        # hard $5 floor (penny/illiquid movers were a proven loss source).
+        min_price = max(cfg.min_price, _MIN_PRICE) if _MIN_PRICE > 0 else cfg.min_price
         min_dv    = cfg.min_avg_dollar_volume * 390
+        if str(getattr(cfg, "data_feed", "iex") or "iex").lower() == "iex":
+            # IEX daily volume is a fraction of consolidated; scale floor.
+            min_dv *= max(0.05, min(1.0, float(getattr(cfg, "iex_volume_fraction", 0.25) or 0.25)))
+
+        # Populate shortable/easy_to_borrow metadata once per day even when
+        # full-universe discovery is off (one cached asset-list call/day);
+        # without it the risk shortability guard has nothing to check.
+        _meta_attempt = getattr(self, "_asset_meta_attempt", None)
+        if not getattr(self, "asset_metadata", None) and (
+                _meta_attempt is None
+                or (datetime.now(UTC) - _meta_attempt) > timedelta(hours=1)):
+            self._asset_meta_attempt = datetime.now(UTC)
+            try:
+                await self._all_tradable_symbols()
+            except Exception as exc:  # noqa: BLE001
+                applog.debug("scanner", f"asset metadata load failed: {exc}")
 
         # --- Stage 0: Alpaca screener → extra symbols to evaluate ---
         alpaca_movers   = await self._fetch_alpaca_movers(as_of)
@@ -969,33 +1032,22 @@ class MarketScanner:
         async def _check(symbol: str, is_live: bool = False) -> dict | None:
             async with sem:
                 try:
+                    # 15-min intraday TTL (master) supersedes the fix
+                    # branch's hourly bucket: caching the first fetch all
+                    # day froze gap/intraday/rvol at the morning scan
+                    # (stale selection); midday movers need fresh bars.
                     cache_key = (symbol, now_et.date())
-                    # =============================================================================
-                    # [MODIFIED 2026-11-25]: 15-Minute Intraday Refresh TTL on _daily_cache
-                    # ORIGINAL INTENT: Cached 1Day bars for the entire session (keyed only by date),
-                    # freezing 09:30 AM volume/price for all subsequent midday scans.
-                    # REASON FOR CHANGE: Midday breakout movers need fresh intraday rvol and curr_dv
-                    # so newly surging stocks pass Stage 1 and rank into Stage 2 immediately.
-                    # SAFE ROLLBACK: Previous cache lookup preserved below as comments.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if cache_key in self._daily_cache:
-                    #     df = self._daily_cache[cache_key]
-                    # else:
-                    #     df = await self.data.history(symbol, "1Day", start, day_end, prefer_cache=True)
-                    #     if df is not None and len(df) >= _MIN_BARS:
-                    #         self._daily_cache[cache_key] = df
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
                     cached_entry = self._daily_cache.get(cache_key)
                     df = None
                     cache_fresh = False
+                    cache_age_sec = 0.0
                     if cached_entry is not None:
                         if isinstance(cached_entry, tuple):
                             cached_df, cached_at = cached_entry
                             is_intraday = time(9, 30) <= now_et.time() <= time(16, 0)
-                            ttl_sec = 900.0 if is_intraday else 3600.0
-                            if (now_et - cached_at).total_seconds() < ttl_sec:
+                            ttl_sec = 300.0 if is_intraday else 3600.0  # ranking fields refresh 5m
+                            cache_age_sec = (now_et - cached_at).total_seconds()
+                            if cache_age_sec < ttl_sec:
                                 df = cached_df
                                 cache_fresh = True
                         else:
@@ -1017,7 +1069,15 @@ class MarketScanner:
                         return None
 
                     price = float(df["close"].iloc[-1])
-                    avg_vol = float(df["volume"].mean())
+                    # Averages from COMPLETED days only: today's forming
+                    # (live) or final (replay) bar distorts avg volume /
+                    # dollar-volume / ATR% and leaks the close in replay.
+                    _et_dates = df.index.tz_convert(ZoneInfo("America/New_York")).date
+                    _completed = df[_et_dates < now_et.date()]
+                    _avg_frame = _completed if len(_completed) >= 3 else df
+                    avg_vol = float(_avg_frame["volume"].mean())
+                    if not (price > 0) or price != price or avg_vol != avg_vol:
+                        return None  # NaN/zero price or volume: untradeable data
 
                     if is_live:
                         # Policy: discovered live movers must meet liquidity & non-flat quality baselines
@@ -1060,11 +1120,10 @@ class MarketScanner:
                         #     return None
                         # -----------------------------------------------------------------------------
                         # [NEW CODE]:
-                        curr_dv = price * float(df["volume"].iloc[-1])
                         prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else price
-                        prev_dv = prev_close * float(df["volume"].iloc[-2]) if len(df) >= 2 else curr_dv
-                        effective_live_dv = min(_MIN_LIVE_MOVER_DOLLAR_VOL, 100_000.0) if price < 2.0 else (min(_MIN_LIVE_MOVER_DOLLAR_VOL, 175_000.0) if price < 5.0 else _MIN_LIVE_MOVER_DOLLAR_VOL)
-                        if max(curr_dv, prev_dv) < effective_live_dv:
+                        # No live-mover liquidity exemption (2026-12-11): same
+                        # average dollar-volume bar as the static pool.
+                        if avg_vol * price < min_dv:
                             return None
 
                         # 3. Reject flat / pinned / halted price action
@@ -1118,7 +1177,10 @@ class MarketScanner:
                         #     return None
                         # -----------------------------------------------------------------------------
                         # [NEW CODE]:
-                        effective_min_dv = 100_000.0 if price < 2.0 else (250_000.0 if price < 5.0 else (min(min_dv, 1_000_000.0) if price < 10.0 else min_dv))
+                        # [MERGE 2026-12-11]: no tiered liquidity exemption
+                        # (fix branch); expanded-pool names meet the same
+                        # average dollar-volume bar as the static pool.
+                        effective_min_dv = min_dv
                         if avg_vol * price < effective_min_dv:
                             return None
                         # =============================================================================
@@ -1127,7 +1189,10 @@ class MarketScanner:
                     # Scoring metrics
                     last_vol   = float(df["volume"].iloc[-1])
                     rvol       = last_vol / avg_vol if avg_vol > 0 else 0.0
-                    atr_pct    = float(((df["high"] - df["low"]) / df["close"] * 100.0).mean())
+                    _closes = _avg_frame["close"].replace(0, float("nan"))
+                    atr_pct    = float(((_avg_frame["high"] - _avg_frame["low"]) / _closes * 100.0).mean())
+                    if atr_pct != atr_pct:  # NaN guard
+                        atr_pct = 0.0
                     prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else price
                     today_open = float(df["open"].iloc[-1])
                     mom3       = float((price / df["close"].iloc[-4] - 1.0) * 100.0) if len(df) >= 4 else 0.0
@@ -1167,7 +1232,12 @@ class MarketScanner:
                     is_gainer    = intraday_pct     >= _MOVER_THRESHOLD_PCT
                     is_loser     = intraday_pct     <= -_MOVER_THRESHOLD_PCT
 
+                    _meta = getattr(self, 'asset_metadata', {}).get(symbol.upper(), {})
                     return {
+                        "bid":          (alpaca_info or {}).get("bid"),
+                        "ask":          (alpaca_info or {}).get("ask"),
+                        "shortable":    (alpaca_info or {}).get("shortable", _meta.get("shortable")),
+                        "easy_to_borrow": (alpaca_info or {}).get("easy_to_borrow", _meta.get("easy_to_borrow")),
                         "symbol":       symbol,
                         "source":       "live" if is_live else "static",
                         "sector":       sector,
@@ -1179,6 +1249,8 @@ class MarketScanner:
                         "mom3":         abs(mom3),
                         "mom3_signed":  mom3,
                         "intraday_pct": intraday_pct,
+                        "ranking_age_sec": cache_age_sec,
+                        "ranking_stale": cache_age_sec > 300.0,
                         "is_gap_mover": is_gap_mover,
                         "is_gainer":    is_gainer,
                         "is_loser":     is_loser,
@@ -1235,7 +1307,7 @@ class MarketScanner:
             return []
 
         def _rank(vals: list[float]) -> list[float]:
-            arr   = np.array(vals, dtype=float)
+            arr   = np.array([v if v is not None and v == v else 0.0 for v in vals], dtype=float)
             order = arr.argsort()
             ranks = np.empty_like(order, dtype=float)
             ranks[order] = np.arange(len(arr)) / max(len(arr) - 1, 1)
@@ -1274,6 +1346,8 @@ class MarketScanner:
             if c["is_gainer"] or c["is_loser"]:
                 score += _MOVER_SCORE_BOOST
 
+            if c.get("ranking_stale"):
+                score *= 0.85  # stale ranking fields derisk, not exclude
             c["score"] = score
 
         ranked = sorted(candidates, key=lambda c: c["score"], reverse=True)

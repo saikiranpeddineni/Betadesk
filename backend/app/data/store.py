@@ -15,7 +15,7 @@ from threading import Lock
 
 import pandas as pd
 
-from app.data.base import BAR_COLUMNS, empty_bars
+from app.data.base import BAR_COLUMNS, empty_bars, normalize_bars
 
 
 class BarCache:
@@ -23,6 +23,10 @@ class BarCache:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._lock = Lock()
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
         with self._lock:
             cols = [r[1] for r in self._conn.execute("PRAGMA table_info(bars)").fetchall()]
             if cols and "provider" not in cols:
@@ -49,6 +53,9 @@ class BarCache:
             return 0
 
         def _ts_sec(ts) -> int:
+            # Naive timestamps are UTC by convention in this cache.
+            if getattr(ts, "tzinfo", None) is None:
+                ts = ts.replace(tzinfo=UTC)
             sec = int(ts.timestamp())
             if sec > 10**11:  # ponytail: guard against ms-epoch rows sneaking in
                 sec //= 1000
@@ -86,10 +93,10 @@ class BarCache:
         params: list[object] = [provider.lower(), symbol.upper(), timeframe]
         if start is not None:
             sql += " AND ts >= ?"
-            params.append(int(start.timestamp()))
+            params.append(int((start if start.tzinfo else start.replace(tzinfo=UTC)).timestamp()))
         if end is not None:
             sql += " AND ts < ?"
-            params.append(int(end.timestamp()))
+            params.append(int((end if end.tzinfo else end.replace(tzinfo=UTC)).timestamp()))
         sql += " ORDER BY ts"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -98,7 +105,7 @@ class BarCache:
         df = pd.DataFrame(rows, columns=["ts", *BAR_COLUMNS])
         df["ts"] = pd.to_datetime(df["ts"], unit="s", utc=True)
         df = df.set_index("ts")
-        return df
+        return normalize_bars(df)  # drop corrupt/invalid cached rows
 
     def coverage(self, symbol: str, timeframe: str, provider: str = "default") -> tuple[datetime, datetime] | None:
         with self._lock:

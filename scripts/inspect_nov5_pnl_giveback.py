@@ -1,12 +1,15 @@
+"""Historical one-off Nov 5, 2026 session analysis. Paths anchored to repo root; mode/date bounds explicit."""
 import sqlite3
 import json
 import pandas as pd
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
 
-conn = sqlite3.connect("data/alphadesk.db")
+conn = sqlite3.connect(ROOT / "data" / "alphadesk.db")
 c = conn.cursor()
 
 # 1. Check equity snapshots
-c.execute("SELECT ts, equity, cash FROM equity_snapshots WHERE ts >= '2026-11-05' ORDER BY ts ASC")
+c.execute("SELECT ts, equity, cash FROM equity_snapshots WHERE ts >= '2026-11-05' AND ts < '2026-11-06' ORDER BY ts ASC")
 snaps = c.fetchall()
 print(f"Equity snapshots on Nov 5: {len(snaps)}")
 if snaps:
@@ -21,7 +24,7 @@ if snaps:
     print(f"Giveback: -${(df_snaps['equity'].max() - df_snaps.iloc[-1]['equity']):.2f}")
 
 # 2. Cumulative Realized PnL from trades on Nov 5
-c.execute("SELECT exit_at, symbol, pnl, payload FROM trades WHERE exit_at >= '2026-11-05 00:00:00' ORDER BY exit_at ASC")
+c.execute("SELECT exit_at, symbol, pnl, payload FROM trades WHERE exit_at >= '2026-11-05' AND exit_at < '2026-11-06' AND mode = 'paper' ORDER BY exit_at ASC")
 trades = c.fetchall()
 print(f"\nTotal trades on Nov 5: {len(trades)}")
 cum_pnl = 0.0
@@ -51,7 +54,7 @@ for k, v in c.fetchall():
     for p_k in ['enable_daily_profit_lock', 'daily_profit_target_pct', 'daily_profit_lock_arm_pct', 'daily_profit_lock_arm_dollars', 'daily_profit_lock_giveback_pct']:
         print(f"  {p_k}: {parsed.get(p_k)}")
 
-with open("backend/app/presets/active_settings.json") as f:
+with open(ROOT / "backend" / "app" / "presets" / "active_settings.json") as f:
     act = json.load(f)
 print("\nactive_settings.json:")
 for p_k in ['enable_daily_profit_lock', 'daily_profit_target_pct', 'daily_profit_lock_arm_pct', 'daily_profit_lock_arm_dollars', 'daily_profit_lock_giveback_pct']:

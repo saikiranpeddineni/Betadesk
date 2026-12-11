@@ -8,14 +8,14 @@ system adapts as conditions change.
 
 from __future__ import annotations
 
-import os
+import copy
+import math
 
 import pandas as pd
 
 from app.core.domain import Regime
 
 ER_TREND_THRESHOLD = 0.30
-ER_TREND_ENTER = 0.32
 ER_TREND_EXIT = 0.22
 VOL_PERCENTILE_THRESHOLD = 0.85
 SLOPE_LOOKBACK = 10
@@ -109,28 +109,50 @@ def detect_regime(df: pd.DataFrame, prev_regime: Regime | None = None) -> tuple[
     Returns (regime, details).
     """
     details: dict = {"er": None, "slope_pct": None, "vol_percentile": None}
-    if df.empty or len(df) < 60 or "er20" not in df.columns:
+    # Fix-branch hardening: None/missing-column frames are RANGE, not a
+    # crash; optional ema9/ema50/vwap still default as master intended.
+    if (
+        df is None or df.empty or len(df) < 60
+        or not {"er20", "atr14", "close", "ema20"}.issubset(df.columns)
+    ):
         return Regime.RANGE, details
 
-    close = float(df["close"].iloc[-1])
-    er_raw = df["er20"].iloc[-1]
-    er_val = float(er_raw) if pd.notna(er_raw) else 0.0
+    def _finite(value, default):
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return default
+        return out if math.isfinite(out) else default
 
-    atr_pct = (df["atr14"] / df["close"] * 100.0).tail(390).dropna()
+    close = _finite(df["close"].iloc[-1], float("nan"))
+    if not math.isfinite(close) or close <= 0:
+        return Regime.RANGE, details
+    er_raw = df["er20"].iloc[-1]
+    er_val = _finite(er_raw, 0.0) if pd.notna(er_raw) else 0.0
+    er_val = max(0.0, min(1.0, er_val))  # efficiency ratio is defined on [0, 1]
+
+    atr_pct = (df["atr14"] / df["close"].replace(0.0, float("nan")) * 100.0).tail(390)
+    atr_pct = atr_pct.replace([float("inf"), float("-inf")], float("nan")).dropna()
     current_vol = atr_pct.iloc[-1] if len(atr_pct) else float("nan")
     vol_percentile = (
         float((atr_pct <= current_vol).mean()) if pd.notna(current_vol) and len(atr_pct) else 0.5
     )
 
-    ema9 = float(df["ema9"].iloc[-1]) if "ema9" in df.columns and pd.notna(df["ema9"].iloc[-1]) else close
-    ema20 = float(df["ema20"].iloc[-1]) if "ema20" in df.columns and pd.notna(df["ema20"].iloc[-1]) else close
-    ema50 = float(df["ema50"].iloc[-1]) if "ema50" in df.columns and pd.notna(df["ema50"].iloc[-1]) else ema20
-    vwap = float(df["vwap"].iloc[-1]) if "vwap" in df.columns and pd.notna(df["vwap"].iloc[-1]) else close
+    ema9 = _finite(df["ema9"].iloc[-1], close) if "ema9" in df.columns and pd.notna(df["ema9"].iloc[-1]) else close
+    ema20 = _finite(df["ema20"].iloc[-1], close) if pd.notna(df["ema20"].iloc[-1]) else close
+    ema50 = _finite(df["ema50"].iloc[-1], ema20) if "ema50" in df.columns and pd.notna(df["ema50"].iloc[-1]) else ema20
+    vwap = _finite(df["vwap"].iloc[-1], close) if "vwap" in df.columns and pd.notna(df["vwap"].iloc[-1]) else close
+    if vwap <= 0:
+        vwap = close
 
     ema_s = df["ema20"]
     slope_pct = 0.0
     if len(ema_s) > SLOPE_LOOKBACK and pd.notna(ema_s.iloc[-1]) and pd.notna(ema_s.iloc[-1 - SLOPE_LOOKBACK]):
-        slope_pct = float((ema_s.iloc[-1] / ema_s.iloc[-1 - SLOPE_LOOKBACK] - 1.0) * 100.0)
+        base = _finite(ema_s.iloc[-1 - SLOPE_LOOKBACK], 0.0)
+        if base != 0.0:
+            slope_pct = float((_finite(ema_s.iloc[-1], base) / base - 1.0) * 100.0)
+    if not math.isfinite(slope_pct):
+        slope_pct = 0.0
 
     details = {
         "er": round(er_val, 3),
@@ -311,7 +333,16 @@ class DynamicMarketRegimeEngine:
         watchlist_regimes: dict[str, Regime],
         prev_close: float | None = None
     ) -> tuple[str, dict]:
-        """Classifies the broad market into BULL_TREND, BEAR_TREND, SIDEWAYS_CHOP, or HIGH_VOLATILITY."""
+        """Classifies the broad market into BULL_TREND, BEAR_TREND, SIDEWAYS_CHOP, or HIGH_VOLATILITY.
+
+        Macro inputs the caller (engine) must supply, enriched:
+        ``spy_df`` = SPY bars for the *current session only* with
+        open/high/low/close and a session ``vwap`` column (missing vwap
+        degrades the VWAP bias to neutral -- enrich SPY before calling),
+        ``watchlist_regimes`` = per-symbol :class:`Regime`, and
+        ``prev_close`` = SPY prior-session close for the gap (falls back
+        to the session open, i.e. gap 0, when not supplied).
+        """
         total_watchlist = max(len(watchlist_regimes), 1)
         range_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.RANGE) / total_watchlist
         vol_count = sum(1 for r in watchlist_regimes.values() if r == Regime.VOLATILE) / total_watchlist
@@ -338,7 +369,7 @@ class DynamicMarketRegimeEngine:
         #     return "HIGH_VOLATILITY", {"reason": "Offline SPY data; operating in balanced expansion mode"}
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if spy_df.empty or len(spy_df) == 0:
+        if spy_df is None or spy_df.empty or len(spy_df) == 0:
             # If SPY data is unavailable, derive condition directly from watchlist breadth rather than hard shutdown
             if vol_count >= 0.35:
                 return "HIGH_VOLATILITY", {"reason": "Watchlist volatility breadth >= 35%"}
@@ -350,13 +381,26 @@ class DynamicMarketRegimeEngine:
         # =============================================================================
 
         last = spy_df.iloc[-1]
-        close = float(last["close"])
-        open_px = float(spy_df["open"].iloc[0]) if "open" in spy_df.columns else close
-        high_max = float(spy_df["high"].max()) if "high" in spy_df.columns else close
-        low_min = float(spy_df["low"].min()) if "low" in spy_df.columns else close
-        vwap = float(last.get("vwap", close))
+        def _fin(value, default):
+            try:
+                out = float(value)
+            except (TypeError, ValueError):
+                return default
+            return out if math.isfinite(out) else default
+        close = _fin(last.get("close"), 0.0)
+        open_px = _fin(spy_df["open"].iloc[0], close) if "open" in spy_df.columns else close
+        high_max = _fin(spy_df["high"].max(), close) if "high" in spy_df.columns else close
+        low_min = _fin(spy_df["low"].min(), close) if "low" in spy_df.columns else close
+        vwap = _fin(last.get("vwap", close), close)
+        if vwap <= 0:
+            vwap = close  # unknown VWAP is neutral, not "below VWAP"
+        if high_max < low_min:
+            high_max, low_min = low_min, high_max
+        if close <= 0 or open_px <= 0:
+            return "SIDEWAYS_CHOP", {"reason": "SPY tape non-finite/non-positive; defensive SIDEWAYS_CHOP mode"}
 
-        p_close = prev_close or open_px
+        _pc = _fin(prev_close, 0.0) if prev_close is not None else 0.0
+        p_close = _pc if _pc > 0 else open_px
         gap_pct = (open_px - p_close) / p_close * 100.0 if p_close > 0 else 0.0
         day_ret_pct = (close - open_px) / open_px * 100.0 if open_px > 0 else 0.0
         intraday_range_pct = (high_max - low_min) / open_px * 100.0 if open_px > 0 else 0.0
@@ -387,11 +431,51 @@ class DynamicMarketRegimeEngine:
         return "SIDEWAYS_CHOP", meta
 
     def get_regime_strategy_policy(self, macro_regime: str) -> dict:
-        """Returns the optimal strategy and risk policy for the prevailing market condition."""
-        return self._regime_policies.get(macro_regime, self._regime_policies["SIDEWAYS_CHOP"])
+        """Strategy/risk policy for a macro regime, as a deep copy.
+
+        Consume-ready fields: ``active_strategies`` /
+        ``quarantined_strategies`` (sets), ``max_open_positions``,
+        ``consecutive_loss_limit``, ``rationale``. The copy is load-
+        bearing: callers used to receive the live dict, so any mutation
+        (e.g. discarding a strategy) permanently poisoned the policy
+        for every later call.
+        """
+        policy = self._regime_policies.get(
+            str(macro_regime or "").upper(), self._regime_policies["SIDEWAYS_CHOP"])
+        return copy.deepcopy(policy)
+
+    # Short alias for new call sites.
+    def policy_for(self, macro_regime: str) -> dict:
+        return self.get_regime_strategy_policy(macro_regime)
+
+    def active_strategies(self, macro_regime: str) -> set[str]:
+        return set(self.get_regime_strategy_policy(macro_regime)["active_strategies"])
+
+    def quarantined_strategies(self, macro_regime: str) -> set[str]:
+        return set(self.get_regime_strategy_policy(macro_regime)["quarantined_strategies"])
 
     def is_strategy_quarantined(self, strategy_name: str, macro_regime: str) -> bool:
-        """Determines if a strategy should be prevented from executing in this market condition."""
+        """True when the strategy is quarantined in this macro regime."""
+        if not strategy_name:
+            return False
+        return strategy_name.lower() in self.quarantined_strategies(macro_regime)
+
+    def strategy_multiplier(self, strategy_name: str, macro_regime: str) -> float:
+        """No-halt sizing multiplier for a strategy in a macro regime.
+
+        Quarantined strategies derisk to the 0.30x floor (never a hard
+        block), active strategies trade full size, and strategies in
+        neither list (no regime evidence either way) trade at 0.5x.
+        Engine hook: multiply into ``dynamic_size_multiplier`` instead
+        of skipping quarantined signals.
+        """
+        if not strategy_name:
+            return 0.5
+        name = strategy_name.lower()
         policy = self.get_regime_strategy_policy(macro_regime)
-        return strategy_name.lower() in policy.get("quarantined_strategies", set())
+        if name in policy["quarantined_strategies"]:
+            return 0.30
+        if name in policy["active_strategies"]:
+            return 1.0
+        return 0.5
 # =============================================================================

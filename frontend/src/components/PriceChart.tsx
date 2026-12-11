@@ -87,6 +87,8 @@ export function PriceChart() {
   const quotes = useStore((s) => s.quotes);
   const [tf, setTf] = useState(TIMEFRAMES[0]);
   const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -199,6 +201,7 @@ export function PriceChart() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setFetchError(null);
     api
       .bars(symbol, tf.key, 500)
       .then((res) => {
@@ -206,13 +209,15 @@ export function PriceChart() {
         render(res.bars);
         chartRef.current?.timeScale().fitContent();
       })
-      .catch(() => undefined)
+      .catch((e) => {
+        if (!cancelled) setFetchError((e as Error).message);
+      })
       .finally(() => !cancelled && setLoading(false));
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbol, tf.key]);
+  }, [symbol, tf.key, reloadNonce]);
 
   // ---- markers refresh when trades change ----
   useEffect(() => {
@@ -269,6 +274,15 @@ export function PriceChart() {
             </>
           )}
           {loading && <span className="faint">loading…</span>}
+          {fetchError && (
+            <span role="alert" style={{ color: "var(--red)", fontSize: 11 }}>
+              Bars failed: {fetchError}{" "}
+              <button type="button" className="btn xs ghost"
+                onClick={() => setReloadNonce((n) => n + 1)}>
+                Retry
+              </button>
+            </span>
+          )}
         </div>
         <div className="row">
           <span className="faint" style={{ textTransform: "none", letterSpacing: 0 }}>
@@ -277,7 +291,8 @@ export function PriceChart() {
           </span>
           <div className="tf-group">
             {TIMEFRAMES.map((t) => (
-              <button key={t.key} className={tf.key === t.key ? "active" : ""} onClick={() => setTf(t)}>
+              <button key={t.key} type="button" aria-pressed={tf.key === t.key}
+                className={tf.key === t.key ? "active" : ""} onClick={() => setTf(t)}>
                 {t.label}
               </button>
             ))}

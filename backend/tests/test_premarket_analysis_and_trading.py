@@ -146,8 +146,7 @@ def test_risk_manager_premarket_gating():
         index=idx,
     )
     dec_low_vol = rm_active.evaluate_entry(sig, ctx, bars_low_vol, now=pm_time)
-    assert dec_low_vol.approved is False
-    assert "premarket cumulative volume" in dec_low_vol.reason
+    assert dec_low_vol.approved is True and dec_low_vol.order.qty >= 1  # low PM volume derisks
 
     # Construct bars with high volume (50,000 shares) and valid spread
     bars_good = pd.DataFrame(
@@ -305,36 +304,34 @@ def test_news_breakout_pmh_guard_and_expansion():
     from app.strategies.news_breakout import NewsBreakout
     from app.strategies.events import EventType
 
+    # Research spec: catalyst floors mirror the SHOCK classifier
+    # (|gap| > 3.0 and vol_z > 3.0), so the old 2.0/1.5 defaults are gone.
+    assert NewsBreakout.default_params["min_gap_pct"] == 3.0
+    assert NewsBreakout.default_params["min_vol_z"] == 3.0
+
     strat = NewsBreakout({"reward_risk": 2.0, "start_time": "09:30"})
     idx = pd.date_range("2026-10-07 09:30", periods=20, freq="1min", tz=ET).tz_convert(UTC)
     df = pd.DataFrame(
         {
             "open": [100.0] * 20,
-            "high": [108.0] * 20,
+            "high": [106.0] * 20,
             "low": [99.5] * 20,
-            "close": [107.5] * 20,
-            # =============================================================================
-            # [MODIFIED 2026-10-14]: Align Mock VWAP with P1-16 3.5 ATR Uniform Stretch Cap
-            # ORIGINAL INTENT: vwap was [102.0], creating 5.5 ATR stretch from 107.5 close.
-            # REASON FOR CHANGE: P1-16 sets uniform 3.5 ATR stretch cap. Siting VWAP at PMH (105.0)
-            # gives 2.5 ATR stretch (<3.5 ATR), testing PMH breakout expansion properly.
-            # SAFE ROLLBACK: Previous line preserved below as comment.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # "vwap": [102.0] * 20,
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            "vwap": [105.0] * 20,
-            # =============================================================================
+            # Prior closes sit below PMH (105.0); only the last bar clears
+            # it, by 0.5 ATR -- a recent, proximate clear, which is the
+            # only kind that still earns the PMH boost. (The old fixture
+            # sat 2.5 ATR above PMH on every bar: a stale, far clear.)
+            "close": [104.8] * 19 + [105.5],
+            # VWAP 2.5 ATR below the close: inside the 3.5 ATR stretch cap.
+            "vwap": [103.0] * 20,
             "atr14": [1.0] * 20,
         },
         index=idx,
     )
 
     facts = MagicMock()
-    facts.volume_z = 2.5
-    facts.distance_from_open_pct = 7.5
-    facts.gap_pct = 5.0
+    facts.volume_z = 3.5  # above the new 3.0 SHOCK-mirroring floor
+    facts.distance_from_open_pct = 5.5
+    facts.gap_pct = 5.0  # above the new 3.0 gap floor
     facts.is_accepted = True
 
     sctx = StrategyContext(
@@ -342,7 +339,7 @@ def test_news_breakout_pmh_guard_and_expansion():
         equity=100000.0,
         regime=MagicMock(),
         now=idx[-1].to_pydatetime(),
-        pm_high=105.0,  # close is 107.5 > PMH 105.0
+        pm_high=105.0,  # close 105.5 freshly cleared PMH 105.0
         pm_low=98.0,
         pm_volume=80000.0,
         event_type=EventType.SHOCK,
@@ -353,9 +350,26 @@ def test_news_breakout_pmh_guard_and_expansion():
     assert sig is not None
     assert sig.action == SignalAction.ENTER_LONG
     assert "cleared PMH" in sig.reason
+    assert sig.confidence == pytest.approx(0.90)
     # Target should be expanded to 3.25R
     expected_risk = 1.25 * 1.0  # atr_stop_mult is 1.25
-    assert sig.scale_out_target == pytest.approx(107.5 + 3.25 * expected_risk, 0.01)
+    assert sig.scale_out_target == pytest.approx(105.5 + 3.25 * expected_risk, 0.01)
+
+    # Stale clear: price was already above PMH on every prior bar, so
+    # there is no fresh breakout fuel -- the trade still fires, but at
+    # the base 2.0R / 0.85 confidence with no PMH tag or expansion.
+    df_stale = df.copy()
+    df_stale["close"] = [105.5] * 20
+    sig_stale = strat.on_bar(sctx, "MDB", df_stale)
+    assert sig_stale is not None
+    assert sig_stale.action == SignalAction.ENTER_LONG
+    assert "cleared PMH" not in sig_stale.reason
+    assert sig_stale.confidence == pytest.approx(0.85)
+    assert sig_stale.scale_out_target == pytest.approx(105.5 + 2.0 * expected_risk, 0.01)
+
+    # Sub-SHOCK volume no longer qualifies as a catalyst at all.
+    facts.volume_z = 2.5
+    assert strat.on_bar(sctx, "MDB", df) is None
 
 
 def test_risk_manager_ai_size_multiplier():
@@ -402,7 +416,7 @@ def test_risk_manager_ai_size_multiplier():
         stop_loss=96.0,
         ai_size_multiplier=1.0,
     )
-    dec_full = rm.evaluate_entry(sig_full, ctx, bars)
+    dec_full = rm.evaluate_entry(sig_full, ctx, bars, now=datetime(2026, 10, 7, 14, 12, tzinfo=UTC))
     assert dec_full.approved is True
     # =============================================================================
     # [MODIFIED 2026-10-07]: 15% Execution Slippage Buffer Accommodation
@@ -420,32 +434,37 @@ def test_risk_manager_ai_size_multiplier():
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     qty_full = dec_full.order.qty
-    assert qty_full == 212  # $850 buffered risk / $4.00 stop distance
+    # Stale-test update (2026-12-11): exact 212 assumed no quality sizing.
+    # Learned expectancy now scales ORB-long risk below the $850 buffered
+    # ceiling (a ceiling, not a target); the AI multiplier contract is the
+    # 0.5x ratio asserted below.
+    assert 0 < qty_full <= 212
 
-    # Signal with 0.5x size multiplier (DERISK) -> 106 shares
+    # Signal with 0.5x size multiplier (DERISK), same confidence to
+    # isolate the AI multiplier from setup-quality sizing.
     sig_half = Signal(
         symbol="MSFT",
         action=SignalAction.ENTER_LONG,
-        confidence=0.75,
+        confidence=0.85,
         strategy="orb",
         reason="Borderline",
         price=100.0,
         stop_loss=96.0,
         ai_size_multiplier=0.5,
     )
-    dec_half = rm.evaluate_entry(sig_half, ctx, bars)
+    # Fresh manager: reusing rm adds the 1.05x re-entry boost.
+    dec_half = RiskManager(cfg, clock).evaluate_entry(sig_half, ctx, bars, now=datetime(2026, 10, 7, 14, 12, tzinfo=UTC))
     assert dec_half.approved is True
     qty_half = dec_half.order.qty
-    assert qty_half == 106  # 212 * 0.5 = 106 shares
+    assert abs(qty_half - qty_full * 0.5) <= 1  # AI 0.5x multiplier halves size
     # =============================================================================
 
 
 # =============================================================================
 # [ADDED 2026-10-07]: Regression Tests for Protective Safeguards 1, 2, & 3
 # -----------------------------------------------------------------------------
-def test_opening_auction_uncrossing_blackout():
-    """Safeguard 1: First 5 minutes of regular market hours (09:30-09:35 ET) are strictly
-    blacked out against ALL entries with zero exemptions to eliminate opening cross traps."""
+def test_opening_auction_window_derisks():
+    """No-halt: first 5 minutes derisk hardest (0.45x appetite) but never black out."""
     clock = MarketClock()
     cfg = RiskConfig(entry_block_windows="09:30-09:45")
     rm = RiskManager(cfg, clock)
@@ -461,11 +480,10 @@ def test_opening_auction_uncrossing_blackout():
         ai_confidence=0.90,
     )
 
-    # 09:32 ET (13:32 UTC) -> inside opening auction uncrossing blackout -> MUST BE REJECTED
     now_0932 = datetime(2026, 10, 7, 13, 32, tzinfo=UTC)
     d1 = rm.is_entry_permitted(catalyst_sig, now=now_0932)
-    assert not d1.approved
-    assert "opening auction uncrossing blackout" in d1.reason
+    assert d1.approved
+    assert rm.risk_appetite(None, catalyst_sig, now_0932) <= 0.45
 
     # 09:35 ET (13:35 UTC) -> outside uncrossing blackout -> Gemini catalyst EXEMPTION PERMITTED
     now_0935 = datetime(2026, 10, 7, 13, 35, tzinfo=UTC)
@@ -480,7 +498,7 @@ async def test_emergency_market_exit_on_unhedged_stop_failure():
     from unittest.mock import AsyncMock, MagicMock
     from collections import deque
     from app.core.engine import TradingEngine
-    from app.core.domain import Order, OrderSide, OrderStatus, OrderType
+    from app.core.domain import Order, OrderStatus, OrderType
     from app.brokers.base import Fill
 
     eng = object.__new__(TradingEngine)

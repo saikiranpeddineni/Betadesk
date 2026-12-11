@@ -5,6 +5,7 @@ export type Mode = "demo" | "paper" | "live";
 
 export interface MarketStatus {
   is_open: boolean;
+  is_premarket?: boolean;
   session_date: string;
   minutes_to_close: number | null;
   next_open: string | null;
@@ -14,10 +15,103 @@ export interface MarketStatus {
 export interface RiskStatus {
   hard_halted?: boolean;
   hard_halt_reason?: string;
+  manual_kill_switch?: boolean;
+  manual_kill_reason?: string;
+  risk_appetite?: number;
+  risk_appetite_reasons?: string[];
   daily_halted?: boolean; // Deprecated/disabled per user directive
   consecutive_losses?: number;
   cooldown_until?: string | null;
+  participation?: ParticipationSummary | null;
   config: RiskConfig;
+}
+
+export interface ParticipationRow {
+  enabled: boolean;
+  signals: number;
+  submitted: number;
+  filled: number;
+  closed: number;
+  suppressed: number;
+  pnl: number;
+  expectancy_r: number | null;
+  shadow_n: number;
+  shadow_expectancy_r: number | null;
+  signals_today: number;
+  submitted_today: number;
+  sessions_without_trade: number;
+  gate_rejections: Record<string, number>;
+}
+
+export interface ParticipationSummary {
+  strategies: Record<string, ParticipationRow>;
+  sessions_seen: number;
+  starvation_warnings: string[];
+  allocation?: Record<string, unknown>;
+}
+
+export interface ShadowSummary {
+  open: number;
+  suppressed_total: number;
+  resolved_by_strategy: Record<string, { n: number; avg_r: number }>;
+  recent_suppressed: unknown[];
+}
+
+export interface OvernightShadowSummary {
+  open_candidates: number;
+  scored: number;
+  avg_next_open_r: number | null;
+  avg_next_day_r: number | null;
+  next_open_win_rate: number | null;
+  by_strategy: Record<string, { n: number; avg_next_open_r: number | null; avg_next_day_r: number | null }>;
+  recent: unknown[];
+}
+
+export interface SelfImproveStatus {
+  enabled: boolean;
+  mode: string;
+  auto_promote_allowed: boolean;
+  champion: Record<string, unknown>;
+  previous_champion: Record<string, unknown> | null;
+  shadows: Record<string, unknown>[];
+  proposals: Record<string, unknown>[];
+  drift: Record<string, unknown> | null;
+  retrain_requested: boolean;
+  buffered_trades: number;
+  total_trades_seen: number;
+  trades_since_retune: number;
+  last_retune_at: string | null;
+  last_optimization: Record<string, unknown> | null;
+  events: Record<string, unknown>[];
+}
+
+export interface PremarketTradePlan {
+  symbol: string;
+  price: number;
+  gap_pct: number;
+  pm_high: number | null;
+  pm_low: number | null;
+  pm_volume: number;
+  pm_vwap: number | null;
+  catalyst: string;
+  planned_entry: number;
+  planned_stop: number;
+  planned_target: number;
+  planned_shares: number;
+  capital_cost: number;
+  max_risk_dollars: number;
+  thesis: string;
+}
+
+export interface PremarketBriefing {
+  timestamp: string;
+  macro_regime: string;
+  spy_gap_pct: number;
+  focus_tier_1: PremarketTradePlan[];
+  secondary_tier_2: PremarketTradePlan[];
+  blacklisted: string[];
+  total_allocated_capital: number;
+  total_max_risk: number;
 }
 
 export interface RiskConfig {
@@ -58,6 +152,8 @@ export interface ModelInfo {
   validation_auc?: number | null;
   validation_accuracy?: number;
   symbols?: string[];
+  training_label_end?: string | null;
+  validation_label_end?: string | null;
 }
 
 export interface Status {
@@ -68,9 +164,15 @@ export interface Status {
   market: MarketStatus;
   watchlist: string[];
   pinned_symbols?: string[];
+  premarket_briefing?: PremarketBriefing | null;
   risk: RiskStatus;
   model: ModelInfo;
   gemini?: GeminiStatus;
+  strategies_enabled?: string[];
+  participation?: ParticipationSummary | null;
+  shadow?: ShadowSummary | null;
+  overnight_shadow?: OvernightShadowSummary | null;
+  self_improve?: SelfImproveStatus | null;
   live_trading_enabled: boolean;
   has_alpaca_keys: boolean;
   tick: number;
@@ -162,7 +264,7 @@ export interface Insight {
   title: string;
   detail: string;
   symbol?: string | null;
-  severity: "info" | "success" | "warning" | "danger";
+  severity: "info" | "success" | "warning" | "danger" | "error";
 }
 
 export interface Bar {
@@ -221,6 +323,7 @@ export interface BacktestResult {
   equity_curve: [string, number][];
   trades: TradeRow[];
   bars_processed: number;
+  model_info?: ModelInfo & Record<string, unknown>;
   warnings: string[];
 }
 
@@ -236,7 +339,8 @@ export type WsMessage =
   | { type: "insight"; data: Insight }
   | { type: "bar"; data: { symbol: string; bar: Bar } }
   | { type: "metrics"; data: Metrics }
-  | { type: "backtest_progress"; data: { progress: number } };
+  | { type: "premarket_briefing"; data: PremarketBriefing }
+  | { type: "backtest_progress"; data: { progress: number; error?: string } };
 
 export interface Bootstrap {
   status: Status;

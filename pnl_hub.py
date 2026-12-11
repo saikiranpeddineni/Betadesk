@@ -1,23 +1,30 @@
 """
-P&L Live Hub & Mobile Streamer for Betadesk (:8788) and Betadesk-Peak (:8789)
+P&L Live Hub & Mobile Streamer for Betadesk (:8742) and Betadesk-Peak (:8789)
 Aggregates live performance and pushes Lock Screen Live Tile + Home Screen Tile.
-Market-aware: Runs active streaming only during 9:00 AM - 4:30 PM EST (Mon-Fri).
+Market-aware: Runs active streaming only during 9:00 AM - 4:30 PM ET (Mon-Fri).
+
+Security: binds 127.0.0.1 by default. To expose on LAN set PNL_HUB_HOST
+(and PNL_HUB_TOKEN -- required for /api/force-update and /api/test-tile
+whenever the bind host is not loopback). Env overrides: PNL_HUB_HOST,
+PNL_HUB_PORT, PNL_HUB_TOKEN, PNL_HUB_NTFY_TOPIC, PNL_HUB_NTFY_SERVER,
+PNL_HUB_CLICK_URL, PNL_HUB_BETADESK_URL, PNL_HUB_BETADESK_PEAK_URL,
+PNL_HUB_CORS_ORIGINS (comma-separated).
 """
 
 import os
-import sys
 import json
-import time
 import asyncio
 import secrets
 from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
 import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
@@ -27,9 +34,9 @@ import uvicorn
 CONFIG_PATH = Path(__file__).parent / "config.json"
 
 DEFAULT_CONFIG = {
-    "betadesk_url": "http://127.0.0.1:8788",
+    "betadesk_url": "http://127.0.0.1:8742",
     "betadesk_peak_url": "http://127.0.0.1:8789",
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",
     "port": 8800,
     "market_start": "09:00",
     "market_end": "16:30",
@@ -37,22 +44,48 @@ DEFAULT_CONFIG = {
     "poll_interval_closed_sec": 60,
     "ntfy_server": "https://ntfy.sh",
     "ntfy_topic": f"pnl-hub-{secrets.token_hex(6)}",
+    "click_url": "",
 }
 
-if CONFIG_PATH.exists():
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            CONFIG = json.load(f)
-    except Exception:
-        CONFIG = DEFAULT_CONFIG
-else:
-    CONFIG = DEFAULT_CONFIG
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(CONFIG, f, indent=2)
+
+def _load_config() -> dict:
+    """Merge config.json over defaults; corrupt/non-dict files fall back to
+    defaults with a warning and are left untouched on disk."""
+    config = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                config.update(loaded)
+            else:
+                print(f"WARNING: {CONFIG_PATH} is not a JSON object; using defaults")
+        except Exception as exc:
+            print(f"WARNING: could not parse {CONFIG_PATH} ({exc}); using defaults")
+    else:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+    # Environment overrides (ntfy topic / click URL / bind / bot URLs).
+    env_map = {
+        "PNL_HUB_HOST": "host", "PNL_HUB_BETADESK_URL": "betadesk_url",
+        "PNL_HUB_BETADESK_PEAK_URL": "betadesk_peak_url",
+        "PNL_HUB_NTFY_TOPIC": "ntfy_topic", "NTFY_TOPIC": "ntfy_topic",
+        "PNL_HUB_NTFY_SERVER": "ntfy_server", "PNL_HUB_CLICK_URL": "click_url",
+    }
+    for env_key, cfg_key in env_map.items():
+        if os.environ.get(env_key):
+            config[cfg_key] = os.environ[env_key]
+    if os.environ.get("PNL_HUB_PORT"):
+        config["port"] = int(os.environ["PNL_HUB_PORT"])
+    return config
+
+
+CONFIG = _load_config()
 
 NY_TZ = ZoneInfo("America/New_York")
 
-# NYSE Holidays (2026/2027)
+# NYSE holidays. Extend annually from the official NYSE calendar
+# (https://www.nyse.com/markets/hours-calendars); early closes end 13:00 ET.
 NYSE_HOLIDAYS = {
     "2026-01-01",  # New Year's Day
     "2026-01-19",  # MLK Day
@@ -65,7 +98,28 @@ NYSE_HOLIDAYS = {
     "2026-11-26",  # Thanksgiving Day
     "2026-12-25",  # Christmas Day
     "2027-01-01",  # New Year's Day
+    "2027-01-18",  # MLK Day
+    "2027-02-15",  # Washington's Birthday
+    "2027-03-26",  # Good Friday
+    "2027-05-31",  # Memorial Day
+    "2027-06-18",  # Juneteenth (observed; Jun 19 is Saturday)
+    "2027-07-05",  # Independence Day (observed; Jul 4 is Sunday)
+    "2027-09-06",  # Labor Day
+    "2027-11-25",  # Thanksgiving Day
+    "2027-12-24",  # Christmas Day (observed; Dec 25 is Saturday)
+    "2028-01-17",  # MLK Day
+    "2028-02-21",  # Washington's Birthday
+    "2028-04-14",  # Good Friday
+    "2028-05-29",  # Memorial Day
+    "2028-06-19",  # Juneteenth
+    "2028-07-04",  # Independence Day
+    "2028-09-04",  # Labor Day
+    "2028-11-23",  # Thanksgiving Day
+    "2028-12-25",  # Christmas Day
 }
+# Early closes (13:00 ET): day after Thanksgiving, Christmas Eve / Jul 3
+# when they are trading days. Verify against the NYSE calendar yearly.
+NYSE_EARLY_CLOSES = {"2026-11-27", "2026-12-24", "2027-11-26", "2028-11-24"}
 
 # =============================================================================
 # DATA AGGREGATOR
@@ -104,7 +158,7 @@ class BotDataAggregator:
         self.last_notification_text = ""
 
     def is_market_open(self) -> tuple[bool, str]:
-        """Check if US Market is currently within the 9:00 AM - 4:30 PM EST window."""
+        """Check if US Market is currently within the configured ET window."""
         now = datetime.now(NY_TZ)
         date_str = now.strftime("%Y-%m-%d")
         
@@ -122,11 +176,14 @@ class BotDataAggregator:
         
         t_start = dtime(start_h, start_m)
         t_end = dtime(end_h, end_m)
-        
+        if date_str in NYSE_EARLY_CLOSES:
+            t_end = min(t_end, dtime(13, 0))
+        tz = now.tzname() or "ET"
+
         if t_start <= t_now <= t_end:
-            return True, "Trading Active (9:00 AM - 4:30 PM EST)"
+            return True, f"Trading Active (9:00 AM - 4:30 PM {tz})"
         elif t_now < t_start:
-            return False, f"Pre-Market (Opens {CONFIG['market_start']} EST)"
+            return False, f"Pre-Market (Opens {CONFIG['market_start']} {tz})"
         else:
             return False, "After-Hours (Market Closed)"
 
@@ -181,7 +238,14 @@ class BotDataAggregator:
                 m_data = r_metrics.json()
                 stats = m_data.get("stats", {})
                 res["online"] = True
-                res["realized_pnl"] = float(stats.get("day_realized_pnl") or stats.get("realized_pnl") or 0.0)
+                # day_realized_pnl is the session figure; realized_pnl may be
+                # lifetime. Never present lifetime as day P&L (0.0 day value
+                # must not fall through to lifetime either).
+                day_realized = stats.get("day_realized_pnl")
+                lifetime = stats.get("realized_pnl")
+                res["lifetime_realized_pnl"] = float(lifetime) if lifetime is not None else None
+                res["realized_pnl_scope"] = "day" if day_realized is not None else "lifetime_unavailable_for_day"
+                res["realized_pnl"] = float(day_realized) if day_realized is not None else 0.0
                 res["win_rate"] = float(stats.get("win_rate") or 0.0)
                 res["total_trades"] = int(stats.get("total_trades") or 0)
         except Exception:
@@ -220,7 +284,7 @@ class BotDataAggregator:
 
         now_ny = datetime.now(NY_TZ)
         self.cached_state = {
-            "timestamp": now_ny.strftime("%Y-%m-%d %H:%M:%S EST"),
+            "timestamp": now_ny.strftime("%Y-%m-%d %H:%M:%S ") + (now_ny.tzname() or "ET"),
             "market_open": is_open,
             "market_status_text": status_text,
             "total_day_pnl": total_day_pnl,
@@ -262,7 +326,7 @@ class BotDataAggregator:
             "Title": title,
             "Priority": "low",          # Silent update, never annoys with sound
             "Tags": icon,
-            "X-Click": f"http://192.168.1.176:{CONFIG['port']}",
+            "X-Click": CONFIG.get("click_url") or f"http://127.0.0.1:{CONFIG['port']}",
             "X-Clear": "pnl-live-tile"  # Ensures only 1 live card exists on lock screen
         }
 
@@ -281,7 +345,7 @@ class BotDataAggregator:
             "Priority": "min",
             "X-Clear": "pnl-live-tile"
         }
-        body = f"Session closed. Live tile will resume next trading day at {CONFIG['market_start']} EST."
+        body = f"Session closed. Live tile will resume next trading day at {CONFIG['market_start']} ET."
         try:
             url = f"{CONFIG['ntfy_server']}/{CONFIG['ntfy_topic']}"
             async with httpx.AsyncClient() as client:
@@ -296,8 +360,35 @@ aggregator = BotDataAggregator()
 # =============================================================================
 # FASTAPI APPLICATION & DASHBOARD
 # =============================================================================
-app = FastAPI(title="AlphaDesk Mobile P&L Hub")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(background_scheduler())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app = FastAPI(title="AlphaDesk Mobile P&L Hub", lifespan=lifespan)
+_cors = [o.strip() for o in os.environ.get(
+    "PNL_HUB_CORS_ORIGINS",
+    "http://127.0.0.1:8800,http://localhost:8800,http://127.0.0.1:8742,http://localhost:8742",
+).split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=_cors, allow_methods=["GET"], allow_headers=["*"])
+
+
+def _require_token(request: Request) -> None:
+    """Force-update/test-tile auth: PNL_HUB_TOKEN header/query when set;
+    mandatory (fail closed) when bound beyond loopback without a token."""
+    token = os.environ.get("PNL_HUB_TOKEN", "")
+    host = str(CONFIG.get("host", "127.0.0.1"))
+    if not token:
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise HTTPException(403, "PNL_HUB_TOKEN must be set when PNL hub is bound beyond loopback")
+        return
+    supplied = request.headers.get("x-pnl-hub-token") or request.query_params.get("token", "")
+    if not secrets.compare_digest(supplied, token):
+        raise HTTPException(401, "invalid or missing PNL hub token")
 
 @app.get("/api/pnl")
 async def get_pnl():
@@ -305,9 +396,19 @@ async def get_pnl():
     return aggregator.cached_state
 
 @app.get("/api/force-update")
-async def force_update():
+async def force_update(request: Request):
     """Trigger an immediate update & push notification."""
+    _require_token(request)
     await aggregator.update()
+    return {"status": "ok", "state": aggregator.cached_state}
+
+
+@app.get("/api/test-tile")
+async def test_tile(request: Request):
+    """Send a test live-tile notification (dashboard Test Lock Screen button)."""
+    _require_token(request)
+    await aggregator.update()
+    await aggregator.push_live_tile()
     return {"status": "ok", "state": aggregator.cached_state}
 
 # =============================================================================
@@ -350,12 +451,12 @@ async def widget_summary(sample: bool = False):
     if sample:
         return {
             "title": "🟢 TOTAL P&L: +$1,248.50 (+2.4%)",
-            "session": "● NYSE ACTIVE (09:00 - 16:30 EST)",
+            "session": "● NYSE ACTIVE (09:00 - 16:30 ET)",
             "betadesk": "🤖 Beta: +$820.00 (3 pos | 68% win)",
             "peak": "⚡ Peak: +$428.50 (2 pos | 75% win)",
             "unrealized": "Unrealized: +$398.50",
             "open_positions_count": 5,
-            "last_sync": "14:25:10 EST"
+            "last_sync": "14:25:10 ET"
         }
 
     s = aggregator.cached_state
@@ -381,7 +482,7 @@ async def widget_summary(sample: bool = False):
 # [ADDED 2026-10-24]: Dedicated Live Pixel-Perfect Widget Card UI for Android Homescreens
 # =============================================================================
 @app.get("/widget", response_class=HTMLResponse)
-async def widget_card_view(sample: bool = True):
+async def widget_card_view(sample: bool = False):
     """Pixel-perfect standalone Widget Card designed specifically for Android Homescreen Web Widgets."""
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -644,7 +745,7 @@ async def widget_card_view(sample: bool = True):
             <div class="bot-card bot-beta">
                 <div class="bot-head">
                     <span class="bot-name bot-name-beta">🤖 Betadesk</span>
-                    <span id="betaBadge" class="bot-tag bot-tag-beta">LIVE</span>
+                    <span id="betaBadge" class="bot-tag bot-tag-beta">OFFLINE</span>
                 </div>
                 <div id="betaPnl" class="bot-pnl bot-pnl-beta">+$820.00</div>
                 <div class="bot-meta">
@@ -656,7 +757,7 @@ async def widget_card_view(sample: bool = True):
             <div class="bot-card bot-peak">
                 <div class="bot-head">
                     <span class="bot-name bot-name-peak">⚡ Peak</span>
-                    <span id="peakBadge" class="bot-tag bot-tag-peak">LIVE</span>
+                    <span id="peakBadge" class="bot-tag bot-tag-peak">OFFLINE</span>
                 </div>
                 <div id="peakPnl" class="bot-pnl bot-pnl-peak">+$428.50</div>
                 <div class="bot-meta">
@@ -694,11 +795,13 @@ async def widget_card_view(sample: bool = True):
                 sText.innerText = d.market_open ? 'NYSE ACTIVE' : 'MARKET CLOSED';
                 
                 const b = d.betadesk;
+                document.getElementById('betaBadge').innerText = b.online ? 'LIVE' : 'OFFLINE';
                 document.getElementById('betaPnl').innerText = fmt(b.day_pnl);
                 document.getElementById('betaPos').innerText = b.positions_count;
                 document.getElementById('betaWin').innerText = b.win_rate + '%';
                 
                 const p = d.betadesk_peak;
+                document.getElementById('peakBadge').innerText = p.online ? 'LIVE' : 'OFFLINE';
                 document.getElementById('peakPnl').innerText = fmt(p.day_pnl);
                 document.getElementById('peakPos').innerText = p.positions_count;
                 document.getElementById('peakWin').innerText = p.win_rate + '%';
@@ -1384,7 +1487,7 @@ async def dashboard_view():
             <div class="hero-value zero" id="heroValue">$0.00</div>
             <div class="metric-badges">
                 <div class="metric-chip">
-                    <span>Realized</span>
+                    <span>Realized (day)</span>
                     <b id="realizedVal" class="zero">$0.00</b>
                 </div>
                 <div class="metric-chip">
@@ -1456,7 +1559,7 @@ async def dashboard_view():
 
         <!-- FOOTER -->
         <div class="footer">
-            <div>AlphaDesk Live Trading Stream • NYSE 9:00 AM – 4:30 PM EST</div>
+            <div>AlphaDesk Live Trading Stream • NYSE 9:00 AM – 4:30 PM ET</div>
             <a href="https://ntfy.sh/{topic}" target="_blank">🔔 Ntfy Topic: {topic}</a>
         </div>
     </div>
@@ -1575,31 +1678,35 @@ async def dashboard_view():
                                     <span class="pos-ticker">${{x.symbol}}</span>
                                     <span class="pos-source">${{x.bot}}</span>
                                 </div>
-                                <div class="pos-meta">${{x.side}} ${{x.qty}} @ ${{x.entry_price || x.cost_basis || '0'}}</div>
+                                <div class="pos-meta">${{x.side}} ${{x.qty}} @ ${{x.avg_entry_price ?? x.entry_price ?? x.cost_basis ?? '0'}}</div>
                             </div>
                             <div class="pos-right">
                                 <div class="pos-pnl-val ${{getCls(x.unrealized_pnl)}}">${{fmt(x.unrealized_pnl || 0)}}</div>
-                                <div class="pos-pct">${{x.unrealized_pnl_pct ? (x.unrealized_pnl_pct * 100).toFixed(2) + '%' : ''}}</div>
+                                <div class="pos-pct">${{x.unrealized_pnl_pct != null ? Number(x.unrealized_pnl_pct).toFixed(2) + '%' : ''}}</div>
                             </div>
                         </div>
                     `).join('');
                 }}
 
-                document.getElementById('timeSync').innerText = (d.timestamp.split(' ')[1] || 'NOW') + ' EST';
+                document.getElementById('timeSync').innerText = (d.timestamp.split(' ')[1] || 'NOW') + ' ' + (d.timestamp.split(' ')[2] || 'ET');
             }} catch (err) {{
                 document.getElementById('sessionStatus').innerText = 'OFFLINE';
             }}
         }}
 
+        function hubHeaders() {{
+            const t = new URLSearchParams(location.search).get('token') || localStorage.getItem('pnlHubToken') || '';
+            return t ? {{'X-PNL-Hub-Token': t}} : {{}};
+        }}
         async function forceRefresh() {{
-            await fetch('/api/force-update');
+            await fetch('/api/force-update', {{headers: hubHeaders()}});
             await updateData();
         }}
 
         async function triggerTestTile() {{
             const btn = event.currentTarget;
             btn.style.opacity = '0.5';
-            await fetch('/api/test-tile');
+            await fetch('/api/test-tile', {{headers: hubHeaders()}});
             setTimeout(() => {{ btn.style.opacity = '1'; }}, 1000);
         }}
 
@@ -1626,9 +1733,7 @@ async def background_scheduler():
         sleep_sec = CONFIG["poll_interval_open_sec"] if is_open else CONFIG["poll_interval_closed_sec"]
         await asyncio.sleep(sleep_sec)
 
-@app.on_event("startup")
-async def on_startup():
-    asyncio.create_task(background_scheduler())
+# Startup is handled by the lifespan handler above (on_event is deprecated).
 
 if __name__ == "__main__":
     uvicorn.run("pnl_hub:app", host=CONFIG["host"], port=CONFIG["port"], log_level="warning")

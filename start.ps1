@@ -19,7 +19,7 @@ if (-not $frontendBuilt) {
 # 3. Robust .env Parser: load all variables into the process environment
 $envFile = Join-Path $PSScriptRoot ".env"
 $bind = "127.0.0.1"
-$port = "8788"
+$port = "8742"
 
 if (Test-Path $envFile) {
     foreach ($line in Get-Content $envFile) {
@@ -32,10 +32,14 @@ if (Test-Path $envFile) {
             $key = $Matches[1].Trim()
             $val = $Matches[2].Trim()
 
-            # Strip enclosing quotes or trailing inline comments
-            if ($val -match '^["''](.*)["'']$') {
+            # Quoted: take up to the matching closing quote ('#' inside is
+            # data, trailing comment after the quote is dropped). Unquoted:
+            # strip only a whitespace-preceded inline comment.
+            if ($val -match '^"([^"]*)"') {
                 $val = $Matches[1]
-            } elseif ($val -match '^([^#]*?)\s*#.*$') {
+            } elseif ($val -match "^'([^']*)'") {
+                $val = $Matches[1]
+            } elseif ($val -match '^(.*?)\s+#.*$') {
                 $val = $Matches[1].Trim()
             }
 
@@ -44,11 +48,16 @@ if (Test-Path $envFile) {
                 [System.Environment]::SetEnvironmentVariable($key, $val, "Process")
             }
 
-            if ($key -eq "ALPHADESK_HOST" -and $val) { $bind = $val }
-            if ($key -eq "ALPHADESK_PORT" -and $val) { $port = $val }
+            # bind/port resolved from effective env below (caller wins over .env)
         }
     }
 }
+
+# Effective host/port: caller environment wins over .env, default 127.0.0.1:8742.
+$envHost = [System.Environment]::GetEnvironmentVariable("ALPHADESK_HOST", "Process")
+if ($envHost) { $bind = $envHost }
+$envPort = [System.Environment]::GetEnvironmentVariable("ALPHADESK_PORT", "Process")
+if ($envPort) { $port = $envPort }
 
 # 4. Quantitative Runtime Defaults for Feature Flags (if missing from .env)
 $defaults = [ordered]@{
@@ -100,7 +109,6 @@ $defaults = [ordered]@{
     "BOT_RELOCK_MIN"          = "5"
     "BOT_RELOCK_LOSS_MIN"     = "20"
     # =============================================================================
-    "BOT_REGIME_SLOPE"        = "1"
     "BOT_FULL_DISCOVERY"      = "1"
     "BOT_INCUBATION_MINUTES"  = "15.0"
     "BOT_TIME_STOP_MIN"       = "30.0"
@@ -108,6 +116,7 @@ $defaults = [ordered]@{
     "BOT_GREEN_FLOOR_R"       = "0.35"
     "BOT_ADAPTIVE_REENTRY"    = "1"
     "BOT_TRAIL_AFTER_PROOF"   = "1"
+    "AUTO_SYNC_SETTINGS_FROM_PRESET" = "true"
 }
 
 foreach ($k in $defaults.Keys) {
@@ -141,13 +150,13 @@ Write-Host ""
 
 # 7. Non-blocking Browser Launcher (polls socket until uvicorn binds to eliminate ERR_CONNECTION_REFUSED)
 Start-Job -ScriptBlock {
-    param($url, $p)
+    param($url, $p, $pollHost)
     $attempts = 0
     while ($attempts -lt 40) {
         Start-Sleep -Milliseconds 250
         try {
             $client = [System.Net.Sockets.TcpClient]::new()
-            $client.Connect("127.0.0.1", [int]$p)
+            $client.Connect($pollHost, [int]$p)
             $client.Close()
             Start-Process $url
             break
@@ -155,7 +164,7 @@ Start-Job -ScriptBlock {
             $attempts++
         }
     }
-} -ArgumentList $targetUrl, $port | Out-Null
+} -ArgumentList $targetUrl, $port, $browserHost | Out-Null
 
 # =============================================================================
 # [MODIFIED 2026-10-27]: Disable auto-reloading to protect live trading engine during backtests

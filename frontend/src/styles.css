@@ -10,6 +10,8 @@
   --muted: #8b95a8;
   --faint: #576175;
   --accent: #4f8cff;
+  --fg: var(--text);
+  --primary: var(--accent);
   --accent-dim: rgba(79, 140, 255, 0.12);
   /* =============================================================================
      [MODIFIED 2026-10-06]: Update green and red theme colors to match Alpha-Bot Master

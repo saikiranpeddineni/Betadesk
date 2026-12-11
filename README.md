@@ -156,7 +156,7 @@ docs/          architecture, strategies, extending, security
 ## Development
 
 ```bash
-./dev.sh          # or .\dev.ps1 — backend --reload + Vite HMR on :5173
+./dev.sh          # or .\dev.ps1 — backend :8742 --reload + Vite HMR on :5173
 ruff check backend
 ```
 

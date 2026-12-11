@@ -50,7 +50,7 @@ def test_rsi_reversion_scaleout():
         symbol="TEST",
         qty=10,
         avg_entry_price=100.0,
-        market_price=103.0,
+        market_price=103.6,
         stop_loss=98.0,
         strategy="rsi2_reversion",
     )
@@ -60,7 +60,7 @@ def test_rsi_reversion_scaleout():
     n = 75
     idx = pd.date_range("2026-09-21 13:00", periods=n, freq="1min", tz="UTC")
     closes = np.full(n, 100.0)
-    closes[-1] = 103.0
+    closes[-1] = 103.6  # 1.8R vs 2.0 risk: clears 1.75R profit gate
     rsi2s = np.full(n, 50.0)
     rsi2s[-1] = 85.0
     df = pd.DataFrame({

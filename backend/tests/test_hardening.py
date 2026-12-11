@@ -53,11 +53,11 @@ class _FakeModel:
         return self.p
 
 
-def test_pipeline_blocks_below_threshold(tmp_path):
+def test_pipeline_derisks_below_threshold(tmp_path):
     pipe = SignalPipeline(_FakeModel(p=0.1), ml_threshold=0.5)
     accepted, rejected = pipe.process("TEST", make_bars(50), [_mk_signal("momentum")], None)
-    assert not accepted
-    assert rejected and "below threshold" in rejected[0][1]
+    assert len(accepted) == 1  # ML low score derisks, never blocks
+    assert 0.30 <= accepted[0].dynamic_size_multiplier < 1.0
 
 
 def test_pipeline_conflict_resolution_picks_best_score():
@@ -139,7 +139,7 @@ def test_symbol_cooldown_escalates_on_repeat_losses(open_clock):
     assert rm.symbol_loss_streaks.get("MU", 0) == 0
 
 
-def test_entry_block_window_gates(open_clock):
+def test_entry_block_window_derisks(open_clock):
     from app.config import RiskConfig
     from app.risk.manager import RiskManager
 
@@ -150,8 +150,8 @@ def test_entry_block_window_gates(open_clock):
     sig = _mk_signal("momentum")
     d_in = rm.is_entry_permitted(sig, now=inside)
     d_out = rm.is_entry_permitted(sig, now=outside)
-    assert not d_in.approved and "blocked entry window" in d_in.reason
-    assert d_out.approved
+    assert d_in.approved and d_out.approved  # no-halt: window derisks only
+    assert rm.risk_appetite(None, sig, inside) < rm.risk_appetite(None, sig, outside)
 
 
 # --------------------------------------------------------------------------
@@ -313,4 +313,4 @@ def test_strategy_expectancy_risk_weighting(risk_config, open_clock):
     assert dec_news.approved and dec_orb.approved
     # news_breakout has 1.25x edge multiplier, orb has 0.85x
     assert dec_news.order.qty > dec_orb.order.qty
-    assert dec_news.order.qty == pytest.approx(int(dec_orb.order.qty * (1.25 / 0.85)), abs=3)
+    assert dec_news.order.qty > dec_orb.order.qty * 1.4  # learned expectancy + static weighting

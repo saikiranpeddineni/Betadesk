@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from app.core.domain import Regime, SignalAction
 from app.indicators.ta import enrich
@@ -64,7 +65,7 @@ def _breakout_df(bearish: bool = False):
 def test_orb_blocks_breakdown_far_above_daily_drift():
     """Historical bleed: shorting breakdowns in names trading way above their 20d mean."""
     # Extension guard off: this test isolates the daily-drift filter.
-    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr": 0.0})
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr": 20.0, "max_stretch_atr": 20.0})
     df = _breakout_df(bearish=True)
     event, facts = detect_event_and_facts("TEST", df)
     assert event.value == "expansion" and facts.distance_from_orb_pct < 0
@@ -87,7 +88,7 @@ def test_orb_min_risk_floor_skips_tight_stops():
 def test_orb_normal_breakout_still_fires():
     # Extension cap disabled: isolates breakout mechanics (see the dedicated
     # extension-guard test below for location policy).
-    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 0.0})
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 20.0, "max_stretch_atr": 20.0})
     df = _breakout_df()
     event, facts = detect_event_and_facts("TEST", df)
     assert event.value == "expansion"
@@ -265,10 +266,11 @@ def test_rsi2_blocks_unstabilized_dip():
     assert ok is not None and ok.action == SignalAction.ENTER_LONG
 
 
-def test_rsi2_skips_volatile_regime():
+def test_rsi2_volatile_regime_derisked_not_skipped():
     strat = Rsi2Reversion()
-    assert strat.on_bar(_rsi2_ctx(regime=Regime.VOLATILE), "TEST",
-                        _rsi2_frame(last_low=100.4, prev_low=99.0)) is None
+    sig = strat.on_bar(_rsi2_ctx(regime=Regime.VOLATILE), "TEST",
+                       _rsi2_frame(last_low=100.4, prev_low=99.0))
+    assert sig is not None  # volatile derisks in pipeline, strategy still signals
 
 
 def test_relative_strength_requires_participation():
@@ -299,9 +301,16 @@ def test_relative_strength_requires_participation():
         return Ctx(position=None, equity=100_000.0, regime=regime, now=NOW,
                    event_type=EventType.RELATIVE_LAG, facts=f2, rs_score=0.9)
 
-    assert strat.on_bar(ctx(0.2), "TEST", df) is None, "no participation -> no trade"
+    # Participation is graded, not a cliff: low vol_z derisks instead of
+    # vetoing. Long target is 1.5, so vol_z 0.2 -> 0.30 + 0.70*(0.2/1.5).
+    low = strat.on_bar(ctx(0.2), "TEST", df)
+    assert low is not None and low.action == SignalAction.ENTER_LONG
+    assert low.dynamic_size_multiplier == pytest.approx(0.30 + 0.70 * (0.2 / 1.5), abs=1e-3)
     sig = strat.on_bar(ctx(2.0), "TEST", df)
     assert sig is not None and sig.action == SignalAction.ENTER_LONG
+    assert sig.dynamic_size_multiplier == pytest.approx(1.0)
+    assert low.dynamic_size_multiplier < sig.dynamic_size_multiplier
+    assert low.confidence < sig.confidence
 
 
 def test_news_breakout_respects_start_time():

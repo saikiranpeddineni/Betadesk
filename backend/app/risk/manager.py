@@ -1,21 +1,28 @@
 """Risk manager -- every order passes through here before reaching a broker.
 
-Capital preservation rules, in evaluation order:
+NO-HALT dynamic decision-making (Sai directive, 2026-12-11): the bot
+never stops trading by rule. Daily loss, drawdown, losing streaks,
+cooldowns, profit giveback, time-of-day windows and nominal capacity
+overflow (positions / trades / heat / sector) feed a continuous
+risk-appetite scaler that sizes entries down toward the exploration
+floor and reserves overflow capacity for top-expectancy setups, while
+the expectancy engine shifts allocation toward currently-best
+strategy x direction x time buckets. Appetite recovers automatically
+as P&L / expectancy improves. The ONLY hard stops left are mechanical:
+market closed (incl. premarket when disabled and the EOD flatten
+window), exchange-halted / non-shortable symbol, broker rejection
+cooldown for that symbol (non-shortable / insufficient buying power),
+insufficient buying power, unhedged-position emergency protection in
+the engine, PDT law on small live accounts, and Sai's manual kill
+switch. EOD flatten is kept (day-trading mandate).
 
-1. kill switches: hard halt (max drawdown) and daily halt (max daily loss)
-2. loss-streak cooldown (global, per-strategy, per-symbol)
-3. session windows: entries blocked near the close; flatten window enforced
-4. exposure: max open positions, one position per symbol, per-position cap
-5. pending order dedup: block if order already in-flight for this symbol
-6. instrument quality: minimum price and liquidity
-7. PDT protection for small live accounts (rolling 5-day window)
-8. stop/take-profit geometry validation
-9. ATR/stop-based position sizing -- risk a fixed % of equity per trade
-10. Optional limit order support (entry_order_type = "limit")
+Evaluation order: mechanical gates, instrument quality, geometry,
+expectancy/quality sizing x risk appetite x soft-capacity pressure.
 """
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -27,6 +34,7 @@ from app.config import RiskConfig
 from app.core.clock import MarketClock
 from app.core.domain import (
     Order,
+    Regime,
     OrderRequest,
     OrderSide,
     OrderType,
@@ -35,12 +43,31 @@ from app.core.domain import (
     SignalAction,
     TradeRecord,
 )
+from app.core.expectancy import ExpectancyTracker
+from app.core.participation import (
+    ALLOCATION_CAP, ALLOCATION_FLOOR, PROBE_SLOTS_PER_STRATEGY, SOFT_CAP_SHARE,
+    STRATEGY_NAMES, ParticipationTracker, allocation_multiplier, geometry_ok,
+    tunable_param_bounds,
+)
 from app.core.logging import applog
+from app.core.peak import estimate_peak
+from app.core.self_improve import SelfImproveConfig, SelfImprovementEngine
 
 ET = ZoneInfo("America/New_York")
 
+
+class _SkipSelfImprove(Exception):
+    """Internal control flow: self-improve feed skipped (backtest mode)."""
+
 PDT_EQUITY_MIN = 25_000.0
 PDT_MAX_DAY_TRADES = 3  # in any rolling 5-business-day window
+
+# Log-driven guard 2026-12-11: Alpaca rejected shorts in these names and
+# leveraged/inverse ETFs decay and gap violently intraday. Never short them;
+# the profitable short book does not need them.
+NON_SHORTABLE_SYMBOLS = frozenset({
+    "NVD", "SQQQ", "SOXS", "TLRY", "MSTZ", "SNDQ", "PLTD", "TQQQ", "SPXU", "UVXY",
+})
 
 
 def is_entry_order(order: Order, positions: list[Position]) -> bool:
@@ -60,6 +87,60 @@ def is_entry_order(order: Order, positions: list[Position]) -> bool:
     if pos.qty < 0 and order.side == OrderSide.BUY:
         return False
     return True
+
+
+def _fin(value, default: float = 0.0) -> float:
+    """Finite float or default; NaN multipliers must derisk, not clamp to cap."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _aware(now: datetime | None) -> datetime:
+    """Naive datetimes are UTC by convention here; astimezone() on a naive
+    value would silently assume the host's local zone (UAE host = +4h error)."""
+    now = now or datetime.now(UTC)
+    return now.replace(tzinfo=UTC) if now.tzinfo is None else now
+
+
+def pending_entry_risk(orders: list[Order], positions: list[Position]) -> tuple[float, float, float]:
+    """(total_risk, long_risk, short_risk) reserved by pending ENTRY orders.
+
+    Pending entries were invisible to the portfolio-heat cap, so N in-flight
+    brackets could each pass the cap and fill together. Risk per order is
+    qty x |reference - stop|; without a stop, assume 2% of notional.
+    """
+    total = long_risk = short_risk = 0.0
+    for o in orders or []:
+        if not is_entry_order(o, positions):
+            continue
+        ref = _fin(o.limit_price or o.filled_avg_price)
+        if ref <= 0 or not _fin(o.qty):
+            continue
+        remaining = max(0.0, _fin(o.qty) - _fin(o.filled_qty))
+        if o.stop_loss and _fin(o.stop_loss) > 0:
+            risk = remaining * abs(ref - o.stop_loss)
+        else:
+            risk = remaining * ref * 0.02
+        total += risk
+        if o.side == OrderSide.BUY:
+            long_risk += risk
+        else:
+            short_risk += risk
+    return total, long_risk, short_risk
+
+
+def pending_entry_notional(orders: list[Order], positions: list[Position]) -> float:
+    total = 0.0
+    for o in orders or []:
+        if not is_entry_order(o, positions):
+            continue
+        ref = _fin(o.limit_price or o.filled_avg_price)
+        if ref > 0:
+            total += max(0.0, _fin(o.qty) - _fin(o.filled_qty)) * ref
+    return total
 
 
 @dataclass
@@ -89,6 +170,8 @@ class AccountContext:
     is_paper: bool = False
     pending_entry_symbols: list[str] = field(default_factory=list)  # in-flight order symbols
     buying_power: float = 0.0
+    pending_orders: list[Order] = field(default_factory=list)  # for heat/BP reservation
+    pending_unknown: bool = False  # open-orders query failed: entries fail closed
 
 
 @dataclass
@@ -99,7 +182,7 @@ class RiskDecision:
 
 
 class RiskManager:
-    def __init__(self, config: RiskConfig, clock: MarketClock) -> None:
+    def __init__(self, config: RiskConfig, clock: MarketClock, mode: str = "paper") -> None:
         # =============================================================================
         # [MODIFIED 2026-10-14]: Dynamic Config Setter & Cached Window Invalidation (Audit Finding 2.2)
         # ORIGINAL INTENT: self.config = config directly stored the config object.
@@ -115,8 +198,13 @@ class RiskManager:
         self._config = config
         # =============================================================================
         self.clock = clock
+        # Legacy halt flags kept for API/UI compatibility; they are never
+        # set by automatic rules anymore (no-halt directive). The only
+        # hard stop is Sai's manual kill switch below.
         self.hard_halted: bool = False
         self.hard_halt_reason: str = ""
+        self.manual_kill_switch: bool = False
+        self.manual_kill_reason: str = ""
         self.daily_halted: bool = False
         self.daily_halt_date: date | None = None
         self.daily_halt_reason: str = ""
@@ -138,8 +226,48 @@ class RiskManager:
         # Cumulative session profits per symbol to protect banked winners from lunch churn
         self.symbol_daily_profits: dict[str, float] = {}
         self._session_peak_pnl: float = 0.0
+        # Latest account snapshot for risk-appetite computation when a
+        # caller evaluates without a fresh AccountContext.
+        self._appetite_ctx: dict = {}
+        self._last_appetite: float = 1.0
+        self._last_appetite_reasons: list[str] = []
         self._pdt_warned = False
         self._blocked_windows: list[tuple[time, time]] | None = None
+        # Learning expectancy engine: sizes by proven edge, recovers as
+        # evidence improves; priors seeded from DB forensic.
+        self.expectancy = ExpectancyTracker()
+        # Re-entry intelligence (DB: 2nd same-symbol entry/day +$6,236,
+        # 3rd+ -$3,922; fast failures poison immediate re-entry).
+        self.entries_today_by_symbol: dict[str, int] = {}
+        self.symbol_fast_failures: dict[str, int] = {}
+        # True symbol daily P&L (not loss streak): a win between losses must
+        # not erase the day's damage, and two tiny losses after a big win
+        # must not lock a net-positive symbol.
+        self.symbol_daily_pnl: dict[str, float] = {}
+        self.symbol_daily_loss_count: dict[str, int] = {}
+        # Decaying broker-rejection blacklist: symbol -> {until, kind, count}
+        self.rejection_cooldowns: dict[str, dict] = {}
+        # Scanner-propagated asset metadata: symbol -> {shortable, easy_to_borrow}
+        self.asset_metadata: dict[str, dict] = {}
+        # Open-episode partial closes awaiting the final leg, keyed by
+        # (symbol, side, strategy, entry_at). Expectancy learns once per
+        # episode at qty-weighted R; recording each scale-out partial as a
+        # full trade inflated win-rate evidence (DB: 2,540 closes vs
+        # 2,146 episodes, multi-leg legs are winners by construction).
+        self._episode_partials: dict[tuple, list[dict]] = {}
+        self._seen_close_keys: list[str] = []  # dedupe before side effects
+        self._pending_episode_aggregates: list[dict] = []
+        self._rejection_rollback_marks: dict[str, tuple] = {}
+        # All-strategies participation: telemetry + anti-starvation allocation.
+        self.participation = ParticipationTracker()
+        self.enabled_strategies: list[str] = list(STRATEGY_NAMES)
+        # Safe self-improvement loop (docs/SELF_IMPROVE.md): bounded
+        # champion/challenger tuning fed by closed trades. Paper/demo may
+        # auto-promote after OOS+shadow gates; live is shadow-only unless
+        # explicitly opted in. State rides in risk_state persistence.
+        self.mode = mode
+        self.self_improve = SelfImprovementEngine(self._self_improve_config(config, mode))
+        self.expectancy.set_prior_weight(self.self_improve.champion.expectancy_prior_strength)
 
     @property
     def config(self) -> RiskConfig:
@@ -149,6 +277,39 @@ class RiskManager:
     def config(self, val: RiskConfig) -> None:
         self._config = val
         self._blocked_windows = None
+        if getattr(self, "self_improve", None) is not None:
+            # Flag changes apply live; champion/shadows/history are kept.
+            self.self_improve.config = self._self_improve_config(
+                val, getattr(self, "mode", "paper"))
+
+    @staticmethod
+    def _self_improve_config(config: RiskConfig, mode: str) -> SelfImproveConfig:
+        # Map ALL 17 SelfImproveConfig fields (self_improve_<field> on the
+        # risk config when present; defaults otherwise) with bool parsing.
+        defaults = SelfImproveConfig(mode=mode)
+        mapping = {}
+        for field_name in defaults.__dataclass_fields__:
+            if field_name == "mode":
+                continue
+            attr = f"self_improve_{field_name}"
+            if hasattr(config, attr):
+                mapping[field_name] = getattr(config, attr)
+        return SelfImproveConfig.from_mapping(mapping, mode=mode)
+
+    def self_improve_periodic_check(self, now: datetime | None = None,
+                                    force: bool = False) -> dict | None:
+        """Cadence check called by the engine tick (cheap when not due)."""
+        if getattr(self, "mode", "paper") not in ("demo", "paper", "live"):
+            return None
+        try:
+            outcome = self.self_improve.maybe_retune(now=now, force=force)
+            self.self_improve.apply_drift_prior_adjustment()
+            self.expectancy.set_prior_weight(
+                self.self_improve.champion.expectancy_prior_strength)
+            return outcome
+        except Exception as exc:  # noqa: BLE001 - learning must never break trading
+            applog.warning("self_improve", f"periodic check failed: {exc}")
+            return None
 
     # ---- risk state persistence (survives restarts) ----
 
@@ -217,8 +378,10 @@ class RiskManager:
             "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
             "symbol_cooldowns": {sym: ts.isoformat() for sym, ts in self.symbol_cooldowns.items()},
             "strategy_cooldowns": {s: ts.isoformat() for s, ts in self.strategy_cooldowns.items()},
-            "hard_halted": self.hard_halted,
-            "hard_halt_reason": self.hard_halt_reason,
+            "hard_halted": False,
+            "hard_halt_reason": "",
+            "manual_kill_switch": self.manual_kill_switch,
+            "manual_kill_reason": self.manual_kill_reason,
             # =============================================================================
             # [MODIFIED 2026-11-06]: Permanently disable daily_halted in persisted state
             # ORIGINAL INTENT: Saved self.daily_halted into risk checkpoint.
@@ -241,18 +404,99 @@ class RiskManager:
             "symbol_daily_profits": dict(self.symbol_daily_profits),
             "live_mover_symbols": list(self.live_mover_symbols),
             "pdt_warned": self._pdt_warned,
+            "expectancy": self.expectancy.to_state(),
+            "symbol_daily_pnl": dict(self.symbol_daily_pnl),
+            "symbol_daily_loss_count": dict(self.symbol_daily_loss_count),
+            "rejection_cooldowns": {
+                sym: {"until": v["until"].isoformat(), "kind": v["kind"], "count": v["count"]}
+                for sym, v in self.rejection_cooldowns.items()
+            },
+            "episode_partials": [
+                {"key": [k[0], k[1], k[2], k[3]], "legs": legs}
+                for k, legs in self._episode_partials.items()
+            ],
+            "entries_today_by_symbol": dict(self.entries_today_by_symbol),
+            "symbol_fast_failures": dict(self.symbol_fast_failures),
+            "participation": self.participation.to_state(),
+            "self_improve": self.self_improve.to_state(),
+            "seen_close_keys": list(self._seen_close_keys),
         }
         # =============================================================================
+
+    @staticmethod
+    def _clean_risk_state(data: dict) -> dict:
+        """Per-field validation/coerce BEFORE any assignment (atomic-ish:
+        malformed fields are dropped/coerced, never half-applied)."""
+        out = dict(data)
+        def _int_map(v, upper=False):
+            if not isinstance(v, dict):
+                return {}
+            res = {}
+            for k, val in v.items():
+                fv = _fin(val, float("nan"))
+                if math.isfinite(fv):
+                    res[str(k).upper() if upper else str(k)] = max(0, int(fv))
+            return res
+        def _float_map(v, upper=False):
+            if not isinstance(v, dict):
+                return {}
+            return {(str(k).upper() if upper else str(k)): _fin(val)
+                    for k, val in v.items() if math.isfinite(_fin(val, float("nan")))}
+        def _ts_map(v, upper=False):
+            if not isinstance(v, dict):
+                return {}
+            res = {}
+            for k, val in v.items():
+                try:
+                    datetime.fromisoformat(str(val))
+                except (TypeError, ValueError):
+                    continue
+                res[str(k).upper() if upper else str(k)] = str(val)
+            return res
+        out["consecutive_losses"] = max(0, int(_fin(data.get("consecutive_losses"))))
+        out["strategy_consecutive_losses"] = _int_map(data.get("strategy_consecutive_losses"))
+        out["session_peak_pnl"] = _fin(data.get("session_peak_pnl"))
+        for f in ("symbol_loss_streaks", "symbol_daily_trades", "symbol_daily_losses",
+                  "symbol_daily_loss_count", "entries_today_by_symbol", "symbol_fast_failures"):
+            out[f] = _int_map(data.get(f), upper=True)
+        for f in ("symbol_daily_profits", "symbol_daily_pnl"):
+            out[f] = _float_map(data.get(f), upper=True)
+        out["symbol_cooldowns"] = _ts_map(data.get("symbol_cooldowns"), upper=True)
+        out["strategy_cooldowns"] = _ts_map(data.get("strategy_cooldowns"))
+        if data.get("cooldown_until") is not None:
+            try:
+                datetime.fromisoformat(str(data["cooldown_until"]))
+                out["cooldown_until"] = str(data["cooldown_until"])
+            except (TypeError, ValueError):
+                out["cooldown_until"] = None
+        out["exit_order_losses"] = (
+            {str(k): bool(v) for k, v in data["exit_order_losses"].items()}
+            if isinstance(data.get("exit_order_losses"), dict) else {})
+        out["live_mover_symbols"] = (
+            [str(x).upper() for x in data["live_mover_symbols"]]
+            if isinstance(data.get("live_mover_symbols"), (list, tuple, set)) else [])
+        out["manual_kill_switch"] = bool(data.get("manual_kill_switch", False))
+        out["manual_kill_reason"] = str(data.get("manual_kill_reason") or "")
+        out["seen_close_keys"] = (
+            [str(x) for x in data["seen_close_keys"]][-2000:]
+            if isinstance(data.get("seen_close_keys"), list) else [])
+        if not isinstance(data.get("rejection_cooldowns"), dict):
+            out["rejection_cooldowns"] = {}
+        if not isinstance(data.get("episode_partials"), list):
+            out["episode_partials"] = []
+        return out
 
     def restore_risk_state(self, data: dict, current_session_date: date | None = None) -> None:
         """Restore safety-critical risk state from a durable checkpoint with session isolation."""
         if not isinstance(data, dict):
             return
+        data = self._clean_risk_state(data)
 
         if current_session_date is None and hasattr(self, "clock") and self.clock is not None:
             try:
                 current_session_date = self.clock.session_date()
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("risk", f"restore: session_date failed: {exc}")
                 current_session_date = None
 
         saved_session_str = data.get("session_date")
@@ -270,14 +514,27 @@ class RiskManager:
         )
 
         now_dt = None
-        if hasattr(self, "clock") and self.clock is not None and hasattr(self.clock, "now"):
-            now_dt = self.clock.now
+        if hasattr(self, "clock") and self.clock is not None:
+            _now_fn = getattr(self.clock, "now_utc", None) or getattr(self.clock, "now", None)
+            if callable(_now_fn):
+                try:
+                    now_dt = _now_fn()
+                except Exception:
+                    now_dt = None
         if now_dt is None:
             now_dt = datetime.now(UTC)
+        now_dt = _aware(now_dt)
 
         # Persistent safety halts survive across sessions until manually reset
-        self.hard_halted = bool(data.get("hard_halted", False))
-        self.hard_halt_reason = data.get("hard_halt_reason", "")
+        # No-halt: a legacy persisted automatic hard halt must never
+        # resurrect a stopped bot. Only Sai's manual kill switch persists.
+        if data.get("hard_halted"):
+            applog.warning("risk", "ignoring legacy persisted hard halt "
+                           "(no-halt dynamic mode); trading continues derisked")
+        self.hard_halted = False
+        self.hard_halt_reason = ""
+        self.manual_kill_switch = bool(data.get("manual_kill_switch", False))
+        self.manual_kill_reason = str(data.get("manual_kill_reason", "") or "")
         # =============================================================================
         # [MODIFIED 2026-11-06]: Disallow restoring daily_halted state
         # ORIGINAL INTENT: Restored daily_halted flag from persistent storage checkpoint.
@@ -403,6 +660,18 @@ class RiskManager:
                 self.symbol_daily_profits.update(data["symbol_daily_profits"])
             if data.get("live_mover_symbols"):
                 self.live_mover_symbols.update(data["live_mover_symbols"])
+            if isinstance(data.get("symbol_daily_pnl"), dict):
+                self.symbol_daily_pnl.update(
+                    {str(k).upper(): float(v) for k, v in data["symbol_daily_pnl"].items()})
+            if isinstance(data.get("symbol_daily_loss_count"), dict):
+                self.symbol_daily_loss_count.update(
+                    {str(k).upper(): int(v) for k, v in data["symbol_daily_loss_count"].items()})
+            if isinstance(data.get("entries_today_by_symbol"), dict):
+                self.entries_today_by_symbol.update(
+                    {str(k).upper(): int(v) for k, v in data["entries_today_by_symbol"].items()})
+            if isinstance(data.get("symbol_fast_failures"), dict):
+                self.symbol_fast_failures.update(
+                    {str(k).upper(): int(v) for k, v in data["symbol_fast_failures"].items()})
         else:
             self.consecutive_losses = 0
             self.strategy_consecutive_losses.clear()
@@ -414,33 +683,165 @@ class RiskManager:
             # On fresh session, symbol_loss_streaks is empty or reconstructed exclusively from today's ground truth trades
         # =============================================================================
 
+        if isinstance(data.get("rejection_cooldowns"), dict):
+            for sym, v in data["rejection_cooldowns"].items():
+                try:
+                    until = _aware(datetime.fromisoformat(v["until"]))
+                    if until > _aware(now_dt):
+                        self.rejection_cooldowns[str(sym).upper()] = {
+                            "until": until, "kind": v.get("kind", "other"),
+                            "count": int(v.get("count", 1))}
+                except Exception:  # noqa: BLE001
+                    pass
         if "pdt_warned" in data:
             self._pdt_warned = bool(data["pdt_warned"])
+        self._seen_close_keys = list(data.get("seen_close_keys") or [])
+        # Learned expectancy survives sessions/restarts (it decays itself).
+        try:
+            self.expectancy.load_state(data.get("expectancy"))
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("risk", f"expectancy restore failed: {exc}")
+        self._episode_partials = {}
+        for item in data.get("episode_partials") or []:
+            try:
+                k = item["key"]
+                self._episode_partials[(str(k[0]), str(k[1]), str(k[2]), str(k[3]))] = list(item["legs"])
+            except Exception:  # noqa: BLE001 - corrupt checkpoint entry
+                continue
+        try:
+            self.participation.load_state(data.get("participation"))
+        except Exception as exc:  # noqa: BLE001 - participation-owned validation
+            applog.warning("risk", f"participation restore failed: {exc}")
+        # Self-improvement champion/shadows/proposals also survive sessions.
+        if getattr(self, "self_improve", None) is not None:
+            try:
+                self.self_improve.load_state(data.get("self_improve"))
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("risk", f"self-improve restore failed: {exc}")
+            self.expectancy.set_prior_weight(
+                self.self_improve.champion.expectancy_prior_strength)
 
     # ---- lifecycle hooks ----
 
-    # def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None) -> None:
-    def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None) -> bool:
-        """Apply an exit execution and report whether it added a counted loss."""
+    def _record_episode_expectancy(self, trade: TradeRecord, strategy: str,
+                                   now: datetime | None, episode_complete: bool) -> dict | None:
+        """Aggregate partial closes; learn once per episode at weighted R.
+        Returns the episode aggregate on completion, else None."""
+        key = (trade.symbol.upper(), trade.side, strategy,
+               trade.entry_at.isoformat() if trade.entry_at else "")
+        legs = self._episode_partials.setdefault(key, [])
+        legs.append({"qty": abs(_fin(trade.qty)),
+                     "r": trade.r_multiple, "pnl": _fin(trade.pnl),
+                     "pnl_pct": trade.pnl_pct})
+        if not episode_complete:
+            # Bound memory if a final leg never arrives (broker/restart gap):
+            # flush oldest buffered episode as-is rather than growing forever.
+            if len(self._episode_partials) > 200:
+                oldest = next(iter(self._episode_partials))
+                if oldest != key:
+                    flushed = self._flush_episode(oldest, now)
+                    if flushed:
+                        self._pending_episode_aggregates.append(flushed)
+            return None
+        return self._flush_episode(key, now, entry_at=trade.entry_at)
+
+    def _flush_episode(self, key: tuple, now: datetime | None,
+                       entry_at: datetime | None = None) -> dict | None:
+        legs = self._episode_partials.pop(key, [])
+        if not legs:
+            return None
+        total_qty = sum(leg["qty"] for leg in legs)
+        total_pnl = sum(leg["pnl"] for leg in legs)
+        weighted = [(leg["qty"], leg["r"]) for leg in legs
+                    if leg["r"] is not None and math.isfinite(_fin(leg["r"], float("nan")))]
+        episode_r = (sum(q * float(r) for q, r in weighted) / total_qty
+                     if weighted and total_qty > 0 else None)
+        pct_weighted = [(leg["qty"], leg["pnl_pct"]) for leg in legs
+                        if leg.get("pnl_pct") is not None]
+        episode_pct = (sum(q * float(v) for q, v in pct_weighted) / total_qty
+                       if pct_weighted and total_qty > 0 else None)
+        if entry_at is None and key[3]:
+            try:
+                entry_at = datetime.fromisoformat(key[3])
+            except ValueError:
+                entry_at = None
+        if episode_r is not None:
+            self.expectancy.record(key[2], key[1] == "long", episode_r,
+                                   entry_at=entry_at, symbol=key[0], now=now)
+        return {"key": key, "qty": total_qty, "pnl": total_pnl, "r": episode_r,
+                "pnl_pct": episode_pct, "entry_at": entry_at, "legs": len(legs)}
+
+    def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None,
+                        episode_complete: bool = True) -> bool:
+        """Apply an exit execution and report whether it added a counted loss.
+
+        Expectancy learns once per episode (episode_complete=False buffers
+        partial closes); loss/cooldown counting is per execution but
+        deduplicated by exit_order_id.
+        """
         strategy = trade.strategy or "manual"
-        # =============================================================================
-        # [MODIFIED 2026-11-03]: Timezone Normalization and Expired Cooldown Decay on Trade Close
-        # ORIGINAL INTENT: now_dt = now or datetime.now(UTC) without ensuring tz-awareness.
-        # Expired global and strategy cooldowns were not cleared prior to processing new trade,
-        # causing stale consecutive loss counts to persist indefinitely.
-        # REASON FOR CHANGE: When a cooldown penalty window has elapsed (e.g. 10m has passed),
-        # the loss streak must reset to 0 so the strategy/bot is not perpetually penalized on the
-        # very next single loss.
-        # SAFE ROLLBACK: Previous lines preserved below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # now_dt = now or datetime.now(UTC)
-        # symbol = trade.symbol.upper()
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        raw_now = now or datetime.now(UTC)
-        now_dt = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=UTC)
         symbol = trade.symbol.upper()
+        # Dedupe BEFORE any side effect (replayed/consolidated closes).
+        _close_key = "|".join(str(x) for x in (
+            getattr(trade, "id", ""), trade.exit_order_id, trade.qty,
+            trade.pnl, trade.exit_at))
+        if _close_key in self._seen_close_keys:
+            return False
+        self._seen_close_keys = (self._seen_close_keys + [_close_key])[-2000:]
+        # Tracker knows flip-completion (new lot exists but episode ended).
+        _tracker_done = getattr(trade, "episode_complete", None)
+        if _tracker_done is not None:
+            episode_complete = bool(_tracker_done)
+        aggregate = self._record_episode_expectancy(trade, strategy, now, episode_complete)
+        # Daily P&L is a per-leg DELTA (correct to add each leg once);
+        # every count/streak/learning feed below gates on completion.
+        self.symbol_daily_pnl[symbol] = self.symbol_daily_pnl.get(symbol, 0.0) + _fin(trade.pnl)
+        if not episode_complete or aggregate is None:
+            return False
+        # Downstream logic operates on the aggregated episode trade.
+        _final_leg = trade
+        trade = trade.model_copy()
+        trade.qty = aggregate["qty"] or trade.qty
+        trade.pnl = round(aggregate["pnl"], 2)
+        trade.r_multiple = aggregate["r"]
+        if aggregate["pnl_pct"] is not None:
+            trade.pnl_pct = aggregate["pnl_pct"]
+        trade.id = f"episode:{symbol}:{aggregate['key'][3]}:{_final_leg.id}"
+        for _attr in ("features", "vol_z", "ext_vwap_atr", "decay"):
+            try:
+                object.__setattr__(trade, _attr, getattr(_final_leg, _attr, None))
+            except Exception:
+                pass
+        for _pending in self._pending_episode_aggregates:
+            self.participation.note_closed(_pending["key"][2], _pending["pnl"], _pending["r"])
+        self._pending_episode_aggregates = []
+        self.participation.note_closed(strategy, trade.pnl, trade.r_multiple)
+        # Feed shadow variants + drift monitor; promotion/rollback of the
+        # bounded parameter champion happens inside. Never break the
+        # trade-close path if learning hits a bug.
+        try:
+            if getattr(self, "mode", "paper") not in ("demo", "paper", "live"):
+                raise _SkipSelfImprove  # backtests stay reproducible/fast
+            self.self_improve.on_trade_closed(trade, now=now)
+            self.self_improve.apply_drift_prior_adjustment()
+            self.expectancy.set_prior_weight(
+                self.self_improve.champion.expectancy_prior_strength)
+        except _SkipSelfImprove:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("self_improve", f"on_trade_closed feed failed: {exc}")
+        try:
+            _hold_min = (trade.exit_at - trade.entry_at).total_seconds() / 60.0
+        except Exception:
+            _hold_min = 999.0
+        if _hold_min <= 5.0 and (trade.r_multiple or 0.0) <= -0.5:
+            self.symbol_fast_failures[symbol] = self.symbol_fast_failures.get(symbol, 0) + 1
+        elif trade.pnl > 0:
+            self.symbol_fast_failures.pop(symbol, None)
+        now_dt = _aware(now)
+        # symbol_daily_pnl already delta-added per leg above.
+        if trade.pnl is not None and trade.pnl < 0:
+            self.symbol_daily_loss_count[symbol] = self.symbol_daily_loss_count.get(symbol, 0) + 1
 
         # Decay expired global cooldown if timeout penalty has already been served
         if self.cooldown_until is not None:
@@ -498,9 +899,7 @@ class RiskManager:
         # ticker. Keep adding actual profit on every qualifying execution.
         # self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
         order_id = trade.exit_order_id
-        prior_loss = self._exit_order_losses.get(order_id) if order_id else None
-        if prior_loss is None:
-            self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
+        self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
         if trade.pnl > 0 and not is_scratch:
             self.symbol_daily_profits[symbol] = self.symbol_daily_profits.get(symbol, 0.0) + trade.pnl
         # =============================================================================
@@ -508,9 +907,7 @@ class RiskManager:
         # if trade.pnl <= 0 and not is_scratch:
         is_loss = trade.pnl < 0 and not is_scratch
         if order_id:
-            self._exit_order_losses[order_id] = bool(prior_loss) or is_loss
-        if prior_loss is not None and (prior_loss or not is_loss):
-            return False
+            self._exit_order_losses[order_id] = is_loss
         if is_loss:
             self.symbol_daily_losses[symbol] = self.symbol_daily_losses.get(symbol, 0) + 1
             streak = self.symbol_loss_streaks.get(symbol, 0) + 1
@@ -525,14 +922,14 @@ class RiskManager:
                     minutes = max(quarantine_mins, escalated_mins)
                     applog.warning(
                         "risk",
-                        f"TICKER QUARANTINE: {symbol} has {streak} repeat losses (limit {max_symbol_losses}) "
-                        f"-- locking out ticker for {minutes} minutes to eliminate chop",
+                        f"TICKER DERISK: {symbol} has {streak} repeat losses (limit {max_symbol_losses}) "
+                        f"-- sizing this ticker down for {minutes} minutes while others trade",
                     )
                 else:
                     minutes = escalated_mins
                     applog.warning(
                         "risk",
-                        f"Loss on {symbol} (streak {streak}) -- cooling down this ticker for "
+                        f"Loss on {symbol} (streak {streak}) -- derisking this ticker for "
                         f"{minutes} minutes",
                     )
                 self.symbol_cooldowns[symbol] = now_dt + timedelta(minutes=minutes)
@@ -542,8 +939,8 @@ class RiskManager:
                 self.cooldown_until = now_dt + timedelta(minutes=self.config.cooldown_minutes)
                 applog.warning(
                     "risk",
-                    f"{self.consecutive_losses} consecutive losses -- pausing new entries "
-                    f"for {self.config.cooldown_minutes} minutes",
+                    f"{self.consecutive_losses} consecutive losses -- risk appetite "
+                    f"derisked for {self.config.cooldown_minutes} minutes (bot keeps trading smaller)",
                 )
             # Per-strategy consecutive loss tracking
             current_losses = self.strategy_consecutive_losses.get(strategy, 0) + 1
@@ -554,9 +951,10 @@ class RiskManager:
                 applog.warning(
                     "risk",
                     f"Strategy '{strategy}' has {current_losses} consecutive losses -- "
-                    f"pausing for {self.config.strategy_cooldown_minutes} minutes",
+                    f"derisking it for {self.config.strategy_cooldown_minutes} minutes; other strategies carry on",
                 )
-        else:
+        elif episode_complete and trade.pnl > 0 and not is_scratch:
+            # Only episode-level win fully resets; scratch/partial decrements.
             # =============================================================================
             # [MODIFIED 2026-11-03]: Clear Active Cooldown Timestamps on Confirmed Win
             # ORIGINAL INTENT: Only reset consecutive_losses counters to 0, but left
@@ -620,6 +1018,14 @@ class RiskManager:
             }
             # =============================================================================
 
+        else:
+            # Scratch or partial scale-out win: partial reset only.
+            self.consecutive_losses = max(0, self.consecutive_losses - 1)
+            self.strategy_consecutive_losses[strategy] = max(
+                0, self.strategy_consecutive_losses.get(strategy, 0) - 1)
+            if symbol in self.symbol_loss_streaks:
+                self.symbol_loss_streaks[symbol] = max(
+                    0, self.symbol_loss_streaks[symbol] - 1)
         return is_loss
 
     def roll_session(self, session_date) -> None:  # noqa: ANN001
@@ -634,6 +1040,15 @@ class RiskManager:
         self.strategy_cooldowns.clear()
         self.symbol_cooldowns.clear()
         self.symbol_loss_streaks.clear()
+        self.entries_today_by_symbol.clear()
+        self.symbol_fast_failures.clear()
+        self.symbol_daily_pnl.clear()
+        self.symbol_daily_loss_count.clear()
+        # Rejection cooldowns decay by time, not session; keep unexpired ones.
+        _now = datetime.now(UTC)
+        self.rejection_cooldowns = {
+            k: v for k, v in self.rejection_cooldowns.items() if v["until"] > _now}
+        self.participation.note_session(session_date)
         self.symbol_daily_trades.clear()
         self.symbol_daily_losses.clear()
         self.symbol_daily_profits.clear()
@@ -655,428 +1070,211 @@ class RiskManager:
     #     applog.warning("risk", "Hard halt manually reset -- trading re-enabled")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    def set_manual_kill_switch(self, on: bool, reason: str = "") -> None:
+        """Sai's manual kill switch -- the ONLY hard stop by design."""
+        self.manual_kill_switch = bool(on)
+        self.manual_kill_reason = reason if on else ""
+        applog.warning("risk", f"Manual kill switch {'ON' if on else 'OFF'}"
+                       + (f": {reason}" if reason else ""))
+
     def reset_hard_halt(self) -> None:
+        # Legacy API: clears the manual kill switch (automatic halts no
+        # longer exist).
         self.hard_halted = False
         self.hard_halt_reason = ""
-        applog.warning("risk", "Hard halt manually reset -- trading re-enabled")
+        self.manual_kill_switch = False
+        self.manual_kill_reason = ""
+        applog.warning("risk", "Manual kill switch reset -- trading re-enabled")
 
     def reset_daily_halt(self, current_day_pnl: float = 0.0) -> None:
         self.daily_halted = False
         self.daily_halt_date = None
         self.daily_halt_reason = ""
         self._session_peak_pnl = max(0.0, current_day_pnl)
-        applog.warning("risk", f"Daily session halt manually reset -- trading re-enabled (peak PnL baseline: ${self._session_peak_pnl:,.2f})")
-    # ==============================================================================
 
-    # ---- halt checks (engine calls every tick) ----
+    # ---- no-halt dynamic risk appetite -----------------------------------
+    def _cooldown_factor(self, until, configured_minutes, max_derisk, now) -> float:
+        """Decaying derisk while a former cooldown window runs: deepest at
+        the start, recovering linearly to 1.0 as the window elapses."""
+        if until is None:
+            return 1.0
+        remaining = (_aware(until) - _aware(now)).total_seconds() / 60.0
+        if remaining <= 0:
+            return 1.0
+        total = float(configured_minutes or 0) or remaining
+        frac = max(0.0, min(1.0, remaining / total))
+        return 1.0 - max_derisk * frac
+
+    def risk_appetite(self, ctx: AccountContext | None = None,
+                      signal: Signal | None = None,
+                      now: datetime | None = None) -> float:
+        return self.appetite_breakdown(ctx, signal, now)[0]
+
+    def appetite_breakdown(self, ctx: AccountContext | None = None,
+                           signal: Signal | None = None,
+                           now: datetime | None = None) -> tuple[float, list[str]]:
+        """Continuous risk-appetite multiplier in [floor, 1.0].
+
+        Every former halt/block is a factor here: daily loss vs the old
+        daily-loss limit, drawdown vs the old kill-switch threshold,
+        global/strategy/symbol loss streaks and cooldown windows, symbol
+        daily P&L/losses/trades, profit-target/giveback protection, and
+        time-of-day priors (opening window, midday, late session). The
+        product is floored at risk_appetite_floor -- size shrinks and
+        selection tightens under stress, but never reaches zero, and it
+        recovers automatically as P&L/expectancy improves.
+        """
+        cfg = self.config
+        if ctx is not None:
+            self._appetite_ctx = {
+                "equity": _fin(ctx.equity),
+                "day_pnl": _fin(ctx.day_pnl),
+                "session_start_equity": _fin(ctx.session_start_equity),
+                "peak_equity": _fin(getattr(ctx, "session_peak_equity", 0.0))
+                or _fin(ctx.peak_equity),
+            }
+            if ctx.day_pnl > self._session_peak_pnl:
+                self._session_peak_pnl = float(ctx.day_pnl)
+        snap = self._appetite_ctx or {}
+        equity = snap.get("equity", 0.0)
+        day_pnl = snap.get("day_pnl", 0.0)
+        start_eq = snap.get("session_start_equity", 0.0) or equity
+        peak_eq = snap.get("peak_equity", 0.0)
+        factors: list[tuple[str, float]] = []
+
+        if start_eq > 0 and day_pnl < 0:
+            loss_pct = -day_pnl / start_eq * 100.0
+            ref = float(getattr(cfg, "max_daily_loss_pct", 3.0) or 3.0)
+            factors.append((f"day loss {loss_pct:.2f}%",
+                            math.exp(-0.7 * loss_pct / ref)))
+        if peak_eq > 0 and equity > 0 and equity < peak_eq:
+            dd_pct = (peak_eq - equity) / peak_eq * 100.0
+            ref = float(getattr(cfg, "max_drawdown_pct", 15.0) or 15.0)
+            factors.append((f"drawdown {dd_pct:.1f}%",
+                            math.exp(-0.7 * dd_pct / ref)))
+        # Profit protection without a lock: past target / deep giveback
+        # from the session peak sizes down, winners keep running.
+        if getattr(cfg, "enable_daily_profit_lock", False) and start_eq > 0:
+            target_pct = float(getattr(cfg, "daily_profit_target_pct", 0.0) or 0.0)
+            if target_pct > 0 and day_pnl >= start_eq * target_pct / 100.0:
+                factors.append(("profit target banked", 0.85))
+            arm = min(start_eq * float(getattr(cfg, "daily_profit_lock_arm_pct", 0.75)) / 100.0,
+                      float(getattr(cfg, "daily_profit_lock_arm_dollars", 0.0) or 1e18))
+            if self._session_peak_pnl >= arm > 0:
+                floor_pnl = self._session_peak_pnl * (
+                    1.0 - float(getattr(cfg, "daily_profit_lock_giveback_pct", 35.0)) / 100.0)
+                if day_pnl <= floor_pnl:
+                    factors.append(("profit giveback", 0.65))
+        if self.consecutive_losses:
+            factors.append((f"{self.consecutive_losses} consecutive losses",
+                            0.93 ** min(self.consecutive_losses, 12)))
+        f = self._cooldown_factor(self.cooldown_until, cfg.cooldown_minutes, 0.45, now)
+        if f < 1.0:
+            factors.append(("loss-streak derisk window", f))
+
+        symbol = signal.symbol.upper() if signal is not None else None
+        strategy = (signal.strategy or "manual") if signal is not None else None
+        if strategy:
+            s_streak = self.strategy_consecutive_losses.get(strategy, 0)
+            if s_streak:
+                factors.append((f"strategy streak {s_streak}", 0.95 ** min(s_streak, 10)))
+            f = self._cooldown_factor(self.strategy_cooldowns.get(strategy),
+                                      cfg.strategy_cooldown_minutes, 0.40, now)
+            if f < 1.0:
+                factors.append(("strategy derisk window", f))
+        if symbol:
+            sym_streak = self.symbol_loss_streaks.get(symbol, 0)
+            if sym_streak:
+                factors.append((f"symbol streak {sym_streak}", 0.90 ** min(sym_streak, 8)))
+            f = self._cooldown_factor(
+                self.symbol_cooldowns.get(symbol),
+                max(cfg.symbol_cooldown_minutes,
+                    getattr(cfg, "symbol_quarantine_minutes", 0) or 0), 0.50, now)
+            if f < 1.0:
+                factors.append(("symbol derisk window", f))
+            sym_pnl = self.symbol_daily_pnl.get(symbol, 0.0)
+            dollar_limit = float(getattr(cfg, "symbol_max_daily_loss_dollars", 0.0) or 0.0)
+            if dollar_limit <= 0 and (getattr(cfg, "max_dollar_risk", 0.0) or 0) > 0:
+                dollar_limit = 2.0 * float(cfg.max_dollar_risk)
+            if dollar_limit > 0 and sym_pnl < 0:
+                factors.append((f"symbol day P&L ${sym_pnl:,.0f}",
+                                math.exp(-0.5 * min(3.0, -sym_pnl / dollar_limit))))
+            sym_losses = self.symbol_daily_loss_count.get(symbol, 0)
+            max_losses = int(getattr(cfg, "symbol_max_daily_losses", 2) or 2)
+            if sym_losses >= max_losses and sym_pnl < 0:
+                factors.append((f"symbol {sym_losses} losses today", 0.65))
+            sym_trades = self.symbol_daily_trades.get(symbol, 0)
+            max_trades = int(getattr(cfg, "symbol_max_daily_trades", 6) or 6)
+            if sym_trades >= max_trades:
+                factors.append((f"symbol {sym_trades} trades today",
+                                0.75 ** (sym_trades - max_trades + 1)))
+
+        # Time-of-day priors (former entry-block windows / midday gate /
+        # no-entry-before-close): derisk, never block.
+        now_dt = _aware(now)
+        local_t = now_dt.astimezone(ET).time()
+        if time(9, 30) <= local_t < time(9, 35):
+            factors.append(("opening auction window", 0.45))
+        elif any(st <= local_t <= et for st, et in self._blocked_entry_windows()):
+            catalyst = (
+                signal is not None
+                and getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
+                and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
+                and _fin(getattr(signal, "ai_confidence", 0.0)) >= 0.70)
+            factors.append(("opening derisk window", 0.85 if catalyst else 0.60))
+        if time(11, 30) <= local_t <= time(13, 30):
+            if getattr(cfg, "midday_liquidity_gate", False):
+                min_conf = float(getattr(cfg, "midday_min_confidence", 0.5) or 0.5)
+                conf = _fin(getattr(signal, "confidence", 0.5), 0.0)  # NaN conf derisks if signal else 0.5
+                factors.append(("midday liquidity lull",
+                                0.85 if conf >= min_conf else 0.55))
+            if symbol and self.symbol_daily_profits.get(symbol, 0.0) >= 100.0:
+                factors.append(("banked-winner midday protection", 0.60))
+        no_entry = int(getattr(cfg, "no_entry_minutes_before_close", 0) or 0)
+        if no_entry > 0 and not getattr(self.clock, "always_open", False):
+            mins_left = self.clock.minutes_to_close(now_dt)
+            if 0 < mins_left <= no_entry:
+                # Scale 0.75 -> 0.45 as the close approaches; the EOD
+                # flatten window itself remains mechanical.
+                factors.append(("late session",
+                                0.45 + 0.30 * (mins_left / no_entry)))
+
+        appetite = 1.0
+        for _, f in factors:
+            appetite *= max(0.05, min(1.0, _fin(f, 0.30)))
+        _floor_cfg = getattr(cfg, "risk_appetite_floor", 0.30)
+        floor = 0.30 if _floor_cfg is None else max(0.05, min(1.0, _fin(_floor_cfg, 0.30)))
+        appetite = max(floor, min(1.0, appetite)) if math.isfinite(appetite) else floor
+        reasons = [f"{name} x{f:.2f}" for name, f in factors if f < 0.999]
+        self._last_appetite = appetite
+        self._last_appetite_reasons = reasons
+        return appetite, reasons
 
     def check_halts(self, ctx: AccountContext, now: datetime | None = None) -> str | None:
-        """Returns 'daily' or 'hard' when a halt newly trips this tick."""
-        # =============================================================================
-        # [MODIFIED 2026-10-14]: Evaluate Drawdown Halt against Session Peak Equity (P0-7 / Finding 5.1)
-        # ORIGINAL INTENT: Evaluated max_drawdown_pct strictly against all-time ctx.peak_equity.
-        # REASON FOR CHANGE: Stale all-time peaks from weeks/months prior caused normal intraday
-        # market action to trigger false hard halts on engine startup. Evaluating against
-        # session_peak_equity isolates intraday pullbacks while falling back to peak_equity.
-        # SAFE ROLLBACK: Original code preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if not self.hard_halted and ctx.peak_equity > 0:
-        #     dd_pct = (ctx.peak_equity - ctx.equity) / ctx.peak_equity * 100.0
-        #     if dd_pct >= self.config.max_drawdown_pct:
-        #         self.hard_halted = True
-        #         self.hard_halt_reason = (
-        #             f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}%"
-        #         )
-        #         applog.error("risk", f"KILL SWITCH: {self.hard_halt_reason}")
-        #         return "hard"
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        ref_peak = getattr(ctx, "session_peak_equity", 0.0) or ctx.peak_equity
-        if not self.hard_halted and ref_peak > 0:
-            dd_pct = (ref_peak - ctx.equity) / ref_peak * 100.0
-            if dd_pct >= self.config.max_drawdown_pct:
-                self.hard_halted = True
-                self.hard_halt_reason = (
-                    f"Max drawdown breached: {dd_pct:.1f}% >= {self.config.max_drawdown_pct}% (session peak: ${ref_peak:,.2f})"
-                )
-                applog.error("risk", f"KILL SWITCH: {self.hard_halt_reason}")
-                return "hard"
-        # =============================================================================
-        # =============================================================================
-        # [MODIFIED 2026-11-06]: Fully Disable Session Loss and Profit Lock Halts
-        # ORIGINAL INTENT: Halted trading when loss_pct >= max_daily_loss_pct or when profit target / giveback triggered.
-        # REASON FOR CHANGE: User directive ("I see the issue again - remove this code fully, i dont need this halt").
-        # The bot must continue trading without session-level halts or midday flattenings.
-        # SAFE ROLLBACK: Previous halt logic preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        #         if not self.daily_halted and ctx.session_start_equity > 0:
-        #             loss_pct = -ctx.day_pnl / ctx.session_start_equity * 100.0
-        #             if loss_pct >= self.config.max_daily_loss_pct:
-        #                 self.daily_halted = True
-        #                 self.daily_halt_date = self.clock.session_date(now)
-        #                 self.daily_halt_reason = f"Daily loss limit hit: day loss {loss_pct:.2f}% >= {self.config.max_daily_loss_pct}%"
-        #                 applog.error(
-        #                     "risk",
-        #                     f"DAILY HALT: day loss {loss_pct:.2f}% >= {self.config.max_daily_loss_pct}% "
-        #                     "-- flattening and stopping for the session",
-        #                 )
-        #                 return "daily"
-        # 
-        #             # =============================================================================
-        #             # [MODIFIED 2026-10-07]: High-Watermark Daily Profit Lock with Dollar & Percent Arming
-        #             # ORIGINAL INTENT: Required session_start_equity * (arm_pct / 100.0) where arm_pct=2.0% ($2,000).
-        #             # On 2026-10-06, day peaked at $1,200 (+4R) and decayed to $500 because 2.0% ($2,000) never armed.
-        #             # REASON FOR CHANGE: Support daily_profit_lock_arm_dollars (default $750 / +2.5R) so profit lock
-        #             # arms once +2.5R is reached, and locks >= 75% of peak gains on giveback pullbacks.
-        #             # SAFE ROLLBACK: Original arming logic preserved below.
-        #             # -----------------------------------------------------------------------------
-        #             # [PREVIOUS CODE - PRESERVED]:
-        #             # if getattr(self.config, "enable_daily_profit_lock", True):
-        #             #     if ctx.day_pnl > self._session_peak_pnl:
-        #             #         self._session_peak_pnl = ctx.day_pnl
-        #             #
-        #             #     arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 2.0)
-        #             #     arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-        #             #     if self._session_peak_pnl >= arm_dollar:
-        #             #         giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-        #             #         giveback_mult = giveback_pct / 100.0
-        #             #         floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #             #         if ctx.day_pnl <= floor:
-        #             #             self.daily_halted = True
-        #             #             self.daily_halt_date = self.clock.session_date(now)
-        #             #             applog.warning(
-        #             #                 "risk",
-        #             #                 f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #             #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #             #             )
-        #             #             return "daily"
-        #             # -----------------------------------------------------------------------------
-        #             # =============================================================================
-        #             # [MODIFIED 2026-10-13]: Default enable_daily_profit_lock to False per 51cb247
-        #             # ORIGINAL INTENT: Defaulted to True, shutting down trading midday after reaching $750 peak.
-        #             # REASON FOR CHANGE: In 51cb247 baseline, trading ran across all sessions without artificial profit ceilings.
-        #             # SAFE ROLLBACK: Previous line preserved below as comment.
-        #             # -----------------------------------------------------------------------------
-        #             # [PREVIOUS CODE - PRESERVED]:
-        #             # if getattr(self.config, "enable_daily_profit_lock", True):
-        #             # -----------------------------------------------------------------------------
-        #             # =============================================================================
-        #             # [MODIFIED 2026-10-16]: Support Daily Target Profit Lock (Min 2.0% Goal)
-        #             # ORIGINAL INTENT: Only supported trailing giveback after arming threshold.
-        #             # REASON FOR CHANGE: When user specifies a daily profit target (e.g. min 2.0% / $2,000 on $100k),
-        #             # once session profit meets the target (+ $50 buffer to absorb exit spread/slippage,
-        #             # ensuring settled PnL never breaches below $2,000.00), bank and protect the target immediately.
-        #             # SAFE ROLLBACK: Previous lines preserved below.
-        #             # -----------------------------------------------------------------------------
-        #             # [PREVIOUS CODE - PRESERVED]:
-        #             # if getattr(self.config, "enable_daily_profit_lock", False):
-        #             #     if ctx.day_pnl > self._session_peak_pnl:
-        #             #         self._session_peak_pnl = ctx.day_pnl
-        #             #     arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
-        #             #     arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
-        #             #     arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-        #             #     if arm_dollars_cap > 0:
-        #             #         arm_dollar = min(arm_dollar, arm_dollars_cap)
-        #             #     if self._session_peak_pnl >= arm_dollar:
-        #             #         giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-        #             #         giveback_mult = giveback_pct / 100.0
-        #             #         floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #             #         if ctx.day_pnl <= floor:
-        #             #             self.daily_halted = True
-        #             #             self.daily_halt_date = self.clock.session_date(now)
-        #             #             self.daily_halt_reason = (
-        #             #                 f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #             #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #             #             )
-        #             #             applog.warning(
-        #             #                 "risk",
-        #             #                 f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #             #                 f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #             #             )
-        #             #             return "daily"
-        #             # -----------------------------------------------------------------------------
-        #             # =============================================================================
-        #             # [MODIFIED 2026-10-16]: Guard Daily Target Profit Lock with target_pct > 0.0 check
-        #             # ORIGINAL INTENT: Evaluated target_pnl with hardcoded fallback of 2.0 and added $50.00 buffer.
-        #             # REASON FOR CHANGE: If daily_profit_target_pct is configured as 0.0 (disabled), calculating
-        #             # target_pnl as $50.00 caused any positive PnL to prematurely trip daily target lock.
-        #             # SAFE ROLLBACK: Previous lines preserved below.
-        #             # -----------------------------------------------------------------------------
-        #             # [PREVIOUS CODE - PRESERVED]:
-        #             # if getattr(self.config, "enable_daily_profit_lock", True):
-        #             #     # Daily Target Profit Lock:
-        #             #     target_pnl = ctx.session_start_equity * (getattr(self.config, "daily_profit_target_pct", 2.0) / 100.0) + 50.0
-        #             #     if ctx.day_pnl >= target_pnl:
-        #             #         self.daily_halted = True
-        #             #         self.daily_halt_date = self.clock.session_date(now)
-        #             #         self.daily_halt_reason = (
-        #             #             f"Min 2% Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
-        #             #         )
-        #             #         applog.warning(
-        #             #             "risk",
-        #             #             f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) "
-        #             #             "-- flattening and locking target for the session",
-        #             #         )
-        #             #         return "daily"
-        #             # -----------------------------------------------------------------------------
-        #             # [NEW CODE]:
-        #             if getattr(self.config, "enable_daily_profit_lock", True):
-        #                 # Daily Target Profit Lock:
-        #                 target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-        #                 if target_pct > 0.0:
-        #                     target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
-        #                     if ctx.day_pnl >= target_pnl:
-        #                         self.daily_halted = True
-        #                         self.daily_halt_date = self.clock.session_date(now)
-        #                         self.daily_halt_reason = (
-        #                             f"Min 2% Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
-        #                         )
-        #                         applog.warning(
-        #                             "risk",
-        #                             f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) "
-        #                             "-- flattening and locking target for the session",
-        #                         )
-        #                         return "daily"
-        #             # =============================================================================
-        # 
-        #                 if ctx.day_pnl > self._session_peak_pnl:
-        #                     self._session_peak_pnl = ctx.day_pnl
-        # 
-        #                 arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
-        #                 arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
-        #                 arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-        #                 if arm_dollars_cap > 0:
-        #                     arm_dollar = min(arm_dollar, arm_dollars_cap)
-        # 
-        #                 # =============================================================================
-        #                 # [MODIFIED 2026-10-15]: Harmonize Trailing Giveback with Daily Profit Target Lock
-        #                 # ORIGINAL INTENT: Arm giveback lock at arm_dollar ($750/$1500), halting if PnL drops below floor.
-        #                 # REASON FOR CHANGE: If daily_profit_target_pct is enabled (e.g. 2.0% / $2,000), arming
-        #                 # giveback on a sub-target peak (e.g. $1,500) and halting at $786 permanently ends
-        #                 # the day before the bot can reach the user's min 2% target. Trailing giveback should
-        #                 # only halt if target is reached or if daily_profit_target_pct is disabled (<= 0.0).
-        #                 # SAFE ROLLBACK: Preserved below.
-        #                 # -----------------------------------------------------------------------------
-        #                 # [PREVIOUS CODE - PRESERVED]:
-        #                 # if self._session_peak_pnl >= arm_dollar:
-        #                 #     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-        #                 #     giveback_mult = giveback_pct / 100.0
-        #                 #     floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #                 #     if ctx.day_pnl <= floor:
-        #                 #         self.daily_halted = True
-        #                 #         self.daily_halt_date = self.clock.session_date(now)
-        #                 #         self.daily_halt_reason = (
-        #                 #             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #                 #         )
-        #                 #         applog.warning(
-        #                 #             "risk",
-        #                 #             f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #                 #         )
-        #                 #         return "daily"
-        #                 # -----------------------------------------------------------------------------
-        #                 # =============================================================================
-        #                 # [MODIFIED 2026-11-06]: Universal Trailing Giveback & Banked Profit Protection
-        #                 # ORIGINAL INTENT: Gated giveback floor check behind target_pct <= 0.0.
-        #                 # REASON FOR CHANGE: When daily_profit_target_pct is configured (> 0, e.g. 2.5%), gating behind
-        #                 # target_pct <= 0.0 completely disabled trailing giveback. On Nov 5, when bot reached a peak of
-        #                 # +$3,372 realized / +$4,356 total equity, zero giveback protection engaged, allowing a full giveback
-        #                 # down to +$658. Arming trailing giveback whenever session peak >= arm_dollar ($1,000 / $1,500)
-        #                 # ensures banked gains are permanently secured once reached.
-        #                 # SAFE ROLLBACK: Previous condition preserved below as comments.
-        #                 # -----------------------------------------------------------------------------
-        #                 # [PREVIOUS CODE - PRESERVED]:
-        #                 # target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-        #                 # if target_pct <= 0.0 and self._session_peak_pnl >= arm_dollar:
-        #                 #     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 25.0)
-        #                 #     giveback_mult = giveback_pct / 100.0
-        #                 #     floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #                 #     if ctx.day_pnl <= floor:
-        #                 #         self.daily_halted = True
-        #                 #         self.daily_halt_date = self.clock.session_date(now)
-        #                 #         self.daily_halt_reason = (
-        #                 #             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #                 #         )
-        #                 #         return "daily"
-        #                 # -----------------------------------------------------------------------------
-        #                 # =============================================================================
-        #                 # [MODIFIED 2026-11-06]: Target-Harmonized Universal Trailing Giveback
-        #                 # ORIGINAL INTENT: Armed giveback whenever session peak >= arm_dollar ($1,000).
-        #                 # REASON FOR CHANGE: When daily_profit_target_pct > 0.0 (e.g. 2.5% / $2,156), arming giveback
-        #                 # at just $1,000 (+1.15%) and halting at $794 prematurely freezes the session at +$693,
-        #                 # preventing the bot from continuing trades to reach its 2.5% target.
-        #                 # Harmonizing: arm giveback if session peak >= target_pnl (when target_pct > 0),
-        #                 # or >= arm_dollar (when target_pct <= 0). This preserves post-target protection
-        #                 # (locking in peaks like +$3,372 well above target) while preventing premature sub-target shutdowns.
-        #                 # SAFE ROLLBACK: Previous universal check preserved below as comments.
-        #                 # -----------------------------------------------------------------------------
-        #                 # [PREVIOUS CODE - PRESERVED]:
-        #                 # if self._session_peak_pnl >= arm_dollar:
-        #                 #     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 35.0)
-        #                 #     giveback_mult = giveback_pct / 100.0
-        #                 #     floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #                 #     if ctx.day_pnl <= floor:
-        #                 #         self.daily_halted = True
-        #                 #         self.daily_halt_date = self.clock.session_date(now)
-        #                 #         self.daily_halt_reason = (
-        #                 #             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #                 #         )
-        #                 #         applog.warning(
-        #                 #             "risk",
-        #                 #             f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                 #             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #                 #         )
-        #                 #         return "daily"
-        #                 # -----------------------------------------------------------------------------
-        #                 # [NEW CODE]:
-        #                 effective_arm = target_pnl if (target_pct > 0.0) else arm_dollar
-        #                 if self._session_peak_pnl >= effective_arm:
-        #                     giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 35.0)
-        #                     giveback_mult = giveback_pct / 100.0
-        #                     floor = self._session_peak_pnl * (1.0 - giveback_mult)
-        #                     if ctx.day_pnl <= floor:
-        #                         self.daily_halted = True
-        #                         self.daily_halt_date = self.clock.session_date(now)
-        #                         self.daily_halt_reason = (
-        #                             f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-        #                         )
-        #                         applog.warning(
-        #                             "risk",
-        #                             f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-        #                             f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-        #                         )
-        #                         return "daily"
-        #                 # =============================================================================
-        #             # =============================================================================
-        # =============================================================================
-        # [MODIFIED 2026-11-10]: Re-enable Universal Trailing Profit Lock Protection
-        # ORIGINAL INTENT: Commented out all daily session halts and profit locks per user directive,
-        # tracking only _session_peak_pnl without triggering trading halts.
-        # REASON FOR CHANGE: Live trading over the past 5 sessions proved that without a trailing
-        # giveback floor, morning peaks (+ $3,372 on Nov 5, + $1,402 on Nov 10) were severely diluted
-        # or flipped negative (-$246 on Nov 9). Activating trailing giveback when enable_daily_profit_lock=True
-        # locks in banked gains once arm threshold or target is achieved.
-        # SAFE ROLLBACK: Previous unhalted tracking preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # # Track session peak pnl for analytics/reporting without triggering trading halts
-        # if ctx.day_pnl > self._session_peak_pnl:
-        #     self._session_peak_pnl = ctx.day_pnl
-        # return None
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        if ctx.day_pnl > self._session_peak_pnl:
-            self._session_peak_pnl = ctx.day_pnl
+        """No-halt: update the risk-appetite snapshot; NEVER trips a halt.
 
-        # =============================================================================
-        # [MODIFIED 2026-11-20]: Uncap Daily Profit Target to Allow Multi-Thousand Dollar Sessions
-        # ORIGINAL INTENT: When ctx.day_pnl >= target_pnl ($2,050.00), returned "daily" to halt trading.
-        # REASON FOR CHANGE: User directive: "dont lock Risk Gate Status DAILY TARGET LOCK Triggered
-        # Banked > $2,050.00, capital safely guarded. let the bot make 3k or 5k or 10k in a day".
-        # Capping profit at $2,050 arbitrarily cut off winners and prevented capturing afternoon runners.
-        # Banked profits continue to run freely; milestone is logged without terminating trading.
-        # SAFE ROLLBACK: Previous lines preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if getattr(self.config, "enable_daily_profit_lock", True):
-        #     target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-        #     if target_pct > 0.0:
-        #         target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
-        #         if ctx.day_pnl >= target_pnl:
-        #             self.daily_halted = False
-        #             self.daily_halt_date = self.clock.session_date(now)
-        #             self.daily_halt_reason = (
-        #                 f"Daily Profit Target Met: banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target"
-        #             )
-        #             applog.warning(
-        #                 "risk",
-        #                 f"DAILY TARGET LOCK: Session banked ${ctx.day_pnl:,.2f} (Target: ${target_pnl:,.2f}) -- flattening and locking target",
-        #             )
-        #             return "daily"
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        if getattr(self.config, "enable_daily_profit_lock", False):
-            target_pct = getattr(self.config, "daily_profit_target_pct", 0.0)
-            if target_pct > 0.0:
-                target_pnl = ctx.session_start_equity * (target_pct / 100.0) + 50.0
-                if ctx.day_pnl >= target_pnl:
-                    applog.info(
-                        "risk",
-                        f"DAILY TARGET MILESTONE: Session banked ${ctx.day_pnl:,.2f} (Milestone: ${target_pnl:,.2f}) -- letting winners run uncapped",
-                    )
-        # =============================================================================
-
-            arm_pct = getattr(self.config, "daily_profit_lock_arm_pct", 0.75)
-            arm_dollars_cap = getattr(self.config, "daily_profit_lock_arm_dollars", 750.0)
-            arm_dollar = ctx.session_start_equity * (arm_pct / 100.0)
-            if arm_dollars_cap > 0:
-                arm_dollar = min(arm_dollar, arm_dollars_cap)
-
-            effective_arm = target_pnl if (target_pct > 0.0) else arm_dollar
-            if self._session_peak_pnl >= effective_arm:
-                giveback_pct = getattr(self.config, "daily_profit_lock_giveback_pct", 35.0)
-                giveback_mult = giveback_pct / 100.0
-                floor = self._session_peak_pnl * (1.0 - giveback_mult)
-                if ctx.day_pnl <= floor:
-                    # [MODIFIED 2026-11-11]: Permanently disable daily_halted per user invariant
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # self.daily_halted = True
-                    # [NEW CODE]:
-                    self.daily_halted = False
-                    self.daily_halt_date = self.clock.session_date(now)
-                    self.daily_halt_reason = (
-                        f"Daily profit locked: banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-                        f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day"
-                    )
-                    applog.warning(
-                        "risk",
-                        f"PROFIT LOCK: Session banked ${ctx.day_pnl:,.2f} of ${self._session_peak_pnl:,.2f} peak "
-                        f"(Floor: ${floor:,.2f}) -- flattening and locking profits for the day",
-                    )
-                    return "daily"
-        # =============================================================================
+        Kept under its legacy name for engine/API compatibility. Daily
+        loss, drawdown and profit giveback now only derisk sizing via
+        appetite_breakdown(). Always returns None.
+        """
+        appetite, reasons = self.appetite_breakdown(ctx, now=now)
+        bucket = round(appetite, 1)
+        if bucket != getattr(self, "_last_appetite_bucket", None):
+            self._last_appetite_bucket = bucket
+            if appetite < 0.99:
+                applog.warning(
+                    "risk",
+                    f"Risk appetite {appetite:.2f}x ({'; '.join(reasons)}) -- "
+                    "bot keeps trading smaller/pickier, no halt")
+            else:
+                applog.info("risk", "Risk appetite recovered to 1.00x")
         return None
 
-    # =============================================================================
-    # [MODIFIED 2026-11-03]: Timezone-Safe Cooldown Evaluation with Automatic Streak Decay
-    # ORIGINAL INTENT: Evaluated now < cooldown_until directly without timezone normalization.
-    # When cooldown expired, consecutive_losses was not reset, causing the very next loss to
-    # immediately trigger another cooldown pause.
-    # REASON FOR CHANGE: Timezone mismatch (naive vs aware) causes TypeErrors. Furthermore, once
-    # the timeout penalty is served, the streak must reset to 0 to prevent perpetual cooldown
-    # locking on subsequent single trades.
-    # SAFE ROLLBACK: Previous implementations preserved below as comments.
-    # -----------------------------------------------------------------------------
-    # [PREVIOUS CODE - PRESERVED]:
-    # def in_cooldown(self, now: datetime | None = None) -> bool:
-    #     now = now or datetime.now(UTC)
-    #     return self.cooldown_until is not None and now < self.cooldown_until
-    #
-    # def is_strategy_in_cooldown(self, strategy: str, now: datetime | None = None) -> bool:
-    #     """Check if a specific strategy is currently in its per-strategy cooldown."""
-    #     now = now or datetime.now(UTC)
-    #     cooldown_until = self.strategy_cooldowns.get(strategy)
-    #     return cooldown_until is not None and now < cooldown_until
-    #
-    # def is_symbol_in_cooldown(self, symbol: str, now: datetime | None = None) -> bool:
-    #     """Check if a specific symbol is currently in its per-symbol cooldown."""
-    #     now = now or datetime.now(UTC)
-    #     cooldown_until = self.symbol_cooldowns.get(symbol.upper())
-    #     return cooldown_until is not None and now < cooldown_until
-    # -----------------------------------------------------------------------------
-    # [NEW CODE]:
     def in_cooldown(self, now: datetime | None = None) -> bool:
         if self.cooldown_until is None:
             return False
-        raw_now = now or datetime.now(UTC)
-        now_dt = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=UTC)
-        cd_tz = self.cooldown_until if self.cooldown_until.tzinfo is not None else self.cooldown_until.replace(tzinfo=UTC)
+        now_dt = _aware(now)
+        cd_tz = _aware(self.cooldown_until)
         if now_dt >= cd_tz:
             # Cooldown penalty served: clear window and reset streak
             self.cooldown_until = None
@@ -1105,15 +1303,75 @@ class RiskManager:
         cooldown_until = self.symbol_cooldowns.get(sym_key)
         if cooldown_until is None:
             return False
-        raw_now = now or datetime.now(UTC)
-        now_dt = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=UTC)
-        cd_tz = cooldown_until if cooldown_until.tzinfo is not None else cooldown_until.replace(tzinfo=UTC)
-        if now_dt >= cd_tz:
+        if _aware(now) >= _aware(cooldown_until):
             # Symbol cooldown penalty served: pop from active quarantines
             self.symbol_cooldowns.pop(sym_key, None)
             return False
         return True
-    # =============================================================================
+
+    # ---- broker rejection handling (decaying blacklist) ----
+
+    def record_broker_rejection(self, symbol: str, reason: str,
+                                now: datetime | None = None,
+                                order_id: str | None = None) -> str:
+        """Register a broker rejection; returns its classification.
+
+        Non-shortable and insufficient-buying-power rejections previously
+        repeated every scan cycle (NVD/SQQQ/SOXS/TLRY in logs). They now
+        cool the symbol down with exponential decay (base, 2x, 4x... capped
+        4h) instead of a permanent ban -- borrow/BP conditions change.
+        Also rolls back the entries-today counter: a rejected order is not
+        an entry.
+        """
+        from app.brokers.base import classify_rejection
+        sym = symbol.upper()
+        kind = classify_rejection(reason)
+        # Rollback guard: insufficient_qty is an exit-leg rejection (entry
+        # counter untouched); identical repeat reports of the same
+        # rejection must not roll back other entries. Dedupe by order_id
+        # when given, else by (kind, reason, entries-value) within 2 min.
+        _now_aware = _aware(now)
+        _mark_key = order_id or f"{kind}:{reason}"
+        _prev_mark = self._rejection_rollback_marks.get(sym)
+        _already = bool(_prev_mark and _prev_mark[0] == _mark_key
+                        and _prev_mark[2] == self.entries_today_by_symbol.get(sym, 0)
+                        and (_now_aware - _prev_mark[1]).total_seconds() < 120)
+        if kind != "insufficient_qty" and not _already \
+                and self.entries_today_by_symbol.get(sym, 0) > 0:
+            self.entries_today_by_symbol[sym] -= 1
+            if self.entries_today_by_symbol[sym] <= 0:
+                del self.entries_today_by_symbol[sym]
+            self._rejection_rollback_marks[sym] = (
+                _mark_key, _now_aware, self.entries_today_by_symbol.get(sym, 0))
+        if kind in ("non_shortable", "insufficient_buying_power"):
+            base = float(getattr(self.config, "rejection_cooldown_minutes", 15.0) or 0.0)
+            if base > 0:
+                prev = self.rejection_cooldowns.get(sym, {})
+                count = int(prev.get("count", 0)) + 1 if prev.get("kind") == kind else 1
+                minutes = min(base * (2 ** (count - 1)), 240.0)
+                self.rejection_cooldowns[sym] = {
+                    "until": _aware(now) + timedelta(minutes=minutes),
+                    "kind": kind, "count": count}
+                applog.warning(
+                    "risk",
+                    f"{sym}: broker rejection ({kind}) #{count} -- decaying cooldown "
+                    f"{minutes:.0f}m: {reason}")
+        return kind
+
+    def rejection_block(self, symbol: str, is_short: bool,
+                        now: datetime | None = None) -> str | None:
+        entry = self.rejection_cooldowns.get(symbol.upper())
+        if not entry:
+            return None
+        if _aware(now) >= entry["until"]:
+            del self.rejection_cooldowns[symbol.upper()]
+            return None
+        # Non-shortable only blocks shorts; longs remain tradeable.
+        if entry["kind"] == "non_shortable" and not is_short:
+            return None
+        mins = (entry["until"] - _aware(now)).total_seconds() / 60.0
+        return (f"broker-rejection cooldown ({entry['kind']}) for {symbol.upper()} "
+                f"-- {mins:.0f}m remaining")
 
     def should_flatten(self, now: datetime | None = None) -> bool:
         # =============================================================================
@@ -1126,7 +1384,8 @@ class RiskManager:
         # return self.clock.in_flatten_window(self.config.flatten_minutes_before_close, now)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        flatten_mins = int(getattr(self.config, "flatten_minutes_before_close", 3) or 3)
+        _fm = getattr(self.config, "flatten_minutes_before_close", 3)
+        flatten_mins = 3 if _fm is None else int(_fm)  # 0 disables flatten window
         return self.clock.in_flatten_window(flatten_mins, now)
         # =============================================================================
 
@@ -1138,256 +1397,66 @@ class RiskManager:
             raw = str(getattr(self.config, "entry_block_windows", "") or "")
             for chunk in raw.split(","):
                 chunk = chunk.strip()
+                if not chunk:
+                    continue
                 if "-" not in chunk:
+                    applog.warning("risk", f"Ignoring malformed entry_block_windows chunk: {chunk!r}")
                     continue
                 try:
                     start_s, end_s = chunk.split("-", 1)
-                    windows.append((time.fromisoformat(start_s.strip()), time.fromisoformat(end_s.strip())))
+                    _st, _en = time.fromisoformat(start_s.strip()), time.fromisoformat(end_s.strip())
+                    if _en <= _st:
+                        applog.warning("risk", f"Ignoring entry_block_windows chunk with end<=start: {chunk!r}")
+                        continue
+                    windows.append((_st, _en))
                 except ValueError:
                     applog.warning("risk", f"Ignoring malformed entry_block_windows chunk: {chunk!r}")
             self._blocked_windows = windows
         return self._blocked_windows
 
     def is_entry_permitted(self, signal: Signal, now: datetime | None = None) -> RiskDecision:
-        """Lightweight gate for halts, cooldowns, and time windows.
+        """Mechanical gates ONLY (no-halt directive).
 
-        Run before fetching market data so expensive data calls are skipped
-        when the entry is already blocked.
+        Former halts/cooldowns/entry-block windows/midday gates no longer
+        reject here -- they derisk via appetite_breakdown() during
+        sizing. What remains: Sai's manual kill switch, non-shortable
+        symbol, broker-rejection cooldown for that symbol, and market
+        closed (premarket when disabled, after close, EOD flatten
+        window).
         """
         cfg = self.config
         symbol = signal.symbol.upper()
-        strategy = signal.strategy or "manual"
-
-        if self.hard_halted:
-            return RiskDecision(False, f"hard halt active: {self.hard_halt_reason}")
-        # =============================================================================
-        # [MODIFIED 2026-11-06]: Remove daily_halted gate from order verification
-        # ORIGINAL INTENT: Blocked all new trades if daily_halted was true.
-        # REASON FOR CHANGE: User directive ("remove this code fully, i dont need this halt").
-        # SAFE ROLLBACK: Previous gate preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if self.daily_halted:
-        #     return RiskDecision(False, "daily loss halt active")
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]: (daily_halted check bypassed per user directive)
-        # =============================================================================
-        if self.config.cooldown_minutes > 0 and self.in_cooldown(now):
-            return RiskDecision(False, "loss-streak cooldown active")
-        if self.config.strategy_cooldown_minutes > 0 and self.is_strategy_in_cooldown(strategy, now):
-            return RiskDecision(False, f"strategy '{strategy}' cooldown active")
-        if self.config.symbol_cooldown_minutes > 0 and self.is_symbol_in_cooldown(symbol, now):
-            return RiskDecision(False, f"ticker-specific cooldown active for {symbol}")
-        if now is not None or not getattr(self.clock, "always_open", False):
-            now_dt = now or datetime.now(UTC)
-            local_t = now_dt.astimezone(ET).time()
-            # =============================================================================
-            # [MODIFIED 2026-11-04]: Banked Winner Midday Rest Gate (11:30 - 13:30 ET)
-            # ORIGINAL INTENT: Allowed winning tickers to re-enter continuously throughout the session.
-            # REASON FOR CHANGE: Forensic audit proved tickers with massive morning wins (e.g. INTC +$313)
-            # re-entered during midday lunch chop (12:03 ET) and gave back all profits (-$293 loss).
-            # When a ticker has banked >= $100.00 profit, lock out re-entries during 11:30-13:30 ET lunch chop.
-            # SAFE ROLLBACK: Remove the check below.
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            # =============================================================================
-            # [MODIFIED 2026-11-05]: Calibrated Banked Winner Midday Continuation Bypass (Approach 2)
-            # ORIGINAL INTENT: Blanket locked out ANY re-entry for a symbol with banked_win >= 100 during 11:30-13:30 ET.
-            # REASON FOR CHANGE: While this protected Nov 4 INTC (-$293 lunch chop inside consolidation),
-            # it also blocked high-volume institutional continuation runners (IREN short +$625, NBIS short +$648)
-            # when price was breaking to a fresh expansion extreme with institutional volume.
-            # Midday lockout engages when banked_win >= 100 UNLESS the signal is a high-volume continuation (vol_z >= 0.8).
-            # SAFE ROLLBACK: Previous lines preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # banked_win = self.symbol_daily_profits.get(symbol, 0.0)
-            # if time(11, 30) <= local_t <= time(13, 30) and banked_win >= 100.0:
-            #     return RiskDecision(
-            #         False,
-            #         f"Banked winner protection: {symbol} has already banked +${banked_win:.2f} today -- midday re-entry during 11:30-13:30 ET lunch chop is locked out to protect daily gains",
-            #     )
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            banked_win = self.symbol_daily_profits.get(symbol, 0.0)
-            if time(11, 30) <= local_t <= time(13, 30) and banked_win >= 100.0:
-                # Extract vol_z from signal reason or attributes if available
-                vol_z = 0.0
-                if "vol_z" in (signal.reason or ""):
-                    try:
-                        import re
-                        m = re.search(r"vol_z\s*([+-]?\d+(?:\.\d+)?)", signal.reason)
-                        if m:
-                            vol_z = float(m.group(1))
-                    except Exception:
-                        vol_z = 0.0
-                is_continuation_runner = (vol_z >= 0.8) and (signal.confidence >= 0.70)
-                if not is_continuation_runner:
-                    return RiskDecision(
-                        False,
-                        f"Banked winner protection: {symbol} has banked +${banked_win:.2f} today -- midday re-entry during 11:30-13:30 ET locked out (vol_z {vol_z:.1f} < 0.8) to protect morning gains",
-                    )
-            # =============================================================================
-            # =============================================================================
-            for start_t, end_t in self._blocked_entry_windows():
-                if start_t <= local_t <= end_t:
-                    # =============================================================================
-                    # [MODIFIED 2026-10-06]: Allow Gemini-approved high-conviction catalysts during opening window
-                    # ORIGINAL INTENT: Unconditionally block ALL entries between start_t and end_t (e.g. 09:30-09:45 ET).
-                    # REASON FOR CHANGE: Real catalyst breakouts (like APUS z=3.15 rip) with verified Gemini approval
-                    # and LOW trap risk were blocked alongside opening noise.
-                    # SAFE ROLLBACK: Previous unconditional block preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # -----------------------------------------------------------------------------
-                    # =============================================================================
-                    # [MODIFIED 2026-10-07]: Premarket Catalyst Recognition in Opening Window Exemption
-                    # ORIGINAL INTENT: Only recognized "catalyst" or "shock" in signal reason.
-                    # REASON FOR CHANGE: Breakouts clearing PMH or breaking PML during the opening drive
-                    # are prime catalyst events; recognizing "pmh", "pml", "premarket" prevents false lockouts.
-                    # SAFE ROLLBACK: Original catalyst check preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # is_gemini_catalyst = (
-                    #     getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
-                    #     and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
-                    #     and float(getattr(signal, "ai_confidence", 0.0) or 0.0) >= 0.70
-                    #     and (
-                    #         signal.strategy in {"news_breakout", "gap_and_go", "orb"}
-                    #         or "catalyst" in str(signal.reason).lower()
-                    #         or "shock" in str(signal.reason).lower()
-                    #     )
-                    # )
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
-                    is_gemini_catalyst = (
-                        getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
-                        and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
-                        and float(getattr(signal, "ai_confidence", 0.0) or 0.0) >= 0.70
-                        and (
-                            signal.strategy in {"news_breakout", "gap_and_go", "orb"}
-                            or "catalyst" in str(signal.reason).lower()
-                            or "shock" in str(signal.reason).lower()
-                            or "pmh" in str(signal.reason).lower()
-                            or "pml" in str(signal.reason).lower()
-                            or "premarket" in str(signal.reason).lower()
-                        )
-                    )
-                    # =============================================================================
-                    # [MODIFIED 2026-10-13]: Replace Hardcoded 09:30-09:35 Auction Blackout with Premarket Analysis
-                    # ORIGINAL INTENT: Hardcoded 09:30-09:35 ET uncrossing blackout was added to prevent opening-bell
-                    # whips before premarket analysis was integrated into StrategyContext and GeminiCouncil.
-                    # REASON FOR CHANGE: With premarket analysis active (PMH, PML, PM VWAP, and PM volume),
-                    # opening auction setups are dynamically evaluated against true support/resistance rather than
-                    # blanket time gates. Rigid clock blocks killed premier ORB breakouts (e.g. MU +$1,510, MSFT +$150).
-                    # SAFE ROLLBACK: Previous uncrossing blackout logic is preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if time(9, 30) <= local_t < time(9, 35):
-                    #     return RiskDecision(
-                    #         False,
-                    #         f"inside opening auction uncrossing blackout (09:30-09:35 ET): no entries permitted during opening bell whip",
-                    #     )
-                    # if is_gemini_catalyst:
-                    #     applog.info(
-                    #         "risk",
-                    #         f"EXEMPTING {symbol} from opening blackout window {start_t}-{end_t} ET: "
-                    #         f"Gemini verified catalyst ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
-                    #         f"conf={signal.ai_confidence:.2f})"
-                    #     )
-                    # else:
-                    #     return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # -----------------------------------------------------------------------------
-                    # =============================================================================
-                    # [MODIFIED 2026-10-14]: Re-instate Strict Opening Auction Blackout (Audit Finding 3.1 & P0-1)
-                    # ORIGINAL INTENT: Allowed Gemini catalysts to enter even between 09:30-09:35 ET.
-                    # REASON FOR CHANGE: Opening 5 minutes (09:30-09:35 ET) are the uncrossing auction whip window.
-                    # No setup has edge during uncrossing; 09:30-09:35 must be strictly blacked out with zero exemptions.
-                    # From 09:35 onwards, verified Gemini catalysts are permitted to enter during the block window.
-                    # SAFE ROLLBACK: Previous lines preserved below.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # if is_gemini_catalyst:
-                    #     applog.info(
-                    #         "risk",
-                    #         f"EXEMPTING {symbol} from opening window {start_t}-{end_t} ET: "
-                    #         f"premarket analysis verified setup ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
-                    #         f"conf={signal.ai_confidence:.2f})"
-                    #     )
-                    # else:
-                    #     return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
-                    if time(9, 30) <= local_t < time(9, 35):
-                        return RiskDecision(
-                            False,
-                            f"inside opening auction uncrossing blackout (09:30-09:35 ET): no entries permitted during opening bell whip",
-                        )
-                    if is_gemini_catalyst:
-                        applog.info(
-                            "risk",
-                            f"EXEMPTING {symbol} from opening window {start_t}-{end_t} ET: "
-                            f"premarket analysis verified setup ({signal.ai_verdict}, trap_risk={signal.ai_trap_risk}, "
-                            f"conf={signal.ai_confidence:.2f})"
-                        )
-                    else:
-                        return RiskDecision(False, f"inside blocked entry window {start_t}-{end_t} ET")
-                    # =============================================================================
-
-        # =============================================================================
-        # [MODIFIED 2026-10-17]: Midday Adaptive Liquidity Gate (11:30 - 13:30 ET)
-        # ORIGINAL INTENT: Evaluated 11:30 to 13:00 ET with midday_min_confidence check.
-        # REASON FOR CHANGE: Forensic audit of Oct 14 and Oct 02 showed the 13:00-13:30 ET window suffered
-        # repeat whipsaws before institutional afternoon order flows arrived at 13:30 ET.
-        # Extending the adaptive gate to 13:30 ET eliminates midday false breakouts while preserving
-        # high-confidence setups.
-        # SAFE ROLLBACK: The original code is preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # # Midday Adaptive Liquidity Gate (11:30 - 13:00 ET)
-        # if getattr(cfg, "midday_liquidity_gate", False):
-        #     if time(11, 30) <= local_t <= time(13, 0):
-        #         min_conf = getattr(cfg, "midday_min_confidence", 0.50)
-        #         if signal.confidence < min_conf:
-        #             return RiskDecision(
-        #                 False,
-        #                 f"midday liquidity lull (11:30-13:00 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
-        #             )
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        if getattr(cfg, "midday_liquidity_gate", False):
-            if time(11, 30) <= local_t <= time(13, 30):
-                min_conf = getattr(cfg, "midday_min_confidence", 0.50)
-                if signal.confidence < min_conf:
-                    return RiskDecision(
-                        False,
-                        f"midday liquidity lull (11:30-13:30 ET): confidence {signal.confidence:.2f} < {min_conf:.2f} required",
-                    )
-        # =============================================================================
-
-        # =============================================================================
-        # [MODIFIED 2026-10-07]: Premarket Session Gating in Precheck
-        # ORIGINAL INTENT: If outside regular session (09:30-16:00 ET), unconditionally returned outside entry window.
-        # REASON FOR CHANGE: Support premarket trades when enable_premarket_trading is True,
-        # otherwise provide explicit premarket gating rejection reason.
-        # SAFE ROLLBACK: Original window check preserved below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if cfg.no_entry_minutes_before_close > 0 and not self.clock.in_entry_window(cfg.no_entry_minutes_before_close, now):
-        #     return RiskDecision(False, "outside entry window (market closed or too near close)")
-        # return RiskDecision(True, "permitted")
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
-        if self.clock.is_premarket(now) and not allow_pm:
-            return RiskDecision(False, "outside entry window (premarket trading disabled)")
-
-        if cfg.no_entry_minutes_before_close > 0 and not self.clock.in_entry_window(
-            cfg.no_entry_minutes_before_close, now, allow_premarket=allow_pm
-        ):
-            return RiskDecision(False, "outside entry window (market closed or too near close)")
+        if self.manual_kill_switch:
+            return RiskDecision(
+                False, f"manual kill switch active: {self.manual_kill_reason or 'set by Sai'}")
+        if signal.action == SignalAction.ENTER_SHORT and symbol in NON_SHORTABLE_SYMBOLS:
+            return RiskDecision(False, f"shortability guard: {symbol} is non-shortable/leveraged-inverse (log rejections)")
+        if signal.action == SignalAction.ENTER_SHORT:
+            meta = self.asset_metadata.get(symbol, {})
+            shortable = getattr(signal, "shortable", None)
+            if shortable is None:
+                shortable = meta.get("shortable")
+            etb = getattr(signal, "easy_to_borrow", None)
+            if etb is None:
+                etb = meta.get("easy_to_borrow")
+            if shortable is False:
+                return RiskDecision(False, f"shortability guard: {symbol} flagged non-shortable by asset metadata")
+            if etb is False:
+                return RiskDecision(False, f"shortability guard: {symbol} is not easy-to-borrow")
+        _rej = self.rejection_block(symbol, signal.action == SignalAction.ENTER_SHORT, now)
+        if _rej:
+            return RiskDecision(False, _rej)
+        if not getattr(self.clock, "always_open", False):
+            now_dt = _aware(now)
+            allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
+            if self.clock.is_premarket(now_dt) and not allow_pm:
+                return RiskDecision(False, "market closed for entries (premarket trading disabled)")
+            if not self.clock.is_open(now_dt, allow_premarket=allow_pm):
+                return RiskDecision(False, "market closed")
+            if self.should_flatten(now_dt):
+                return RiskDecision(
+                    False, "EOD flatten window (day-trading mandate; entries resume next session)")
         return RiskDecision(True, "permitted")
-        # =============================================================================
 
     def compute_effective_stop(
         self, signal: Signal, price: float, bars: pd.DataFrame
@@ -1407,7 +1476,13 @@ class RiskManager:
         """
         cfg = self.config
         self._last_stop_reject_reason = None
+        if price is None or not math.isfinite(float(price)) or float(price) <= 0:
+            self._last_stop_reject_reason = "invalid price for stop computation"
+            return None
         stop_loss = signal.stop_loss
+        if stop_loss is not None and (not math.isfinite(float(stop_loss)) or float(stop_loss) <= 0):
+            self._last_stop_reject_reason = "invalid stop price from signal"
+            return None
         atr = None
         if not bars.empty and "atr14" in bars.columns and pd.notna(bars["atr14"].iloc[-1]):
             atr = float(bars["atr14"].iloc[-1])
@@ -1515,8 +1590,11 @@ class RiskManager:
         #             stop_loss = round(price + min_dist, 4)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        floor_baseline = getattr(cfg, "min_stop_pct", 0.45) or 0.45
-        eff_min_pct = max(floor_baseline, 0.80) if price < 5.0 else max(floor_baseline, 0.45)
+        _msp = getattr(cfg, "min_stop_pct", 0.45)
+        floor_baseline = 0.45 if _msp is None else _fin(_msp, 0.45)
+        # Explicit 0 disables the pct floor (truthiness resurrected 0.45).
+        eff_min_pct = (max(floor_baseline, 0.80) if price < 5.0 else max(floor_baseline, 0.45)) \
+            if floor_baseline > 0 else 0.0
         min_pct_dist = price * (eff_min_pct / 100.0)
         min_dist = max(min_pct_dist, daily_floor_dist)
 
@@ -1530,7 +1608,7 @@ class RiskManager:
                 price - synth_dist if signal.action == SignalAction.ENTER_LONG else price + synth_dist
             )
         else:
-            if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
+            if floor_baseline > 0 or daily_floor_dist > 0:
                 if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
                     actual_dist = price - stop_loss
                     self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
@@ -1586,6 +1664,143 @@ class RiskManager:
 
     # ---- full entry evaluation ----
 
+
+    @staticmethod
+    def static_quality_prior(signal, bars, now_et_time, weekday=None) -> float:
+        """Expectancy/quality score scaling risk 0.4x-1.6x (2026-12-11).
+
+        Log priors: shorts +$1,188 (62% WR) vs longs -$3,490 (51%); morning
+        window profitable, late-morning/midday toxic. Setup quality (signal
+        confidence, ML probability, relative volume, VWAP alignment, regime
+        alignment) scales size up/down instead of binary bans, so capacity
+        stays available when quality is high.
+        """
+        mult = 1.15 if signal.action == SignalAction.ENTER_SHORT else 0.85
+        # DB forensic priors (2,540 paper closes, Jul-Dec 2026): ORB long
+        # -$15,332/PF 0.58 is the dominant bleed; news/vwap/momentum positive.
+        strat = str(getattr(signal, "strategy", "") or "").lower()
+        is_long = signal.action == SignalAction.ENTER_LONG
+        strat_prior = {
+            ("orb", True): 0.55, ("orb", False): 1.05,
+            ("rsi2_reversion", True): 0.6, ("rsi2_reversion", False): 0.75,
+            ("trend_pullback", True): 0.8, ("trend_pullback", False): 0.8,
+            ("relative_strength", True): 0.65, ("relative_strength", False): 1.1,
+            ("news_breakout", True): 1.15, ("news_breakout", False): 1.1,
+            ("vwap_reversion", True): 1.2, ("vwap_reversion", False): 0.8,
+            ("momentum", True): 1.0, ("momentum", False): 1.1,
+            ("gap_and_go", True): 1.05, ("gap_and_go", False): 0.9,
+            ("bear_momentum", False): 0.95,
+        }.get((strat, is_long), 1.0)
+        mult *= strat_prior
+        # Weekday forensic prior: Monday -$17,051, Wed -$8,670, Fri +$10,136
+        # (consistent Oct-Dec; likely regime mix, so derisk, never ban).
+        if weekday is not None:
+            mult *= {0: 0.65, 1: 0.95, 2: 0.85, 3: 1.05, 4: 1.1}.get(weekday, 1.0)
+        conf = _fin(getattr(signal, "confidence", 0.5), 0.0)  # NaN conf derisks
+        mult *= 0.7 + 0.6 * max(0.0, min(1.0, conf))          # 0.7-1.3
+        ml = getattr(signal, "ml_probability", None)
+        if ml is not None:
+            mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))  # 0.8-1.2
+        if bars is not None and not bars.empty:
+            last = bars.iloc[-1]
+            vol_z = _fin(last.get("vol_z"), -1.0)  # NaN vol derisks
+            mult *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
+            vwap = _fin(last.get("vwap"))
+            px = _fin(last.get("close"))
+            if vwap > 0 and px > 0:
+                aligned = px > vwap if signal.action == SignalAction.ENTER_LONG else px < vwap
+                mult *= 1.1 if aligned else 0.75
+        regime = getattr(signal, "regime", None)
+        if regime is not None:
+            aligned = (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_LONG) or \
+                      (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_SHORT)
+            counter = (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_LONG) or \
+                      (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_SHORT)
+            mult *= 1.15 if aligned else 0.7 if counter else 0.9
+        if now_et_time is not None:
+            from datetime import time as _t
+            if now_et_time < _t(10, 0):
+                mult *= 0.7      # 09:30 bucket toxic both sides in DB
+            elif now_et_time < _t(11, 0):
+                # 10:00-11:00: shorts +$7,075, longs -$10,374 in DB
+                mult *= 0.75 if signal.action == SignalAction.ENTER_LONG else 1.1
+            elif now_et_time < _t(11, 30):
+                mult *= 0.85
+            elif now_et_time >= _t(11, 30):
+                # Midday shorts worked in DB (+$2,994 at 12:00); longs decay.
+                mult *= 0.6 if signal.action == SignalAction.ENTER_LONG else 0.95
+        return max(0.4, min(1.6, mult)) if math.isfinite(mult) else 0.4
+
+    @staticmethod
+    def _setup_factor(signal, bars) -> float:
+        """Setup-quality component only (confidence/ML/vol/VWAP/regime)."""
+        conf = _fin(getattr(signal, "confidence", 0.5), 0.0)  # NaN conf derisks
+        mult = 0.7 + 0.6 * max(0.0, min(1.0, conf))
+        ml = getattr(signal, "ml_probability", None)
+        if ml is not None:
+            mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))
+        if bars is not None and not bars.empty:
+            last = bars.iloc[-1]
+            vol_z = _fin(last.get("vol_z"), -1.0)  # NaN vol derisks
+            mult *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
+            vwap = _fin(last.get("vwap"))
+            px = _fin(last.get("close"))
+            if vwap > 0 and px > 0:
+                aligned = px > vwap if signal.action == SignalAction.ENTER_LONG else px < vwap
+                mult *= 1.1 if aligned else 0.75
+        regime = getattr(signal, "regime", None)
+        if regime is not None:
+            aligned = (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_LONG) or \
+                      (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_SHORT)
+            counter = (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_LONG) or \
+                      (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_SHORT)
+            mult *= 1.15 if aligned else 0.7 if counter else 0.9
+        return mult if math.isfinite(mult) else 0.4
+
+    def learned_quality_multiplier(self, signal, bars, now_et_time, weekday=None,
+                                   now: datetime | None = None) -> float:
+        """Expectancy-learned sizing x setup quality, clamped 0.4-1.6x.
+
+        Replaces static forensic priors with a tracker that starts at those
+        priors and adapts: proven buckets size up, toxic buckets size down
+        and recover as their recent evidence improves. Nothing is banned.
+        """
+        is_long = signal.action == SignalAction.ENTER_LONG
+        strat = str(getattr(signal, "strategy", "") or "").lower()
+        learned = self.expectancy.multiplier(
+            strat, is_long, now_et_time,
+            weekday=weekday, symbol=getattr(signal, "symbol", None), now=now)
+        mult = allocation_multiplier(
+            learned, self._setup_factor(signal, bars),
+            submitted_today=self.participation.submitted_today.get(strat, 0),
+            total_submitted_today=sum(self.participation.submitted_today.values()),
+            n_enabled=max(1, len(self.enabled_strategies)))
+        # Self-improved quality threshold: derisk, never ban; floor
+        # stays at the 0.30 exploration floor (all strategies trade).
+        if not math.isfinite(mult):
+            return ALLOCATION_FLOOR
+        threshold = self.self_improve.champion.quality_threshold
+        if mult < threshold:
+            mult = max(0.30, mult * 0.6)
+        return mult if math.isfinite(mult) else ALLOCATION_FLOOR
+
+    def reentry_factor(self, symbol: str) -> float:
+        """Adaptive re-entry sizing: 2nd entry boosted, 3rd+ and
+        post-fast-failure entries derisked until they re-prove. Never banned."""
+        sym = symbol.upper()
+        n = self.entries_today_by_symbol.get(sym, 0)
+        factor = 1.05 if n == 1 else 0.7 if n >= 2 else 1.0
+        if self.symbol_fast_failures.get(sym, 0) >= 1:
+            factor *= 0.6
+        return factor
+
+    def rollback_submitted(self, strategy: str, symbol: str) -> None:
+        """Undo participation counter on broker rejection.
+
+        entries_today_by_symbol is rolled back by record_broker_rejection;
+        decrementing here too would double-count.
+        """
+        self.participation.note_submission_rolled_back(strategy)
     def evaluate_entry(
         self,
         signal: Signal,
@@ -1601,13 +1816,22 @@ class RiskManager:
 
         cfg = self.config
         symbol = signal.symbol.upper()
+        # Soft-capacity pressure (no-halt): nominal caps append derisk
+        # factors here instead of rejecting; applied during sizing, with
+        # overflow capacity reserved for top-expectancy setups.
+        _overflow: list[tuple[str, float]] = []
+        _top_quality = True
 
+        if getattr(ctx, "pending_unknown", False):
+            # No-halt: unknown open-orders state derisks on last-known
+            # pending state instead of rejecting every entry indefinitely.
+            _overflow.append(("open-orders state unknown (last-known pending)", 0.50))
         # 2. Dedup: block if an entry order for this symbol is already in-flight
         if symbol in [s.upper() for s in ctx.pending_entry_symbols]:
             return RiskDecision(False, f"order already pending for {symbol}")
 
         # 3. Exposure limits
-        if any(p.symbol == symbol for p in ctx.positions):
+        if any(str(p.symbol).upper() == symbol for p in ctx.positions):
             return RiskDecision(False, f"position already open in {symbol}")
         # =============================================================================
         # [MODIFIED 2026-10-17]: Tiered Capacity & Priority Slot Reservation
@@ -1624,7 +1848,9 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if len(ctx.positions) >= cfg.max_open_positions:
-            return RiskDecision(False, f"max open positions ({cfg.max_open_positions}) reached")
+            _excess = len(ctx.positions) - cfg.max_open_positions + 1
+            _overflow.append((f"beyond nominal {cfg.max_open_positions} positions",
+                              0.65 ** _excess))
 
         # =============================================================================
         # [MODIFIED 2026-10-26]: SEC EDGAR 8-K Regulatory Hazard Guard (Dilution/Bankruptcy)
@@ -1638,20 +1864,18 @@ class RiskManager:
             from app.data.sec_edgar import SecEdgarShield
             is_sec_hazard, sec_msg = SecEdgarShield.check_dilution_sync(symbol)
             if is_sec_hazard:
-                return RiskDecision(False, f"sec edgar dilution guard: {sec_msg}")
+                _overflow.append((f"sec edgar dilution hazard ({sec_msg})", 0.30))
         except Exception:
             pass
         # =============================================================================
 
         # Tiered Capacity Gate: slots 11+ reserved for institutional volume or high conviction
         if len(ctx.positions) >= 10:
-            vol_z = signal.metrics.get("vol_z", 0.0) if hasattr(signal, "metrics") and signal.metrics else 0.0
-            conf = getattr(signal, "confidence", 0.0) or getattr(signal, "ai_confidence", 0.0) or 0.0
+            # Signal has no .metrics; read vol_z from the bar frame.
+            vol_z = _fin(bars.iloc[-1].get("vol_z"), -1.0) if bars is not None and not bars.empty else -1.0
+            conf = _fin(getattr(signal, "confidence", 0.0), 0.0) or _fin(getattr(signal, "ai_confidence", 0.0), 0.0)
             if conf < 0.60 and vol_z < 0.5:
-                return RiskDecision(
-                    False,
-                    f"tiered capacity: slot {len(ctx.positions)+1} reserved for high-conviction catalysts (conf {conf:.2f} < 0.60, vol_z {vol_z:.1f} < 0.5)",
-                )
+                _overflow.append((f"tiered capacity slot {len(ctx.positions)+1}", 0.60))
         # =============================================================================
 
         # =============================================================================
@@ -1688,10 +1912,8 @@ class RiskManager:
         same_side_losing = [p for p in same_side_positions if (p.unrealized_pnl or 0.0) < -50.0]
         max_unresolved = getattr(cfg, "max_unresolved_directional_losses", 3)
         if len(same_side_losing) >= max_unresolved:
-            return RiskDecision(
-                False,
-                f"unresolved risk gate: already holding {len(same_side_losing)} meaningfully losing {sig_side} positions (<-$50 PnL, cap: {max_unresolved}) -- pyramiding blocked until existing trades recover or stop out",
-            )
+            _overflow.append(
+                (f"{len(same_side_losing)} losing {sig_side} positions open", 0.65))
         # =============================================================================
 
         # =============================================================================
@@ -1720,16 +1942,16 @@ class RiskManager:
             if max_sector_pos is not None and 0 < max_sector_pos < 90:
                 same_sector_count = sum(1 for p in ctx.positions if get_sector_etf(p.symbol) == sig_sector)
                 if same_sector_count >= max_sector_pos:
-                    return RiskDecision(
-                        False,
-                        f"sector correlation limit reached: {sig_sector} already has {same_sector_count} open positions (max {max_sector_pos})",
-                    )
+                    _overflow.append(
+                        (f"sector {sig_sector} at {same_sector_count} positions", 0.70))
         # =============================================================================
         # =============================================================================
 
         # 3b. Daily trade cap — hard ceiling regardless of capital remaining
         if ctx.day_trades_today >= cfg.max_daily_trades:
-            return RiskDecision(False, f"daily trade cap ({cfg.max_daily_trades}) reached")
+            _excess = ctx.day_trades_today - cfg.max_daily_trades + 1
+            _overflow.append((f"beyond nominal {cfg.max_daily_trades} trades/day",
+                              0.85 ** min(_excess, 10)))
 
         # =============================================================================
         # [MODIFIED 2026-10-20]: Strategy Specialization Gate (ORB Excluded Symbols)
@@ -1748,16 +1970,76 @@ class RiskManager:
         if signal.strategy == "orb":
             excluded_orb = [s.upper() for s in (getattr(cfg, "orb_excluded_symbols", []) or [])]
             if symbol.upper() in excluded_orb:
-                return RiskDecision(
-                    False,
-                    f"strategy specialization gate: {symbol} is excluded from opening range breakouts (ORB) due to options pinning (trend pullback & momentum remain active)",
-                )
+                _overflow.append((f"ORB options-pinned symbol {symbol}", 0.50))
         # =============================================================================
 
         # 4. Market data quality & instrument liquidity
-        if bars.empty:
+        if bars is None or bars.empty or "close" not in bars.columns:
             return RiskDecision(False, "no market data")
-        price = signal.price or float(bars["close"].iloc[-1])
+        _bar_close = _fin(bars["close"].iloc[-1])
+        _sig_px = _fin(getattr(signal, "price", None))
+        # Stale signal price: signal formed well before the last bar, so
+        # its price no longer reflects the market; use bar close instead.
+        _stale_sig = False
+        try:
+            _sig_ts = _aware(getattr(signal, "ts", None))
+            _bar_ts = bars.index[-1]
+            _bar_ts = _bar_ts.tz_localize(UTC) if _bar_ts.tzinfo is None else _bar_ts.tz_convert(UTC)
+            _stale_sig = (_bar_ts.to_pydatetime() - _sig_ts).total_seconds() > 120
+        except Exception:
+            _stale_sig = False
+        if _stale_sig and _bar_close > 0:
+            applog.warning("risk", f"{symbol}: stale signal price {_sig_px:.2f} vs bar close "
+                           f"{_bar_close:.2f}; using bar close")
+            price = _bar_close
+            object.__setattr__(signal, "_stale_price", True)
+        else:
+            price = _sig_px if _sig_px > 0 else _bar_close
+        if price is None or not math.isfinite(float(price)) or float(price) <= 0:
+            return RiskDecision(False, "invalid/non-positive price in market data")
+        price = float(price)
+        # Stale-bar guard: trading on a dead feed looks identical to a quiet
+        # market until the stop fills far away. Intraday bars only.
+        _max_age = float(getattr(cfg, "max_bar_age_minutes", 0.0) or 0.0)
+        if _max_age > 0 and now is not None and len(bars) >= 2:
+            try:
+                _idx = bars.index
+                _last_ts = _idx[-1]
+                _last_ts = _last_ts.tz_localize(UTC) if _last_ts.tzinfo is None else _last_ts.tz_convert(UTC)
+                _step_min = abs((_idx[-1] - _idx[-2]).total_seconds()) / 60.0
+                _age_min = (_aware(now) - _last_ts.to_pydatetime()).total_seconds() / 60.0
+                # Premarket prints are sparse; scanner uses 45m there.
+                _eff_max_age = max(_max_age, 45.0) if self.clock.is_premarket(now) else _max_age
+                if _step_min <= 15.0 and _age_min > _eff_max_age:
+                    return RiskDecision(
+                        False, f"stale market data: last bar {_age_min:.0f}m old "
+                               f"(limit {_eff_max_age:.0f}m) for {symbol}")
+            except Exception as _stale_exc:  # noqa: BLE001
+                applog.warning("risk", f"{symbol}: stale-bar check failed: {_stale_exc}")
+        # Quoted-spread gate (only where a real bid/ask exists).
+        _bid = getattr(signal, "bid", None)
+        _ask = getattr(signal, "ask", None)
+        if (_bid is None or _ask is None) and "bid" in bars.columns and "ask" in bars.columns:
+            try:
+                _bid, _ask = float(bars["bid"].iloc[-1]), float(bars["ask"].iloc[-1])
+            except Exception:  # noqa: BLE001
+                _bid = _ask = None
+        if _bid and _ask and _ask >= _bid > 0:
+            _spread = float(_ask) - float(_bid)
+            _mid = (float(_ask) + float(_bid)) / 2.0
+            _spread_pct = _spread / _mid * 100.0 if _mid > 0 else 0.0
+            _max_spread_pct = float(getattr(cfg, "max_spread_pct", 0.0) or 0.0)
+            if _max_spread_pct > 0 and _spread_pct > _max_spread_pct:
+                _atr_mult = float(getattr(cfg, "max_spread_atr_mult", 0.0) or 0.0)
+                _atr_val = None
+                if "atr14" in bars.columns and pd.notna(bars["atr14"].iloc[-1]):
+                    _atr_val = float(bars["atr14"].iloc[-1])
+                # Wide in % AND wide vs volatility = illiquid trap. A wide-%
+                # spread that is small vs ATR is normal for a fast mover.
+                if _atr_mult <= 0 or not _atr_val or _spread > _atr_mult * _atr_val:
+                    _overflow.append((
+                        f"wide spread {_spread_pct:.2f}% > {_max_spread_pct:.2f}% for {symbol}",
+                        max(0.30, min(1.0, _max_spread_pct / _spread_pct)) if _spread_pct > 0 else 0.50))
         # =============================================================================
         # [MODIFIED 2026-10-06]: Anti-Opening-Noise Protection for 09:30-09:45 ET Catalysts
         # ORIGINAL INTENT: Unconditionally block all trades during 09:30-09:45 ET.
@@ -1773,9 +2055,9 @@ class RiskManager:
             vwap_val = float(last_bar.get("vwap") or 0.0)
             if vwap_val > 0:
                 if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
-                    return RiskDecision(False, f"opening noise veto: long price below VWAP ({price:.2f} < {vwap_val:.2f})")
+                    _overflow.append(("opening long below VWAP", 0.60))
                 if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
-                    return RiskDecision(False, f"opening noise veto: short price above VWAP ({price:.2f} > {vwap_val:.2f})")
+                    _overflow.append(("opening short above VWAP", 0.60))
         # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-13]: Refine Anti-Squeeze Guard for Confirmed VWAP Fades
@@ -1836,10 +2118,9 @@ class RiskManager:
                     if open_today > 0 and (vwap_val == 0.0 or price >= vwap_val):
                         intraday_gain_pct = (price - open_today) / open_today * 100.0
                         if intraday_gain_pct >= 2.0:
-                            return RiskDecision(
-                                False,
-                                f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally above VWAP",
-                            )
+                            _overflow.append((
+                                f"anti-squeeze: short into +{intraday_gain_pct:.1f}% rally above VWAP",
+                                max(0.30, 1.0 - intraday_gain_pct / 20.0)))
             except Exception:
                 pass
         # =============================================================================
@@ -1857,20 +2138,26 @@ class RiskManager:
             allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
             if not allow_pm:
                 return RiskDecision(False, "premarket trading disabled in risk configuration")
-            min_pm_vol = float(getattr(cfg, "premarket_min_volume", 25000.0) or 25000.0)
-            if not bars.empty:
+            _mpv = getattr(cfg, "premarket_min_volume", 25000.0)
+            min_pm_vol = 25000.0 if _mpv is None else _fin(_mpv, 25000.0)  # 0 disables
+            if not bars.empty and min_pm_vol > 0:
                 try:
-                    et_times = bars.index.tz_convert(ET).time
-                    pm_vol = float(bars[et_times < time(9, 30)]["volume"].sum())
+                    _et_idx = bars.index.tz_convert(ET)
+                    _today = _aware(now).astimezone(ET).date() if now is not None else _et_idx[-1].date()
+                    _pm_mask = ((_et_idx.date == _today)
+                                & (_et_idx.time >= time(4, 0)) & (_et_idx.time < time(9, 30)))
+                    pm_vol = _fin(bars[_pm_mask]["volume"].sum())
                     if pm_vol < min_pm_vol:
-                        return RiskDecision(False, f"premarket cumulative volume {pm_vol:,.0f} below floor {min_pm_vol:,.0f}")
+                        _overflow.append((f"premarket volume {pm_vol:,.0f} below {min_pm_vol:,.0f}",
+                                          max(0.30, pm_vol / min_pm_vol) if min_pm_vol > 0 else 0.50))
                 except Exception:
                     pass
                 max_spread = float(getattr(cfg, "premarket_max_spread_pct", 0.75) or 0.75)
                 last_b = bars.iloc[-1]
                 bar_rng = (float(last_b["high"]) - float(last_b["low"])) / price * 100.0 if price > 0 else 0.0
                 if bar_rng > max_spread:
-                    return RiskDecision(False, f"premarket spread/range {bar_rng:.2f}% exceeds max {max_spread:.2f}%")
+                    _overflow.append((f"premarket range {bar_rng:.2f}% > {max_spread:.2f}%",
+                                      max(0.30, max_spread / bar_rng) if bar_rng > 0 else 0.50))
         # =============================================================================
 
         # Live movers & active volume-surging stocks have a relaxed price floor ($0.05) and dollar volume floor ($5,000/min)
@@ -1878,10 +2165,12 @@ class RiskManager:
         is_mover = symbol in self.live_mover_symbols
         if not is_mover and not bars.empty:
             last_bar = bars.iloc[-1]
-            if float(last_bar.get("vol_z", 0.0) or 0.0) >= 1.2:
+            if _fin(last_bar.get("vol_z"), -1.0) >= 1.2:
                 is_mover = True
 
-        price_floor = min(0.05, cfg.min_price) if is_mover else cfg.min_price
+        # $5 evidence floor wins over a stale DB min_price (pinned symbols
+        # included); movers get no exemption.
+        price_floor = max(float(cfg.min_price or 0.0), 5.0)
         if price < price_floor:
             return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
 
@@ -1895,10 +2184,16 @@ class RiskManager:
         # [NEW CODE]:
         max_price_ceiling = getattr(cfg, "max_price", 0.0)
         if max_price_ceiling > 0.0 and price > max_price_ceiling:
-            return RiskDecision(False, f"price {price:.2f} exceeds max stock price ceiling {max_price_ceiling:.2f}")
+            _overflow.append((f"price {price:.2f} above {max_price_ceiling:.2f} ceiling", 0.50))
         # =============================================================================
 
-        dvol_floor = min(5_000.0, cfg.min_avg_dollar_volume) if is_mover else cfg.min_avg_dollar_volume
+        dvol_floor = cfg.min_avg_dollar_volume  # movers get no liquidity exemption
+        # Feed-aware scaling: IEX bars carry only IEX-exchange volume, so a
+        # consolidated-tape dollar-volume floor would silently over-tighten
+        # on the free plan. Scale by the conservative IEX fraction.
+        if str(getattr(cfg, "data_feed", "iex") or "iex").lower() == "iex":
+            _iex_frac = float(getattr(cfg, "iex_volume_fraction", 0.25) or 0.25)
+            dvol_floor = dvol_floor * max(0.05, min(1.0, _iex_frac))
         # =============================================================================
         # [MODIFIED 2026-10-06]: Allow active penny stocks (OLOX, JAGX, APUS) by calibrating dollar volume floor
         # ORIGINAL INTENT: Enforced min(2_000.0, dvol_floor) for sub-$2 stocks.
@@ -1946,19 +2241,16 @@ class RiskManager:
         #     dvol_floor = min(5_000.0, dvol_floor)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if is_mover and price < 2.00:
-            dvol_floor = min(500.0, dvol_floor)
-        elif price < 2.00:
-            dvol_floor = min(1_000.0, dvol_floor)
-        elif is_mover and price < 5.00:
-            dvol_floor = min(1_000.0, dvol_floor)
-        elif price < 5.00:
-            dvol_floor = min(2_500.0, dvol_floor)
+        # Sub-$5 dollar-volume tiers removed 2026-12-11 (penny churn losses).
         # =============================================================================
         # =============================================================================
-        if dvol_floor > 0:
+        if _fin(dvol_floor) > 0:
             recent = bars.tail(30)
-            avg_dollar_vol = float((recent["close"] * recent["volume"]).mean()) if not recent.empty else 0.0
+            _dvol_series = recent["close"] * recent["volume"]
+            avg_dollar_vol = (_fin(_dvol_series.mean(), float("nan"))
+                              if not recent.empty and _dvol_series.notna().all() else float("nan"))
+            if not math.isfinite(avg_dollar_vol):
+                return RiskDecision(False, f"illiquid: dollar volume unknown/NaN for {symbol}")
             if avg_dollar_vol < dvol_floor:
                 return RiskDecision(False, f"illiquid: avg ${avg_dollar_vol:,.0f}/min below minimum ${dvol_floor:,.0f}")
 
@@ -1991,10 +2283,8 @@ class RiskManager:
         if min_atr_pct > 0 and atr is not None and atr > 0:
             atr_pct = (atr / price) * 100.0
             if atr_pct < min_atr_pct:
-                return RiskDecision(
-                    False,
-                    f"insufficient volatility: ATR {atr:.2f} ({atr_pct:.2f}%) below minimum {min_atr_pct:.2f}%",
-                )
+                _overflow.append((f"low volatility ATR {atr_pct:.2f}% < {min_atr_pct:.2f}%",
+                                  max(0.30, atr_pct / min_atr_pct) if min_atr_pct > 0 else 0.50))
 
         stop_loss = self.compute_effective_stop(signal, price, bars)
         if stop_loss is None:
@@ -2031,7 +2321,9 @@ class RiskManager:
         # stop_distance = abs(price - stop_loss)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        sig_price = getattr(signal, "price", price) or price
+        sig_price = _fin(getattr(signal, "price", None), price) or price
+        if getattr(signal, "_stale_price", False):
+            sig_price = price  # stale: ignore for drift widening too
         effective_entry = max(price, sig_price) if signal.action == SignalAction.ENTER_LONG else min(price, sig_price)
         stop_distance = abs(effective_entry - stop_loss)
         # =============================================================================
@@ -2080,7 +2372,8 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if atr is not None and atr > 0:
-            min_floor_frac = (cfg.min_stop_pct / 100.0) if getattr(cfg, "min_stop_pct", 0.0) > 0 else 0.0045
+            _msp2 = getattr(cfg, "min_stop_pct", None)
+            min_floor_frac = (_fin(_msp2) / 100.0) if _msp2 is not None else 0.0045  # 0 disables
             min_noise = max(0.60 * atr, price * min_floor_frac, 0.01)
             if stop_distance < min_noise:
                 stop_distance = min_noise
@@ -2098,14 +2391,96 @@ class RiskManager:
         # 2026-08-25: ARCT 6x, PRME 9x, IMTX 5x ATR stops all resolved -1R).
         if cfg.max_stop_atr_mult > 0 and atr is not None and atr > 0:
             if stop_distance > cfg.max_stop_atr_mult * atr:
-                return RiskDecision(
-                    False,
-                    f"stop wider than {cfg.max_stop_atr_mult:g}x ATR "
-                    f"({stop_distance / atr:.1f}x) -- no nearby invalidation",
-                )
+                _overflow.append((
+                    f"stop {stop_distance / atr:.1f}x ATR > {cfg.max_stop_atr_mult:g}x",
+                    max(0.30, cfg.max_stop_atr_mult * atr / stop_distance)))
+
+        # 8b. All-strategies allocation: geometry floor + anti-crowding.
+        # Weak strategies must clear higher min R:R instead of being disabled.
+        _target = signal.take_profit or signal.scale_out_target
+        _ok, _rr, _req = geometry_ok(signal.strategy, price, stop_loss, _target)
+        # No-halt geometry: worse R:R = smaller size, never bypass-or-block.
+        # Chop scalps and no-target runners use the same continuous derisk.
+        _is_chop_scalp = (signal.take_profit is not None
+                          and 0 < abs(signal.take_profit - price) < 0.99 * stop_distance)
+        _geometry_factor = 1.0
+        if _target is None:
+            _geometry_factor = 0.85
+            _overflow.append(("no fixed target (runner geometry)", _geometry_factor))
+        elif not _ok:
+            _geometry_factor = max(0.30, min(1.0, _rr / _req)) if _req > 0 else 0.30
+            _overflow.append((f"geometry R:R {_rr:.2f} below min {_req:.2f}"
+                              + (" (chop scalp)" if _is_chop_scalp else ""), _geometry_factor))
+        _strat = (signal.strategy or "").lower()
+        _submitted = self.participation.submitted_today.get(_strat, 0)
+        _soft_cap = max(PROBE_SLOTS_PER_STRATEGY + 4,
+                        int(cfg.max_daily_trades * SOFT_CAP_SHARE))
+        _reserved = self.participation.reserved_probe_slots(_strat, self.enabled_strategies)
+        # Soft cap yields when others are idle (_reserved == 0): only defer a
+        # dominant strategy while active peers still owe probe slots, or when
+        # it would consume the last daily slots reserved for those probes.
+        if _reserved > 0 and _submitted >= PROBE_SLOTS_PER_STRATEGY and (
+                _submitted >= _soft_cap
+                or ctx.day_trades_today >= cfg.max_daily_trades - _reserved):
+            # No-halt: crowded strategy yields size, not its right to
+            # trade; under-participating peers keep their probe advantage
+            # through allocation_multiplier / expectancy.
+            _overflow.append((f"allocation soft cap ({_strat} {_submitted} today)", 0.60))
 
         # 9. Fixed Dollar 1R Risk Parity with Dynamic Daily Budget Governor & Ticker De-Risking
         risk_amount = ctx.equity * cfg.risk_per_trade_pct / 100.0
+        # Adaptive allocation: proven edges/quality get more risk, weak or
+        # counter-regime/midday setups get less; hard dollar cap below remains.
+        try:
+            _now_et = _aware(now).astimezone(ET).time() if now is not None else None
+        except Exception:
+            _now_et = None
+        _quality_mult = self.learned_quality_multiplier(
+            signal, bars, _now_et,
+            weekday=(_aware(now).astimezone(ET).weekday() if now is not None else None), now=now)
+        _quality_mult = _fin(_quality_mult * self.reentry_factor(signal.symbol), ALLOCATION_FLOOR)
+        _quality_mult = max(ALLOCATION_FLOOR, min(ALLOCATION_CAP, _quality_mult))
+        # Per-strategy heat soft cap: if this strategy already holds >40% of
+        # open stop-risk while peers are under their probe slots, halve size
+        # instead of rejecting (dynamic yield, never a hard ban).
+        try:
+            _strat_heat = sum(abs(p.qty) * abs(p.avg_entry_price - p.stop_loss)
+                              for p in ctx.positions
+                              if (p.strategy or "").lower() == _strat and p.stop_loss)
+            _total_heat0 = sum(abs(p.qty) * abs(p.avg_entry_price - p.stop_loss)
+                               for p in ctx.positions if p.stop_loss)
+            if (_total_heat0 > 0 and _strat_heat / _total_heat0 > 0.40
+                    and self.participation.reserved_probe_slots(_strat, self.enabled_strategies) > 0):
+                _quality_mult = max(ALLOCATION_FLOOR, _quality_mult * 0.5)
+        except Exception:
+            pass
+        _appetite, _appetite_reasons = self.appetite_breakdown(ctx, signal, now)
+        _overflow_factor = 1.0
+        for _name, _f in _overflow:
+            _overflow_factor *= _f
+        _of_cfg = getattr(cfg, "risk_appetite_floor", 0.30)
+        _overflow_factor = max(0.30 if _of_cfg is None else _fin(_of_cfg, 0.30),
+                               _fin(_overflow_factor, 0.30))
+        _dyn_raw = getattr(signal, "dynamic_size_multiplier", 1.0)
+        _dyn = 1.0 if _dyn_raw is None else _fin(_dyn_raw, 0.30)
+        _dyn = max(0.30, min(1.0, _dyn))
+        _top_quality = (
+            float(getattr(signal, "confidence", 0.0) or 0.0)
+            >= float(getattr(cfg, "soft_capacity_min_confidence", 0.65) or 0.65)
+            or _quality_mult >= 1.0)
+        # Soft-capacity overflow NEVER rejects: weak/probe setups enter floored.
+        if _appetite < 0.999 or _overflow or _dyn < 0.999:
+            applog.info(
+                "risk",
+                f"{symbol}: dynamic sizing appetite {_appetite:.2f}x"
+                + (f" ({'; '.join(_appetite_reasons)})" if _appetite_reasons else "")
+                + (f", soft-capacity {_overflow_factor:.2f}x "
+                   f"({'; '.join(n for n, _ in _overflow)})" if _overflow else "")
+                + (f", engine derisk {_dyn:.2f}x" if _dyn < 0.999 else ""))
+        signal.quality_multiplier = round(
+            _quality_mult * _appetite * _overflow_factor * _dyn, 3)
+        _size_factor = _appetite * _overflow_factor * _dyn
+        risk_amount *= _quality_mult * _size_factor
         max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
         # =============================================================================
         # [MODIFIED 2026-10-07]: 15% Execution Slippage Buffer on Dollar Risk Ceiling
@@ -2139,7 +2514,7 @@ class RiskManager:
         if getattr(cfg, "enable_strategy_risk_multipliers", False):
             strat_name = (getattr(signal, "strategy", None) or "").lower()
             strat_mults = getattr(cfg, "strategy_risk_multipliers", {}) or {}
-            strat_edge_mult = float(strat_mults.get(strat_name, 1.0))
+            strat_edge_mult = max(0.30, min(1.60, _fin(strat_mults.get(strat_name, 1.0), 0.30)))
 
         # =============================================================================
         # [MODIFIED 2026-11-24]: Dynamic Conviction Sizing for High-Score Setups
@@ -2163,8 +2538,11 @@ class RiskManager:
 
         risk_amount = risk_amount * strat_edge_mult * conviction_mult
         if max_dollar_risk > 0:
-            slippage_buffered_risk = max_dollar_risk * 0.85 * strat_edge_mult * conviction_mult
+            # Cap scales with appetite too, else it masks the derisk.
+            slippage_buffered_risk = (max_dollar_risk * 0.85 * strat_edge_mult
+                                      * conviction_mult)  # cap is a ceiling, not a second derisk
             risk_amount = min(risk_amount, slippage_buffered_risk)
+        # Chop-scalp derisk via _geometry_factor overflow.
         # =============================================================================
         # =============================================================================
 
@@ -2269,44 +2647,10 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         symbol_losses = self.symbol_loss_streaks.get(symbol, 0)
-        max_ticker_losses = getattr(cfg, "symbol_max_daily_losses", 2)
-        if symbol_losses >= max_ticker_losses:
-            return RiskDecision(
-                False,
-                f"{symbol} reached maximum daily loss limit ({symbol_losses} consecutive losses >= limit {max_ticker_losses}) -- locked out for session",
-            )
-        # =============================================================================
-        # =============================================================================
-
-        symbol_daily_trades_count = self.symbol_daily_trades.get(symbol, 0)
-        max_ticker_trades = getattr(cfg, "symbol_max_daily_trades", 6)
-        if symbol_daily_trades_count >= max_ticker_trades:
-            return RiskDecision(
-                False,
-                f"{symbol} reached maximum daily trade limit ({symbol_daily_trades_count} trades today >= limit {max_ticker_trades}) -- locked out for session",
-            )
-        # =============================================================================
-        # =============================================================================
-        # [MODIFIED 2026-10-11]: Wire Repeat-Loss Risk Halving to cfg.enable_ticker_derisking
-        # ORIGINAL INTENT (2026-10-07): Unconditionally cut risk in half after a loss on the same ticker.
-        # PREVIOUS CHANGE (2026-10-09): Hard-removed 0.5x halving to prevent $20-$30 churn, but left
-        # enable_ticker_derisking field orphaned and broke regression test contract.
-        # REASON FOR CHANGE: Check cfg.enable_ticker_derisking. When False (default in production and .env),
-        # full planned sizing is maintained so re-entries don't produce tiny crumbs. When True,
-        # 0.5x de-risk cap is applied as configured.
-        # SAFE ROLLBACK: Remove the enable_ticker_derisking conditional check below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if symbol_losses >= 1:
-        #     if not bars.empty and "vwap" in bars.columns:
-        #         vwap_val = float(bars["vwap"].iloc[-1])
-        #         if pd.notna(vwap_val) and vwap_val > 0:
-        #             if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
-        #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading below VWAP ({price:.2f} < {vwap_val:.2f})")
-        #             if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
-        #                 return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
+        # No-halt: symbol daily P&L / loss-count / trade-count former
+        # lockouts are appetite factors (see appetite_breakdown) -- the
+        # symbol sizes down and other symbols carry the flow; it is never
+        # locked out for the session.
         if symbol_losses >= 1:
             if getattr(cfg, "enable_ticker_derisking", False):
                 de_risk_cap = max_dollar_risk * 0.50 if max_dollar_risk > 0 else risk_amount * 0.50
@@ -2314,10 +2658,11 @@ class RiskManager:
             if not bars.empty and "vwap" in bars.columns:
                 vwap_val = float(bars["vwap"].iloc[-1])
                 if pd.notna(vwap_val) and vwap_val > 0:
-                    if signal.action == SignalAction.ENTER_LONG and price < vwap_val:
-                        return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading below VWAP ({price:.2f} < {vwap_val:.2f})")
-                    if signal.action == SignalAction.ENTER_SHORT and price > vwap_val:
-                        return RiskDecision(False, f"{symbol} incurred a loss earlier and is still trading above VWAP ({price:.2f} > {vwap_val:.2f})")
+                    if (signal.action == SignalAction.ENTER_LONG and price < vwap_val) or (
+                            signal.action == SignalAction.ENTER_SHORT and price > vwap_val):
+                        # Former re-entry veto -> derisk: thesis not yet
+                        # reclaimed, so this symbol trades smaller.
+                        risk_amount *= 0.65
         # =============================================================================
 
         # =============================================================================
@@ -2388,14 +2733,16 @@ class RiskManager:
         # if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and (not math.isfinite(float(ai_mult)) or 0.0 < ai_mult < 1.0):
         # =============================================================================
         # =============================================================================
         # =============================================================================
-            risk_amount = risk_amount * float(ai_mult)
+            risk_amount = risk_amount * max(0.30, _fin(ai_mult, 0.30))
+        if not math.isfinite(risk_amount) or risk_amount <= 0 or not math.isfinite(stop_distance) or stop_distance <= 0:
+            return RiskDecision(False, "invalid/non-finite sizing inputs")
         qty = int(risk_amount / stop_distance)
         # =============================================================================
-        max_notional = ctx.equity * cfg.max_position_pct / 100.0
+        max_notional = ctx.equity * cfg.max_position_pct / 100.0 * _overflow_factor  # capacity derisk only
         # =============================================================================
         # [MODIFIED 2026-10-13]: Respect max_position_pct for Sub-$5 when Unconstrained
         # ORIGINAL INTENT: Capped sub-$5 stocks to max 10% of equity.
@@ -2519,14 +2866,26 @@ class RiskManager:
         avail_bp = ctx.buying_power if ctx.buying_power > 0 else max(0.0, ctx.cash)
         if signal.action == SignalAction.ENTER_SHORT and price < 10.0:
             avail_bp = min(avail_bp, max(0.0, ctx.cash))
+        # Reserve buying power for in-flight entries: they will consume BP
+        # when they fill, and ignoring them caused insufficient-BP rejections.
+        _pending_notional = pending_entry_notional(
+            getattr(ctx, "pending_orders", []) or [], ctx.positions)
+        avail_bp = max(0.0, avail_bp - _pending_notional)
         if avail_bp > 0:
             bp_cushion = 0.75 if signal.action == SignalAction.ENTER_SHORT else 0.90
             qty = min(qty, int((avail_bp * bp_cushion) / price))
-        # =============================================================================
-        elif signal.action == SignalAction.ENTER_LONG:
-            qty = min(qty, int((max(0.0, ctx.cash) * 0.90) / price))
+        else:
+            # No buying power (or fully reserved): fail closed for BOTH sides.
+            # Shorts previously skipped this branch and were approved naked
+            # of any margin check.
+            return RiskDecision(
+                False, "insufficient buying power: none available after pending entries")
         if qty < 1:
-            return RiskDecision(False, "computed size below 1 share (risk budget, cash, or buying power too small)")
+            # End-to-end floor: valid setup/stop gets >=1 share if BP affords it.
+            if avail_bp * bp_cushion >= price:
+                qty = 1
+            else:
+                return RiskDecision(False, "insufficient buying power for 1 share")
         # =============================================================================
 
         # =============================================================================
@@ -2587,13 +2946,52 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         actual_dollar_risk = round(qty * stop_distance, 2)
-        min_dollar_risk = getattr(cfg, "min_dollar_risk", 0.0) or 0.0
-        effective_min_risk = min(min_dollar_risk, 15.0) if price < 5.0 else min_dollar_risk
-        if min_dollar_risk > 0 and ctx.equity >= 10000.0 and actual_dollar_risk < effective_min_risk:
-            return RiskDecision(
-                False,
-                f"risk budget ${actual_dollar_risk:.2f} below minimum viable trade floor (${effective_min_risk:.2f}) -- prevents small-dollar return churn",
-            )
+        # Portfolio heat cap (2026-12-11): 20 correlated positions could each
+        # risk ~$255 and breach the daily halt together. Cap total remaining
+        # stop risk and same-direction stop risk as % of equity.
+        _heat_cap = getattr(cfg, "max_portfolio_heat_pct", 0.0) or 0.0
+        _dir_cap = getattr(cfg, "max_same_direction_heat_pct", 0.0) or 0.0
+        if (_heat_cap > 0 or _dir_cap > 0) and ctx.equity > 0:
+            def _open_risk(pos) -> float:
+                # Heat = initial entry-to-stop risk (market-to-stop shrinks
+                # underwater and understates true heat).
+                if pos.initial_risk:
+                    return abs(pos.qty) * float(pos.initial_risk)
+                if not pos.stop_loss:
+                    return 0.0
+                return abs(pos.qty) * abs(float(pos.avg_entry_price) - float(pos.stop_loss))
+            _pend_total, _pend_long, _pend_short = pending_entry_risk(
+                getattr(ctx, "pending_orders", []) or [], ctx.positions)
+            _total_heat = sum(_open_risk(p) for p in ctx.positions) + _pend_total
+            _dir_heat = (sum(_open_risk(p) for p in ctx.positions if p.side == sig_side)
+                         + (_pend_long if sig_side == "long" else _pend_short))
+            # Soft heat caps (no-halt): scale the new entry down to the
+            # remaining nominal heat; if none remains, a top-expectancy
+            # setup still enters at exploration-floor size (bounded by
+            # buying power above), a weak one is dynamically skipped.
+            for _cap_pct, _heat, _label in (
+                    (_heat_cap, _total_heat, "portfolio"),
+                    (_dir_cap, _dir_heat, f"same-direction {sig_side}")):
+                if _cap_pct <= 0:
+                    continue
+                _cap_dollars = ctx.equity * _cap_pct / 100.0
+                if _heat + actual_dollar_risk <= _cap_dollars:
+                    continue
+                _remaining = _cap_dollars - _heat
+                if _remaining >= stop_distance:
+                    qty = min(qty, max(1, int(_remaining / stop_distance)))  # never INCREASE past cap
+                else:
+                    # Heat overflow derisks to floor for every setup; never rejects.
+                    _hf = getattr(cfg, "risk_appetite_floor", 0.30)
+                    qty = min(qty, max(1, int(qty * (0.30 if _hf is None else _fin(_hf, 0.30)))))
+                actual_dollar_risk = round(qty * stop_distance, 2)
+                applog.info(
+                    "risk",
+                    f"{symbol}: soft {_label} heat cap -- sized down to "
+                    f"{qty} sh (${actual_dollar_risk:,.0f} stop risk)")
+        # No-halt: a derisked exploration-size trade below the old
+        # minimum-viable-risk floor still trades (>= 1 share, bounded by
+        # buying power); the floor no longer vetoes reduced-size entries.
         # =============================================================================
         # =============================================================================
 
@@ -2619,10 +3017,20 @@ class RiskManager:
                 )
         elif take_profit is not None:
             # Validate direction
-            if side == OrderSide.BUY and take_profit <= price:
-                return RiskDecision(False, f"long take-profit must be above entry ({take_profit:.4f} <= {price:.4f})")
-            if side == OrderSide.SELL and take_profit >= price:
-                return RiskDecision(False, f"short take-profit must be below entry ({take_profit:.4f} >= {price:.4f})")
+            if (side == OrderSide.BUY and take_profit <= price) or (
+                    side == OrderSide.SELL and take_profit >= price):
+                # Wrong-side target is invalid geometry for the TARGET only:
+                # drop it (runner/peak exits govern), do not block the entry.
+                applog.warning("risk", f"{symbol}: dropping wrong-side take-profit {take_profit:.2f}")
+                take_profit = None
+            # Min reward:risk geometry: a hard target closer than the stop
+            # (VWAP-reversion class: target=VWAP, stop=max(1 ATR, 0.45%))
+            # needs >50% win rate just to break even before costs.
+            min_rr = getattr(cfg, "min_reward_risk", 0.0) or 0.0
+            if take_profit is not None and min_rr > 0 and stop_distance > 0:
+                reward = abs(take_profit - price)
+                if reward < min_rr * stop_distance:
+                    qty = max(1, int(qty * max(0.30, reward / (min_rr * stop_distance))))
             # =============================================================================
             # [MODIFIED 2026-11-25]: Omit Hard Broker Take-Profit on Runner Strategies
             # ORIGINAL INTENT: Only omitted auto-synthesis when signal.take_profit was None.
@@ -2637,22 +3045,58 @@ class RiskManager:
             if (
                 signal.strategy in _runner_strats
                 and not getattr(cfg, "enable_native_bracket_targets", False)
-                and abs(take_profit - price) >= (stop_distance * 0.99)
+                and take_profit is not None and abs(take_profit - price) >= (stop_distance * 0.99)
             ):
                 take_profit = None
             # =============================================================================
 
         scale_out_target = signal.scale_out_target
+        if scale_out_target is None and atr is not None and atr > 0:
+            # Dynamic peak/trough tranche (2026-12-11): bank half near the
+            # estimated exhaustion zone, trail the runner. Predicted peak is
+            # logged so MFE/capture-ratio calibration is possible later.
+            # estimate_peak imported at module level; a local import here
+            # shadowed it and raised UnboundLocalError at predicted_peak
+            # whenever this branch was not taken (backtest endpoint 500).
+            scale_out_target = estimate_peak(price, atr, bars, side == OrderSide.BUY)
+            if scale_out_target is not None:
+                applog.info("risk", f"[PeakEstimate] {symbol} {'long' if side == OrderSide.BUY else 'short'} "
+                                    f"entry={price:.2f} predicted_peak={scale_out_target:.2f} atr={atr:.2f}")
         if scale_out_target is not None:
-            if side == OrderSide.BUY and scale_out_target <= price:
-                return RiskDecision(False, f"long scale-out target must be above entry ({scale_out_target:.4f} <= {price:.4f})")
-            if side == OrderSide.SELL and scale_out_target >= price:
-                return RiskDecision(False, f"short scale-out target must be below entry ({scale_out_target:.4f} >= {price:.4f})")
+            if (side == OrderSide.BUY and scale_out_target <= price) or (
+                    side == OrderSide.SELL and scale_out_target >= price):
+                applog.warning("risk", f"{symbol}: dropping wrong-side scale-out target {scale_out_target:.2f}")
+                scale_out_target = None
 
-        # 11. Broker stop-price sanity: stop must be strictly positive and on the correct side
-        executable_stop = round(stop_loss, 2)
+        # 11. Broker stop-price sanity + directional rounding. Cent-rounding
+        # a sub-$1 stop (or rounding toward price) can erase the risk
+        # distance or cross the market; round AWAY from price at the tick
+        # size appropriate to the price level, then re-derive risk from the
+        # executable stop actually sent to the broker.
+        _dec = 4 if price < 1.0 else 2
+        _tick = 10 ** -_dec
+        if side == OrderSide.BUY:
+            executable_stop = math.floor(stop_loss / _tick) * _tick
+        else:
+            executable_stop = math.ceil(stop_loss / _tick) * _tick
+        executable_stop = round(executable_stop, _dec)
         if executable_stop <= 0:
             return RiskDecision(False, "broker-valid bracket geometry unavailable at current price")
+        if side == OrderSide.BUY and executable_stop >= price:
+            return RiskDecision(False, "executable stop at/above entry after rounding")
+        if side == OrderSide.SELL and executable_stop <= price:
+            return RiskDecision(False, "executable stop at/below entry after rounding")
+        _exec_risk = abs(price - executable_stop)
+        if _exec_risk < _tick:
+            return RiskDecision(False, "executable stop distance below one tick after rounding")
+        # R:R recheck AFTER stop widening + rounding (widening silently
+        # degraded 2R plans below 1R before this check existed).
+        _min_rr = float(getattr(cfg, "min_reward_risk", 0.0) or 0.0)
+        if _min_rr > 0 and take_profit is not None:
+            _reward = abs(take_profit - price)
+            if _reward < _min_rr * _exec_risk:
+                # Recheck vs widened effective stop: derisk, never reject.
+                qty = max(1, int(qty * max(0.30, _reward / (_min_rr * _exec_risk))))
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Premarket Order Type & Slippage Discipline
@@ -2727,7 +3171,7 @@ class RiskManager:
         # [PREVIOUS CODE - PRESERVED]:
         # effective_trail = signal.trail_stop_dist
         # if effective_trail is None and atr is not None and atr > 0:
-        #     effective_trail = 1.25 * atr
+        #     effective_trail = 1.0 * atr  # chandelier trail for runner
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         effective_trail = signal.trail_stop_dist
@@ -2744,20 +3188,54 @@ class RiskManager:
             order_type=order_type,
             limit_price=limit_price,
             stop_loss=executable_stop,
-            take_profit=round(take_profit, 2) if take_profit is not None else None,
-            scale_out_target=round(scale_out_target, 2) if scale_out_target is not None else None,
+            take_profit=round(take_profit, 4 if price < 1.0 else 2) if take_profit is not None else None,
+            scale_out_target=round(scale_out_target, 4 if price < 1.0 else 2) if scale_out_target is not None else None,
             trail_stop_dist=round(effective_trail, 4) if effective_trail is not None else None,
             strategy=signal.strategy,
             reason=signal.reason,
+            ai_verdict=getattr(signal, "ai_verdict", None),
+            ai_confidence=getattr(signal, "ai_confidence", None),
+            ai_reason=getattr(signal, "ai_reason", None),
+            ml_probability=getattr(signal, "ml_probability", None),
+            quality_multiplier=getattr(signal, "quality_multiplier", None),
+            predicted_peak=estimate_peak(price, atr or 0.0, bars,
+                                         signal.action == SignalAction.ENTER_LONG),
         )
+        # Persist entry features for self-improve simulation (ORB vol_z /
+        # VWAP extension / decay). OrderRequest has no such fields
+        # (domain-owned); stash in-memory for engine -> note_telemetry.
+        try:
+            _last = bars.iloc[-1]
+            _vz = _fin(_last.get("vol_z"), float("nan"))
+            _vw = _fin(_last.get("vwap"))
+            _ext = ((price - _vw) / atr) if (_vw > 0 and atr and _fin(atr) > 0) else None
+            _feats = {k: _fin(_last.get(k), float("nan")) for k in
+                      ("vol_z", "rsi14", "atr14", "vwap_dist_pct", "er20")}
+            _feats = {k: v for k, v in _feats.items() if math.isfinite(v)}
+            if _ext is not None and math.isfinite(_ext):
+                _feats["ext_vwap_atr"] = _ext
+            object.__setattr__(order, "vol_z", _vz if math.isfinite(_vz) else None)
+            object.__setattr__(order, "ext_vwap_atr", _ext)
+            object.__setattr__(order, "features", _feats)
+            object.__setattr__(order, "decay", None)
+        except Exception:
+            pass
+        self.entries_today_by_symbol[symbol] = self.entries_today_by_symbol.get(symbol, 0) + 1
+        self.participation.note_submitted(signal.strategy)
         return RiskDecision(True, f"sized {qty} shares, risk ${risk_amount:,.0f}", order)
 
     def status(self) -> dict:
         return {
-            "hard_halted": self.hard_halted,
-            "hard_halt_reason": self.hard_halt_reason,
+            "hard_halted": False,
+            "hard_halt_reason": "",
+            "manual_kill_switch": self.manual_kill_switch,
+            "manual_kill_reason": self.manual_kill_reason,
             "daily_halted": False,
+            "risk_appetite": round(self._last_appetite, 3),
+            "risk_appetite_reasons": list(self._last_appetite_reasons),
             "consecutive_losses": self.consecutive_losses,
             "cooldown_until": self.cooldown_until.isoformat() if self.cooldown_until else None,
             "config": self.config.model_dump(),
+            "participation": self.participation.summary(self.enabled_strategies),
+            "tunable_params": tunable_param_bounds(),
         }

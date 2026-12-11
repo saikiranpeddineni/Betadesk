@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -30,8 +31,18 @@ def max_drawdown_pct(equity: pd.Series) -> float:
     if equity.empty:
         return 0.0
     running_max = equity.cummax()
-    dd = (equity - running_max) / running_max
-    return float(-dd.min() * 100.0)
+    # Guard equity <= 0: dividing by a non-positive running max flips the
+    # sign / yields inf. Wiping out to <= 0 from a positive peak is a 100%
+    # drawdown; a curve that never was positive has no meaningful DD.
+    if bool((running_max > 0).any()) and bool((equity <= 0).any()):
+        first_positive = running_max > 0
+        if bool((equity[first_positive] <= 0).any()):
+            return 100.0
+    valid = running_max > 0
+    if not bool(valid.any()):
+        return 0.0
+    dd = (equity[valid] - running_max[valid]) / running_max[valid]
+    return float(min(100.0, -dd.min() * 100.0))
 
 
 def compute_metrics(
@@ -45,21 +56,33 @@ def compute_metrics(
 
     sharpe = sortino = cagr_pct = None
     if not equity.empty:
-        daily = equity.resample("1D").last().dropna()
+        # Resample by ET session date, not UTC calendar day: a UTC resample
+        # splits the US session across two buckets (evening ET trades land
+        # in the next UTC day), fabricating extra "daily" returns.
+        et_index = equity.index.tz_convert(ZoneInfo("America/New_York"))
+        daily = equity.copy()
+        daily.index = et_index.normalize()
+        daily = daily.groupby(level=0).last().dropna()
         rets = daily.pct_change().dropna()
-        if len(rets) >= 2 and float(rets.std(ddof=0)) > 0:
-            mean, std = float(rets.mean()), float(rets.std(ddof=0))
+        rets = rets[np.isfinite(rets.to_numpy())]
+        if len(rets) >= 2 and float(rets.std(ddof=1)) > 0:
+            mean, std = float(rets.mean()), float(rets.std(ddof=1))
             sharpe = round(mean / std * math.sqrt(TRADING_DAYS), 2)
             # Standard downside deviation: sqrt(mean(min(r,0)^2)) over ALL observations
             downside_sq = np.minimum(rets.to_numpy(), 0.0) ** 2
             dstd = float(math.sqrt(downside_sq.mean()))
             sortino = round(mean / dstd * math.sqrt(TRADING_DAYS), 2) if dstd > 0 else None
         span_days = max((equity.index[-1] - equity.index[0]).total_seconds() / 86400.0, 0.0)
-        if span_days >= 1.0 and starting_equity > 0 and final_equity > 0:
+        # Short-span guard: annualizing a few days of P&L produces absurd
+        # CAGRs (a +1% day -> +3,678%). Require ~a month of span.
+        if span_days >= 30.0 and starting_equity > 0 and final_equity > 0:
             cagr_pct = round(((final_equity / starting_equity) ** (365.0 / span_days) - 1.0) * 100.0, 2)
 
     wins = [t for t in trades if t.pnl > 0]
-    losses = [t for t in trades if t.pnl <= 0]
+    # Breakeven (pnl == 0) is not a loss: counting it as one dragged
+    # avg_loss toward 0 and inflated the loss count.
+    losses = [t for t in trades if t.pnl < 0]
+    breakeven = [t for t in trades if t.pnl == 0]
     gross_win = sum(t.pnl for t in wins)
     gross_loss = abs(sum(t.pnl for t in losses))
     r_values = [t.r_multiple for t in trades if t.r_multiple is not None]
@@ -93,6 +116,7 @@ def compute_metrics(
         "sortino": sortino,
         "max_drawdown_pct": round(max_drawdown_pct(equity), 2),
         "total_trades": len(trades),
+        "breakeven_trades": len(breakeven),
         "win_rate": round(len(wins) / len(trades) * 100.0, 1) if trades else 0.0,
         "profit_factor": round(gross_win / gross_loss, 2) if gross_loss > 0 else None,
         "expectancy": round((gross_win - gross_loss) / len(trades), 2) if trades else 0.0,

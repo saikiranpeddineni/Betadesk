@@ -1,7 +1,7 @@
 """Mobile Live Widget Router for AlphaDesk.
 
 Provides secure, read-only HTML and JSON endpoints for Android Home Screen Web Widgets.
-Operates natively within the AlphaDesk server lifecycle on port 8788 -- starts and stops
+Operates natively within the AlphaDesk server lifecycle on port 8742 -- starts and stops
 automatically with the server, with zero external background processes or Win32 hooks.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import json
+import secrets
 from typing import Optional
 from zoneinfo import ZoneInfo
 from datetime import datetime, time as dtime
@@ -28,7 +29,92 @@ def _is_authorized(request: Request, token: Optional[str]) -> bool:
     if not expected_token:
         return True
     header_token = request.headers.get("X-Widget-Token")
-    return token == expected_token or header_token == expected_token
+    return any(candidate and secrets.compare_digest(candidate, expected_token)
+               for candidate in (token, header_token))
+
+
+def _ny_now_str() -> str:
+    """Current NY time with the real tz abbreviation (EST vs EDT)."""
+    return datetime.now(NY_TZ).strftime("%H:%M:%S %Z")
+
+
+def _tz_abbrev() -> str:
+    return datetime.now(NY_TZ).strftime("%Z")
+
+
+_PEAK_URL_CACHE: dict = {}
+
+
+def _peak_base_url() -> str:
+    """Peak bot base URL: BETADESK_PEAK_URL env, else config.json
+    betadesk_peak_url, else the canonical separate Peak port 8789."""
+    env_url = os.environ.get("BETADESK_PEAK_URL") or os.environ.get("PEAK_URL")
+    if env_url:
+        return env_url.rstrip("/")
+    try:
+        from app.config import REPO_ROOT
+        cfg_path = REPO_ROOT / "config.json"
+        mtime = cfg_path.stat().st_mtime
+        if _PEAK_URL_CACHE.get("mtime") != mtime:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            _PEAK_URL_CACHE.update(
+                mtime=mtime,
+                url=str(cfg.get("betadesk_peak_url")
+                        or "http://127.0.0.1:8789").rstrip("/"))
+        return _PEAK_URL_CACHE["url"]
+    except Exception:  # noqa: BLE001 - config.json is optional here
+        return "http://127.0.0.1:8789"
+
+
+def _peak_port() -> int:
+    try:
+        from urllib.parse import urlparse
+        return urlparse(_peak_base_url()).port or 8789
+    except Exception:  # noqa: BLE001
+        return 8789
+
+
+async def _fetch_peak(include_positions: bool = False) -> dict:
+    """Query the Peak bot; offline is a value, never a hardcoded fake."""
+    peak_out = {"online": False, "day_pnl": 0.0, "realized_pnl": 0.0,
+                "unrealized_pnl": 0.0, "win_rate": 0.0, "positions_count": 0,
+                "port": _peak_port(), "positions": []}
+    base = _peak_base_url()
+    try:
+        async with httpx.AsyncClient() as client:
+            r_metrics = await client.get(f"{base}/api/metrics", timeout=0.8)
+            if r_metrics.status_code == 200:
+                stats = r_metrics.json().get("stats", {})
+                peak_out["online"] = True
+                peak_out["win_rate"] = float(stats.get("win_rate") or 0.0)
+                realized = float(stats.get("day_realized_pnl")
+                                 or stats.get("realized_pnl") or 0.0)
+                peak_out["realized_pnl"] = realized
+                unrealized = 0.0
+                r_pos = await client.get(f"{base}/api/positions", timeout=0.8)
+                if r_pos.status_code == 200:
+                    peak_pos = r_pos.json()
+                    peak_out["positions_count"] = len(peak_pos)
+                    unrealized = sum(float(pp.get("unrealized_pnl") or 0.0)
+                                     for pp in peak_pos)
+                    if include_positions:
+                        peak_out["positions"] = peak_pos
+                peak_out["unrealized_pnl"] = round(unrealized, 2)
+                peak_out["day_pnl"] = round(realized + unrealized, 2)
+            else:
+                r_widget = await client.get(f"{base}/api/widget", timeout=0.8)
+                if r_widget.status_code == 200:
+                    p_data = r_widget.json()
+                    peak_out["online"] = True
+                    peak_out["day_pnl"] = float(p_data.get("total_day_pnl") or 0.0)
+                    peak_out["realized_pnl"] = float(p_data.get("realized_pnl") or 0.0)
+                    peak_out["unrealized_pnl"] = float(p_data.get("unrealized_pnl") or 0.0)
+                    peak_out["win_rate"] = float(p_data.get("win_rate") or 0.0)
+                    peak_out["positions_count"] = int(
+                        p_data.get("open_positions_count") or 0)
+    except Exception:  # noqa: BLE001 - Peak offline is expected/normal
+        pass
+    return peak_out
 
 
 def _apply_security_headers(response: Response) -> None:
@@ -190,34 +276,48 @@ async def widget_summary(
             "total_day_pnl": 1248.50,
             "realized_pnl": 850.00,
             "unrealized_pnl": 398.50,
-            "session": "● NYSE ACTIVE (09:00 - 16:30 EST)",
+            "session": f"● NYSE ACTIVE (09:30 - 16:00 {_tz_abbrev()})",
             "betadesk": "🤖 Beta: +$820.00 (3 pos | 68% win)",
             "peak": "⚡ Peak: +$428.50 (2 pos | 75% win)",
             "unrealized": "Unrealized: +$398.50",
             "open_positions_count": 5,
             "win_rate": 68.0,
-            "last_sync": datetime.now(NY_TZ).strftime("%H:%M:%S EST"),
+            "last_sync": _ny_now_str(),
         }
 
     engine = getattr(request.app.state, "engine", None)
     d = await _get_live_engine_data(engine)
-    
-    day_pnl = d["day_pnl"]
+    peak = await _fetch_peak()
+    peak_pnl = peak["day_pnl"] if peak["online"] else 0.0
+    day_pnl = round(d["day_pnl"] + peak_pnl, 2)
+    realized = round(d["realized_pnl"]
+                     + (peak["realized_pnl"] if peak["online"] else 0.0), 2)
+    unrealized = round(d["unrealized_pnl"]
+                       + (peak["unrealized_pnl"] if peak["online"] else 0.0), 2)
+    # open_positions_count is the AGGREGATED open-position count (Beta+Peak),
+    # matching total_day_pnl; per-bot counts are in betadesk/peak strings.
+    open_count = d["open_positions_count"] + (
+        peak["positions_count"] if peak["online"] else 0)
     tot_sign = "+" if day_pnl >= 0 else ""
+    beta_sign = "+" if d["day_pnl"] >= 0 else ""
     icon = "🟢" if day_pnl >= 0 else "🔴"
+    peak_str = (f"⚡ Peak: {'+' if peak_pnl >= 0 else ''}${peak_pnl:.2f} "
+                f"({peak['positions_count']} pos | {peak['win_rate']:.0f}% win)"
+                if peak["online"] else "⚡ Peak: Offline")
 
     return {
         "title": f"{icon} TOTAL P&L: {tot_sign}${day_pnl:.2f}",
         "total_day_pnl": day_pnl,
-        "realized_pnl": d["realized_pnl"],
-        "unrealized_pnl": d["unrealized_pnl"],
+        "realized_pnl": realized,
+        "unrealized_pnl": unrealized,
         "session": d["session_text"],
-        "betadesk": f"🤖 Beta: {tot_sign}${day_pnl:.2f} ({d['open_positions_count']} pos | {d['win_rate']:.0f}%)",
-        "peak": "⚡ Peak: Offline",
-        "unrealized": f"Unrealized: ${d['unrealized_pnl']:+.2f}",
-        "open_positions_count": d["open_positions_count"],
+        "betadesk": f"🤖 Beta: {beta_sign}${d['day_pnl']:.2f} ({d['open_positions_count']} pos | {d['win_rate']:.0f}%)",
+        "peak": peak_str,
+        "peak_online": peak["online"],
+        "unrealized": f"Unrealized: ${unrealized:+.2f}",
+        "open_positions_count": open_count,
         "win_rate": d["win_rate"],
-        "last_sync": datetime.now(NY_TZ).strftime("%H:%M:%S EST"),
+        "last_sync": _ny_now_str(),
     }
 
 
@@ -225,7 +325,7 @@ async def widget_summary(
 async def widget_card_view(
     request: Request,
     response: Response,
-    sample: bool = Query(True, description="Render sample data preview"),
+    sample: bool = Query(False, description="Render sample data preview"),
     token: Optional[str] = Query(None, description="Optional secret token for secured access"),
 ) -> str:
     """Pixel-perfect standalone Widget Card UI designed specifically for Android Homescreens.
@@ -245,7 +345,7 @@ async def widget_card_view(
         disp_real_color = "var(--emerald)"
         disp_unreal = "+$398.50"
         disp_unreal_color = "var(--emerald)"
-        disp_pos = "5 Trades"
+        disp_pos = "5 Pos"
         disp_beta_pnl = "+$820.00"
         disp_beta_pnl_color = "var(--cyan)"
         disp_beta_pos = "3"
@@ -273,7 +373,7 @@ async def widget_card_view(
         disp_unreal = f"{u_sign}${abs(unreal):.2f}"
         disp_unreal_color = "var(--emerald)" if unreal >= 0 else "var(--rose)"
 
-        disp_pos = f"{d['open_positions_count']} Trades"
+        disp_pos = f"{d['open_positions_count']} Pos"
         disp_beta_pnl = disp_tot
         disp_beta_pnl_color = "var(--cyan)" if pnl >= 0 else "var(--rose)"
         disp_beta_pos = str(d["open_positions_count"])
@@ -281,9 +381,17 @@ async def widget_card_view(
 
         disp_session_text = "NYSE ACTIVE" if d["is_open"] else "MARKET CLOSED"
         disp_session_class = "badge-live" if d["is_open"] else "badge-closed"
-        disp_peak_pnl = "$0.00"
-        disp_peak_pos = "0"
-        disp_peak_win = "0%"
+        peak = await _fetch_peak()
+        if peak["online"]:
+            pp = peak["day_pnl"]
+            disp_peak_pnl = f"{'+' if pp >= 0 else '-'}${abs(pp):.2f}"
+            disp_peak_pos = str(peak["positions_count"])
+            disp_peak_win = f"{peak['win_rate']:.0f}%"
+            disp_pos = f"{d['open_positions_count'] + peak['positions_count']} Pos"
+        else:
+            disp_peak_pnl = "Offline"
+            disp_peak_pos = "0"
+            disp_peak_win = "0%"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -434,12 +542,13 @@ async def widget_card_view(
 
     <script>
         const isSample = {'true' if sample else 'false'};
+        const widgetToken = {json.dumps(token or '')};
         function fmt(n) {{ return (n >= 0 ? "+$" : "-$") + Math.abs(n).toFixed(2); }}
 
         async function syncWidget() {{
             if (isSample) return;
             try {{
-                const res = await fetch('/api/widget');
+                const res = await fetch('/api/widget' + (widgetToken ? '?token=' + encodeURIComponent(widgetToken) : ''));
                 if (!res.ok) return;
                 const d = await res.json();
                 
@@ -463,7 +572,7 @@ async def widget_card_view(
                     el.style.color = d.unrealized_pnl >= 0 ? 'var(--emerald)' : 'var(--rose)';
                 }}
                 if (d.open_positions_count !== undefined) {{
-                    document.getElementById('posVal').innerText = d.open_positions_count + " Trades";
+                    document.getElementById('posVal').innerText = d.open_positions_count + " Pos";
                     document.getElementById('betaPos').innerText = d.open_positions_count;
                 }}
                 if (d.total_day_pnl !== undefined) {{
@@ -521,8 +630,12 @@ async def get_pwa_manifest():
 
 
 @widget_router.get("/api/mobile/state")
-async def get_mobile_state(request: Request, response: Response, sample: bool = Query(False)) -> dict:
+async def get_mobile_state(request: Request, response: Response,
+                           sample: bool = Query(False),
+                           token: Optional[str] = Query(None)) -> dict:
     """Comprehensive real-time telemetry state endpoint for Mobile PWA."""
+    if not _is_authorized(request, token):
+        raise HTTPException(status_code=403, detail="Forbidden: Invalid widget token")
     _apply_security_headers(response)
 
     if sample:
@@ -545,7 +658,8 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
                 "session_text": "NYSE ACTIVE",
                 "mode": "DEMO",
                 "halted": False,
-                "last_sync": datetime.now(NY_TZ).strftime("%H:%M:%S EST"),
+                "engine_state": "running",
+                "last_sync": _ny_now_str(),
             },
             "positions": [
                 {
@@ -553,7 +667,9 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
                     "side": "long",
                     "qty": 50,
                     "entry_price": 138.20,
+                    "avg_entry_price": 138.20,
                     "current_price": 142.50,
+                    "market_price": 142.50,
                     "market_value": 7125.00,
                     "unrealized_pnl": 215.00,
                     "unrealized_pnl_pct": 3.11,
@@ -564,7 +680,9 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
                     "side": "long",
                     "qty": 40,
                     "entry_price": 218.40,
+                    "avg_entry_price": 218.40,
                     "current_price": 222.10,
+                    "market_price": 222.10,
                     "market_value": 8884.00,
                     "unrealized_pnl": 148.00,
                     "unrealized_pnl_pct": 1.69,
@@ -575,7 +693,9 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
                     "side": "long",
                     "qty": 65,
                     "entry_price": 156.10,
+                    "avg_entry_price": 156.10,
                     "current_price": 156.65,
+                    "market_price": 156.65,
                     "market_value": 10182.25,
                     "unrealized_pnl": 35.50,
                     "unrealized_pnl_pct": 0.35,
@@ -594,6 +714,8 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
                     "r_multiple": 1.8,
                     "entry_time": "10:14:20",
                     "exit_time": "11:02:15",
+                    "entry_at": f"{datetime.now(NY_TZ).date().isoformat()}T10:14:20",
+                    "exit_at": f"{datetime.now(NY_TZ).date().isoformat()}T11:02:15",
                     "duration_min": 48,
                     "strategy": "Breakout",
                     "exit_reason": "Take Profit Target Hit",
@@ -609,6 +731,8 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
                     "r_multiple": 1.4,
                     "entry_time": "09:35:10",
                     "exit_time": "10:10:45",
+                    "entry_at": f"{datetime.now(NY_TZ).date().isoformat()}T09:35:10",
+                    "exit_at": f"{datetime.now(NY_TZ).date().isoformat()}T10:10:45",
                     "duration_min": 35,
                     "strategy": "Momentum",
                     "exit_reason": "Trailing Stop Locked",
@@ -624,6 +748,8 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
                     "r_multiple": -0.8,
                     "entry_time": "09:42:00",
                     "exit_time": "09:55:30",
+                    "entry_at": f"{datetime.now(NY_TZ).date().isoformat()}T09:42:00",
+                    "exit_at": f"{datetime.now(NY_TZ).date().isoformat()}T09:55:30",
                     "duration_min": 13,
                     "strategy": "Breakout",
                     "exit_reason": "Stop Loss Cut",
@@ -631,33 +757,36 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
             ],
             "insights": [
                 {
+                    "kind": "signal",
+                    "title": "NVDA: Breakout",
+                    "detail": "Consolidation break above 140.00 with 2.3x relative volume",
                     "symbol": "NVDA",
-                    "strategy": "Breakout",
-                    "side": "long",
-                    "confidence": 0.88,
-                    "timestamp": "14:22:10 EST",
-                    "details": "Consolidation break above 140.00 with 2.3x relative volume",
+                    "severity": "info",
+                    "ts": f"14:22:10 {_tz_abbrev()}",
                 },
                 {
+                    "kind": "signal",
+                    "title": "AMD: MeanReversion",
+                    "detail": "Oversold RSI bounce at VWAP support",
                     "symbol": "AMD",
-                    "strategy": "MeanReversion",
-                    "side": "long",
-                    "confidence": 0.74,
-                    "timestamp": "14:15:05 EST",
-                    "details": "Oversold RSI bounce at VWAP support",
+                    "severity": "info",
+                    "ts": f"14:15:05 {_tz_abbrev()}",
                 },
             ],
             "watchlist": ["NVDA", "TSLA", "AMD", "AAPL", "MSFT", "META", "AMZN", "GOOGL"],
             "logs": [
-                {"timestamp": "14:25:01", "level": "INFO", "message": "Scanner cycle completed (8 symbols evaluated)"},
-                {"timestamp": "14:20:15", "level": "INFO", "message": "Trailing stop tightened on TSLA to 221.00"},
-                {"timestamp": "14:10:02", "level": "INFO", "message": "Position filled: NVDA 50 shares @ 138.20"},
+                {"ts": "14:25:01", "level": "INFO", "message": "Scanner cycle completed (8 symbols evaluated)"},
+                {"ts": "14:20:15", "level": "INFO", "message": "Trailing stop tightened on TSLA to 221.00"},
+                {"ts": "14:10:02", "level": "INFO", "message": "Position filled: NVDA 50 shares @ 138.20"},
             ],
             "peak": {
                 "online": True,
                 "day_pnl": 428.50,
+                "realized_pnl": 300.00,
+                "unrealized_pnl": 128.50,
                 "win_rate": 75.0,
                 "positions_count": 2,
+                "port": _peak_port(),
             }
         }
 
@@ -717,7 +846,8 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
     # =============================================================================
 
     mode = getattr(engine, "mode", "demo").upper() if engine else "DEMO"
-    halted = (engine.status().get("state") == "halted") if engine else False
+    engine_state = str(engine.status().get("state", "stopped")) if engine else "stopped"
+    halted = engine_state == "halted"
 
     overview = {
         "day_pnl": day_pnl,
@@ -737,7 +867,8 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
         "session_text": d["session_text"].replace("●", "").strip(),
         "mode": mode,
         "halted": halted,
-        "last_sync": datetime.now(NY_TZ).strftime("%H:%M:%S EST"),
+        "engine_state": engine_state,
+        "last_sync": _ny_now_str(),
     }
 
     # 2. Live Positions
@@ -747,6 +878,9 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
             pos_list = await engine.broker.positions()
             for p in pos_list:
                 payload = p.to_payload()
+                # Aliases the mobile UI reads; canonical fields stay too.
+                payload["entry_price"] = payload.get("avg_entry_price")
+                payload["current_price"] = payload.get("market_price")
                 lot = engine.portfolio._lots.get(p.symbol.upper()) if getattr(engine, "portfolio", None) else None
                 if lot and getattr(lot, "strategy", None):
                     payload["strategy"] = lot.strategy
@@ -755,6 +889,16 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
             pass
 
     # 3. Closed Trades Today
+    for _t in today_trades_list + historical_trades_list:
+        # TradeRecord canonical: entry_at/exit_at; derive duration + aliases.
+        try:
+            _entry = datetime.fromisoformat(str(_t.get("entry_at")).replace("Z", "+00:00"))
+            _exit = datetime.fromisoformat(str(_t.get("exit_at")).replace("Z", "+00:00"))
+            _t["duration_min"] = round((_exit - _entry).total_seconds() / 60.0, 1)
+            _t["entry_time"] = _entry.astimezone(NY_TZ).strftime("%H:%M:%S")
+            _t["exit_time"] = _exit.astimezone(NY_TZ).strftime("%H:%M:%S")
+        except Exception:  # noqa: BLE001 - keep raw entry_at/exit_at
+            _t.setdefault("duration_min", None)
     trades_out = {
         "today": today_trades_list,
         "history": historical_trades_list,
@@ -783,42 +927,14 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
     except Exception:
         pass
 
-    # 7. Query Betadesk-Peak (:8789) if running
-    peak_out = {"online": False, "day_pnl": 0.0, "realized_pnl": 0.0, "unrealized_pnl": 0.0, "win_rate": 0.0, "positions_count": 0}
-    try:
-        async with httpx.AsyncClient() as client:
-            r_metrics = await client.get("http://127.0.0.1:8789/api/metrics", timeout=0.8)
-            if r_metrics.status_code == 200:
-                m_data = r_metrics.json()
-                stats = m_data.get("stats", {})
-                peak_out["online"] = True
-                peak_out["win_rate"] = float(stats.get("win_rate") or 0.0)
-                realized = float(stats.get("day_realized_pnl") or stats.get("realized_pnl") or 0.0)
-                peak_out["realized_pnl"] = realized
-
-                # Query Peak positions and merge into positions list with badge
-                r_pos = await client.get("http://127.0.0.1:8789/api/positions", timeout=0.8)
-                unrealized = 0.0
-                if r_pos.status_code == 200:
-                    peak_pos = r_pos.json()
-                    peak_out["positions_count"] = len(peak_pos)
-                    unrealized = sum(float(p.get("unrealized_pnl") or 0.0) for p in peak_pos)
-                    for p in peak_pos:
-                        p_copy = dict(p)
-                        p_copy["strategy"] = (p_copy.get("strategy") or "Peak") + " (⚡Peak)"
-                        positions_out.append(p_copy)
-                peak_out["unrealized_pnl"] = round(unrealized, 2)
-                peak_out["day_pnl"] = round(realized + unrealized, 2)
-            else:
-                r_widget = await client.get("http://127.0.0.1:8789/api/widget", timeout=0.8)
-                if r_widget.status_code == 200:
-                    p_data = r_widget.json()
-                    peak_out["online"] = True
-                    peak_out["day_pnl"] = float(p_data.get("total_day_pnl") or 0.0)
-                    peak_out["win_rate"] = float(p_data.get("win_rate") or 0.0)
-                    peak_out["positions_count"] = int(p_data.get("open_positions_count") or 0)
-    except Exception:
-        pass
+    # 7. Query Peak bot (URL from BETADESK_PEAK_URL / config.json; 8789 default)
+    peak_out = await _fetch_peak(include_positions=True)
+    for p_copy in peak_out.pop("positions", []):
+        p_copy = dict(p_copy)
+        p_copy.setdefault("entry_price", p_copy.get("avg_entry_price"))
+        p_copy.setdefault("current_price", p_copy.get("market_price"))
+        p_copy["strategy"] = (p_copy.get("strategy") or "Peak") + " (⚡Peak)"
+        positions_out.append(p_copy)
 
     return {
         "overview": overview,
@@ -832,10 +948,15 @@ async def get_mobile_state(request: Request, response: Response, sample: bool = 
 
 
 @widget_router.get("/mobile", response_class=HTMLResponse)
-async def mobile_terminal_view(request: Request, response: Response, sample: bool = Query(False)) -> str:
+async def mobile_terminal_view(request: Request, response: Response,
+                               sample: bool = Query(False),
+                               token: Optional[str] = Query(None)) -> str:
     """Standalone, OLED Dark Mode Progressive Web App (PWA) Trading Terminal."""
+    if not _is_authorized(request, token):
+        raise HTTPException(status_code=403, detail="Forbidden: Invalid widget token")
     _apply_security_headers(response)
     sample_val = "true" if sample else "false"
+    token_js = json.dumps(token or "")
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1402,7 +1523,7 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
                             <div class="bot-avatar bot-avatar-beta">🤖</div>
                             <div>
                                 <div class="bot-title">Betadesk</div>
-                                <div id="betaMeta" class="bot-sub">Port 8788 • Active</div>
+                                <div id="betaMeta" class="bot-sub">Port 8742 • Active</div>
                             </div>
                         </div>
                         <div style="text-align: right;">
@@ -1520,6 +1641,7 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
 
     <script>
         let isSample = {sample_val};
+        const widgetToken = {token_js};
 
         function toggleSample() {{
             isSample = !isSample;
@@ -1563,7 +1685,7 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
 
         async function syncData() {{
             try {{
-                const url = isSample ? '/api/mobile/state?sample=true' : '/api/mobile/state';
+                const url = '/api/mobile/state?' + (isSample ? 'sample=true&' : '') + (widgetToken ? 'token=' + encodeURIComponent(widgetToken) : '');
                 const res = await fetch(url);
                 if (!res.ok) throw new Error('API error');
                 const d = await res.json();
@@ -1640,21 +1762,20 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
 
             // Bots
             const betaP = document.getElementById('betaPnl');
-            betaP.innerText = fmt(pnl);
-            betaP.className = 'bot-title ' + cls;
+            betaP.innerText = fmt(betaPnl);
+            betaP.className = 'bot-title ' + getCls(betaPnl);
             document.getElementById('betaTrades').innerText = (ov.open_positions_count || 0) + ' pos • ' + (dayTrades > 0 ? dayTrades + ' today' : '0 trades today');
 
-            const peak = d.peak || {{}};
             const peakP = document.getElementById('peakPnl');
             if (peak.online) {{
                 peakP.innerText = fmt(peak.day_pnl || 0);
                 peakP.className = 'bot-title ' + getCls(peak.day_pnl || 0);
                 document.getElementById('peakTrades').innerText = (peak.positions_count || 0) + ' pos • ' + Math.round(peak.win_rate || 0) + '% win';
-                document.getElementById('peakMeta').innerText = 'Port 8789 • Online';
+                document.getElementById('peakMeta').innerText = 'Port ' + (peak.port || 8789) + ' • Online';
             }} else {{
                 peakP.innerText = 'Offline';
                 peakP.className = 'bot-title zero';
-                document.getElementById('peakMeta').innerText = 'Port 8789 • Idle';
+                document.getElementById('peakMeta').innerText = 'Port ' + (peak.port || 8789) + ' • Idle';
             }}
 
             document.getElementById('syncTime').innerText = ov.last_sync || 'Just now';
@@ -1682,16 +1803,16 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
                         <div class="pos-card">
                             <div class="pos-top">
                                 <div class="pos-sym-group">
-                                    <span class="pos-sym">${{p.symbol}}</span>
-                                    <span class="badge-side ${{sideCls}}">${{p.side || 'LONG'}}</span>
-                                    ${{p.strategy ? `<span class="badge-strat">${{p.strategy}}</span>` : ''}}
+                                    <span class="pos-sym">${{esc(p.symbol)}}</span>
+                                    <span class="badge-side ${{sideCls}}">${{esc(p.side || 'LONG')}}</span>
+                                    ${{p.strategy ? `<span class="badge-strat">${{esc(p.strategy)}}</span>` : ''}}
                                 </div>
                                 <div class="pos-pnl-main ${{uCls}}">${{fmt(uPnl)}}</div>
                             </div>
                             <div class="pos-meta-grid">
-                                <div>Shares: <b>${{p.qty}}</b></div>
-                                <div>Entry: <b>$${{Number(p.entry_price || 0).toFixed(2)}}</b></div>
-                                <div>Mark: <b>$${{Number(p.current_price || p.entry_price || 0).toFixed(2)}}</b></div>
+                                <div>Shares: <b>${{esc(p.qty)}}</b></div>
+                                <div>Entry: <b>$${{Number(p.avg_entry_price ?? p.entry_price ?? 0).toFixed(2)}}</b></div>
+                                <div>Mark: <b>$${{Number(p.market_price ?? p.current_price ?? p.avg_entry_price ?? 0).toFixed(2)}}</b></div>
                             </div>
                         </div>
                     `;
@@ -1748,7 +1869,7 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
                 const sideText = (t.side ? esc(t.side.toUpperCase()) : 'LONG') + (t.qty ? ` ${{esc(t.qty)}}` : '');
                 const strat = t.strategy ? esc(t.strategy) : '';
                 const reason = t.exit_reason ? esc(t.exit_reason) : 'Closed trade';
-                const timeInfo = t.duration_min ? `${{esc(t.duration_min)}}m hold` : (t.exit_time ? esc(t.exit_time) : '');
+                const timeInfo = (t.duration_min !== null && t.duration_min !== undefined) ? `${{esc(t.duration_min)}}m hold` : (t.exit_at ? esc(String(t.exit_at).slice(11, 19)) : (t.exit_time ? esc(t.exit_time) : ''));
                 return `
                     <div class="trade-card">
                         <div class="trade-top">
@@ -1798,15 +1919,13 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
                 insCont.innerHTML = '<div style="text-align: center; padding: 20px 10px; color: var(--text-muted); font-size: 11px;">Awaiting next ML scanner cycle...</div>';
             }} else {{
                 insCont.innerHTML = insList.map(i => {{
-                    const conf = i.confidence || i.score || 0;
-                    const confPct = Math.round(conf * 100);
                     return `
                         <div class="insight-card">
                             <div class="insight-head">
-                                <span class="insight-sym">${{esc(i.symbol)}} <span style="font-size: 9px; color: var(--text-muted);">(${{esc(i.strategy || 'Model')}})</span></span>
-                                <span class="insight-score">${{confPct}}% Conf</span>
+                                <span class="insight-sym">${{esc(i.title || i.symbol || 'Insight')}}</span>
+                                <span class="insight-score">${{esc(i.kind || 'info')}}</span>
                             </div>
-                            <div class="insight-body">${{esc(i.details || i.reason || 'Momentum breakout criteria matched.')}}</div>
+                            <div class="insight-body">${{esc(i.detail || i.details || '')}}</div>
                         </div>
                     `;
                 }}).join('');
@@ -1815,9 +1934,12 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
             // System
             document.getElementById('engineMode').innerText = (ov.mode || 'DEMO').toUpperCase();
             const hStatus = document.getElementById('haltStatus');
-            if (ov.halted) {{
+            if (ov.halted || ov.engine_state === 'halted') {{
                 hStatus.innerText = 'HALTED (KILL SWITCH ACTIVE)';
                 hStatus.style.color = '#f43f5e';
+            }} else if (ov.engine_state === 'stopped') {{
+                hStatus.innerText = 'STOPPED';
+                hStatus.style.color = '#f59e0b';
             }} else {{
                 hStatus.innerText = 'NOMINAL (RUNNING)';
                 hStatus.style.color = '#34d399';
@@ -1829,7 +1951,7 @@ async def mobile_terminal_view(request: Request, response: Response, sample: boo
             if (logList.length > 0) {{
                 logBox.innerHTML = logList.map(l => {{
                     const lvlCls = l.level === 'ERROR' ? 'log-err' : (l.level === 'WARNING' ? 'log-warn' : 'log-info');
-                    return `<div class="log-entry"><span class="log-ts">[${{esc(l.timestamp || '')}}]</span> <span class="${{lvlCls}}">${{esc(l.level || 'INFO')}}:</span> ${{esc(l.message || '')}}</div>`;
+                    return `<div class="log-entry"><span class="log-ts">[${{esc(String(l.ts || l.timestamp || '').slice(11, 19) || l.ts || '')}}]</span> <span class="${{lvlCls}}">${{esc(l.level || 'INFO')}}:</span> ${{esc(l.message || '')}}</div>`;
                 }}).join('');
             }}
         }}

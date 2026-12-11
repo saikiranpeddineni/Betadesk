@@ -113,7 +113,7 @@ async def test_reconcile_offline_trades_detects_and_saves_missing_trade():
     assert rec.entry_price == 50.0
     assert rec.exit_price == 52.0
     assert rec.pnl == 200.0
-    assert rec.exit_reason == "stop_loss"
+    assert rec.exit_reason == "offline_stop_loss"
     assert engine.portfolio.day_realized_pnl == 200.0
     assert engine.portfolio.day_trades_today == 1
     engine.db.save_trade.assert_called_once()

@@ -6,6 +6,7 @@ Capitalizes on massive volatility and volume spikes caused by earnings or breaki
 
 from __future__ import annotations
 
+import math
 from datetime import time
 from zoneinfo import ZoneInfo
 
@@ -14,13 +15,15 @@ import pandas as pd
 from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
-from app.strategies.events import EventType
+from app.strategies.events import EventType, rth_session_bars
 
 ET = ZoneInfo("America/New_York")
 
 @register
 class NewsBreakout(Strategy):
     name = "news_breakout"
+    hard_entry_start = time(9,30)
+    hard_entry_end = time(15,55)
     description = "Trades SHOCK events on massive volume spikes (News/Earnings)"
     enabled_by_default = True
 
@@ -52,17 +55,40 @@ class NewsBreakout(Strategy):
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         "max_stretch_atr": 3.5,
+        # Aligned with the SHOCK classifier reality (2026-12-11):
+        # events.detect_event_and_facts only labels SHOCK when
+        # |gap_pct| > 3.0 AND vol_z > 3.0, so the old 2.0/1.5 defaults
+        # could never bind on a genuine SHOCK bar (dead params). Defaults
+        # now mirror the classifier floor; raising them tightens beyond
+        # SHOCK (they bind), lowering them cannot loosen below SHOCK.
+        "min_gap_pct": 3.0,
+        "min_vol_z": 3.0,
+        # News shorts lost -$782 vs longs driving the +$1,819 (DB):
+        # shorts start derisked and bank earlier than longs.
+        "short_size_multiplier": 0.60,
+        "short_scale_out_rr": 1.5,   # earlier partial than long reward_risk
+        "derisk_floor": 0.30,
         # =============================================================================
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
         super().__init__(params, enabled)
         self._traded: set[tuple[str, object]] = set()
+        self._targets: dict[str, float] = {}
+        self._scaled_out: set[tuple[str, object]] = set()
         self._vwap_fade_count: dict[str, int] = {}
 
     def reset(self) -> None:
         self._traded.clear()
+        self._targets.clear()
+        self._scaled_out.clear()
         self._vwap_fade_count.clear()
+        # Pending-target state from the base class must not survive a
+        # reset, or a stale scale-out target/risk from the prior session
+        # can attach to the next trade.
+        self._pending_targets.clear()
+        self._target_state.clear()
+        self._entry_risk.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty or ctx.event_type is None or ctx.facts is None:
@@ -72,11 +98,17 @@ class NewsBreakout(Strategy):
         today = et_dates[-1]
         last_row = df.iloc[-1]
         close_px = float(last_row["close"])
+        if not math.isfinite(close_px) or close_px <= 0:
+            return None  # no usable price: never emit a NaN-priced signal
         vwap = float(last_row.get("vwap", close_px))
+        if not math.isfinite(vwap) or vwap <= 0:
+            vwap = float("nan")  # sanitized (with derisk) on the entry path;
+            # position management below falls back to close_px
         now_time = df.index[-1].astimezone(ET).time()
 
         # --- Active Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
+            self._note_own_position(symbol)
             # Force exit at 15:55 ET so we don't hold overnight
             if now_time >= time(15, 55):
                 return Signal(
@@ -86,7 +118,11 @@ class NewsBreakout(Strategy):
 
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price
+            if not math.isfinite(vwap) or vwap <= 0:
+                vwap = close_px
             atr_val = float(last_row.get("atr14", close_px * 0.01))
+            if not math.isfinite(atr_val) or atr_val <= 0:
+                atr_val = close_px * 0.01
             profit_dist = (close_px - entry_px) if ctx.position.qty > 0 else (entry_px - close_px)
             # =============================================================================
             # [MODIFIED 2026-10-12]: Anti-Whipsaw Runner Protection & 3-Bar VWAP Confirmation
@@ -178,6 +214,13 @@ class NewsBreakout(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        if ctx.position is not None:
+            # Another strategy holds this symbol: never generate an entry
+            # against its position; just drop our stale per-trade state.
+            self._clear_flat_state(symbol)
+            return None
+        self._clear_flat_state(symbol)
+
         if not self._entry_allowed(ctx, symbol, today):
             return None
         # =============================================================================
@@ -203,10 +246,43 @@ class NewsBreakout(Strategy):
             return None
         # =============================================================================
 
+        # --- NaN guards (2026-12-11): fail safe with derisk, never a
+        # NaN stop/target. NaN comparisons are all False, so unsanitized
+        # NaN atr/vwap/gap/vol used to sail through gates and produce
+        # NaN geometry. Each substituted input costs half size.
+        _floor = float(self.params.get("derisk_floor", 0.30) or 0.30)
+        data_mult = 1.0
         vol_z = ctx.facts.volume_z
+        if vol_z is None or not math.isfinite(float(vol_z)):
+            return None  # volume is the catalyst proof; unverifiable = no entry
+        vol_z = float(vol_z)
         atr = float(last_row.get("atr14", close_px * 0.01))
-        dist_open = ctx.facts.distance_from_open_pct or 0.0
-        gap_pct = ctx.facts.gap_pct or 0.0
+        if not math.isfinite(atr) or atr <= 0:
+            _bar_range = float(last_row["high"]) - float(last_row["low"])
+            atr = _bar_range if (math.isfinite(_bar_range) and _bar_range > 0) \
+                else close_px * 0.01
+            data_mult *= 0.5
+        gap_pct = ctx.facts.gap_pct
+        if gap_pct is None or not math.isfinite(float(gap_pct)):
+            _dist_open = getattr(ctx.facts, "distance_from_open_pct", None)
+            gap_pct = float(_dist_open) if (_dist_open is not None
+                                            and math.isfinite(float(_dist_open))) else 0.0
+            data_mult *= 0.5
+        else:
+            gap_pct = float(gap_pct)
+        if not math.isfinite(vwap) or vwap <= 0:
+            _today_tmp, _ = rth_session_bars(df)
+            vwap = float(_today_tmp.iloc[0]["open"]) if not _today_tmp.empty else close_px
+            if not math.isfinite(vwap) or vwap <= 0:
+                vwap = close_px
+            data_mult *= 0.5
+        data_mult = max(_floor, min(1.0, data_mult))
+        pm_high = getattr(ctx, "pm_high", None)
+        if pm_high is not None and not (math.isfinite(float(pm_high)) and float(pm_high) > 0):
+            pm_high = None
+        pm_low = getattr(ctx, "pm_low", None)
+        if pm_low is not None and not (math.isfinite(float(pm_low)) and float(pm_low) > 0):
+            pm_low = None
 
         # =============================================================================
         # [MODIFIED 2026-11-05]: Permit Extreme Volume Catalyst Surges (vol_z > 3.0)
@@ -273,7 +349,8 @@ class NewsBreakout(Strategy):
         )
 
         rr = self.params.get("reward_risk", 2.0)
-        today_df = df[et_dates == today]
+        # Session open / extremes from RTH bars only (premarket excluded).
+        today_df, _prev_rth = rth_session_bars(df)
         open_today = float(today_df.iloc[0]["open"]) if not today_df.empty else close_px
         is_green_bar = close_px >= float(last_row["open"])
         is_red_bar = close_px <= float(last_row["open"])
@@ -284,25 +361,28 @@ class NewsBreakout(Strategy):
 
         session_high_prev = float(today_df["high"].iloc[:-1].max()) if len(today_df) >= 3 else open_today
         session_low_prev = float(today_df["low"].iloc[:-1].min()) if len(today_df) >= 3 else open_today
-        recent_high_15m = float(today_df["high"].iloc[-15:].max()) if len(today_df) >= 5 else session_high_prev
-        recent_low_15m = float(today_df["low"].iloc[-15:].min()) if len(today_df) >= 5 else session_low_prev
+        # Recent extremes EXCLUDE the current bar (2026-12-11): including
+        # it made the breakout test near-tautological (close vs its own
+        # bar's high) and, perversely, a wide current bar raised the bar
+        # it had to clear. Breakout means clearing PRIOR bars' extremes.
+        _prior = today_df.iloc[:-1]
+        recent_high_15m = float(_prior["high"].tail(15).max()) if len(_prior) >= 4 else session_high_prev
+        recent_low_15m = float(_prior["low"].tail(15).min()) if len(_prior) >= 4 else session_low_prev
+        _prior_closes_15 = _prior["close"].tail(15)
 
         # 2. Long Setup: Price above VWAP, Gap > 0 or Intraday Surge > 0, holding above open print, green trigger bar closing near highs, breaking session high or 15m high
-        # =============================================================================
-        # [MODIFIED 2026-11-06]: Disallow Long Shock Breakouts on Severe Gap-Down Stocks
-        # ORIGINAL INTENT: gap_up = gap_pct > 0 or dist_open > 0 allowed any bounce above open print.
-        # REASON FOR CHANGE: On severe gap-down stocks (e.g. MU -3.86% gap-down on Oct 15), dist_open > 0
-        # falsely satisfied gap_up, hijacking the ticker into a 14-share micro trade (+$215) and blocking
-        # the institutional ORB breakout runner (+$1,153.58). Requiring gap_pct > 0 or (gap_pct >= -0.5 and dist_open > 0)
-        # ensures long catalyst breakouts only fire on genuine positive catalyst momentum.
-        # SAFE ROLLBACK: Previous line preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # gap_up = gap_pct > 0 or dist_open > 0
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        gap_up = gap_pct > 0 or (gap_pct >= -0.5 and dist_open > 0)
-        # =============================================================================
+        # Direction must align with the catalyst gap. Previously any green
+        # bar (dist_open>0, i.e. close>bar open) qualified as "gap up", so a
+        # gap-DOWN shock could trigger a long on the first bounce bar.
+        # Master parity (2026-11-06) likewise banned long shock breakouts on
+        # severe gap-down stocks (gap_pct > 0 or (gap_pct >= -0.5 and
+        # dist_open > 0)); the fix-branch gate below is strictly stronger
+        # (real >=min_gap_pct catalyst + institutional volume), so it
+        # subsumes that protection. dist_open is intentionally not restored.
+        _min_gap = float(self.params.get("min_gap_pct", 3.0))
+        if vol_z < float(self.params.get("min_vol_z", 3.0)):
+            return None
+        gap_up = gap_pct >= _min_gap
         is_breakout_long = (close_px >= session_high_prev * 0.995) or (close_px >= recent_high_15m * 0.998)
         if (
             close_px > vwap
@@ -339,13 +419,21 @@ class NewsBreakout(Strategy):
             pm_tag = ""
             conf_long = 0.85
             rr_long = rr
-            if getattr(ctx, "pm_high", None) is not None:
-                if close_px < ctx.pm_high and (ctx.pm_high - close_px) < 0.35 * atr:
+            if pm_high is not None:
+                if close_px < pm_high and (pm_high - close_px) < 0.35 * atr:
                     return None  # overhead resistance trap under PMH
-                if close_px >= ctx.pm_high * 0.998:
+                # Boost only for a RECENT, PROXIMATE clear (2026-12-11):
+                # price was at/below PMH within the last 15 bars and is
+                # still within 1 ATR above it. Clearing PMH hours ago (or
+                # already being far above it) is not fresh breakout fuel
+                # and no longer inflates confidence/target.
+                _recently_below = bool((_prior_closes_15 <= pm_high).any()) \
+                    if len(_prior_closes_15) else False
+                if (close_px >= pm_high * 0.998 and _recently_below
+                        and (close_px - pm_high) <= 1.0 * atr):
                     conf_long = 0.90
                     rr_long = max(rr_long, 3.25)
-                    pm_tag = f" + cleared PMH ${ctx.pm_high:.2f}"
+                    pm_tag = f" + cleared PMH ${pm_high:.2f}"
 
             stop = close_px - self.params["atr_stop_mult"] * atr
             target = close_px + (close_px - stop) * rr_long
@@ -361,32 +449,27 @@ class NewsBreakout(Strategy):
             # [NEW CODE]:
             # Consumed via mark_traded(symbol, today) on engine order approval
             # =============================================================================
+            _long_reason = f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge{pm_tag}"
+            if data_mult < 0.999:
+                _long_reason += f" [derisk x{data_mult:.2f}]"
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
                 confidence=conf_long,
                 strategy=self.name,
-                reason=f"SHOCK Event: Massive volume rip (z {vol_z:.1f}) + Catalyst Surge{pm_tag}",
+                reason=_long_reason,
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(close_px - stop, 4),
+                dynamic_size_multiplier=data_mult,
             )
             # =============================================================================
 
         # 3. Short Setup: Price below VWAP, Gap < 0 or Intraday Dump < 0, holding below open print, red trigger bar closing near lows, breaking session low or 15m low
-        # =============================================================================
-        # [MODIFIED 2026-11-06]: Disallow Short Shock Breakdowns on Gap-Up Stocks
-        # ORIGINAL INTENT: gap_down = gap_pct < 0 or dist_open < 0 allowed any drop below open print.
-        # REASON FOR CHANGE: On gap-up stocks, dropping below open print should not trigger a catalyst breakdown.
-        # SAFE ROLLBACK: Previous line preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # gap_down = gap_pct < 0 or dist_open < 0
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
-        gap_down = gap_pct < 0 or (gap_pct <= 0.5 and dist_open < 0)
-        # =============================================================================
+        # Master parity (2026-11-06) banned short shock breakdowns on gap-up
+        # stocks; fix-branch gate is strictly stronger (see long side).
+        gap_down = gap_pct <= -_min_gap
         is_breakdown_short = (close_px <= session_low_prev * 1.005) or (close_px <= recent_low_15m * 1.002)
         if (
             close_px < vwap
@@ -422,14 +505,20 @@ class NewsBreakout(Strategy):
             # [NEW CODE]:
             pm_short_tag = ""
             conf_short = 0.85
-            rr_short = rr
-            if getattr(ctx, "pm_low", None) is not None:
-                if close_px > ctx.pm_low and (close_px - ctx.pm_low) < 0.35 * atr:
+            # Earlier scale-out for shorts (DB: news shorts -$782): bank
+            # at short_scale_out_rr instead of the long reward_risk.
+            rr_short = min(rr, float(self.params.get("short_scale_out_rr", 1.5) or 1.5))
+            if pm_low is not None:
+                if close_px > pm_low and (close_px - pm_low) < 0.35 * atr:
                     return None  # bounce support trap above PML
-                if close_px <= ctx.pm_low * 1.002:
+                _recently_above = bool((_prior_closes_15 >= pm_low).any()) \
+                    if len(_prior_closes_15) else False
+                if (close_px <= pm_low * 1.002 and _recently_above
+                        and (pm_low - close_px) <= 1.0 * atr):
                     conf_short = 0.90
-                    rr_short = max(rr_short, 3.25)
-                    pm_short_tag = f" + broke PML ${ctx.pm_low:.2f}"
+                    # Still earlier than the long PMH expansion (3.25R).
+                    rr_short = max(rr_short, 2.25)
+                    pm_short_tag = f" + broke PML ${pm_low:.2f}"
 
             stop = close_px + self.params["atr_stop_mult"] * atr
             target = close_px - (stop - close_px) * rr_short
@@ -445,16 +534,23 @@ class NewsBreakout(Strategy):
             # [NEW CODE]:
             # Consumed via mark_traded(symbol, today) on engine order approval
             # =============================================================================
+            # Short base derisk (DB: news shorts -$782) compounded with
+            # any data-quality derisk, floored -- participate, smaller.
+            short_mult = max(_floor, min(1.0,
+                float(self.params.get("short_size_multiplier", 0.60) or 0.60) * data_mult))
+            _short_reason = (f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) "
+                             f"+ Gap Down{pm_short_tag} [derisk x{short_mult:.2f}]")
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=conf_short,
                 strategy=self.name,
-                reason=f"SHOCK Event: Massive volume dump (z {vol_z:.1f}) + Gap Down{pm_short_tag}",
+                reason=_short_reason,
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(target, 4),
                 trail_stop_dist=round(stop - close_px, 4),
+                dynamic_size_multiplier=short_mult,
             )
             # =============================================================================
 

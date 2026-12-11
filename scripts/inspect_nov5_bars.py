@@ -1,31 +1,35 @@
+"""Historical one-off Nov 5, 2026 session analysis. Paths anchored to repo root; mode/date bounds explicit."""
 import sqlite3
-import pandas as pd
 from datetime import datetime, timezone
+from pathlib import Path
 
-conn = sqlite3.connect("data/bars_cache.db")
+import pandas as pd
 
-# Nov 5 2026: 09:30 ET is 14:30 UTC = 1762353000 approx (let's find exact ts range)
-# Let's query by provider and symbol for QQQ and SPY
+ROOT = Path(__file__).resolve().parent.parent
+conn = sqlite3.connect(ROOT / "data" / "bars_cache.db")
+
+# bars.ts is epoch SECONDS (see backend/app/data/store.py), not ms.
+# Nov 5, 2026 session window in UTC (ET is UTC-5 that week).
+start_ts = int(datetime(2026, 11, 5, tzinfo=timezone.utc).timestamp())
+end_ts = int(datetime(2026, 11, 6, tzinfo=timezone.utc).timestamp())
 c = conn.cursor()
-c.execute("SELECT min(ts), max(ts) FROM bars WHERE symbol='QQQ'")
-row = c.fetchone()
-print(f"QQQ ts range in db: {row}")
-
-# Find ts corresponding to 2026-11-05
-# Let's inspect some sample rows for QQQ
-c.execute("SELECT ts, open, high, low, close, volume FROM bars WHERE symbol='QQQ' ORDER BY ts DESC LIMIT 390")
+c.execute(
+    "SELECT ts, open, high, low, close, volume FROM bars "
+    "WHERE symbol='QQQ' AND ts >= ? AND ts < ? ORDER BY ts ASC",
+    (start_ts, end_ts),
+)
 rows = c.fetchall()
-df = pd.DataFrame(rows, columns=['ts', 'open', 'high', 'low', 'close', 'volume'])
-# convert ts (ms) to UTC datetime
-df['dt_utc'] = pd.to_datetime(df['ts'], unit='ms', utc=True)
-df['dt_et'] = df['dt_utc'].dt.tz_convert('America/New_York')
-
-# filter for 2026-11-05
-df_nov5 = df[df['dt_et'].dt.strftime('%Y-%m-%d') == '2026-11-05'].sort_values('ts')
+df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+if not df.empty:
+    df["dt_utc"] = pd.to_datetime(df["ts"], unit="s", utc=True)
+    df["dt_et"] = df["dt_utc"].dt.tz_convert("America/New_York")
+    df_nov5 = df[df["dt_et"].dt.strftime("%Y-%m-%d") == "2026-11-05"].sort_values("ts")
+else:
+    df_nov5 = df
 print(f"Total QQQ bars on Nov 5: {len(df_nov5)}")
 if not df_nov5.empty:
-    print(df_nov5[['dt_et', 'open', 'high', 'low', 'close', 'volume']].head(20).to_string())
+    print(df_nov5[["dt_et", "open", "high", "low", "close", "volume"]].head(20).to_string())
     print("...")
-    print(df_nov5[df_nov5['dt_et'].dt.strftime('%H:%M') >= '10:00'].head(30).to_string())
+    print(df_nov5[df_nov5["dt_et"].dt.strftime("%H:%M") >= "10:00"].head(30).to_string())
     print("...")
-    print(df_nov5[df_nov5['dt_et'].dt.strftime('%H:%M') >= '11:00'].head(30).to_string())
+    print(df_nov5[df_nov5["dt_et"].dt.strftime("%H:%M") >= "11:00"].head(30).to_string())

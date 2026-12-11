@@ -1,7 +1,10 @@
+"""Historical one-off Nov 5, 2026 session analysis. Paths anchored to repo root; mode/date bounds explicit."""
 import json
 import re
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
 
-LOG_PATH = "data/logs/alphadesk.log"
+LOG_PATH = ROOT / "data" / "logs" / "alphadesk.log"
 TARGET_TRADES = [
     {"sym": "NET", "side": "long", "entry": 240.91, "exit": 237.56, "pnl": -184.30, "entry_et": "10:32", "exit_et": "11:10"},
     {"sym": "QQQ", "side": "long", "entry": 660.85, "exit": 653.28, "pnl": -242.10, "entry_et": "10:31", "exit_et": "10:56"},

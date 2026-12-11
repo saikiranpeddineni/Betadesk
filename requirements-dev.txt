@@ -1,5 +1,5 @@
-# AlphaDesk development / test dependencies
+# AlphaDesk development / test dependencies (install via ./install.sh --dev)
 -r requirements.txt
-pytest>=8.0
-pytest-asyncio>=0.23
-ruff>=0.5
+pytest>=8.0,<9
+pytest-asyncio>=0.23,<1
+ruff>=0.5,<1

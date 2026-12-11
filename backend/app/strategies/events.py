@@ -9,6 +9,36 @@ import pandas as pd
 
 ET = ZoneInfo("America/New_York")
 
+# RELATIVE_LAG VWAP-reclaim band, in ATR units (2026-12-11 research fix).
+# Classic lag was sign-only (long rs>0.8 below VWAP / short rs<0.2 above
+# VWAP), but relative_strength longs require a near-reclaim
+# (close >= VWAP - 0.5 ATR), so the live intersection was the sliver
+# [-0.5, 0) ATR and a completed reclaim flipped the bar to EXPANSION/NONE
+# before RS could trade it. The band below is symmetric: a long lag may
+# sit up to TOL below VWAP (still lagging, about to reclaim) or up to CAP
+# above it (reclaim in progress, not yet extended); shorts mirror it.
+# Beyond the band the name is either still falling away from VWAP
+# (deep lag) or already extended -- neither is a lag/reclaim setup.
+RELATIVE_LAG_VWAP_TOL_ATR = 0.5
+RELATIVE_LAG_VWAP_CAP_ATR = 1.5
+# RS extremes at which relative_strength actually trades (its default
+# long_rs_min / short_rs_max). Only an extreme lag preempts EXPANSION
+# (see detect flow); a moderate lag still yields to an ORB breakout.
+RELATIVE_LAG_LONG_RS_EXTREME = 0.85
+RELATIVE_LAG_SHORT_RS_EXTREME = 0.20
+
+
+def _relative_lag_direction(rs_score: float | None,
+                            dist_vwap_atr: float) -> str | None:
+    """'long' / 'short' if (rs, VWAP distance) is a lag/reclaim setup."""
+    if rs_score is None or dist_vwap_atr != dist_vwap_atr:  # None / NaN
+        return None
+    if rs_score > 0.8 and -RELATIVE_LAG_VWAP_TOL_ATR <= dist_vwap_atr <= RELATIVE_LAG_VWAP_CAP_ATR:
+        return "long"
+    if rs_score < 0.2 and -RELATIVE_LAG_VWAP_CAP_ATR <= dist_vwap_atr <= RELATIVE_LAG_VWAP_TOL_ATR:
+        return "short"
+    return None
+
 class EventType(Enum):
     EXPANSION = "expansion"
     REVERSAL = "reversal"
@@ -32,6 +62,34 @@ class MarketFacts:
     is_rejected: bool
     is_accepted: bool
 
+def rth_session_bars(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(today's RTH bars, prior days' RTH bars) for the frame's last ET date.
+
+    Regular trading hours are 09:30-16:00 ET. Live feeds include premarket
+    bars from ~08:00 ET (and backtests may include prior sessions), so any
+    "today" slice must be RTH-filtered before deriving day open / gap /
+    opening range / session extremes -- otherwise those anchor to premarket
+    noise. Falls back to date-only slicing for tz-naive frames.
+    """
+    if df.empty:
+        return df, df
+    try:
+        et_index = df.index.tz_convert(ET)
+    except (TypeError, AttributeError):
+        return df, df.iloc[0:0]
+    et_dates = et_index.date
+    et_times = et_index.time
+    today = et_dates[-1]
+    rth = (et_times >= time(9, 30)) & (et_times <= time(16, 0))
+    today_rth = df[(et_dates == today) & rth]
+    prev_rth = df[(et_dates < today) & rth]
+    if prev_rth.empty:
+        # No prior RTH bars in frame (e.g. only premarket history): prior
+        # close is still the last prior-day bar, whatever session it was.
+        prev_rth = df[et_dates < today]
+    return today_rth, prev_rth
+
+
 def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None = None) -> tuple[EventType, MarketFacts]:
     """Analyze the dataframe and classify the current market event."""
     if df.empty or len(df) < 5:
@@ -48,18 +106,17 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     atr = float(last.get("atr14", close * 0.01))
 
     dist_vwap = (close / vwap - 1.0) * 100.0 if vwap else 0.0
-    dist_open = (close / open_px - 1.0) * 100.0 if open_px else 0.0
-
-    # Gap
-    et_dates = df.index.tz_convert(ET).date
-    today = et_dates[-1]
-    prev_days = df[et_dates < today]
+    # Day open / gap / opening range come from RTH (09:30-16:00 ET) bars
+    # only: premarket bars in the frame must not anchor them. Before the
+    # RTH open there is no day open or gap yet (both report 0).
+    today_df, prev_days = rth_session_bars(df)
+    _day_open = float(today_df.iloc[0]["open"]) if not today_df.empty else None
+    dist_open = (close / _day_open - 1.0) * 100.0 if _day_open else 0.0
     gap_pct = 0.0
-    if not prev_days.empty:
+    if not prev_days.empty and _day_open:
         prev_close = float(prev_days.iloc[-1]["close"])
-        today_open = float(df[et_dates == today].iloc[0]["open"])
         if prev_close > 0:
-            gap_pct = (today_open - prev_close) / prev_close * 100.0
+            gap_pct = (_day_open - prev_close) / prev_close * 100.0
 
     # =============================================================================
     # [MODIFIED 2026-11-04]: Isolate Opening Range Calculation to Regular Trading Hours (09:30-16:00 ET)
@@ -113,7 +170,8 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     # or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    today_df = df[et_dates == today]
+    # Opening range = first 15 RTH bars (09:30-09:45 ET); today_df is
+    # already RTH-sliced above, so premarket bars cannot pollute it.
     or_high = float(today_df["high"].iloc[:15].max()) if len(today_df) >= 15 else None
     or_low = float(today_df["low"].iloc[:15].min()) if len(today_df) >= 15 else None
     # =============================================================================
@@ -271,15 +329,31 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     #     return EventType.EXPANSION, facts
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    # 3. EXPANSION (Genuine Breakout)
+    # 3. RELATIVE LAG (extreme RS only) -- precedence over EXPANSION.
+    # EXPANSION is consumed only by ORB and RELATIVE_LAG only by
+    # relative_strength, and a lag/reclaim breakout through the opening
+    # range satisfies both. With EXPANSION first, RS was starved on
+    # exactly its best bars (ORB already dominates submissions). An
+    # extreme-RS lag (the levels RS trades: long >0.85, short <0.20 --
+    # shorts were the profitable side in the DB, longs -$1,283) now
+    # wins the bar; a moderate lag (0.80<rs<=0.85) still yields to
+    # EXPANSION below, and SHOCK/REVERSAL above keep precedence.
+    dist_vwap_atr = ((close - vwap) / atr
+                     if atr and atr == atr and 0 < atr < float("inf") else float("nan"))
+    lag_direction = _relative_lag_direction(rs_score, dist_vwap_atr)
+    if lag_direction == "long" and rs_score > RELATIVE_LAG_LONG_RS_EXTREME:
+        return EventType.RELATIVE_LAG, facts
+    if lag_direction == "short" and rs_score < RELATIVE_LAG_SHORT_RS_EXTREME:
+        return EventType.RELATIVE_LAG, facts
+
+    # 4. EXPANSION (Genuine Breakout)
     if dist_orb is not None and abs(dist_orb) > 0 and is_accepted and vol_z >= -0.5:
         return EventType.EXPANSION, facts
     # =============================================================================
 
-    # 4. RELATIVE LAG
-    if rs_score is not None:
-        if (rs_score > 0.8 and dist_vwap < 0) or (rs_score < 0.2 and dist_vwap > 0):
-            return EventType.RELATIVE_LAG, facts
+    # 5. RELATIVE LAG (moderate RS, no competing expansion)
+    if lag_direction is not None:
+        return EventType.RELATIVE_LAG, facts
     # =============================================================================
 
     return EventType.NONE, facts

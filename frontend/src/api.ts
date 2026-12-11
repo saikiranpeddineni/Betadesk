@@ -17,16 +17,38 @@ import type {
   TradeRow,
 } from "./types";
 
+function formatDetail(detail: unknown): string {
+  // FastAPI 422: detail is [{loc: ["body", field], msg, type}, ...].
+  // Stringifying it raw (or [object Object]) hid which field was wrong.
+  if (Array.isArray(detail)) {
+    return detail
+      .map((d) => {
+        if (d && typeof d === "object") {
+          const loc = Array.isArray((d as { loc?: unknown }).loc)
+            ? ((d as { loc: unknown[] }).loc.filter((x) => x !== "body").join("."))
+            : "";
+          const msg = (d as { msg?: unknown }).msg;
+          return loc ? `${loc}: ${String(msg ?? "invalid")}` : String(msg ?? JSON.stringify(d));
+        }
+        return String(d);
+      })
+      .join("; ");
+  }
+  if (detail && typeof detail === "object") return JSON.stringify(detail);
+  return String(detail);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  });
+  const headers = new Headers(init?.headers);
+  if (init?.body != null && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const res = await fetch(path, { ...init, headers });
   if (!res.ok) {
     let detail = res.statusText;
     try {
       const body = await res.json();
-      detail = body.detail ?? JSON.stringify(body);
+      detail = formatDetail(body.detail ?? body);
     } catch {
       /* keep statusText */
     }
@@ -55,7 +77,7 @@ export const api = {
 
   bars: (symbol: string, timeframe = "1Min", limit = 500) =>
     request<{ symbol: string; timeframe: string; bars: Bar[] }>(
-      `/api/bars?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=${limit}`,
+      `/api/bars?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&limit=${limit}`,
     ),
 
   positions: () => request<PositionRow[]>("/api/positions"),
@@ -63,7 +85,7 @@ export const api = {
     request<OrderRow>(`/api/positions/${encodeURIComponent(symbol)}/close`, { method: "POST" }),
   flatten: () => request<{ ok: boolean }>("/api/flatten", { method: "POST" }),
 
-  orders: () => request<OrderRow[]>("/api/orders"),
+  orders: (limit = 200) => request<OrderRow[]>(`/api/orders?limit=${limit}`),
   submitOrder: (payload: {
     symbol: string;
     side: "buy" | "sell";
@@ -72,7 +94,7 @@ export const api = {
     limit_price?: number | null;
   }) => request<OrderRow>("/api/orders", { method: "POST", body: JSON.stringify(payload) }),
 
-  trades: (limit = 200) => request<TradeRow[]>(`/api/trades?limit=${limit}`),
+  trades: (limit = 1000) => request<TradeRow[]>(`/api/trades?limit=${limit}`),
   logs: (limit = 200) => request<LogRow[]>(`/api/logs?limit=${limit}`),
   insights: () => request<Insight[]>("/api/insights"),
   metrics: () => request<Metrics>("/api/metrics"),
@@ -101,7 +123,7 @@ export const api = {
     disable_scanner?: boolean;
   }) => request<BacktestResult>("/api/backtest", { method: "POST", body: JSON.stringify(body) }),
   backtests: () => request<BacktestSummary[]>("/api/backtests"),
-  backtest: (id: string) => request<BacktestResult>(`/api/backtests/${id}`),
+  backtest: (id: string) => request<BacktestResult>(`/api/backtests/${encodeURIComponent(id)}`),
 
   geminiSettings: () => request<GeminiStatus>("/api/settings/gemini"),
   updateGeminiSettings: (body: { enabled?: boolean; model?: string; api_key?: string }) =>

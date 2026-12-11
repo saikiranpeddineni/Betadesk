@@ -201,6 +201,7 @@ async def test_eod_quiescence_window_cancels_before_close():
             self._open_orders = [
                 Order(id="stop_leg_1", symbol="AAPL", side=OrderSide.SELL, qty=100, order_type=OrderType.LIMIT, status=OrderStatus.SUBMITTED),
                 Order(id="target_leg_2", symbol="AAPL", side=OrderSide.SELL, qty=100, order_type=OrderType.LIMIT, status=OrderStatus.SUBMITTED),
+                Order(id="entry_leg_3", symbol="MSFT", side=OrderSide.BUY, qty=50, order_type=OrderType.LIMIT, status=OrderStatus.SUBMITTED),
             ]
             self._positions = [
                 Position(symbol="AAPL", qty=100, avg_entry_price=150.0, market_price=155.0, stop_loss=148.0)
@@ -214,6 +215,11 @@ async def test_eod_quiescence_window_cancels_before_close():
             call_log.append("cancel_all")
             self._open_orders.clear()
             return 2
+
+        async def cancel(self, order_id):
+            call_log.append(f"cancel:{order_id}")
+            self._open_orders = [o for o in self._open_orders if o.id != order_id]
+            return True
 
         async def open_orders(self):
             call_log.append("open_orders")
@@ -254,12 +260,13 @@ async def test_eod_quiescence_window_cancels_before_close():
     await eng._tick(now_eod)
 
     # Verify deterministic sequence:
-    # 1. cancel_all must be called BEFORE any close_position
-    assert "cancel_all" in call_log
+    # 1. entry legs cancelled BEFORE any close_position (protective legs
+    # stay live until close_position cancels them itself)
+    assert any(c.startswith("cancel:") for c in call_log)
     assert any(c.startswith("close_position:AAPL") for c in call_log)
-    cancel_idx = call_log.index("cancel_all")
+    cancel_idx = next(i for i, c in enumerate(call_log) if c.startswith("cancel:"))
     close_idx = next(i for i, c in enumerate(call_log) if c.startswith("close_position:AAPL"))
-    assert cancel_idx < close_idx, "cancel_all must precede close_position"
+    assert cancel_idx < close_idx, "entry-leg cancel must precede close_position"
 
     # 2. open_orders polled for quiescence between cancel and close
     open_ords_indices = [i for i, c in enumerate(call_log) if c == "open_orders"]

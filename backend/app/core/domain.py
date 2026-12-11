@@ -92,6 +92,21 @@ class Signal(BaseModel):
     ai_reason: str | None = None
     ai_trap_risk: str | None = None
     ai_size_multiplier: float | None = None
+    # Decision telemetry (2026-12-11): persisted on orders/trades so AI/ML
+    # attribution and expectancy learning are measurable, not NULL.
+    quality_multiplier: float | None = None
+    predicted_peak: float | None = None
+    # No-halt dynamic sizing (2026-12-11): engine gates that used to block
+    # an entry (regime quarantine, midday chop, correlated-entry governor,
+    # failed-ticker quarantine) now scale size through this multiplier
+    # instead. 1.0 = full size; risk manager clamps to (0, 1].
+    dynamic_size_multiplier: float = 1.0
+    # Execution-safety metadata propagated from scanner/quote (2026-12-11 sweep B).
+    # None = unknown (never treated as permission or as a ban by itself).
+    bid: float | None = None
+    ask: float | None = None
+    shortable: bool | None = None
+    easy_to_borrow: bool | None = None
     # =============================================================================
 
 
@@ -110,10 +125,20 @@ class OrderRequest(BaseModel):
     client_order_id: str = Field(default_factory=new_id)
     strategy: str = "manual"
     reason: str = ""
+    # Additive/defaulted: brokers that support TIF map this through;
+    # brokers that ignore it keep day-order behavior. Kept (not removed)
+    # so order payloads/DB rows round-trip; validate at the broker edge.
     time_in_force: str = "day"
     ai_verdict: str | None = None
     ai_confidence: float | None = None
     ai_reason: str | None = None
+    ml_probability: float | None = None
+    quality_multiplier: float | None = None
+    predicted_peak: float | None = None
+    vol_z: float | None = None
+    ext_vwap_atr: float | None = None
+    features: dict[str, float] = Field(default_factory=dict)
+    decay: float | None = None
 
 
 class Order(BaseModel):
@@ -141,6 +166,9 @@ class Order(BaseModel):
     ai_verdict: str | None = None
     ai_confidence: float | None = None
     ai_reason: str | None = None
+    ml_probability: float | None = None
+    quality_multiplier: float | None = None
+    predicted_peak: float | None = None
 
 
 class Position(BaseModel):
@@ -254,6 +282,23 @@ class TradeRecord(BaseModel):
     peak_r: float | None = None
     strategy: str = "manual"
     exit_reason: str = ""
+    # Decision/excursion telemetry (additive; old payloads load with None)
+    ai_verdict: str | None = None
+    ai_confidence: float | None = None
+    ml_probability: float | None = None
+    quality_multiplier: float | None = None
+    predicted_peak: float | None = None
+    mfe_r: float | None = None
+    mae_r: float | None = None
+    capture_ratio: float | None = None
+    # Entry-context features for expectancy/ML attribution (additive;
+    # old payloads load with None / empty). vol_z = entry volume z-score,
+    # ext_vwap_atr = entry extension from VWAP in ATR units.
+    vol_z: float | None = None
+    ext_vwap_atr: float | None = None
+    features: dict[str, float] = Field(default_factory=dict)
+    decay: float | None = None
+    episode_complete: bool | None = None  # None = unknown; tracker sets True/False
     # =============================================================================
 
 
@@ -287,7 +332,21 @@ class Quote(BaseModel):
     price: float
     change_pct: float = 0.0
     volume: float = 0.0
+    bid: float | None = None
+    ask: float | None = None
     ts: datetime = Field(default_factory=utcnow)
+
+    @property
+    def spread(self) -> float | None:
+        if self.bid is None or self.ask is None or self.bid <= 0 or self.ask < self.bid:
+            return None
+        return self.ask - self.bid
+
+    @property
+    def spread_pct(self) -> float | None:
+        sp = self.spread
+        mid = ((self.bid or 0) + (self.ask or 0)) / 2.0
+        return (sp / mid * 100.0) if sp is not None and mid > 0 else None
 
 
 class InsightItem(BaseModel):

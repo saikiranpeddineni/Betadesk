@@ -1,8 +1,10 @@
 // Verification script for UI fixes
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 
-const root = process.cwd();
+// Anchor to repo root (parent of scripts/), independent of caller cwd.
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const frontendSrc = path.join(root, "frontend", "src");
 
 function stripComments(src) {
@@ -47,8 +49,10 @@ function checkAppBootstrap() {
   if (!active.includes("api.status()")) {
     throw new Error("App.tsx does not bootstrap api.status() on mount");
   }
-  if (!active.includes("dailyHalted") || !active.includes("cooldownUntil")) {
-    throw new Error("App.tsx does not surface session daily halt or cooldown banners");
+  // No-halt design: dailyHalted banner was removed; only the loss-streak
+  // cooldown banner remains. Do not require dailyHalted.
+  if (!active.includes("cooldownUntil")) {
+    throw new Error("App.tsx does not surface the cooldown banner");
   }
   return true;
 }

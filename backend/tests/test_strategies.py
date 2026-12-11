@@ -72,7 +72,7 @@ def test_registry_has_all_builtins():
 def test_orb_long_on_confirmed_breakout():
     # Extension cap disabled: this test covers day-gate/reset mechanics, not
     # entry-location policy (the crafted 30-bar linear push is a blowoff).
-    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 0.0})
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 20.0, "max_stretch_atr": 20.0})
     df = session_bars("breakout_up", n=60)
     event_type, facts = detect_event_and_facts("TEST", df)
     assert event_type == EventType.EXPANSION, "crafted breakout must classify as EXPANSION"
@@ -164,12 +164,24 @@ def test_momentum_exit_on_cross_down():
     cross_positions = np.flatnonzero(crossed_mask.to_numpy())
     assert len(cross_positions) > 0, "crafted frame must contain a bearish EMA cross"
     at_cross = df.iloc[: cross_positions[-1] + 1]
-    pos = Position(symbol="TEST", qty=10, avg_entry_price=100, market_price=103, strategy="momentum")
-    sig = strat.on_bar(ctx(position=pos), "TEST", at_cross)
-    assert sig is not None and sig.action == SignalAction.EXIT
+    # Symmetric fade spec: the EMA cross alone no longer exits while VWAP
+    # support is intact -- winner and loser alike are held (the old guard
+    # cut winners here but rode losers in the same VWAP state).
+    for entry in (100, 106):  # winning and underwater longs
+        pos = Position(symbol="TEST", qty=10, avg_entry_price=entry,
+                       market_price=103, strategy="momentum")
+        assert MomentumCross().on_bar(ctx(position=pos), "TEST", at_cross) is None
+    # Cross down AND VWAP lost by >0.25 ATR: exit, whatever the P&L sign.
+    lost_vwap = at_cross.copy()
+    lost_vwap["vwap"] = float(at_cross["close"].iloc[-1]) + 1.0
+    for entry in (100, 106):
+        pos = Position(symbol="TEST", qty=10, avg_entry_price=entry,
+                       market_price=103, strategy="momentum")
+        sig = MomentumCross().on_bar(ctx(position=pos), "TEST", lost_vwap)
+        assert sig is not None and sig.action == SignalAction.EXIT
     # A foreign strategy's position is left alone
     foreign = Position(symbol="TEST", qty=10, avg_entry_price=100, market_price=103, strategy="orb")
-    assert strat.on_bar(ctx(position=foreign), "TEST", at_cross) is None
+    assert strat.on_bar(ctx(position=foreign), "TEST", lost_vwap) is None
 
 
 def test_rsi2_dip_buy_in_uptrend():

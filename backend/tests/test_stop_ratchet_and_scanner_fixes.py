@@ -43,7 +43,7 @@ async def test_alpaca_update_stop_loss_market_price_guard():
 
     # Long stop >= current_price must fail pre-flight validation
     res = await broker.update_stop_loss("XYZ", 50.5)
-    assert res is False
+    assert not res and res.status.value == 'rejected_geometry'
 
     # Short position: current_price is 50.0, stop_price 49.5 (must be > current_price)
     short_pos = SimpleNamespace(qty="-10", current_price="50.0")
@@ -51,7 +51,7 @@ async def test_alpaca_update_stop_loss_market_price_guard():
 
     # Short stop <= current_price must fail pre-flight validation
     res_short = await broker.update_stop_loss("XYZ", 49.5)
-    assert res_short is False
+    assert not res_short
 
 
 @pytest.mark.asyncio
@@ -80,7 +80,7 @@ async def test_alpaca_update_stop_loss_heals_order_already_replaced():
     )
 
     res = await broker.update_stop_loss("HOOD", 113.35)
-    assert res is True, "Failed to auto-heal order already replaced"
+    assert res.ok, 'Failed to auto-heal order already replaced'
 
     # Also test scenario where fresh order query does NOT have 113.35 yet -> cancels & submits clean stop
     unrelated_order = SimpleNamespace(id="old-bracket-1", type="stop", side="buy", qty="33", stop_price="115.00")
@@ -97,7 +97,7 @@ async def test_alpaca_update_stop_loss_heals_order_already_replaced():
     broker._client.submit_order = MagicMock(return_value=SimpleNamespace(id="clean-stop-3"))
 
     res2 = await broker.update_stop_loss("HOOD", 113.35)
-    assert res2 is True
+    assert res2.ok
     broker._client.cancel_order_by_id.assert_called_with("old-bracket-1")
     assert broker._client.get_order_by_id.call_count == 2
     broker._client.submit_order.assert_called_once()
@@ -127,7 +127,7 @@ async def test_alpaca_update_stop_loss_heals_market_price_clash():
     broker._client.replace_order_by_id = MagicMock(side_effect=[err_422, mock_res])
 
     res = await broker.update_stop_loss("UAL", 103.26)
-    assert res is True
+    assert res.ok
     assert broker._client.replace_order_by_id.call_count == 2
     retry_req = broker._client.replace_order_by_id.call_args_list[1][0][1]
     assert retry_req.stop_price >= 103.37  # live 103.32 + 0.05
@@ -316,8 +316,8 @@ async def test_alpaca_submit_reports_non_shortable_asset_without_stop_retry(monk
     assert "cannot be sold short" in log.error.call_args.args[1]
 
 
-def test_risk_manager_enforces_min_dollar_risk_floor(open_clock):
-    """Verify that RiskManager rejects setups where caps reduce total dollar risk below min_dollar_risk floor."""
+def test_risk_manager_allows_exploration_size_below_min_risk(open_clock):
+    """No-halt: derisked exploration size below min_dollar_risk still trades."""
     from app.config import RiskConfig
     from app.core.domain import Signal, SignalAction
     from app.risk.manager import AccountContext, RiskManager
@@ -356,8 +356,8 @@ def test_risk_manager_enforces_min_dollar_risk_floor(open_clock):
         is_paper=True,
     )
     decision = rm.evaluate_entry(sig, ctx, bars, now=MID_SESSION)
-    assert not decision.approved
-    assert "below minimum viable trade floor" in decision.reason
+    assert decision.approved, decision.reason
+    assert decision.order.qty >= 1
 
     # 2. Fully viable setup: AAPL with $2.50 stop distance.
     # Dollar risk = min(90000 * 0.0075 = 675, 750) = 675.
@@ -378,7 +378,12 @@ def test_risk_manager_enforces_min_dollar_risk_floor(open_clock):
 
 
 def test_rsi2_reversion_anti_micro_slicing():
-    """Verify that rsi2_reversion does not emit repetitive SCALE_OUT_HALF and defaults to full exit."""
+    """Verify rsi2_reversion scales out once by default, then full-exits.
+
+    Research spec: scale_out_half defaults on with a 0.5R profit gate, but
+    the scale-out must never repeat (anti-micro-slicing): the next trigger
+    is a full EXIT. Opting out of scale_out_half restores the full exit.
+    """
     from app.core.domain import Position, SignalAction
     from app.strategies.base import StrategyContext
     from app.strategies.rsi_reversion import Rsi2Reversion
@@ -387,24 +392,37 @@ def test_rsi2_reversion_anti_micro_slicing():
 
     strat = Rsi2Reversion()
     bars = make_bars(120, price=100.0)
-    bars["rsi2"] = 85.0  # Above 80 exit
+    bars["rsi2"] = 85.0  # Above 70 exit
     bars["atr14"] = 1.0
     bars["ema50"] = 98.0
+    bars.loc[bars.index[-1], "close"] = 100.0  # 2R profit vs 94 stop: clears 0.5R gate
 
     from datetime import UTC, datetime
     from app.core.domain import Regime
 
-    # Default scale_out_half is False: must emit full EXIT
-    pos = Position(symbol="AAPL", qty=66, avg_entry_price=96.0, market_price=100.0, strategy="rsi2_reversion")
+    pos = Position(symbol="AAPL", qty=66, avg_entry_price=96.0, market_price=100.0, stop_loss=94.0, strategy="rsi2_reversion")
     sctx = StrategyContext(
         position=pos,
         equity=100_000.0,
         regime=Regime.TREND_UP,
         now=datetime(2026, 1, 6, 15, 30, tzinfo=UTC),
     )
+    # Default scale_out_half is now True (profit gate 0.5R): first trigger
+    # banks half, the next consecutive trigger full-exits instead of
+    # micro-slicing again.
+    assert Rsi2Reversion.default_params["scale_out_half"] is True
+    assert Rsi2Reversion.default_params["rsi2_profit_r"] == 0.5
     sig = strat.on_bar(sctx, "AAPL", bars)
     assert sig is not None
-    assert sig.action == SignalAction.EXIT
+    assert sig.action == SignalAction.SCALE_OUT_HALF
+    sig_repeat = strat.on_bar(sctx, "AAPL", bars)
+    assert sig_repeat is not None
+    assert sig_repeat.action == SignalAction.EXIT
+
+    # Explicit opt-out still emits the full EXIT on the first trigger.
+    sig_opt_out = Rsi2Reversion({"scale_out_half": False}).on_bar(sctx, "AAPL", bars)
+    assert sig_opt_out is not None
+    assert sig_opt_out.action == SignalAction.EXIT
 
     # If scale_out_half is enabled and qty >= 20, first bar scales out half
     strat_scale = Rsi2Reversion({"scale_out_half": True, "rsi2_profit_r": 1.5})
@@ -462,11 +480,11 @@ def test_engine_trail_incubation_and_proof():
 
 
 @pytest.mark.asyncio
-async def test_cross_strategy_ticker_memory_blocks_reentry():
-    """Verify that a stock incurring a loss is gated across other strategies."""
+async def test_cross_strategy_ticker_memory_derisks_reentry():
+    """No-halt: a stock incurring a loss derisks across strategies, never blocks."""
     from app.core.domain import OrderSide, Position, Regime, Signal, SignalAction, utcnow
     from app.core.engine import TradingEngine
-    from unittest.mock import MagicMock
+    from unittest.mock import AsyncMock, MagicMock
 
     eng = object.__new__(TradingEngine)
     eng._session_ticker_losses = {
@@ -483,6 +501,15 @@ async def test_cross_strategy_ticker_memory_blocks_reentry():
     eng.risk = MagicMock()
     eng.clock = MagicMock(session_date=lambda now: "2026-09-23")
     eng._note_entry_results = MagicMock()
+    eng.risk.config.symbol_quarantine_minutes = 60
+    eng.risk.config.symbol_cooldown_minutes = 30
+    eng.risk.config.max_correlated_entries_per_window = 2
+    eng.risk.evaluate_entry = MagicMock(
+        return_value=SimpleNamespace(approved=False, reason="test", order=None))
+    eng._build_entry_ctx = AsyncMock(return_value=SimpleNamespace(equity=100_000.0))
+    eng.gemini_council = None
+    eng._recent_entries = []
+
 
     # Incoming signal from a DIFFERENT strategy (e.g. orb) with normal confidence (0.60)
     sig_low_conf = Signal(
@@ -498,10 +525,11 @@ async def test_cross_strategy_ticker_memory_blocks_reentry():
     df_dummy = pd.DataFrame({"close": [189.99]})
     await eng._handle_entries("MRNA", [sig_low_conf], df_dummy, Regime.TREND_UP, utcnow())
 
-    # Risk manager evaluate_entry must NOT have been called because cross-strategy gate blocked it!
-    eng.risk.evaluate_entry.assert_not_called()
+    # Entry reaches risk sizing, derisked by failed-ticker memory.
+    eng.risk.evaluate_entry.assert_called()
+    assert sig_low_conf.dynamic_size_multiplier < 1.0
 
-    # When loss_count reaches 2, even high confidence must be quarantined
+    # loss_count 2: high confidence also trades, derisked harder
     eng._session_ticker_losses["MRNA"]["loss_count"] = 2
     sig_high_conf = Signal(
         symbol="MRNA",
@@ -513,7 +541,8 @@ async def test_cross_strategy_ticker_memory_blocks_reentry():
     )
     eng.pipeline.process = MagicMock(return_value=([sig_high_conf], []))
     await eng._handle_entries("MRNA", [sig_high_conf], df_dummy, Regime.TREND_UP, utcnow())
-    eng.risk.evaluate_entry.assert_not_called()
+    assert eng.risk.evaluate_entry.call_count == 2
+    assert sig_high_conf.dynamic_size_multiplier <= 0.55
 
 
 @pytest.mark.asyncio
@@ -588,7 +617,7 @@ async def test_scanner_stage1_filters_illiquid_and_flat_movers():
 
     df_mover = pd.DataFrame({
         "open": [5.0] * 10, "high": [5.5] * 10, "low": [4.9] * 10, "close": [5.2] * 10,
-        "volume": [100_000.0] * 10,
+        "volume": [2_000_000.0] * 10,  # clears unified avg dollar-volume bar (2026-12-11)
     }, index=dates)
 
     async def mock_history(sym, *args, **kwargs):

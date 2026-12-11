@@ -41,7 +41,7 @@ export class ErrorBoundary extends Component<Props, State> {
           <p style={{ color: "var(--muted)", fontSize: 13, maxWidth: 450, margin: "0 auto 16px auto" }}>
             {this.state.error?.message || "An unexpected error occurred while rendering this component."}
           </p>
-          <button className="btn sm primary" onClick={this.handleReset}>
+          <button type="button" className="btn sm primary" onClick={this.handleReset}>
             Retry / Recover
           </button>
         </div>

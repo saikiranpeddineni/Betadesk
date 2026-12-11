@@ -1,9 +1,17 @@
 """RSI(2) dip-buy reversion (Connors-style, adapted intraday).
 
 Buy brief panic dips inside an intact intraday uptrend: RSI(2) at an
-extreme low while price holds above a rising EMA50. Exits on RSI(2)
-normalization or the protective bracket. Long-only by design -- upward
-drift makes the short side structurally weaker.
+extreme low while price holds above VWAP with a rising EMA50. Exits on
+RSI(2) normalization or the protective bracket. A mirrored short probe
+(RSI(2) >= 95 below VWAP/EMA50, EMA50 falling) participates at a 0.40x
+base derisk -- upward drift makes the short side structurally weaker,
+so it trades small rather than not at all.
+
+DB forensic: rsi2 -$3,595 with a 1.75-2.0R profit gate, RSI exit 80,
+2.0 ATR / 0.60% stops and a 2.5R target -- winners were held for a
+normalization that rarely paid that much, so they round-tripped.
+Defaults now bank half at RSI 70 once +0.5R is reached, with tighter
+stops (1.25 ATR / 0.35%) and a 1.5R target.
 """
 
 from __future__ import annotations
@@ -28,28 +36,32 @@ class Rsi2Reversion(Strategy):
     # SAFE ROLLBACK: Set enabled_by_default = True.
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    enabled_by_default: bool = False
+    enabled_by_default: bool = True  # all-10 participation: preset + defaults enable; expectancy floor sizes it
     # =============================================================================
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.00,
-        Regime.TREND_DOWN: 0.10,  # Do not dip-buy falling knives on trend-down days
+        Regime.TREND_DOWN: 0.30,  # floored derisk, not impossible composite
         Regime.RANGE: 1.30,       # Primary sweet spot for mean reversion
         Regime.VOLATILE: 0.40,
     }
 
     default_params = {
         "rsi2_entry": 5.0,        # Extreme panic dip only (5.0 vs 10.0)
-        "rsi2_exit": 80.0,
-        "rsi2_profit_r": 1.75,    # Target at least 1.75R before normalization exit to preserve runners
-        "scale_out_half": False,  # Default False: full exit captures heavy triple-digit profit
+        "rsi2_exit": 70.0,        # was 80: RSI(2) rarely sustains 80 intraday; bank earlier
+        "rsi2_profit_r": 0.5,     # was 1.75R: normalization exit unlocks at +0.5R, not after round-trip
+        "scale_out_half": True,   # bank half at normalization, runner rides (scale-outs were the profitable exit type)
         "ema_slope_lookback": 15,
-        "atr_stop_mult": 2.0,     # 2.0x ATR breathing room to prevent 1-minute noise shakeouts
-        "min_stop_pct": 0.006,    # 0.60% minimum stop cushion
-        "reward_risk": 2.0,       # Target 2.0R for positive asymmetry
-        "skip_volatile_regime": True,
+        "atr_stop_mult": 1.25,    # was 2.0: tighter stop, dip thesis is wrong quickly or not at all
+        "min_stop_pct": 0.0035,   # 0.35% minimum stop cushion (was 0.60%)
+        "reward_risk": 1.5,       # was 2.5: target the move RSI(2) normalization actually delivers
+        "start_time": "10:00",  # 09:30 bucket toxic; dip-buy after open settles
+        "end_time": "14:30",
+        "skip_volatile_regime": True,  # volatile derisks in pipeline, never a hard skip
         "require_stabilization": True, # Enforce stabilization: reject lower-low knives
-        "enable_short": False,  # Long-only by default (canonical Connors RSI2) to avoid fighting upward equity drift
+        "enable_short": True,   # mirrored short probe (below), derisked -- not a ban
+        "rsi2_short_entry": 95.0,      # short probe trigger: RSI(2) spike extreme
+        "short_size_multiplier": 0.40, # short probe base derisk vs long dip-buys
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -75,6 +87,11 @@ class Rsi2Reversion(Strategy):
         # Release scale-out memory once position is flat
         if ctx.position is None or ctx.position.strategy != self.name:
             self._scaled_out.discard(symbol)
+            self._clear_flat_state(symbol)
+        else:
+            self._note_own_position(symbol)
+        if ctx.position is not None and ctx.position.strategy != self.name:
+            return None  # another strategy holds it: no entry generation
 
         # --- Position Management (Symmetric Profit Harvest) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
@@ -94,16 +111,23 @@ class Rsi2Reversion(Strategy):
 
             # Avoid premature exit: Only exit on RSI normalization IF trade has achieved structural profit target (>= 1.75 ATR)
             entry_px = ctx.position.avg_entry_price
-            min_profit_r = p.get("rsi2_profit_r", 1.75)
+            min_profit_r = p.get("rsi2_profit_r", 0.5)
             initial = ctx.position.initial_qty
             is_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
 
             # True Financial Risk Unit (in sync with portfolio tracker's initial_risk_per_share)
+            # Profit gate is in R of the ACTUAL initial stop distance.
+            # Prefer the recorded initial_risk (live stop_loss ratchets);
+            # fall back to the stop distance, then to the entry geometry
+            # (min_stop_pct cushion vs ATR stop, whichever bound at entry).
+            _init_risk = getattr(ctx.position, "initial_risk", None)
             stop_px = ctx.position.stop_loss
-            if stop_px is not None and abs(entry_px - stop_px) > 1e-4:
+            if _init_risk is not None and float(_init_risk) > 1e-4:
+                risk_unit = float(_init_risk)
+            elif stop_px is not None and abs(entry_px - stop_px) > 1e-4:
                 risk_unit = abs(entry_px - stop_px)
             else:
-                risk_unit = max(entry_px * p.get("min_stop_pct", 0.006), p.get("atr_stop_mult", 1.5) * atr)
+                risk_unit = max(entry_px * p.get("min_stop_pct", 0.0035), p.get("atr_stop_mult", 1.25) * atr)
 
             # =============================================================================
             # [MODIFIED 2026-10-13]: Restore 51cb247 Clean RSI(2) Normalization Exit
@@ -117,7 +141,13 @@ class Rsi2Reversion(Strategy):
             #     ...
             # if ctx.position.qty > 0:
             #     profit_dist = close - entry_px
-            #     min_dist = max(min_profit_r * atr, entry_px * 0.0075)
+            #     # min_profit_r is in R units: scale by actual risk, not raw ATR
+            # (stop is ~2 ATR, so atr-scaling exited at ~0.9R, not 1.75R)
+            # Profit gate is purely R-based now: the old extra
+            # max(..., 0.75% of entry) floor silently overrode a
+            # lowered rsi2_profit_r (0.5R of a ~0.5% stop is 0.25%),
+            # so the gate never actually got easier.
+            min_dist = min_profit_r * risk_unit
             #     if rsi2 >= p["rsi2_exit"] and profit_dist >= min_dist:
             #         ...
             # -----------------------------------------------------------------------------
@@ -179,12 +209,13 @@ class Rsi2Reversion(Strategy):
                     )
                 return None
 
-            min_dist = max(min_profit_r * atr, entry_px * 0.0075)
-
+            # (min_dist computed above from risk_unit; it was previously
+            # overwritten here with an ATR-based gate, so rsi2_profit_r
+            # never actually measured R vs the stop.)
             if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"]:
                 if profit_dist < min_dist:
                     return None
-                if p.get("scale_out_half", False) and symbol not in self._scaled_out and abs(ctx.position.qty) >= 2:
+                if p.get("scale_out_half", True) and symbol not in self._scaled_out and abs(ctx.position.qty) >= 2:
                     self._scaled_out.add(symbol)
                     return Signal(
                         symbol=symbol,
@@ -205,7 +236,7 @@ class Rsi2Reversion(Strategy):
             elif ctx.position.qty < 0 and rsi2 <= 100 - p["rsi2_exit"]:
                 if profit_dist < min_dist:
                     return None
-                if p.get("scale_out_half", False) and symbol not in self._scaled_out and abs(ctx.position.qty) >= 2:
+                if p.get("scale_out_half", True) and symbol not in self._scaled_out and abs(ctx.position.qty) >= 2:
                     self._scaled_out.add(symbol)
                     return Signal(
                         symbol=symbol,
@@ -231,22 +262,28 @@ class Rsi2Reversion(Strategy):
 
         from zoneinfo import ZoneInfo
         now_et = ctx.now.astimezone(ZoneInfo("America/New_York"))
-        mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
         et_date = df.index[-1].tz_convert(ZoneInfo("America/New_York")).date()
 
-        if mins_since_open > 30:
-            structural_uptrend = ema20_now > vwap_now
-            structural_downtrend = ema20_now < vwap_now
-        else:
-            session_open = float(df[df.index.tz_convert(ZoneInfo("America/New_York")).date == et_date].iloc[0]["open"])
-            structural_uptrend = session_open > ema20_now
-            structural_downtrend = session_open < ema20_now
+        # Structural trend: EMA20 vs VWAP at every time of day. The old
+        # <=30-min branch compared session_open to EMA20 INVERTED
+        # (open above EMA20 -- price had fallen from the open -- was
+        # labelled "uptrend"), and because start_time is 10:00 the very
+        # first eligible bar (exactly 30 min after the open) used that
+        # inverted branch while 10:01 flipped to EMA20-vs-VWAP. One
+        # consistent definition removes both the inversion and the
+        # 10:00/10:01 discontinuity.
+        structural_uptrend = ema20_now > vwap_now
+        structural_downtrend = ema20_now < vwap_now
 
         if not self._entry_allowed(ctx, symbol, et_date):
             return None
 
         bar_tr = float(last["high"]) - float(last["low"])
-        effective_atr = max(atr, bar_tr)
+        # Cap the bar-range contribution: one climax bar (bar_tr >> ATR)
+        # used to inflate effective_atr without bound, so the stop was
+        # sized off the panic bar itself (2.0 x a 5-ATR bar = 10 ATR
+        # stop). The bar may widen the ATR by at most 50%.
+        effective_atr = max(atr, min(bar_tr, 1.5 * atr)) if atr > 0 else atr
         is_green = close > float(last["open"])
         is_red = close < float(last["open"])
 
@@ -281,7 +318,13 @@ class Rsi2Reversion(Strategy):
         #     return Signal(...)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if p.get("skip_volatile_regime", True) and ctx.regime == Regime.VOLATILE:
+        # Volatile regime derisks in the pipeline (was a hard skip).
+        # Counter-regime dip-buys derisk via floored regime weight.
+        from datetime import time as _time
+        _now_t = now_et.time()
+        if _now_t < _time.fromisoformat(str(p.get("start_time", "10:00"))):
+            return None
+        if _now_t > _time.fromisoformat(str(p.get("end_time", "14:30"))):
             return None
 
         prev_bar = df.iloc[-2] if len(df) >= 2 else last
@@ -290,22 +333,69 @@ class Rsi2Reversion(Strategy):
 
         # Long Entry: RSI2 Oversold in an uptrend, with green reversal & higher low
         # Proximity to VWAP: prevent buying extended post-reclaim tops (P1-16)
+        # Rising-EMA50 trend definition: EMA50 higher than ema_slope_lookback
+        # bars ago (long) / lower (short). Both the slope param and the
+        # EMA50 itself were previously unread at entry.
+        ema50_now = float(last["ema50"])
+        _slope_lb = max(1, int(p.get("ema_slope_lookback", 15) or 15))
+        ema50_then = (float(df["ema50"].iloc[-1 - _slope_lb])
+                      if len(df) > _slope_lb and pd.notna(df["ema50"].iloc[-1 - _slope_lb])
+                      else ema50_now)
+        ema50_rising = ema50_now > ema50_then
+        ema50_falling = ema50_now < ema50_then
+
+        # Longer-context scoring (derisk, never ban): a dip-buy below
+        # EMA50, or below the daily SMA20 (proxy for the Connors
+        # SMA200 trend filter until a daily SMA200 is plumbed through),
+        # is fighting the bigger trend, so it trades smaller and scores
+        # lower. Mirror for shorts: above the daily SMA20 fights drift.
+        # Unknown daily_sma20 (None) is neutral, not a penalty.
+        _daily_sma20 = getattr(ctx, "daily_sma20", None)
+        try:
+            _daily_sma20 = float(_daily_sma20) if _daily_sma20 is not None else None
+        except (TypeError, ValueError):
+            _daily_sma20 = None
+        if _daily_sma20 is not None and not (_daily_sma20 > 0):
+            _daily_sma20 = None
+
+        def _context_derisk(is_long: bool) -> tuple[float, float, str]:
+            mult, conf_adj, notes = 1.0, 0.0, []
+            if is_long and close < ema50_now:
+                mult *= 0.60
+                conf_adj -= 0.05
+                notes.append("below EMA50 x0.60")
+            if _daily_sma20 is not None:
+                if is_long and close < _daily_sma20:
+                    mult *= 0.70
+                    conf_adj -= 0.05
+                    notes.append("below daily SMA20 x0.70")
+                elif not is_long and close > _daily_sma20:
+                    mult *= 0.70
+                    conf_adj -= 0.05
+                    notes.append("above daily SMA20 x0.70")
+            return mult, conf_adj, ("; " + ", ".join(notes)) if notes else ""
+
         vwap_stretch_ok = (close - vwap_now) <= 1.0 * effective_atr
-        if rsi2 <= p["rsi2_entry"] and close > vwap_now and vwap_stretch_ok and not structural_downtrend and is_green and stabilized_long:
+        if rsi2 <= p["rsi2_entry"] and close > vwap_now and ema50_rising and vwap_stretch_ok and not structural_downtrend and is_green and stabilized_long:
             is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=3.5)
             if not is_sound:
                 return None
-            stop = close - p["atr_stop_mult"] * effective_atr
-            normal_risk = p["atr_stop_mult"] * atr
+            # min_stop_pct is a floor on stop distance (cushion vs noise).
+            stop_dist = max(p["atr_stop_mult"] * effective_atr,
+                            close * float(p.get("min_stop_pct", 0.0035) or 0.0))
+            stop = close - stop_dist
+            _ctx_mult, _ctx_conf, _ctx_note = _context_derisk(is_long=True)
+            _size_mult = max(0.30, min(1.0, _ctx_mult))
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=min(0.8, 0.55 + (p["rsi2_entry"] - rsi2) * 0.04),
+                confidence=round(max(0.40, min(0.8, 0.55 + (p["rsi2_entry"] - rsi2) * 0.04 + _ctx_conf)), 4),
                 strategy=self.name,
-                reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal)",
+                reason=f"RSI(2) {rsi2:.1f} dip above VWAP (Green Reversal){_ctx_note}, size x{_size_mult:.2f}",
                 price=close,
                 stop_loss=round(stop, 4),
-                take_profit=round(close + p["reward_risk"] * normal_risk, 4),
+                take_profit=round(close + p["reward_risk"] * (close - stop), 4),  # true R:R vs actual stop
+                dynamic_size_multiplier=round(_size_mult, 4),
             )
         # =============================================================================
 
@@ -326,24 +416,33 @@ class Rsi2Reversion(Strategy):
         #     return Signal(...)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if p.get("enable_short", False):
-            short_entry_thresh = 100 - p["rsi2_entry"]
+        if p.get("enable_short", True):
+            # Mirrored short probe: RSI(2) spike extreme below VWAP and
+            # EMA50 with EMA50 falling, red + stabilized (lower high).
+            short_entry_thresh = float(p.get("rsi2_short_entry", 95.0) or 95.0)
             vwap_stretch_short_ok = (vwap_now - close) <= 1.0 * effective_atr
-            if rsi2 >= short_entry_thresh and close < vwap_now and vwap_stretch_short_ok and not structural_uptrend and is_red:
+            if rsi2 >= short_entry_thresh and close < vwap_now and close < ema50_now and ema50_falling and vwap_stretch_short_ok and not structural_uptrend and is_red and stabilized_short:
                 is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.SELL, max_stretch_atr=3.5)
                 if not is_sound:
                     return None
-                stop = close + p["atr_stop_mult"] * effective_atr
-                normal_risk = p["atr_stop_mult"] * atr
+                stop_dist = max(p["atr_stop_mult"] * effective_atr,
+                                close * float(p.get("min_stop_pct", 0.0035) or 0.0))
+                stop = close + stop_dist
+                _ctx_mult, _ctx_conf, _ctx_note = _context_derisk(is_long=False)
+                # Base derisk 0.40x: probe size against upward drift,
+                # context derisk on top, floored at 0.30.
+                _base_mult = float(p.get("short_size_multiplier", 0.40) or 0.40)
+                _size_mult = max(0.30, min(1.0, _base_mult * _ctx_mult))
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.ENTER_SHORT,
-                    confidence=min(0.8, 0.55 + (rsi2 - short_entry_thresh) * 0.04),
+                    confidence=round(max(0.40, min(0.8, 0.50 + (rsi2 - short_entry_thresh) * 0.04 + _ctx_conf)), 4),
                     strategy=self.name,
-                    reason=f"RSI(2) {rsi2:.1f} spike below VWAP (Red Reversal)",
+                    reason=f"RSI(2) {rsi2:.1f} spike below VWAP/EMA50 (Red Reversal probe){_ctx_note}, size x{_size_mult:.2f}",
                     price=close,
                     stop_loss=round(stop, 4),
-                    take_profit=round(close - p["reward_risk"] * normal_risk, 4),
+                    take_profit=round(close - p["reward_risk"] * (stop - close), 4),  # true R:R vs actual stop
+                    dynamic_size_multiplier=round(_size_mult, 4),
                 )
         # =============================================================================
 

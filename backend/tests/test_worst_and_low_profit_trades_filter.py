@@ -21,7 +21,7 @@ def test_config_min_bank_profit_usd_default():
 
 def test_orb_suppresses_longs_in_macro_spy_downtrend():
     """Verify ORB suppresses long breakouts when SPY is below VWAP, unless idiosyncratic catalyst."""
-    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 0.0})
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 20.0, "max_stretch_atr": 20.0})
     df = enrich(session_bars("breakout_up", n=60))
     event_type, facts = detect_event_and_facts("XYZ", df)
 
@@ -61,7 +61,7 @@ def test_orb_suppresses_longs_in_macro_spy_downtrend():
     assert sig_allowed.action == SignalAction.ENTER_LONG
 
 def test_gap_and_go_suppresses_longs_when_spy_below_vwap():
-    """Verify GapAndGo suppresses long gap continuations when SPY is below VWAP."""
+    """Verify GapAndGo derisks (not vetoes) long gap continuations when SPY is below VWAP."""
     strat = GapAndGo(params={"max_ext_vwap_atr": 2.0, "min_gap_pct": 2.0, "vol_z_min": 1.0, "start_time": "09:30", "end_time": "14:30"})
     start = datetime(2026, 11, 17, 14, 30, tzinfo=timezone.utc)
     times = [start + timedelta(minutes=i) for i in range(25)]
@@ -78,18 +78,26 @@ def test_gap_and_go_suppresses_longs_when_spy_below_vwap():
         "ema20": [10.1] * 25,
     }, index=times)
 
-    ctx_bear = StrategyContext(
-        position=None,
-        equity=100000.0,
-        regime=Regime.RANGE,
-        now=times[-1],
-        spy_vwap_bias="below",
-        spy_regime=Regime.RANGE,
-        mover_change_pct=3.0,
-        daily_sma20=10.0,
-    )
-    sig = strat.on_bar(ctx_bear, "MARA", df)
-    assert sig is None, "GapAndGo long should be blocked when SPY is below VWAP"
+    def _ctx(spy_vwap_bias):
+        return StrategyContext(
+            position=None,
+            equity=100000.0,
+            regime=Regime.RANGE,
+            now=times[-1],
+            spy_vwap_bias=spy_vwap_bias,
+            spy_regime=Regime.RANGE,
+            mover_change_pct=3.0,
+            daily_sma20=10.0,
+        )
+
+    sig_ok = strat.on_bar(_ctx("above"), "MARA", df)
+    assert sig_ok is not None and sig_ok.action == SignalAction.ENTER_LONG
+    # Single SPY discordance (below VWAP, regime neutral): 0.6x derisk.
+    sig = strat.on_bar(_ctx("below"), "MARA", df)
+    assert sig is not None and sig.action == SignalAction.ENTER_LONG
+    assert sig.dynamic_size_multiplier == pytest.approx(
+        0.6 * sig_ok.dynamic_size_multiplier)
+    assert sig.dynamic_size_multiplier < sig_ok.dynamic_size_multiplier
 
 def test_gemini_gate_rejects_counter_trend_long_breakouts():
     """Verify Gemini deterministic gate strictly rejects long breakouts when SPY is below VWAP."""
@@ -118,7 +126,7 @@ def test_gemini_gate_rejects_counter_trend_long_breakouts():
         spy_regime="RANGE",
         spy_vwap_bias="below",
     )
-    assert dec.verdict == "REJECTED"
+    assert dec.verdict == "DERISK" and dec.recommended_size_multiplier == 0.30
     assert "Macro SPY downtrend headwind" in dec.reason
 
 def test_gemini_gate_rejects_oversold_climax_flush_shorts():
@@ -148,5 +156,5 @@ def test_gemini_gate_rejects_oversold_climax_flush_shorts():
         spy_regime="TREND_DOWN",
         spy_vwap_bias="below",
     )
-    assert dec.verdict == "REJECTED"
+    assert dec.verdict == "DERISK" and dec.recommended_size_multiplier == 0.30
     assert "Oversold exhaustion" in dec.reason

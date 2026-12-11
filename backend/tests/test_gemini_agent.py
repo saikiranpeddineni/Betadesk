@@ -104,9 +104,9 @@ async def test_gemini_entry_rejection_trap(sample_df):
 
     with patch("httpx.AsyncClient.post", mock_post):
         decision = await council.evaluate_entry(sig, "PUMP", sample_df)
-        assert decision.verdict == "REJECTED"
+        assert decision.verdict == "DERISK"  # no-halt: LLM reject -> floored derisk
         assert decision.trap_risk == "HIGH"
-        assert decision.recommended_size_multiplier == 0.0
+        assert decision.recommended_size_multiplier == 0.30
         assert "Parabolic" in decision.reason
     await council.close()
 
@@ -140,9 +140,16 @@ async def test_gemini_entry_derisk(sample_df):
 
 @pytest.mark.asyncio
 async def test_gemini_timeout_fail_safe(sample_df):
-    """Network timeout fails safe without crashing or blocking."""
+    """Network timeout fails safe without crashing or blocking.
+
+    Sweep-A change (justified): a strong setup may still trade in degraded
+    mode, but never at full size on an APPROVED verdict -- the outage
+    fallback must clear the deterministic quality bar and size down to
+    DERISK 0.5x. The old assertion (APPROVED, implicitly 1.0x) encoded the
+    rubber-stamp fallback this sweep removes.
+    """
     council = GeminiAgentCouncil(api_key="mock_key", enabled=True, timeout_sec=0.01)
-    sig = Signal(symbol="AMD", action=SignalAction.ENTER_LONG, confidence=0.80, strategy="momentum", reason="Cross", price=101.5)
+    sig = Signal(symbol="AMD", action=SignalAction.ENTER_LONG, confidence=0.80, strategy="momentum", reason="Cross", price=101.5, stop_loss=100.0)
 
     async def slow_post(*args, **kwargs):
         await asyncio.sleep(0.05)
@@ -150,7 +157,8 @@ async def test_gemini_timeout_fail_safe(sample_df):
 
     with patch("httpx.AsyncClient.post", slow_post):
         decision = await council.evaluate_entry(sig, "AMD", sample_df)
-        assert decision.verdict == "APPROVED"
+        assert decision.verdict == "DERISK"
+        assert decision.recommended_size_multiplier == 0.5
         assert "timeout" in decision.reason.lower()
     await council.close()
 
@@ -168,8 +176,9 @@ async def test_gemini_timeout_rejects_trap(sample_df):
 
     with patch("httpx.AsyncClient.post", slow_post):
         decision = await council.evaluate_entry(sig, "TRAP", sample_df)
-        assert decision.verdict == "REJECTED"
+        assert decision.verdict == "DERISK"
         assert decision.trap_risk == "HIGH"
+        assert decision.recommended_size_multiplier == 0.30
         assert "timeout" in decision.reason.lower()
         assert "micro-stop" in decision.reason.lower()
     await council.close()
@@ -253,8 +262,8 @@ async def test_engine_gates_trade_when_gemini_rejects(sample_df):
 
     await eng._handle_entries("TRAP", [sig], sample_df, Regime.TREND_UP, utcnow())
 
-    # Broker submit must NEVER be called because Gemini gate blocked it!
-    eng.broker.submit.assert_not_called()
+    # No-halt: Gemini REJECTED converts to floored DERISK and still trades.
+    eng.broker.submit.assert_called_once()
     eng.insights.on_gemini_decision.assert_called_once_with(
         symbol="TRAP", verdict="REJECTED", reason="Parabolic trap", trap_risk="HIGH"
     )
@@ -268,9 +277,9 @@ async def test_deterministic_quant_blocks_bear_trap_short(sample_df):
     short_sig = Signal(symbol="HOOD", action=SignalAction.ENTER_SHORT, confidence=0.8, strategy="rsi2_reversion", reason="Overbought", price=101.5)
 
     decision = await council.evaluate_entry(short_sig, "HOOD", sample_df)
-    assert decision.verdict == "REJECTED"
+    assert decision.verdict == "DERISK"
     assert decision.trap_risk == "HIGH"
-    assert decision.recommended_size_multiplier == 0.0
+    assert decision.recommended_size_multiplier == 0.30
     assert "bear trap" in decision.reason.lower()
 
 
@@ -285,9 +294,9 @@ async def test_deterministic_quant_blocks_parabolic_blowoff(sample_df):
     long_sig = Signal(symbol="RUNNER", action=SignalAction.ENTER_LONG, confidence=0.85, strategy="momentum", reason="High breakout", price=105.0)
 
     decision = await council.evaluate_entry(long_sig, "RUNNER", blown_df)
-    assert decision.verdict == "REJECTED"
+    assert decision.verdict == "DERISK"
     assert decision.trap_risk == "HIGH"
-    assert decision.recommended_size_multiplier == 0.0
+    assert decision.recommended_size_multiplier == 0.30
     assert "parabolic" in decision.reason.lower() or "overbought" in decision.reason.lower()
 
 
@@ -318,7 +327,7 @@ async def test_deterministic_quant_exit_on_stalled_lost_vwap(sample_df):
 async def test_engine_order_attribution_on_gemini_approval(sample_df, verdict, recommendation, enabled, risk_multiplier, quantity):
     """Verifies that TradingEngine attributes Gemini verdict and confidence to order."""
     from types import SimpleNamespace
-    from app.core.domain import Order, utcnow
+    from app.core.domain import utcnow
     from app.core.engine import TradingEngine
 
     eng = TradingEngine.__new__(TradingEngine)
@@ -604,7 +613,7 @@ def test_gemini_catalyst_opening_window_exemption():
     # 09:35 ET (inside 09:30-09:45 window)
     now_0935 = datetime(2026, 10, 6, 13, 35, tzinfo=UTC)
 
-    # 1. Generic signal without Gemini catalyst approval -> BLOCKED
+    # 1. Generic signal: opening window derisks, never blocks (no-halt)
     generic_sig = Signal(
         symbol="APUS",
         action=SignalAction.ENTER_LONG,
@@ -613,8 +622,8 @@ def test_gemini_catalyst_opening_window_exemption():
         reason="EMA cross",
     )
     d1 = rm.is_entry_permitted(generic_sig, now=now_0935)
-    assert not d1.approved
-    assert "inside blocked entry window" in d1.reason
+    assert d1.approved
+    assert rm.risk_appetite(None, generic_sig, now_0935) < 1.0
 
     # 2. Gemini-approved catalyst with LOW trap risk -> PERMITTED
     catalyst_sig = Signal(
@@ -630,7 +639,7 @@ def test_gemini_catalyst_opening_window_exemption():
     d2 = rm.is_entry_permitted(catalyst_sig, now=now_0935)
     assert d2.approved, f"Expected catalyst to be permitted but got: {d2.reason}"
 
-    # 3. Gemini-approved catalyst with MEDIUM trap risk -> BLOCKED as potential opening trap noise
+    # 3. MEDIUM trap risk: still permitted, derisked more than LOW catalyst
     trap_sig = Signal(
         symbol="TRAP",
         action=SignalAction.ENTER_LONG,
@@ -642,8 +651,9 @@ def test_gemini_catalyst_opening_window_exemption():
         ai_confidence=0.85,
     )
     d3 = rm.is_entry_permitted(trap_sig, now=now_0935)
-    assert not d3.approved
-    assert "inside blocked entry window" in d3.reason
+    assert d3.approved
+    assert (rm.risk_appetite(None, trap_sig, now_0935)
+            < rm.risk_appetite(None, catalyst_sig, now_0935))
 
 
 # =============================================================================

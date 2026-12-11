@@ -13,6 +13,8 @@ frontend/dist/
 
 # Local state
 .env
+.env.*
+!.env.example
 /data/
 backend/data/
 !backend/app/data/
@@ -32,3 +34,12 @@ Thumbs.db
 # Binaries & Ephemeral Tunnel State
 *.exe
 current_tunnel_url.txt
+
+# Exports / scratch / tooling artifacts
+*db-export*.json
+db_export*.json
+tmp/
+.coverage
+htmlcov/
+*.tsbuildinfo
+*.pkl

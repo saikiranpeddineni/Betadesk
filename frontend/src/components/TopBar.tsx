@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import { fmtMoney0, fmtPct, fmtSigned, pnlClass } from "../format";
 import { useStore } from "../store";
@@ -19,14 +19,33 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
   const [confirmText, setConfirmText] = useState("");
 
   const running = status?.state === "running";
-  const currentMode = mode ?? status?.mode ?? "demo";
+  // While running, the engine's actual mode wins; a stale local selection
+  // must not disagree with reality. Clear the override once running so a
+  // later stop re-syncs to the engine-reported mode.
+  const currentMode = running ? (status?.mode ?? "demo") : (mode ?? status?.mode ?? "demo");
   const market = status?.market;
+  useEffect(() => {
+    if (running) setMode(null);
+  }, [running]);
+
+  async function refetchSessionData() {
+    // Start/stop changes strategies/trades/positions server-side; the WS
+    // stream does not replay them, so resync explicitly.
+    const store = useStore.getState();
+    await Promise.allSettled([
+      api.strategies().then((s) => store.setStrategies(s)),
+      api.trades(1000).then((t) => store.setTrades(t)),
+      api.positions().then((p) => store.setPositions(p)),
+      api.orders().then((o) => store.setOrders(o)),
+    ]);
+  }
 
   async function start(confirm = "") {
     setBusy(true);
     try {
       const s = await api.startEngine(currentMode, confirm);
       useStore.getState().setStatus(s);
+      await refetchSessionData();
       showToast("info", `Engine started (${currentMode} mode)`);
     } catch (e) {
       showToast("error", (e as Error).message);
@@ -43,6 +62,7 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
       try {
         const s = await api.stopEngine();
         useStore.getState().setStatus(s);
+        await refetchSessionData();
         showToast("info", "Engine stopped");
       } catch (e) {
         showToast("error", (e as Error).message);
@@ -102,6 +122,49 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
             : "Gemini Off"}
         </span>
       </span>
+
+      {market?.is_premarket && <span className="badge" title="Premarket session">Premarket</span>}
+      {status?.risk?.risk_appetite != null && (
+        <span className="badge" title={(status.risk.risk_appetite_reasons ?? []).join("; ") || "Dynamic risk appetite"}>
+          Appetite {status.risk.risk_appetite.toFixed(2)}×
+        </span>
+      )}
+      {status?.risk?.manual_kill_switch && (
+        <span className="badge" style={{ color: "var(--red)" }} title={status.risk.manual_kill_reason || ""}>
+          Kill switch ON
+        </span>
+      )}
+      {status?.strategies_enabled && (
+        <span className="badge" title={status.strategies_enabled.join(", ")}>
+          {status.strategies_enabled.length} strategies
+        </span>
+      )}
+      {status?.participation?.starvation_warnings?.length ? (
+        <span className="badge" style={{ color: "var(--amber)" }}
+          title={status.participation.starvation_warnings.join("\n")}>
+          ⚠ {status.participation.starvation_warnings.length} starved
+        </span>
+      ) : null}
+      {status?.shadow && (
+        <span className="badge" title="Suppressed signals being shadow-scored">
+          Shadow {status.shadow.open} open
+        </span>
+      )}
+      {status?.overnight_shadow && (
+        <span className="badge" title="Shadow overnight candidates (positions still flatten at EOD)">
+          Overnight {status.overnight_shadow.open_candidates}
+        </span>
+      )}
+      {status?.self_improve && (
+        <span className="badge" title={`Self-improve ${status.self_improve.mode}; buffered ${status.self_improve.buffered_trades} trades`}>
+          Self-improve {status.self_improve.enabled ? status.self_improve.mode : "off"}
+        </span>
+      )}
+      {status?.last_error && (
+        <span className="badge" style={{ color: "var(--red)" }} title={status.last_error}>
+          ⚠ error
+        </span>
+      )}
 
       <div className="top-stats">
         <div className="stat">
@@ -180,14 +243,15 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
           </option>
         </select>
         <button
+          type="button"
           className={`btn ${running ? "danger" : "success"}`}
           onClick={onStartStop}
           disabled={busy || status?.state === "halted"}
         >
           {busy ? "…" : running ? "■ Stop" : "▶ Start"}
         </button>
-        <button className="btn" onClick={props.onBacktest}>Backtest</button>
-        <button className="btn icon" onClick={props.onSettings} title="Settings">⚙</button>
+        <button type="button" className="btn" onClick={props.onBacktest}>Backtest</button>
+        <button type="button" className="btn icon" onClick={props.onSettings} title="Settings" aria-label="Settings">⚙</button>
       </div>
 
       {liveConfirm && (
@@ -230,8 +294,9 @@ export function TopBar(props: { onBacktest: () => void; onSettings: () => void }
             {/* ============================================================================= */}
           </div>
           <div className="modal-foot">
-            <button className="btn ghost" onClick={() => setLiveConfirm(false)}>Cancel</button>
+            <button type="button" className="btn ghost" onClick={() => setLiveConfirm(false)}>Cancel</button>
             <button
+              type="button"
               className="btn danger"
               disabled={confirmText !== "LIVE" || busy}
               onClick={() => start("LIVE")}

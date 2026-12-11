@@ -1,8 +1,11 @@
+"""Historical one-off Nov 5, 2026 session analysis. Paths anchored to repo root; mode/date bounds explicit."""
 import re
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
 from datetime import datetime, timedelta
 
 def main():
-    with open("scratch/nov5_rth_log_slice.txt", "r", encoding="utf-8") as f:
+    with open(ROOT / "scratch" / "nov5_rth_log_slice.txt", "r", encoding="utf-8") as f:
         lines = f.readlines()
         
     events = []

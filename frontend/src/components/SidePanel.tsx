@@ -7,8 +7,51 @@ import { EquityChart } from "./EquityChart";
 export function SidePanel() {
   return (
     <div className="side">
+      <PremarketPanel />
       <InsightsPanel />
       <PerformancePanel />
+    </div>
+  );
+}
+
+function PremarketPanel() {
+  const briefing = useStore((s) => s.premarketBriefing);
+  if (!briefing) return null;
+  const plans = [...(briefing.focus_tier_1 ?? []), ...(briefing.secondary_tier_2 ?? [])];
+  return (
+    <div className="panel" style={{ flexShrink: 0 }}>
+      <div className="panel-head">
+        <span>Premarket Briefing</span>
+        <span className="badge">{briefing.macro_regime}</span>
+      </div>
+      <div className="panel-body">
+        <div className="muted" style={{ fontSize: 11, marginBottom: 6 }}>
+          SPY gap {briefing.spy_gap_pct >= 0 ? "+" : ""}{briefing.spy_gap_pct.toFixed(2)}%
+          {" · "}allocated ${briefing.total_allocated_capital.toLocaleString()}
+          {" · "}max risk ${briefing.total_max_risk.toLocaleString()}
+        </div>
+        {plans.length === 0 && <div className="empty-state">No focus plans</div>}
+        {plans.slice(0, 6).map((plan) => (
+          <div className="insight info" key={plan.symbol}>
+            <div className="t">
+              <span>{plan.symbol} · {plan.catalyst}</span>
+              <span className="time num">
+                {plan.gap_pct >= 0 ? "+" : ""}{plan.gap_pct.toFixed(1)}%
+              </span>
+            </div>
+            <div className="d">
+              Entry {plan.planned_entry.toFixed(2)} · Stop {plan.planned_stop.toFixed(2)}
+              {" · "}Target {plan.planned_target.toFixed(2)} · {plan.planned_shares} sh
+              {plan.thesis ? ` — ${plan.thesis}` : ""}
+            </div>
+          </div>
+        ))}
+        {briefing.blacklisted?.length > 0 && (
+          <div className="muted" style={{ fontSize: 11 }}>
+            Blacklisted: {briefing.blacklisted.join(", ")}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -52,6 +95,7 @@ function InsightsPanel() {
             {model?.trained ? "ML Active" : "Heuristic"}
           </span>
           <button
+            type="button"
             className="btn xs"
             onClick={train}
             disabled={training}
@@ -65,7 +109,7 @@ function InsightsPanel() {
         {!model?.trained && (
           <div className="ai-banner">
             <span>Signals gated by transparent heuristic. Train the ML model on recent data for a data-driven gate.</span>
-            <button className="btn sm primary" onClick={train} disabled={training}>
+            <button type="button" className="btn sm primary" onClick={train} disabled={training}>
               {training ? "Training…" : "Train"}
             </button>
           </div>

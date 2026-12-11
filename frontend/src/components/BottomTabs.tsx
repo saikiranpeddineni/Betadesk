@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import { fmtDateTime, fmtMoney, fmtPct, fmtQty, fmtSigned, fmtTime, pnlClass } from "../format";
 import { useStore } from "../store";
@@ -13,19 +13,15 @@ export function BottomTabs() {
 
   return (
     <div className="panel">
-      <div className="tabs">
-        <button className={tab === "positions" ? "active" : ""} onClick={() => setTab("positions")}>
-          Positions {positions.length > 0 && `(${positions.length})`}
-        </button>
-        <button className={tab === "orders" ? "active" : ""} onClick={() => setTab("orders")}>
-          Orders
-        </button>
-        <button className={tab === "trades" ? "active" : ""} onClick={() => setTab("trades")}>
-          Trades {trades.length > 0 && `(${trades.length})`}
-        </button>
-        <button className={tab === "logs" ? "active" : ""} onClick={() => setTab("logs")}>
-          Logs
-        </button>
+      <div className="tabs" role="tablist">
+        {(["positions", "orders", "trades", "logs"] as Tab[]).map((t) => (
+          <button key={t} type="button" role="tab" aria-selected={tab === t}
+            className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
+            {t[0].toUpperCase() + t.slice(1)}
+            {t === "positions" && positions.length > 0 && ` (${positions.length})`}
+            {t === "trades" && trades.length > 0 && ` (${trades.length})`}
+          </button>
+        ))}
         <span className="spacer" />
         {tab === "positions" && positions.length > 0 && <FlattenButton />}
       </div>
@@ -52,18 +48,28 @@ export function BottomTabs() {
 
 function FlattenButton() {
   const showToast = useStore((s) => s.showToast);
+  const [busy, setBusy] = useState(false);
+  async function flatten() {
+    if (busy || !window.confirm("Close ALL open positions at market?")) return;
+    setBusy(true);
+    try {
+      await api.flatten();
+      showToast("info", "All positions closed");
+      const store = useStore.getState();
+      await Promise.allSettled([
+        api.positions().then((p) => store.setPositions(p)),
+        api.orders().then((o) => store.setOrders(o)),
+      ]);
+    } catch (e) {
+      showToast("error", (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <div className="tab-actions">
-      <button
-        className="btn sm danger"
-        onClick={() =>
-          api.flatten().then(
-            () => showToast("info", "All positions closed"),
-            (e) => showToast("error", (e as Error).message),
-          )
-        }
-      >
-        Flatten all
+      <button type="button" className="btn sm danger" disabled={busy} onClick={flatten}>
+        {busy ? "Flattening…" : "Flatten all"}
       </button>
     </div>
   );
@@ -72,6 +78,24 @@ function FlattenButton() {
 function PositionsTable() {
   const positions = useStore((s) => s.positions);
   const selectSymbol = useStore((s) => s.selectSymbol);
+  const [closing, setClosing] = useState<string | null>(null);
+
+  async function close(symbol: string) {
+    if (closing || !window.confirm(`Close ${symbol} position at market?`)) return;
+    setClosing(symbol);
+    try {
+      await api.closePosition(symbol);
+      const store = useStore.getState();
+      await Promise.allSettled([
+        api.positions().then((p) => store.setPositions(p)),
+        api.orders().then((o) => store.setOrders(o)),
+      ]);
+    } catch (err) {
+      useStore.getState().showToast("error", (err as Error).message);
+    } finally {
+      setClosing(null);
+    }
+  }
 
   if (positions.length === 0) {
     return <div className="empty-state">No open positions</div>;
@@ -126,15 +150,15 @@ function PositionsTable() {
             <td className="muted">{p.strategy}</td>
             <td className="r">
               <button
+                type="button"
                 className="btn xs ghost"
+                disabled={closing === p.symbol}
                 onClick={(e) => {
                   e.stopPropagation();
-                  api.closePosition(p.symbol).catch((err) =>
-                    useStore.getState().showToast("error", (err as Error).message),
-                  );
+                  void close(p.symbol);
                 }}
               >
-                Close
+                {closing === p.symbol ? "Closing…" : "Close"}
               </button>
             </td>
           </tr>
@@ -190,6 +214,17 @@ function OrdersTable() {
   const [qty, setQty] = useState("10");
   const [submitting, setSubmitting] = useState(false);
   const running = status?.state === "running";
+
+  // Resync orders whenever the tab is opened: WS order events missed
+  // while disconnected (or before bootstrap) otherwise leave it stale.
+  useEffect(() => {
+    let cancelled = false;
+    api.orders()
+      .then((o) => { if (!cancelled) useStore.getState().setOrders(o); })
+      .catch((e) => { if (!cancelled) showToast("error", (e as Error).message); });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function place() {
     const sym = (symbol || selectedSymbol).trim().toUpperCase();
@@ -282,7 +317,7 @@ function OrdersTable() {
           />
           {/* ============================================================================= */}
         </div>
-        <button className={`btn ${side === "buy" ? "success" : "danger"}`} onClick={place} disabled={!running || submitting}>
+        <button type="button" className={`btn ${side === "buy" ? "success" : "danger"}`} onClick={place} disabled={!running || submitting}>
           {submitting ? "Submitting…" : running ? `${side === "buy" ? "Buy" : "Sell"} market` : "Engine stopped"}
         </button>
       </div>
@@ -485,6 +520,7 @@ function TradesTable() {
           </select>
           <div style={{ display: "flex", gap: "4px" }}>
             <button
+              type="button"
               className="btn xs ghost"
               disabled={currentPage <= 1}
               onClick={() => setPage(1)}
@@ -493,6 +529,7 @@ function TradesTable() {
               «
             </button>
             <button
+              type="button"
               className="btn xs ghost"
               disabled={currentPage <= 1}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
@@ -504,6 +541,7 @@ function TradesTable() {
               Page {currentPage} of {totalPages}
             </span>
             <button
+              type="button"
               className="btn xs ghost"
               disabled={currentPage >= totalPages}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
@@ -512,6 +550,7 @@ function TradesTable() {
               Next ›
             </button>
             <button
+              type="button"
               className="btn xs ghost"
               disabled={currentPage >= totalPages}
               onClick={() => setPage(totalPages)}

@@ -1,8 +1,11 @@
+"""Historical one-off Nov 5, 2026 session analysis. Paths anchored to repo root; mode/date bounds explicit."""
 import os
 import re
 import json
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
 
-LOG_PATH = "data/logs/alphadesk.log"
+LOG_PATH = ROOT / "data" / "logs" / "alphadesk.log"
 TARGET_SYMBOLS = ["NET", "QQQ", "NBIS", "MU", "COST", "MRVL", "CRWD", "META", "PEP", "CL", "ACN"]
 
 def main():

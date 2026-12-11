@@ -5,13 +5,15 @@ Sits between raw strategy signals and the risk manager:
 1. scores every entry with the ML model (p(favorable move) for the action)
 2. weights by the current market regime -- each strategy declares its own
    regime_weights in its class definition, read from the REGISTRY
-3. drops entries below the ML confidence threshold or composite score floor
+3. derisks entries below ML/composite thresholds (floored, never drops)
 4. resolves conflicts -- one signal per symbol, best composite score wins
 
 Exit signals always pass: the pipeline never blocks risk reduction.
 """
 
 from __future__ import annotations
+
+import math
 
 import pandas as pd
 
@@ -38,15 +40,6 @@ MIN_COMPOSITE_SCORE = 0.15
 # =============================================================================
 
 
-def _regime_weights() -> dict[str, dict[Regime, float]]:
-    """Build the regime-weight table from strategy class declarations.
-
-    Falls back to uniform 1.0 for any strategy not in the registry.
-    This replaces the old hardcoded REGIME_WEIGHTS dict.
-    """
-    return {name: cls.regime_weights for name, cls in REGISTRY.items()}
-
-
 class SignalPipeline:
     # =============================================================================
     # [MODIFIED 2026-10-12]: Calibrate Pipeline Default ML Threshold to 0.48
@@ -58,16 +51,26 @@ class SignalPipeline:
     # def __init__(self, model: SignalModel, ml_threshold: float = 0.55) -> None:
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    def __init__(self, model: SignalModel, ml_threshold: float = 0.48) -> None:
+    def __init__(self, model: SignalModel, ml_threshold: float = 0.48,
+                 expectancy_fn=None, participation=None, shadow_book=None) -> None:
     # =============================================================================
         self.model = model
         self.ml_threshold = ml_threshold
+        # All-strategies participation (2026-12-11): conflict score =
+        # learned expectancy x setup quality; suppressed signals are
+        # shadow-scored so losing a conflict still produces learning.
+        self.expectancy_fn = expectancy_fn      # fn(signal, df) -> float mult
+        self.participation = participation      # ParticipationTracker | None
+        if shadow_book is None:
+            from app.core.participation import ShadowBook
+            shadow_book = ShadowBook()
+        self.shadow_book = shadow_book
 
     def regime_weight(self, strategy: str, regime: Regime) -> float:
-        weights = REGISTRY.get(strategy)
-        if weights is not None:
-            return weights.regime_weights.get(regime, 1.0)
-        return 1.0
+        # Floored >0: counter-regime setups trade smaller, never zeroed.
+        cls = REGISTRY.get(strategy)
+        w = cls.regime_weights.get(regime, 1.0) if cls is not None else 1.0
+        return max(0.30, float(w)) if math.isfinite(float(w)) else 0.30
 
     def _effective_threshold(self, strategy: str) -> float:
         """Global floor, raised by any stricter per-strategy override."""
@@ -75,8 +78,51 @@ class SignalPipeline:
             return 0.0
         cls = REGISTRY.get(strategy)
         per_strategy = getattr(cls, "ml_threshold", 0.0) if cls else 0.0
-        return max(self.ml_threshold, float(per_strategy))
+        per_strategy = float(per_strategy) if math.isfinite(float(per_strategy)) else 0.0
+        return max(self.ml_threshold, per_strategy)
 
+    @staticmethod
+    def _vwap_alignment_factor(strategy: str, action: SignalAction,
+                               px: float, vwap: float) -> float:
+        """VWAP-alignment setup factor, strategy-aware.
+
+        Most strategies are trend/breakout entries: aligned with VWAP
+        earns 1.1, misaligned is derisked to 0.8. Two strategies define
+        themselves by VWAP dislocation, so the generic penalty
+        double-counts their edge (they already grade confidence/size
+        for it in-strategy):
+        - vwap_reversion trades extension away from VWAP: neutral 1.0.
+        - relative_strength trades lag vs VWAP (long below/near VWAP
+          reclaiming, short above/near losing it): misalignment is
+          the setup, so neutral 1.0; a completed reclaim/loss
+          (aligned) earns a modest 1.05 confirmation bonus instead
+          of the full breakout 1.1.
+        """
+        if strategy == "vwap_reversion":
+            return 1.0
+        aligned = px > vwap if action == SignalAction.ENTER_LONG else px < vwap
+        if strategy == "relative_strength":
+            return 1.05 if aligned else 1.0
+        return 1.1 if aligned else 0.8
+
+    @staticmethod
+    def _volatile_derisk(strategy: str, regime: Regime,
+                         params: dict | None = None) -> float:
+        """Volatile-regime derisk from the strategy INSTANCE params.
+
+        Reading class default_params ignored preset/DB overrides (e.g. a
+        preset turning skip_volatile_regime off still derisked). Callers
+        pass instance params via process(strategies=...); the class-default
+        fallback only applies when no instance was supplied.
+        """
+        if regime != Regime.VOLATILE:
+            return 1.0
+        if params is None:
+            cls = REGISTRY.get(strategy)
+            params = cls.default_params if cls is not None else {}
+        if params.get("skip_volatile_regime"):
+            return 0.60  # was a hard skip; now a derisk
+        return 1.0
     def process(
         self,
         symbol: str,
@@ -84,12 +130,27 @@ class SignalPipeline:
         signals: list[Signal],
         regime: Regime,
         features: pd.Series | None = None,
+        strategies=None,
     ) -> tuple[list[Signal], list[tuple[Signal, str]]]:
         """Returns (accepted, rejected_with_reason).
 
         `features` may be precomputed (backtests) to avoid recomputation;
-        when None it is derived from the frame tail.
+        when None it is derived from the frame tail. `strategies` carries
+        the live strategy instances (iterable of Strategy, or {name:
+        Strategy|params-dict}) so per-instance params -- not class
+        defaults -- drive param-dependent derisks. Engine call sites
+        should pass strategies=self.strategies.
         """
+        instance_params: dict[str, dict] = {}
+        if strategies:
+            items = strategies.items() if isinstance(strategies, dict) else (
+                (getattr(s, "name", None), s) for s in strategies)
+            for _name, _obj in items:
+                if _name is None:
+                    continue
+                _params = _obj if isinstance(_obj, dict) else getattr(_obj, "params", None)
+                if isinstance(_params, dict):
+                    instance_params[str(_name)] = _params
         if not signals:
             return [], []
 
@@ -119,51 +180,64 @@ class SignalPipeline:
             # threshold = self._effective_threshold(sig.strategy)
             # if threshold > 0.0 and ml < threshold:
             #     rejected.append((sig, f"ML confidence {ml:.2f} below threshold {threshold:.2f}"))
-            # elif MIN_COMPOSITE_SCORE > 0.0 and sig.score < MIN_COMPOSITE_SCORE:
+            # elif MIN_COMPOSITE_SCORE > 0.0 and setup < MIN_COMPOSITE_SCORE:
             #     rejected.append(
-            #         (sig, f"composite score {sig.score:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
+            #         (sig, f"composite score {setup:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
             #               f"(regime weight {weight:.2f})")
             #     )
             # else:
             #     entries.append(sig)
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            weight = self.regime_weight(sig.strategy, regime)
-            if weight <= 0.0:
-                rejected.append(
-                    (sig, f"regime {regime.value if regime else 'UNKNOWN'} incompatible with strategy '{sig.strategy}' (weight 0.0)")
-                )
-                continue
-            ml = self.model.score_action(features, sig.action)
-            # =============================================================================
-            # [MODIFIED 2026-11-11]: Warmup Signal Confirmation Guard
-            # ORIGINAL INTENT: During warmup before indicator stabilization, SignalModel.score_action
-            # defaults to 0.5 uncalibrated prior, allowing low-confidence signals to slip through.
-            # REASON FOR CHANGE: Require signal confidence >= 0.65 when ML features are None (warmup).
-            # SAFE ROLLBACK: Previous lines preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # sig.ml_probability = round(ml, 4)
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            if features is None and sig.confidence < 0.65:
-                rejected.append(
-                    (sig, f"warmup uncalibrated ML (features None); confidence {sig.confidence:.2f} below warmup floor 0.65")
-                )
-                continue
+            weight = self.regime_weight(sig.strategy, regime)  # floored >0
+            try:
+                ml = self.model.score_action(features, sig.action)
+            except Exception:
+                ml = 0.0
+            if not math.isfinite(ml):
+                ml = 0.0  # missing/non-finite features: floor derisk, not zero-all
+            ml = max(0.0, min(1.0, ml))
             sig.ml_probability = round(ml, 4)
-            # =============================================================================
-            sig.score = round(sig.confidence * weight * ml, 4)
+            setup = sig.confidence * weight * ml
+            # Volume/VWAP setup quality from the frame tail.
+            try:
+                last = df.iloc[-1]
+                vol_z = float(last.get("vol_z", 0.0) or 0.0)
+                setup *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
+                vwap = float(last.get("vwap", 0.0) or 0.0)
+                px = float(last.get("close", 0.0) or 0.0)
+                if vwap > 0 and px > 0:
+                    setup *= self._vwap_alignment_factor(
+                        sig.strategy, sig.action, px, vwap)
+            except Exception:
+                pass
+            exp_mult = 1.0
+            if self.expectancy_fn is not None:
+                try:
+                    exp_mult = float(self.expectancy_fn(sig, df))
+                    if not math.isfinite(exp_mult):
+                        exp_mult = 1.0
+                except Exception:
+                    exp_mult = 1.0
+            # Conflict resolution score = learned expectancy x setup quality;
+            # the composite floor below applies to `setup` alone so a high
+            # expectancy multiplier cannot inflate a weak setup past it.
+            sig.score = round(exp_mult * setup, 4)
             threshold = self._effective_threshold(sig.strategy)
+            # ML + composite fold into a floored dynamic size multiplier
+            # instead of rejecting (both directions, missing features too).
+            derisk = self._volatile_derisk(
+                sig.strategy, regime, instance_params.get(sig.strategy))
+            if features is None and sig.confidence < 0.65:
+                derisk = min(derisk, 0.50)  # warmup uncalibrated ML
             if threshold > 0.0 and ml < threshold:
-                rejected.append((sig, f"ML confidence {ml:.2f} below threshold {threshold:.2f}"))
-            elif MIN_COMPOSITE_SCORE > 0.0 and sig.score < MIN_COMPOSITE_SCORE:
-                rejected.append(
-                    (sig, f"composite score {sig.score:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
-                          f"(regime weight {weight:.2f})")
-                )
-            else:
-                entries.append(sig)
+                derisk = min(derisk, 0.30 + 0.70 * (ml / threshold))
+            if MIN_COMPOSITE_SCORE > 0.0 and setup < MIN_COMPOSITE_SCORE:
+                derisk = min(derisk, 0.30 + 0.70 * max(0.0, setup) / MIN_COMPOSITE_SCORE)
+            derisk = max(0.30, min(1.0, derisk))
+            sig.dynamic_size_multiplier = max(
+                0.30, min(float(sig.dynamic_size_multiplier or 1.0), derisk))
+            entries.append(sig)
             # =============================================================================
 
         # One entry per symbol: highest composite score wins
@@ -172,5 +246,17 @@ class SignalPipeline:
             winner = entries[0]
             accepted.append(winner)
             for loser in entries[1:]:
-                rejected.append((loser, f"lost conflict to {winner.strategy} (score {winner.score:.2f})"))
+                why = (f"lost conflict to {winner.strategy} "
+                       f"(score {loser.score:.2f} vs {winner.score:.2f}; "
+                       f"expectancy x setup quality)")
+                rejected.append((loser, why))
+                # Shadow-score the suppressed signal: virtual outcome
+                # tracking so it still learns / proves itself.
+                try:
+                    self.shadow_book.record(loser, winner.strategy, why)
+                except Exception:
+                    pass
+                if self.participation is not None:
+                    self.participation.note_suppressed(loser.strategy)
+                    self.participation.note_gate_rejection(loser.strategy, "conflict: " + why)
         return accepted, rejected

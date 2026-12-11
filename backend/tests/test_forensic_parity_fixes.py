@@ -195,7 +195,7 @@ class TestOrbRegimeAndVolumeParity(unittest.TestCase):
 
         df = pd.DataFrame({
             "open": opens, "high": highs, "low": lows, "close": closes,
-            "vwap": [51.0] * 30, "atr14": [0.5] * 30, "vol_z": [1.8] * 30,
+            "vwap": [52.5] * 30, "atr14": [0.5] * 30, "vol_z": [1.8] * 29 + [2.5],  # institutional vol satisfies long-confirmation
             "volume": [100000.0] * 30,
         }, index=dates)
 
@@ -238,7 +238,7 @@ class TestOrbRegimeAndVolumeParity(unittest.TestCase):
         sig_chop = strat.on_bar(ctx_chop, "NVDA", df)
         assert sig_chop is not None, "Valid breakout in RANGE should generate signal"
         risk_chop = sig_chop.price - sig_chop.stop_loss
-        expected_chop_target = 0.75 * risk_chop
+        expected_chop_target = 0.75 * risk_chop  # chop scalp target as designed (no clamp lift)
         actual_chop_target = strat._targets["NVDA"] - sig_chop.price
         assert abs(actual_chop_target - expected_chop_target) < 1e-4, f"Expected 0.75R target {expected_chop_target}, got {actual_chop_target}"
 

@@ -37,7 +37,11 @@ _TICKER_TO_CIK: dict[str, str] = {}
 _LAST_CIK_FETCH: datetime | None = None
 _CIK_LOCK: asyncio.Lock | None = None
 _SEC_SEMAPHORE: asyncio.Semaphore | None = None
-_CIK_CACHE_FILE = "data/sec_cik_map.json"
+from pathlib import Path as _Path
+# Anchored to repo data dir (not CWD); env override for tests/deployments.
+_CIK_CACHE_FILE = os.environ.get(
+    "SEC_CIK_CACHE_FILE",
+    str(_Path(__file__).resolve().parents[3] / "data" / "sec_cik_map.json"))
 
 def _load_disk_cik_cache() -> dict[str, str]:
     """Load cached SEC CIK mapping from disk if available to eliminate startup latency."""
@@ -129,9 +133,11 @@ class SecEdgarShield:
                         if new_map:
                             _TICKER_TO_CIK = new_map
                             _LAST_CIK_FETCH = now
-                            os.makedirs("data", exist_ok=True)
-                            with open(_CIK_CACHE_FILE, "w", encoding="utf-8") as f:
-                                json.dump(new_map, f)
+                            def _write_cache() -> None:
+                                _Path(_CIK_CACHE_FILE).parent.mkdir(parents=True, exist_ok=True)
+                                with open(_CIK_CACHE_FILE, "w", encoding="utf-8") as f:
+                                    json.dump(new_map, f)
+                            await asyncio.to_thread(_write_cache)
             except Exception as exc:
                 err_str = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 applog.debug("sec_edgar", f"Failed to refresh SEC CIK map (fail-open): {err_str}")
@@ -146,15 +152,18 @@ class SecEdgarShield:
         symbol = symbol.upper()
         now = datetime.now(UTC)
 
-        # Check in-memory cache (1 hour TTL)
+        # Success cached 1h; fail-open (empty) results only 5m so a
+        # transient SEC outage does not blind the shield for an hour.
         cached = _FILING_CACHE.get(symbol)
-        if cached and (now - cached["fetched_at"]) < timedelta(hours=1):
-            return cached
+        if cached:
+            ttl = timedelta(minutes=5) if cached.get("fail_open") else timedelta(hours=1)
+            if (now - cached["fetched_at"]) < ttl:
+                return cached
 
         await cls._ensure_cik_map()
         cik = _TICKER_TO_CIK.get(symbol)
         if not cik:
-            empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+            empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now, "fail_open": True}
             _FILING_CACHE[symbol] = empty_res
             return empty_res
 
@@ -166,7 +175,7 @@ class SecEdgarShield:
                 async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": _SEC_USER_AGENT}) as client:
                     resp = await client.get(url)
                     if resp.status_code != 200:
-                        empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+                        empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now, "fail_open": True}
                         _FILING_CACHE[symbol] = empty_res
                         return empty_res
 
@@ -206,7 +215,7 @@ class SecEdgarShield:
             except Exception as exc:
                 err_str = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 applog.debug("sec_edgar", f"SEC EDGAR check failed for {symbol} (fail-open): {err_str}")
-                empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now}
+                empty_res = {"items": [], "is_dilutive": False, "is_earnings": False, "fetched_at": now, "fail_open": True}
                 _FILING_CACHE[symbol] = empty_res
                 return empty_res
     # =============================================================================
@@ -217,6 +226,15 @@ class SecEdgarShield:
         cached = _FILING_CACHE.get(symbol.upper())
         if not cached:
             return False, ""
+        fetched_at = cached.get("fetched_at")
+        if fetched_at is not None:
+            try:
+                age = datetime.now(UTC) - fetched_at
+            except Exception:
+                age = timedelta(days=999)
+            if age > timedelta(hours=24):
+                _FILING_CACHE.pop(symbol.upper(), None)  # stale hazard expires
+                return False, ""
         if cached.get("is_dilutive"):
             items = cached.get("items", [])
             lethal_hits = [it for it in items if it in cls.LETHAL_ITEMS]
