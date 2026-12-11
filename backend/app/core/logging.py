@@ -8,6 +8,7 @@ subscribes so the UI log panel streams in real time).
 from __future__ import annotations
 
 import logging
+import pathlib
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -67,9 +68,12 @@ class AppLog:
         return self.log("trade", source, message)
 
     def recent(self, limit: int = 200) -> list[LogEntry]:
+        # limit<=0 means "none", not items[-0:] == everything.
+        if limit is None or int(limit) <= 0:
+            return []
         with self._lock:
             items = list(self._buffer)
-        return items[-limit:]
+        return items[-int(limit):]
 
 
 def configure_std_logging(level: int = logging.INFO) -> None:
@@ -94,11 +98,19 @@ def configure_std_logging(level: int = logging.INFO) -> None:
 
         log_dir = DATA_DIR / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        fh = logging.handlers.RotatingFileHandler(
-            log_dir / "alphadesk.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8"
-        )
-        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
-        _std.addHandler(fh)
+        log_path = (log_dir / "alphadesk.log").resolve()
+        # configure_std_logging may run on every engine (re)start: never
+        # stack duplicate file handlers (each line written N times).
+        for handler in _std.handlers:
+            if isinstance(handler, logging.handlers.RotatingFileHandler) and \
+                    pathlib.Path(handler.baseFilename).resolve() == log_path:
+                break
+        else:
+            fh = logging.handlers.RotatingFileHandler(
+                log_path, maxBytes=5_000_000, backupCount=3, encoding="utf-8"
+            )
+            fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
+            _std.addHandler(fh)
     except Exception:  # noqa: BLE001 - logging must never crash the app
         pass
     # Quiet noisy third-party loggers

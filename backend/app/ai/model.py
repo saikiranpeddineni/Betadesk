@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -52,8 +53,15 @@ class SignalModel:
 
                 candidate = joblib.load(model_path)
                 meta = json.loads(meta_path.read_text())
+                if not isinstance(meta, dict):
+                    applog.error("ai.model", "Stored model meta is not an object -- ignoring it")
+                    return
                 expected = list(meta.get("features") or [])
-                if expected and expected != FEATURE_COLUMNS:
+                # Feature contract is enforced, not advisory: a model
+                # whose meta omits the feature list (legacy/manual copy)
+                # cannot be proven to match this build's columns, and
+                # silently serving it is train/serve skew.
+                if expected != FEATURE_COLUMNS:
                     applog.error(
                         "ai.model",
                         f"Stored model was trained on {len(expected)} features but this build "
@@ -66,6 +74,20 @@ class SignalModel:
                 if not (hasattr(candidate, "predict_proba") and hasattr(candidate, "classes_")):
                     applog.error("ai.model", "Stored model lacks predict_proba/classes_ -- ignoring it")
                     return
+                classes = [int(c) for c in candidate.classes_]
+                if 1 not in classes or not set(classes).issubset({-1, 0, 1}):
+                    applog.error(
+                        "ai.model",
+                        f"Stored model classes {classes} are not the -1/0/1 "
+                        f"(or legacy 0/1) label scheme -- ignoring it")
+                    return
+                n_in = getattr(candidate, "n_features_in_", None)
+                if n_in is not None and int(n_in) != len(FEATURE_COLUMNS):
+                    applog.error(
+                        "ai.model",
+                        f"Stored model expects {n_in} features, contract is "
+                        f"{len(FEATURE_COLUMNS)} -- ignoring it")
+                    return
                 self._model = candidate
                 self.meta = meta
                 applog.info("ai.model", f"Loaded trained model ({self.meta.get('trained_at', '?')})")
@@ -73,6 +95,14 @@ class SignalModel:
                 applog.error("ai.model", f"Failed to load model: {exc}")
                 self._model = None
                 self.meta = {}
+
+    @property
+    def train_lock(self) -> threading.RLock:
+        """Lock shared with MLRetrainer: manual and scheduled training
+        write the same model files and must never interleave."""
+        from app.ai.retrain import MODEL_TRAIN_LOCK
+
+        return MODEL_TRAIN_LOCK
 
     @property
     def is_trained(self) -> bool:
@@ -121,10 +151,17 @@ class SignalModel:
             self._model = None
             return None
         if probas.ndim != 1 or not np.all(np.isfinite(probas)) or probas.sum() <= 0:
-            applog.error("ai.model", "Inference returned non-finite probabilities -- falling back to heuristic")
+            applog.error("ai.model", "Inference returned non-finite probabilities -- failing closed")
             self._model = None
             return None
-        return np.clip(probas, 0.0, 1.0)
+        clipped = np.clip(probas, 0.0, 1.0)
+        total = float(clipped.sum())
+        if not math.isfinite(total) or total <= 0:
+            self._model = None
+            return None
+        # Normalise once here so p_up and score_action read the same
+        # distribution (p_up used the raw row, score_action normalised).
+        return clipped / total
 
     # ---- inference ----
 
@@ -161,12 +198,47 @@ class SignalModel:
             return 0.0
         if self.is_trained:
             probas = self._proba(features)
-            if probas is not None:
-                classes = list(self._model.classes_)
-                if 1 in classes:
-                    return self._calibrate(float(probas[classes.index(1)]), len(classes))
+            if probas is None:
+                # Corrupt inference fails closed, matching score_action;
+                # the heuristic must not silently rescue a broken model.
                 return 0.0
+            classes = list(self._model.classes_)
+            if 1 in classes:
+                return self._calibrate(float(probas[classes.index(1)]), len(classes))
+            return 0.0
         return self._heuristic_p_up(features)
+
+    def class_probabilities(self, X, cls: int) -> np.ndarray:
+        """Batch P(cls) for a FEATURE_COLUMNS matrix (retrainer incumbent
+        scoring). Heuristic fallback: P(+1) from the heuristic, P(-1)
+        mirrored, P(0) the remainder -- clearly an approximation, used
+        only until a trained model exists. Non-finite rows score 0.5.
+        """
+        arr = np.asarray(X, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != len(FEATURE_COLUMNS):
+            raise ValueError(
+                f"expected (n, {len(FEATURE_COLUMNS)}) feature matrix, got {arr.shape}")
+        if self.is_trained:
+            try:
+                probas = np.asarray(self._model.predict_proba(arr), dtype=float)
+            except Exception as exc:  # noqa: BLE001
+                applog.error("ai.model", f"Batch inference failed: {exc}")
+                return np.full(len(arr), 0.5)
+            classes = [int(c) for c in self._model.classes_]
+            if cls not in classes or probas.ndim != 2:
+                return np.full(len(arr), 0.5)
+            col = probas[:, classes.index(cls)]
+            return np.where(np.isfinite(col), np.clip(col, 0.0, 1.0), 0.5)
+        p_up = np.array([
+            self._heuristic_p_up(pd.Series(row, index=FEATURE_COLUMNS))
+            if np.all(np.isfinite(row)) else 0.5
+            for row in arr
+        ])
+        if cls == 1:
+            return p_up
+        if cls == -1:
+            return 1.0 - p_up
+        return np.full(len(arr), 0.5)
 
     def score_action(self, features: pd.Series | None, action: SignalAction) -> float:
         """Probability the move is favorable for the proposed action."""
@@ -223,17 +295,36 @@ class SignalModel:
     # ---- training ----
 
     def rollback(self) -> bool:
-        """Restore previous model retained by the promotion gate."""
-        import shutil
-        ok = False
-        for _f in (MODEL_FILE, META_FILE):
-            _prev = self.models_dir / (_f + ".prev")
-            if _prev.exists():
-                shutil.copyfile(_prev, self.models_dir / _f); ok = True
-        if ok:
-            self._model = None; self.meta = {}; self._load()
-        return ok
+        """Restore previous model+meta retained by the promotion gate.
+
+        Both ``.prev`` files must exist: restoring only one would pair a
+        model with another model's metadata. Copies are atomic
+        (write-temp-rename) and the backup is kept.
+        """
+        from app.ai.retrain import atomic_copy
+
+        with self.train_lock:
+            pairs = [(self.models_dir / (_f + ".prev"), self.models_dir / _f)
+                     for _f in (MODEL_FILE, META_FILE)]
+            if not all(src.exists() for src, _ in pairs):
+                return False
+            for src, dst in pairs:
+                atomic_copy(src, dst)
+            self._model = None
+            self.meta = {}
+            self._load()
+            return self.is_trained
     def train(
+        self,
+        frames: dict[str, pd.DataFrame],
+        horizon_bars: int = 15,
+        threshold_pct: float = 0.10,
+    ) -> dict:
+        """Train under the shared train lock (see :attr:`train_lock`)."""
+        with self.train_lock:
+            return self._train_locked(frames, horizon_bars, threshold_pct)
+
+    def _train_locked(
         self,
         frames: dict[str, pd.DataFrame],
         horizon_bars: int = 15,
@@ -241,18 +332,19 @@ class SignalModel:
     ) -> dict:
         """Train on {symbol: bar frame}; chronological 70/30 holdout validation."""
         from sklearn.ensemble import HistGradientBoostingClassifier
-        from sklearn.metrics import accuracy_score, roc_auc_score
+        from sklearn.metrics import accuracy_score
 
         # Master (2026-12-09): track when each label becomes knowable.
         # The chronological split alone let final training labels use
         # validation-period bars. Label end = bar t+horizon (conservative
         # upper bound for the fix branch's first-hit/session-limited label).
         # Computed positionally so duplicate timestamps cannot expand rows.
-        xs, ys, label_ends = [], [], []
+        xs, ys, label_ends, included_symbols = [], [], [], []
         for symbol, df in frames.items():
             bars = df.sort_index()
             X, y = build_training_set(bars, horizon_bars, threshold_pct)
             if len(X) > 100:
+                included_symbols.append(symbol)
                 xs.append(X)
                 ys.append(y)
                 pos = bars.index.get_indexer(X.index)
@@ -294,48 +386,75 @@ class SignalModel:
             learning_rate=0.06,
             max_depth=6,
             l2_regularization=1.0,
-            early_stopping=True,
+            # No early stopping: sklearn carves a random shuffled
+            # validation split from the training slice, leaking future
+            # bars into the stopping decision (temporal split broken).
+            early_stopping=False,
             random_state=42,
         )
         model.fit(X_train.to_numpy(), y_train.to_numpy())
 
         proba = model.predict_proba(X_val.to_numpy())
-        try:
-            auc = float(roc_auc_score(y_val, proba, multi_class="ovr")) if y_val.nunique() > 1 else float("nan")
-        except Exception as exc:  # noqa: BLE001
-            applog.warning("ai.model", f"Validation AUC unavailable: {exc}")
-            auc = float("nan")
 
         preds = model.predict(X_val.to_numpy())
         acc = float(accuracy_score(y_val, preds))
 
-        import joblib
-        # Promotion gate (manual train included): OOS AUC floor + Brier
-        # no worse than base-rate. Below floor: refuse, keep incumbent.
-        from app.ai.retrain import brier_score as _brier
-        _classes = list(model.classes_)
-        _p_pos = proba[:, _classes.index(1)] if 1 in _classes else proba[:, -1]
-        _y_bin = [1 if int(v) == 1 else 0 for v in y_val]
-        _base = float(np.mean(_y_bin)) if _y_bin else 0.0
-        _brier_val = _brier(_y_bin, [float(x) for x in _p_pos])
-        _brier_base = _brier(_y_bin, [_base] * len(_y_bin))
-        if not (auc == auc and auc >= 0.55 and _brier_val <= _brier_base + 0.01):
-            applog.warning("ai.model",
-                           f"Manual train promotion REFUSED: AUC {auc:.3f} (floor 0.55), "
-                           f"Brier {_brier_val:.3f} vs base {_brier_base:.3f}; incumbent kept")
+        # Promotion gate (manual train included), BOTH favourable
+        # classes: P(+1) and P(-1) must each clear the OOS AUC floor,
+        # beat the base-rate Brier (first-promotion gate), and stay
+        # calibrated. The old gate checked only P(+1) (plus an averaged
+        # OvR AUC), so a model useless at spotting downside -- the short
+        # gate -- could still be promoted. Below gate: refuse, keep
+        # incumbent untouched.
+        from app.ai.retrain import evaluate_class_probabilities
+
+        _classes = [int(c) for c in model.classes_]
+        _y_list = [int(v) for v in y_val]
+
+        def _metrics_for(cls: int):
+            if cls not in _classes or len({1 if v == cls else 0 for v in _y_list}) < 2:
+                return None
+            return evaluate_class_probabilities(
+                _y_list, proba[:, _classes.index(cls)], cls)
+
+        _m_pos = _metrics_for(1)
+        _m_neg = _metrics_for(-1)
+        _brier_val = _m_pos.brier if _m_pos else 1.0
+        _gate_failures = []
+        for _label, _m in (("+1", _m_pos), ("-1", _m_neg)):
+            if _m is None:
+                _gate_failures.append(f"{_label} class absent from model/validation")
+                continue
+            _base_brier = _m.base_rate * (1.0 - _m.base_rate)
+            if _m.auc < 0.55:
+                _gate_failures.append(f"AUC {_label} {_m.auc:.3f} < 0.55")
+            if _m.brier > _base_brier + 0.01:
+                _gate_failures.append(
+                    f"Brier {_label} {_m.brier:.3f} > base {_base_brier:.3f} + 0.01")
+            if _m.calibration_error > 0.15:
+                _gate_failures.append(
+                    f"ECE {_label} {_m.calibration_error:.3f} > 0.15")
+        if _gate_failures:
+            applog.warning(
+                "ai.model",
+                "Manual train promotion REFUSED: " + "; ".join(_gate_failures)
+                + "; incumbent kept")
             return {**self.info(), "promoted": False,
-                    "promotion_refused": f"AUC {auc:.3f} / Brier {_brier_val:.3f} below gate",
-                    "validation_auc": round(auc, 4) if auc == auc else None,
+                    "promotion_refused": "; ".join(_gate_failures),
+                    "validation_auc": _m_pos.auc if _m_pos else None,
+                    "validation_auc_negative": _m_neg.auc if _m_neg else None,
                     "validation_brier": round(_brier_val, 4),
                     "samples": int(len(X))}
-        # Retain incumbent for one-step rollback.
-        import shutil
+        # Retain incumbent for one-step rollback, then persist atomically
+        # (write-temp-rename): a crash mid-dump must not leave a torn
+        # model file paired with fresh meta.
+        from app.ai.retrain import _dump_model_atomic, atomic_copy, atomic_write_bytes
+
         for _f in (MODEL_FILE, META_FILE):
             _src = self.models_dir / _f
             if _src.exists():
-                shutil.copyfile(_src, self.models_dir / (_f + ".prev"))
-
-        joblib.dump(model, self.models_dir / MODEL_FILE)
+                atomic_copy(_src, self.models_dir / (_f + ".prev"))
+        _dump_model_atomic(model, self.models_dir / MODEL_FILE)
         self.meta = {
             "trained_at": datetime.now(UTC).isoformat(),
             "samples": int(len(X)),
@@ -347,7 +466,13 @@ class SignalModel:
             "training_label_end": pre_validation.iloc[train_mask].max().isoformat(),
             "validation_feature_start": X_val.index[0].isoformat(),
             "validation_label_end": chronological_label_ends.iloc[split:].max().isoformat(),
-            "validation_auc": round(auc, 4) if not np.isnan(auc) else None,
+            "validation_auc": _m_pos.auc if _m_pos else None,
+            "validation_auc_negative": _m_neg.auc if _m_neg else None,
+            "validation_brier": _m_pos.brier if _m_pos else None,
+            "validation_brier_negative": _m_neg.brier if _m_neg else None,
+            "validation_calibration_error": _m_pos.calibration_error if _m_pos else None,
+            "validation_calibration_error_negative": (
+                _m_neg.calibration_error if _m_neg else None),
             "validation_accuracy": round(acc, 4),
             # y is 3-class (-1/0/1): y.mean() was meaningless (a balanced
             # long/short dataset reported base_rate ~0). Report per-class.
@@ -357,10 +482,11 @@ class SignalModel:
             },
             "horizon_bars": horizon_bars,
             "threshold_pct": threshold_pct,
-            "symbols": sorted(frames.keys()),
+            "symbols": sorted(included_symbols),
             "features": FEATURE_COLUMNS,
         }
-        (self.models_dir / META_FILE).write_text(json.dumps(self.meta, indent=2))
+        atomic_write_bytes(self.models_dir / META_FILE,
+                           json.dumps(self.meta, indent=2).encode())
         self._model = model
         applog.info(
             "ai.model",

@@ -32,6 +32,34 @@ class MarketFacts:
     is_rejected: bool
     is_accepted: bool
 
+def rth_session_bars(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(today's RTH bars, prior days' RTH bars) for the frame's last ET date.
+
+    Regular trading hours are 09:30-16:00 ET. Live feeds include premarket
+    bars from ~08:00 ET (and backtests may include prior sessions), so any
+    "today" slice must be RTH-filtered before deriving day open / gap /
+    opening range / session extremes -- otherwise those anchor to premarket
+    noise. Falls back to date-only slicing for tz-naive frames.
+    """
+    if df.empty:
+        return df, df
+    try:
+        et_index = df.index.tz_convert(ET)
+    except (TypeError, AttributeError):
+        return df, df.iloc[0:0]
+    et_dates = et_index.date
+    et_times = et_index.time
+    today = et_dates[-1]
+    rth = (et_times >= time(9, 30)) & (et_times <= time(16, 0))
+    today_rth = df[(et_dates == today) & rth]
+    prev_rth = df[(et_dates < today) & rth]
+    if prev_rth.empty:
+        # No prior RTH bars in frame (e.g. only premarket history): prior
+        # close is still the last prior-day bar, whatever session it was.
+        prev_rth = df[et_dates < today]
+    return today_rth, prev_rth
+
+
 def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None = None) -> tuple[EventType, MarketFacts]:
     """Analyze the dataframe and classify the current market event."""
     if df.empty or len(df) < 5:
@@ -48,16 +76,14 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     atr = float(last.get("atr14", close * 0.01))
 
     dist_vwap = (close / vwap - 1.0) * 100.0 if vwap else 0.0
-    # Slice today/prev by ET-midnight boundary (tz_convert().date arrays
-    # per bar were a measurable backtest hotspot).
-    _today = df.index[-1].tz_convert(ET).date()
-    _lo = int(df.index.searchsorted(pd.Timestamp(_today, tz=ET), side="left"))
-    today_df = df.iloc[_lo:]
-    prev_days = df.iloc[:_lo]
-    _day_open = float(today_df.iloc[0]["open"]) if not today_df.empty else open_px
+    # Day open / gap / opening range come from RTH (09:30-16:00 ET) bars
+    # only: premarket bars in the frame must not anchor them. Before the
+    # RTH open there is no day open or gap yet (both report 0).
+    today_df, prev_days = rth_session_bars(df)
+    _day_open = float(today_df.iloc[0]["open"]) if not today_df.empty else None
     dist_open = (close / _day_open - 1.0) * 100.0 if _day_open else 0.0
     gap_pct = 0.0
-    if not prev_days.empty and not today_df.empty:
+    if not prev_days.empty and _day_open:
         prev_close = float(prev_days.iloc[-1]["close"])
         if prev_close > 0:
             gap_pct = (_day_open - prev_close) / prev_close * 100.0
@@ -114,8 +140,8 @@ def detect_event_and_facts(symbol: str, df: pd.DataFrame, rs_score: float | None
     # or_low = float(rth_df["low"].iloc[:15].min()) if len(rth_df) >= 15 else None
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    # Merge note: today_df above is the fix-branch ET-midnight searchsorted
-    # slice; master's final first-15-bars OR calculation below is unchanged.
+    # Opening range = first 15 RTH bars (09:30-09:45 ET); today_df is
+    # already RTH-sliced above, so premarket bars cannot pollute it.
     or_high = float(today_df["high"].iloc[:15].max()) if len(today_df) >= 15 else None
     or_low = float(today_df["low"].iloc[:15].min()) if len(today_df) >= 15 else None
     # =============================================================================

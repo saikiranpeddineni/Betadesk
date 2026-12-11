@@ -342,10 +342,35 @@ _ALLOWED_EXCHANGES: set[str] = {"AMEX", "ARCA", "BATS", "NYSE", "NASDAQ", "NYSEA
 # SAFE ROLLBACK: Remove this helper or return True unconditionally.
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+def _env_float(name: str, default: float) -> float:
+    """Import-time env parsing must never crash the scanner on a typo."""
+    try:
+        val = float(_os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return val if val == val and abs(val) != float("inf") else float(default)
+
+
+# Full-universe discovery freshness / price floors. A latest trade older
+# than this is a halted/dead name, not a mover; prev close must clear the
+# same $5 hard floor as Stage 1 so discovery cannot inject penny churn.
+_DISCOVERY_STALE_SEC = 900.0        # 15 min without a print = stale
+_DISCOVERY_MIN_PREV_CLOSE = _MIN_PRICE
+
+
 def is_clean_equity_symbol(sym: str) -> bool:
-    """Validate US equity symbology hygiene. Drops warrants, units, preferreds."""
+    """Validate US equity symbology hygiene. Drops warrants, units, preferreds.
+
+    W/U/R are only security-type identifiers as the FIFTH letter of a
+    5-letter Nasdaq symbol (ABCDW warrant, ABCDU unit, ABCDR rights) or
+    after a dot (ABC.W). A blanket endswith() check rejected real
+    operating companies -- SNOW, PLTR, plus 1-letter W (Wayfair) and
+    U (Unity) -- silently removing them from full-universe discovery.
+    WS/RT suffixes are warrant/rights markers only on 5-letter symbols
+    (ABCWS); shorter symbols ending in those letters are ordinary tickers.
+    """
     s = sym.strip().upper()
-    if not (1 <= len(s) <= 5):
+    if not (1 <= len(s) <= 5) or not s.replace(".", "").isalpha():
         return False
     if "$" in s or "+" in s or "=" in s:
         return False
@@ -354,7 +379,7 @@ def is_clean_equity_symbol(sym: str) -> bool:
         if len(parts) == 2 and len(parts[0]) <= 4 and parts[1] in ("A", "B"):
             return True
         return False
-    if s.endswith(("W", "U", "R", "WS", "RT")):
+    if len(s) == 5 and s.endswith(("W", "U", "R", "WS", "RT")):
         return False
     return True
 # =============================================================================
@@ -369,9 +394,9 @@ def is_clean_equity_symbol(sym: str) -> bool:
 # _MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 250_000.0))
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
-_MIN_LIVE_MOVER_DOLLAR_VOL = float(_os.environ.get("MIN_LIVE_MOVER_DOLLAR_VOL", 500_000.0))
+_MIN_LIVE_MOVER_DOLLAR_VOL = _env_float("MIN_LIVE_MOVER_DOLLAR_VOL", 500_000.0)
 # =============================================================================
-_MIN_LIVE_MOVER_RANGE_PCT  = float(_os.environ.get("MIN_LIVE_MOVER_RANGE_PCT", 0.50))
+_MIN_LIVE_MOVER_RANGE_PCT  = _env_float("MIN_LIVE_MOVER_RANGE_PCT", 0.50)
 
 # Broader liquid universe for snapshot-based mover discovery when the Alpaca
 # screener endpoint is unavailable (free data plans return 404 on it). One
@@ -714,12 +739,21 @@ class MarketScanner:
         from alpaca.trading.enums import AssetClass, AssetStatus
         from alpaca.trading.requests import GetAssetsRequest
 
-        if self._tclient is None:
-            from app.config import get_settings
-            s = get_settings()
+        from app.config import get_settings
+        s = get_settings()
+        # Paper vs live follows the configured mode/keys, never a hardcoded
+        # paper=True: a live engine must discover the live account's
+        # tradable universe (and a paper engine must not touch live).
+        paper = bool(getattr(s, "alpaca_paper", True)) or str(
+            getattr(s, "mode", "paper")).lower() != "live"
+        if self._tclient is None or (
+                getattr(self, "_tclient_paper", None) is not None
+                and self._tclient_paper != paper):
             if not s.has_alpaca_keys:
                 return []
-            self._tclient = TradingClient(s.alpaca_api_key, s.alpaca_api_secret, paper=True)
+            self._tclient = TradingClient(
+                s.alpaca_api_key, s.alpaca_api_secret, paper=paper)
+            self._tclient_paper = paper
 
         # =============================================================================
         # [MODIFIED 2026-10-12]: Include Long-Only Tradable Assets in Discovery (Audit Finding P1)

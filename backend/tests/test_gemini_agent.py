@@ -327,7 +327,7 @@ async def test_deterministic_quant_exit_on_stalled_lost_vwap(sample_df):
 async def test_engine_order_attribution_on_gemini_approval(sample_df, verdict, recommendation, enabled, risk_multiplier, quantity):
     """Verifies that TradingEngine attributes Gemini verdict and confidence to order."""
     from types import SimpleNamespace
-    from app.core.domain import Order, utcnow
+    from app.core.domain import utcnow
     from app.core.engine import TradingEngine
 
     eng = TradingEngine.__new__(TradingEngine)

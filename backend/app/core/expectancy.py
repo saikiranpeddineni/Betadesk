@@ -97,7 +97,13 @@ class ExpectancyTracker:
     prior_weight: float = PRIOR_WEIGHT
 
     def set_prior_weight(self, value: float) -> float:
-        self.prior_weight = max(5.0, min(100.0, float(value)))
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return self.prior_weight
+        if not math.isfinite(v):  # NaN clamped to the 100 cap before
+            return self.prior_weight
+        self.prior_weight = max(5.0, min(100.0, v))
         return self.prior_weight
 
     # ---- keys ----
@@ -135,6 +141,12 @@ class ExpectancyTracker:
         if now is not None and now.tzinfo is None:
             now = now.replace(tzinfo=ET)  # naive = ET wall clock, not host-local
         now_ts = (now.timestamp() if now else datetime.now(ET).timestamp())
+        if now is not None:  # derive missing weekday/time from `now`
+            et_now = now.astimezone(ET)
+            if weekday is None:
+                weekday = et_now.weekday()
+            if now_et_time is None:
+                now_et_time = et_now.time()
         bucket = time_bucket(now_et_time)
         # Weighted blend: specific buckets count more as their n grows.
         # Weights are per key *kind*: indexing by position shifted every
@@ -157,26 +169,42 @@ class ExpectancyTracker:
             total_w += w
             total += w * post
         post_r = total / total_w if total_w else 0.0
-        if not math.isfinite(post_r):
-            return 1.0  # corrupt state must not produce NaN sizing
+        if not math.isfinite(post_r) or not math.isfinite(self.prior_weight):
+            return 0.45  # corrupt state derisks to floor, never NaN/cap sizing
         return max(0.45, min(1.55, 1.0 + R_TO_MULT * post_r))
 
     def record(self, strategy: str, is_long: bool, r_multiple: float | None,
                entry_at: datetime | None = None, symbol: str | None = None,
                weight: float = 1.0, now: datetime | None = None,
-               recorded_at: datetime | None = None) -> None:
+               recorded_at: datetime | None = None, **kwargs) -> None:
         """Learn from a closed EPISODE (partials aggregated by caller).
 
         R clamped; NaN rejected (max/min would clamp it to +3R winner).
         Evidence timestamped at recorded_at/now (exit/replay clock);
         old evidence arrives already decayed.
         """
-        if r_multiple is None or weight <= 0 or not math.isfinite(float(r_multiple)):
+        # Shadow-outcome callers may pass entry_time/ts + symbol as kwargs.
+        if entry_at is None:
+            entry_at = kwargs.get("entry_time") or kwargs.get("ts") or kwargs.get("timestamp")
+        if symbol is None:
+            symbol = kwargs.get("symbol")
+        try:
+            w_in = float(weight)
+            r_in = float(r_multiple) if r_multiple is not None else None
+        except (TypeError, ValueError):
             return
+        if r_in is None or not math.isfinite(r_in) or not math.isfinite(w_in) or w_in <= 0:
+            return  # NaN weight previously poisoned every bucket it touched
+        weight = min(w_in, 10.0)
         r = max(-2.0, min(3.0, float(r_multiple)))
         if not math.isfinite(r):
             return
         ts = entry_at or now or datetime.now(ET)
+        if isinstance(ts, str):
+            try:
+                ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except ValueError:
+                ts = now or datetime.now(ET)
         et = ts.astimezone(ET) if ts.tzinfo else ts.replace(tzinfo=ET)
         bucket = time_bucket(et.time())
         rec = recorded_at or now or datetime.now(ET)
@@ -201,6 +229,7 @@ class ExpectancyTracker:
         if not isinstance(state, dict):
             return
         now_ts = datetime.now(ET).timestamp()
+        new_buckets: dict[str, _Bucket] = {}  # replace, never merge stale
         for k, v in state.items():
             try:
                 n, sum_r, last_ts = float(v[0]), float(v[1]), float(v[2])
@@ -211,7 +240,11 @@ class ExpectancyTracker:
             n = min(n, 500.0)
             sum_r = max(-2.0 * n, min(3.0 * n, sum_r))
             last_ts = min(max(last_ts, 0.0), now_ts)
-            self.buckets[str(k)] = _Bucket(n=n, sum_r=sum_r, last_ts=last_ts)
+            new_buckets[str(k)[:128]] = _Bucket(n=n, sum_r=sum_r, last_ts=last_ts)
+        if len(new_buckets) > 2000:  # bound persisted-state growth
+            keep = sorted(new_buckets.items(), key=lambda kv: kv[1].n, reverse=True)[:2000]
+            new_buckets = dict(keep)
+        self.buckets = new_buckets
 
     def summary(self, top: int = 10) -> list[dict]:
         """Human-readable bucket table for logs/UI."""

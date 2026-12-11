@@ -137,6 +137,7 @@ class TrendPullback(Strategy):
         "stop_atr_buffer": 0.75,  # ATR buffer below swing pivot
         "start_time": "10:15",    # active after morning ORB expansion window
         "end_time": "14:30",
+        "entry_cutoff_time": "14:30",  # preset sets this; must exist in defaults
     }
     # =============================================================================
 
@@ -158,7 +159,9 @@ class TrendPullback(Strategy):
         # Early exit management for open positions (VWAP Trailing Runner)
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
+                self._clear_flat_state(symbol)
                 return None
+            self._note_own_position(symbol)
 
             from datetime import time
             now_time = df.index[-1].astimezone(ET).time()
@@ -257,6 +260,7 @@ class TrendPullback(Strategy):
             return None
             # =============================================================================
 
+        self._clear_flat_state(symbol)
         et_dates = df.index.tz_convert(ET).date
         today = et_dates[-1]
 
@@ -384,11 +388,12 @@ class TrendPullback(Strategy):
         # [NEW CODE]:
         from datetime import time as dt_time
         now_time = df.index[-1].astimezone(ET).time()
-        start_time_str = p.get("start_time", "10:15")
-        end_time_str = p.get("end_time", "15:30")
-        sh, sm = map(int, start_time_str.split(":"))
-        eh, em = map(int, end_time_str.split(":"))
-        if now_time < dt_time(sh, sm) or now_time > dt_time(eh, em):
+        start_t = dt_time.fromisoformat(str(p.get("start_time") or "10:15"))
+        end_t = dt_time.fromisoformat(str(p.get("end_time") or "15:30"))
+        _cutoff = p.get("entry_cutoff_time")
+        if _cutoff:
+            end_t = min(end_t, dt_time.fromisoformat(str(_cutoff)))
+        if now_time < start_t or now_time > end_t:
             return None
 
         # Check prior bar for touch window
@@ -460,7 +465,7 @@ class TrendPullback(Strategy):
         if is_uptrend:
             # Price dipped into value zone on current or previous bar
             touched_ema = (low_px <= ema20 * 1.001) or (prev_low <= ema20 * 1.001)
-            held_support = low_px >= (ema50 - 0.5 * atr14)
+            held_support = low_px >= (ema50 - float(p.get("stop_atr_buffer", 0.75)) * atr14)
             if touched_ema and held_support:
                 # RSI cooled down in healthy range
                 if 38.0 <= rsi14 <= 65.0:
@@ -472,7 +477,7 @@ class TrendPullback(Strategy):
                         if not is_sound:
                             return None
                         confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
-                        stop = ema50 - 0.5 * atr14
+                        stop = ema50 - float(p.get("stop_atr_buffer", 0.75)) * atr14
                         if close_px - stop > float(p.get("max_stop_atr", 1.75)) * atr14:
                             return None  # geometry: stop too wide for sane R:R/heat
                         return Signal(
@@ -491,7 +496,7 @@ class TrendPullback(Strategy):
         elif is_downtrend:
             # Price popped into value zone on current or previous bar
             touched_ema = (high_px >= ema20 * 0.999) or (prev_high >= ema20 * 0.999)
-            held_resistance = high_px <= (ema50 + 0.5 * atr14)
+            held_resistance = high_px <= (ema50 + float(p.get("stop_atr_buffer", 0.75)) * atr14)
             if touched_ema and held_resistance:
                 # RSI cooled down in healthy short range
                 if 35.0 <= rsi14 <= 62.0:
@@ -503,7 +508,7 @@ class TrendPullback(Strategy):
                         if not is_sound:
                             return None
                         confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
-                        stop = ema50 + 0.5 * atr14
+                        stop = ema50 + float(p.get("stop_atr_buffer", 0.75)) * atr14
                         if stop - close_px > float(p.get("max_stop_atr", 1.75)) * atr14:
                             return None  # geometry: stop too wide for sane R:R/heat
                         return Signal(

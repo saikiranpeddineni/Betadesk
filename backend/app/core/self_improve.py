@@ -172,10 +172,22 @@ class SelfImproveConfig:
     def from_mapping(cls, data: Mapping[str, Any] | None, mode: str = "paper") -> SelfImproveConfig:
         cfg = cls(mode=mode)
         if isinstance(data, Mapping):
-            for key in asdict(cfg):
+            for key in asdict(cfg):  # all 17 fields
                 if key in data and data[key] is not None:
+                    raw, cur = data[key], getattr(cfg, key)
                     try:
-                        setattr(cfg, key, type(getattr(cfg, key))(data[key]))
+                        if isinstance(cur, bool):  # bool("false") is True!
+                            val = raw if isinstance(raw, bool) else str(raw).strip().lower() in (
+                                "1", "true", "yes", "on")
+                        elif isinstance(cur, int):
+                            val = int(float(raw))
+                        elif isinstance(cur, float):
+                            val = float(raw)
+                            if not math.isfinite(val):
+                                continue
+                        else:
+                            val = str(raw)
+                        setattr(cfg, key, val)
                     except (TypeError, ValueError):
                         continue
         cfg.mode = mode
@@ -252,6 +264,14 @@ def normalize_trade(trade: Any) -> dict[str, Any] | None:
         features = {}
     ts = exit_at or entry_at
     return {
+        "id": str(_get(trade, "id", "trade_id") or "") or None,
+        "entry_at": entry_dt.isoformat() if entry_dt else None,
+        "exit_at": exit_dt.isoformat() if exit_dt else None,
+        "qty": _f(_get(trade, "qty")),
+        "pnl": _f(_get(trade, "pnl")),
+        "decay": _f(_get(trade, "decay", "momentum_decay"))
+        if _get(trade, "decay", "momentum_decay") is not None
+        else _f(features.get("decay")),
         "r": max(-3.0, min(5.0, r)),
         "peak_r": _f(_get(trade, "peak_r", "mfe_r")),
         "mae_r": _f(_get(trade, "mae_r")),
@@ -281,8 +301,11 @@ def simulate_trade_r(params: ParamSet, rec: Mapping[str, Any]) -> float | None:
     masquerade as a bad setup.
     """
     quality = rec.get("quality")
+    # Mirror live learned_quality_multiplier: below-threshold quality is
+    # DERISKED (x0.6, 0.30 floor), never hard-filtered (no-halt directive).
+    eff_quality = quality
     if quality is not None and quality < params.quality_threshold:
-        return None
+        eff_quality = max(0.30, quality * 0.6)
     if rec.get("strategy") == "orb":
         vol_z = rec.get("vol_z")
         if vol_z is not None and vol_z < params.orb_min_vol_z:
@@ -293,9 +316,16 @@ def simulate_trade_r(params: ParamSet, rec: Mapping[str, Any]) -> float | None:
 
     r = float(rec["r"])
     peak = rec.get("peak_r")
+    decay = rec.get("decay")
+    # harvest_decay_harvest: exhaustion tranche when stored decay crossed
+    # the threshold while in profit (mirrors peak.harvest_action). Half
+    # banked partway to peak; blended, not assumed perfect.
+    if (decay is not None and decay >= params.harvest_decay_harvest
+            and peak is not None and peak > max(r, 0.3)):
+        r = 0.5 * r + 0.5 * (r + 0.5 * (peak - r))
     # Harvest giveback: banked tranche at the giveback trigger, runner
     # keeps the realised outcome (mirrors peak.harvest_action semantics).
-    if peak is not None and peak >= params.harvest_giveback_peak_r:
+    if peak is not None and peak >= params.harvest_giveback_peak_r and (decay is None or decay >= 0.5):
         trigger = peak * (1.0 - params.harvest_giveback_frac)
         if r < trigger:
             r = trigger if trigger <= 0.1 else 0.5 * trigger + 0.5 * r
@@ -315,9 +345,9 @@ def simulate_trade_r(params: ParamSet, rec: Mapping[str, Any]) -> float | None:
 
     # Sizing proxy: stronger expectancy prior -> quality differentiation is
     # shrunk toward 1x; weaker prior trusts stored quality more.
-    if quality is not None:
+    if eff_quality is not None:
         deviation_scale = max(0.5, min(2.0, math.sqrt(_PRIOR_REFERENCE / params.expectancy_prior_strength)))
-        weight = max(0.4, min(1.6, 1.0 + (quality - 1.0) * deviation_scale))
+        weight = max(0.4, min(1.6, 1.0 + (eff_quality - 1.0) * deviation_scale))
         r *= weight
     return r
 
@@ -476,16 +506,11 @@ def optimize(
         reverse=True,
     )
     champion_oos = score_params(champion, oos)
-    # Validate the top handful OOS; pick the best OOS among train-top-10.
-    # (Picking purely by train score would ignore OOS entirely; picking the
-    # global OOS best over all candidates would overfit the holdout.)
-    best: ParamSet | None = None
-    best_train = best_oos = None
-    for train_score, cand in ranked[:10]:
-        oos_score = score_params(cand, oos)
-        if best_oos is None or oos_score.score > best_oos.score:
-            best, best_train, best_oos = cand, train_score, oos_score
-    assert best is not None and best_train is not None and best_oos is not None
+    # Select on TRAIN only; OOS is a veto/confirmation gate downstream
+    # (maybe_retune margin check), never a selection criterion -- picking
+    # best-of-top-10 on OOS overfits the holdout it claims to validate.
+    best_train, best = ranked[0]
+    best_oos = score_params(best, oos)
     replay = None
     if replay_hook is not None:
         try:
@@ -529,6 +554,7 @@ class ShadowVariant:
     last_seen_at: str = ""
     oos_edge_r: float | None = None  # evidence recorded at creation
     sim_history: list[float] = field(default_factory=list)  # per-candidate sim R (0 = skipped)
+    start_after_count: int = 0  # only score trades after creation (proposal/challenger)
 
     @property
     def expectancy_r(self) -> float:
@@ -587,7 +613,31 @@ class ShadowVariant:
 
     @classmethod
     def from_state(cls, data: Mapping[str, Any]) -> ShadowVariant:
-        fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__ and k != "params"}
+        if not isinstance(data, Mapping) or not data.get("name"):
+            raise ValueError("shadow row missing name")
+        fields: dict[str, Any] = {}
+        for k, v in data.items():
+            if k not in cls.__dataclass_fields__ or k == "params":
+                continue
+            if k in ("n_seen", "n_taken", "wins", "start_after_count"):
+                fields[k] = max(0, int(float(v)))
+            elif k in ("total_r", "gross_win_r", "gross_loss_r", "equity_r",
+                       "peak_equity_r", "max_drawdown_r"):
+                fv = _f(v)
+                if fv is None:
+                    raise ValueError(f"shadow {k} non-finite")
+                fields[k] = fv
+            elif k == "sim_history":
+                if not isinstance(v, list):
+                    raise ValueError("sim_history not a list")
+                fields[k] = [x for x in (_f(i) for i in v) if x is not None][-500:]
+            elif k == "oos_edge_r":
+                fields[k] = _f(v)
+            elif k == "role":
+                fields[k] = v if v in ("champion", "challenger", "previous", "proposal") else "challenger"
+            else:
+                fields[k] = str(v)
+        fields.setdefault("name", str(data["name"]))
         return cls(params=ParamSet.from_dict(data.get("params")), **fields)
 
 
@@ -647,6 +697,7 @@ class DriftMonitor:
     def __init__(self, window: int = 40) -> None:
         self.window = max(10, window)
         self.last_report: DriftReport | None = None
+        self._drift_baseline_prior: float | None = None
         self.retune_requested = False
         self.retrain_requested = False
 
@@ -715,11 +766,16 @@ class DriftMonitor:
         report.drifted = bool(reasons)
         lo, hi, _ = PARAM_BOUNDS["expectancy_prior_strength"]
         if report.drifted:
-            # Trust fresh evidence faster while the regime is moving.
-            report.suggested_prior_strength = round(max(lo, min(hi, current_prior * 0.7)), 2)
+            # Baseline captured once on drift onset: current*0.7 on every
+            # trade compounded the prior to its floor within ~10 trades.
+            if self._drift_baseline_prior is None:
+                self._drift_baseline_prior = current_prior
+            report.suggested_prior_strength = round(
+                max(lo, min(hi, self._drift_baseline_prior * 0.7)), 2)
             self.retune_requested = True
             self.retrain_requested = True
         else:
+            self._drift_baseline_prior = None
             report.suggested_prior_strength = round(
                 max(lo, min(hi, current_prior + (25.0 - current_prior) * 0.25)), 2
             )
@@ -878,6 +934,8 @@ class SelfImprovementEngine:
         self._post_promotion_r: list[float] = []
         self._blacklist: dict[str, str] = {}  # fingerprint -> ISO expiry
         self.total_trades_seen = 0
+        self._seen_trade_ids: list[str] = []  # dedupe partial/replayed feeds
+        self._last_prior_adjust_at_count: int | None = None
 
     # ---- helpers ----
     def _ensure_champion_shadow(self) -> ShadowVariant:
@@ -924,12 +982,18 @@ class SelfImprovementEngine:
         rec = normalize_trade(trade)
         if rec is None:
             return result
+        if rec.get("id") and rec["id"] in self._seen_trade_ids:
+            result["duplicate"] = True
+            return result  # dedupe BEFORE any side effect
+        if rec.get("id"):
+            self._seen_trade_ids = (self._seen_trade_ids + [rec["id"]])[-2000:]
         result["accepted"] = True
         self.total_trades_seen += 1
         self.trades_since_retune += 1
-        self.buffer = (self.buffer + [rec])[-self.config.trade_buffer :]
+        self.buffer = (self.buffer + [rec])[-self.config.trade_buffer :] if self.config.trade_buffer > 0 else []
         for shadow in list(self.shadows.values()):
-            shadow.observe(rec, now=now)
+            if self.total_trades_seen > getattr(shadow, "start_after_count", 0):
+                shadow.observe(rec, now=now)
         if self._promoted_at_trade_count is not None:
             sim = simulate_trade_r(self.champion, rec)
             self._post_promotion_r.append(sim if sim is not None else 0.0)
@@ -950,13 +1014,25 @@ class SelfImprovementEngine:
     def seed_history(self, trades: Iterable[Any]) -> int:
         """Load stored trades into the buffer without shadow-scoring them
         (they are history for the optimizer, not fresh shadow evidence)."""
+        def _key(r):
+            return r.get("id") or (r.get("ts"), r.get("symbol"), r.get("strategy"), r.get("r"))
+        known = {_key(r) for r in self.buffer}
         added = 0
         for trade in trades:
             rec = normalize_trade(trade)
-            if rec is not None:
+            if rec is not None and _key(rec) not in known:
+                known.add(_key(rec))
                 self.buffer.append(rec)
+                if rec.get("id") and rec["id"] not in self._seen_trade_ids:
+                    self._seen_trade_ids.append(rec["id"])
                 added += 1
-        self.buffer = chronological(self.buffer)[-self.config.trade_buffer :]
+        self._seen_trade_ids = self._seen_trade_ids[-2000:]
+        # Top-up: keep the most recent trade_buffer rows chronologically.
+        self.buffer = chronological(self.buffer)
+        if self.config.trade_buffer > 0:
+            self.buffer = self.buffer[-self.config.trade_buffer :]
+        else:
+            self.buffer = []
         return added
 
     # ---- retune / challenger creation ----
@@ -1024,11 +1100,21 @@ class SelfImprovementEngine:
         except Exception as exc:  # noqa: BLE001
             applog.warning("self_improve", f"postmortem hook failed: {exc}")
             proposals = deterministic_postmortem(self.buffer, self.champion)
-        known = {(p.title, json.dumps(p.params, sort_keys=True)) for p in self.proposals}
+        _buf_sig = f"{len(self.buffer)}:{self.buffer[-1].get('ts') if self.buffer else ''}"
+        known = {(p.title, json.dumps(p.params, sort_keys=True))
+                 for p in self.proposals if p.status != "rejected"}
+        rejected = {(p.title, json.dumps(p.params, sort_keys=True)): p
+                    for p in self.proposals if p.status == "rejected"}
         for proposal in proposals:
             key = (proposal.title, json.dumps(proposal.params, sort_keys=True))
             if key in known:
                 continue
+            if key in rejected:
+                # Identical re-proposal allowed once the buffer changed
+                # since rejection (new evidence), not on every retune.
+                if rejected[key].evidence.get("buffer_sig") == _buf_sig:
+                    continue
+                self.proposals.remove(rejected[key])
             # Defence in depth: code/rule proposals can never auto-apply,
             # whatever the hook claimed.
             if proposal.kind != "parameter":
@@ -1037,13 +1123,22 @@ class SelfImprovementEngine:
                 proposal.params = None
             self.proposals.append(proposal)
             outcome.setdefault("proposals", []).append(proposal.to_dict())
-        self.proposals = self.proposals[-50:]
+        self.proposals = self._trim_proposals(self.proposals)
 
         # Parameter proposals enter shadow only after passing OOS backtest.
         for proposal in list(self.proposals):
             if proposal.kind == "parameter" and proposal.status == "queued" and proposal.params:
                 self._shadow_proposal(proposal, now)
         return outcome
+
+    @staticmethod
+    def _trim_proposals(proposals: list[Proposal], cap: int = 50) -> list[Proposal]:
+        # Never truncate away awaiting_human items (they need a decision).
+        human = [p for p in proposals if p.status == "awaiting_human"]
+        rest = [p for p in proposals if p.status != "awaiting_human"]
+        keep_rest = rest[-(cap - len(human)):] if cap > len(human) else []
+        keep_ids = {id(p) for p in human + keep_rest}
+        return [p for p in proposals if id(p) in keep_ids]
 
     def _shadow_proposal(self, proposal: Proposal, now: datetime) -> bool:
         """Gate a parameter proposal through the OOS backtest, then shadow."""
@@ -1055,6 +1150,8 @@ class SelfImprovementEngine:
         edge = score_params(params, oos).score - score_params(self.champion, oos).score
         proposal.evidence = {**proposal.evidence, "oos_edge_r": round(edge, 4), "n_oos": len(oos)}
         if edge < self.config.promotion_margin_r or self._blacklisted(params, now):
+            proposal.evidence = {**proposal.evidence,
+                                 "buffer_sig": f"{len(self.buffer)}:{self.buffer[-1].get('ts') if self.buffer else ''}"}
             proposal.status = "rejected"
             self._event("proposal_rejected", f"{proposal.title}: OOS edge {edge:+.3f}R")
             return False
@@ -1066,16 +1163,27 @@ class SelfImprovementEngine:
 
     def _add_shadow(self, name: str, params: ParamSet, role: str,
                     oos_edge_r: float | None, now: datetime) -> ShadowVariant:
-        # Bound shadow count: drop the oldest non-champion shadow.
-        while len(self.shadows) >= max(2, self.config.max_shadows):
-            removable = [s for s in self.shadows.values() if s.role != "champion"]
+        existing = self.shadows.get(name)
+        if existing is not None and existing.params.fingerprint() == params.fingerprint():
+            existing.oos_edge_r = oos_edge_r  # unchanged: keep shadow evidence
+            return existing
+        # Bound shadow count: drop oldest, protecting champion AND previous
+        # (rollback comparison) shadows from eviction.
+        while len(self.shadows) >= max(2, self.config.max_shadows) and name not in self.shadows:
+            removable = [s for s in self.shadows.values()
+                         if s.role not in ("champion", "previous")]
             if not removable:
                 break
             oldest = min(removable, key=lambda s: s.created_at)
             del self.shadows[oldest.name]
+            if oldest.role == "proposal":  # evicted proposals re-queue
+                for p in self.proposals:
+                    if f"proposal:{p.id}" == oldest.name and p.status == "shadow":
+                        p.status = "queued"
         shadow = ShadowVariant(
             name=name, params=params, role=role,
             created_at=now.isoformat(), oos_edge_r=oos_edge_r,
+            start_after_count=self.total_trades_seen,
         )
         self.shadows[name] = shadow
         return shadow
@@ -1092,13 +1200,22 @@ class SelfImprovementEngine:
                 continue
             if shadow.oos_edge_r is None or shadow.oos_edge_r < self.config.promotion_margin_r:
                 continue
-            # Fresh shadow evidence, compared on the same trades: the
-            # champion shadow must have seen at least as many.
-            if shadow.n_seen < self.config.min_shadow_trades:
+            # Revalidate OOS edge vs the CURRENT champion (it may have
+            # changed since this shadow was created).
+            if len(self.buffer) >= self.config.min_oos_trades:
+                _oos = chronological(self.buffer)[-max(self.config.min_oos_trades, len(self.buffer) // 3):]
+                _edge = score_params(shadow.params, _oos).score - score_params(self.champion, _oos).score
+                shadow.oos_edge_r = round(_edge, 4)
+                if _edge < self.config.promotion_margin_r:
+                    continue
+            # Compare on the OVERLAPPING window: requiring champion
+            # n_seen >= challenger deadlocked forever after a promotion
+            # reset the champion shadow (gap never closes).
+            window = min(shadow.n_seen, champion_shadow.n_seen,
+                         len(shadow.sim_history), len(champion_shadow.sim_history))
+            if window < self.config.min_shadow_trades:
                 continue
-            if champion_shadow.n_seen < shadow.n_seen:
-                continue
-            shadow_edge = shadow.expectancy_r - champion_shadow.expectancy_last(shadow.n_seen)
+            shadow_edge = shadow.expectancy_last(window) - champion_shadow.expectancy_last(window)
             if shadow_edge < self.config.promotion_margin_r:
                 continue
             return self._promote(shadow, now, shadow_edge)
@@ -1170,6 +1287,12 @@ class SelfImprovementEngine:
         report = self.drift.last_report
         if report is None or report.suggested_prior_strength is None:
             return None
+        # Rate-limit: at most once per 5 newly-seen episodes; repeated
+        # periodic checks with no new trades must not keep nudging.
+        if self._last_prior_adjust_at_count is not None and \
+                self.total_trades_seen - self._last_prior_adjust_at_count < 5:
+            return self.champion.expectancy_prior_strength
+        self._last_prior_adjust_at_count = self.total_trades_seen
         new_value = ParamSet.from_dict(
             {**self.champion.to_dict(), "expectancy_prior_strength": report.suggested_prior_strength}
         ).expectancy_prior_strength
@@ -1193,6 +1316,7 @@ class SelfImprovementEngine:
             "proposals": [p.to_dict() for p in self.proposals],
             "drift": self.drift.last_report.to_dict() if self.drift.last_report else None,
             "retrain_requested": self.drift.retrain_requested,
+            "seen_trade_ids": list(self._seen_trade_ids),
             "buffered_trades": len(self.buffer),
             "total_trades_seen": self.total_trades_seen,
             "trades_since_retune": self.trades_since_retune,
@@ -1218,36 +1342,82 @@ class SelfImprovementEngine:
             "post_promotion_r": self._post_promotion_r[-200:],
             "blacklist": dict(self._blacklist),
             "retrain_requested": self.drift.retrain_requested,
+            "seen_trade_ids": list(self._seen_trade_ids),
         }
 
     def load_state(self, state: Mapping[str, Any] | None) -> None:
         if not isinstance(state, Mapping):
             return
         try:
-            self.champion = ParamSet.from_dict(state.get("champion"))
+            # Build EVERYTHING into locals first; assign atomically at the
+            # end so corrupt state cannot half-replace a working engine.
+            champion = ParamSet.from_dict(state.get("champion"))
             prev = state.get("previous_champion")
-            self.previous_champion = ParamSet.from_dict(prev) if prev else None
-            self.shadows = {}
+            previous = ParamSet.from_dict(prev) if prev else None
+            shadows: dict[str, ShadowVariant] = {}
             for raw in state.get("shadows") or []:
                 if isinstance(raw, Mapping):
                     shadow = ShadowVariant.from_state(raw)
-                    self.shadows[shadow.name] = shadow
-            self._ensure_champion_shadow()
-            self.proposals = [
-                Proposal(**{k: v for k, v in p.items() if k in Proposal.__dataclass_fields__})
-                for p in (state.get("proposals") or []) if isinstance(p, Mapping)
-            ][-50:]
-            self.events = list(state.get("events") or [])[-50:]
-            self.buffer = [dict(r) for r in (state.get("buffer") or []) if isinstance(r, Mapping)]
-            self.buffer = self.buffer[-self.config.trade_buffer :]
-            self.trades_since_retune = int(state.get("trades_since_retune") or 0)
-            self.total_trades_seen = int(state.get("total_trades_seen") or 0)
+                    shadows[shadow.name] = shadow
+            proposals = []
+            for raw_p in state.get("proposals") or []:
+                if not isinstance(raw_p, Mapping) or not raw_p.get("id"):
+                    continue
+                fields = {k: v for k, v in raw_p.items()
+                          if k in Proposal.__dataclass_fields__}
+                if fields.get("status") not in (
+                        "queued", "shadow", "promoted", "rejected", "awaiting_human"):
+                    fields["status"] = "queued"
+                if not isinstance(fields.get("evidence"), dict):
+                    fields["evidence"] = {}
+                proposals.append(Proposal(**fields))
+            proposals = self._trim_proposals(proposals)
+            events = [e for e in (state.get("events") or []) if isinstance(e, dict)][-50:]
+            buffer = []
+            for row in state.get("buffer") or []:
+                if not isinstance(row, Mapping):
+                    continue
+                r = _f(row.get("r"))
+                if r is None:
+                    continue  # row without usable R teaches nothing
+                clean = dict(row)
+                clean["r"] = max(-3.0, min(5.0, r))
+                for k in ("peak_r", "mae_r", "quality", "vol_z", "ext_vwap_atr",
+                          "decay", "hold_minutes", "capture_ratio", "ml_probability"):
+                    if clean.get(k) is not None:
+                        clean[k] = _f(clean[k])
+                if not isinstance(clean.get("features"), dict):
+                    clean["features"] = {}
+                buffer.append(clean)
+            buffer = buffer[-self.config.trade_buffer:] if self.config.trade_buffer > 0 else []
+            trades_since = max(0, int(state.get("trades_since_retune") or 0))
+            total_seen = max(0, int(state.get("total_trades_seen") or 0))
             last = state.get("last_retune_at")
-            self.last_retune_at = datetime.fromisoformat(last) if last else None
-            self.last_optimization = state.get("last_optimization")
-            self._promoted_at_trade_count = state.get("promoted_at_trade_count")
-            self._post_promotion_r = [float(v) for v in (state.get("post_promotion_r") or [])]
-            self._blacklist = {str(k): str(v) for k, v in (state.get("blacklist") or {}).items()}
-            self.drift.retrain_requested = bool(state.get("retrain_requested"))
+            last_retune = datetime.fromisoformat(last) if last else None
+            last_opt = state.get("last_optimization")
+            promoted_at = state.get("promoted_at_trade_count")
+            promoted_at = int(promoted_at) if promoted_at is not None else None
+            post_r = [v for v in (_f(x) for x in (state.get("post_promotion_r") or []))
+                      if v is not None][-200:]
+            blacklist = {str(k): str(v) for k, v in (state.get("blacklist") or {}).items()}
+            seen_ids = [str(x) for x in (state.get("seen_trade_ids") or [])][-2000:]
+            retrain = bool(state.get("retrain_requested"))
         except Exception as exc:  # noqa: BLE001 - corrupt state must not block trading
             applog.warning("self_improve", f"ignoring corrupt self-improve state: {exc}")
+            return
+        self.champion = champion
+        self.previous_champion = previous
+        self.shadows = shadows
+        self._ensure_champion_shadow()
+        self.proposals = proposals
+        self.events = events
+        self.buffer = buffer
+        self.trades_since_retune = trades_since
+        self.total_trades_seen = total_seen
+        self.last_retune_at = last_retune
+        self.last_optimization = last_opt if isinstance(last_opt, dict) else None
+        self._promoted_at_trade_count = promoted_at
+        self._post_promotion_r = post_r
+        self._blacklist = blacklist
+        self._seen_trade_ids = seen_ids
+        self.drift.retrain_requested = retrain

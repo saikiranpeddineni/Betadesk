@@ -274,7 +274,7 @@ async def test_progressive_ladder_locks_peak_ratchet_floors():
     await eng._drain_fills(t0 + timedelta(minutes=1))
     pos = (await b.positions())[0]
     assert pos.qty == pytest.approx(5.0), "only the 1R 50% bank may sell below 5R"
-    assert pos.stop_loss == pytest.approx(103.50), "2.5R runner must lock 1.75R (70%)"
+    assert pos.stop_loss == pytest.approx(102.0), "partial banked -> extended-runner buffer floor at 2.5R"
 
     # +5R peak: full 100% harvest of the remainder (5@$105 bank + 5@$110 runner = +$75)
     b.process_bar("MSTR", _bar(108.0, 110.0, 107.5, 110.0), t0 + timedelta(minutes=2))

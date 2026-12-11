@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
 import type { RiskConfig } from "../types";
@@ -67,15 +67,22 @@ export function SettingsModal(props: { onClose: () => void }) {
     return d;
   });
   const [saving, setSaving] = useState(false);
+  const [toggling, setToggling] = useState<string | null>(null);
+  // No invented model default: empty until the backend reports its model.
   const [geminiEnabled, setGeminiEnabled] = useState(() => status?.gemini?.enabled ?? true);
-  const [geminiModel, setGeminiModel] = useState(() => status?.gemini?.model ?? "gemini-3.8-flash");
+  const [geminiModel, setGeminiModel] = useState(() => status?.gemini?.model ?? "");
   const [allowShorts, setAllowShorts] = useState(() => status?.risk?.config?.allow_short_trades ?? false);
-  const [incubationMinutes, setIncubationMinutes] = useState(() => status?.risk?.config?.bot_incubation_minutes ?? 15);
+  const [incubationMinutes, setIncubationMinutes] = useState<string>(
+    () => String(status?.risk?.config?.bot_incubation_minutes ?? 15));
+  // Dirty guards: status ticks replace status.risk.config/gemini objects
+  // constantly; sync effects must only seed fields the user has not
+  // touched, never revert in-progress edits (including a field the user
+  // deliberately blanked).
+  const dirty = useRef({ draft: false, gemini: false, shorts: false, incubation: false });
 
   useEffect(() => {
-    if (initial) {
+    if (initial && !dirty.current.draft) {
       setDraft((prev) => {
-        // If draft has not been edited or was empty, fill with initial
         const updated: Record<string, string> = { ...prev };
         let hasChanges = false;
         for (const f of FIELDS) {
@@ -86,13 +93,17 @@ export function SettingsModal(props: { onClose: () => void }) {
         }
         return hasChanges ? updated : prev;
       });
-      if (initial.allow_short_trades != null) setAllowShorts(initial.allow_short_trades);
-      if (initial.bot_incubation_minutes != null) setIncubationMinutes(initial.bot_incubation_minutes);
+    }
+    if (initial?.allow_short_trades != null && !dirty.current.shorts) {
+      setAllowShorts(initial.allow_short_trades);
+    }
+    if (initial?.bot_incubation_minutes != null && !dirty.current.incubation) {
+      setIncubationMinutes(String(initial.bot_incubation_minutes));
     }
   }, [initial]);
 
   useEffect(() => {
-    if (status?.gemini) {
+    if (status?.gemini && !dirty.current.gemini) {
       setGeminiEnabled(status.gemini.enabled);
       if (status.gemini.model) setGeminiModel(status.gemini.model);
     }
@@ -101,36 +112,65 @@ export function SettingsModal(props: { onClose: () => void }) {
   const geminiHasKey = status?.gemini?.has_key ?? false;
 
   async function toggleStrategy(name: string, enabled: boolean) {
+    if (toggling) return;
+    setToggling(name);
     try {
       await api.updateStrategy(name, { enabled });
       setStrategies(await api.strategies());
     } catch (e) {
       showToast("error", (e as Error).message);
+    } finally {
+      setToggling(null);
     }
   }
 
   async function save() {
     const payload: Record<string, number | boolean> = {};
     for (const f of FIELDS) {
-      const v = Number(draft[f.key]);
-      if (!Number.isFinite(v)) {
+      const raw = (draft[f.key] ?? "").trim();
+      const v = Number(raw);
+      // Blank is invalid, not 0: Number("") === 0 silently zeroed limits.
+      if (raw === "" || !Number.isFinite(v)) {
         showToast("error", `Invalid value for ${f.label}`);
         return;
       }
       payload[f.key] = v;
     }
+    const incubation = Number(incubationMinutes.trim());
+    if (incubationMinutes.trim() === "" || !Number.isFinite(incubation)
+        || incubation < 0 || incubation > 120) {
+      showToast("error", "Incubation window must be 0-120 minutes");
+      return;
+    }
     payload.allow_short_trades = allowShorts;
-    payload.bot_incubation_minutes = incubationMinutes;
+    payload.bot_incubation_minutes = incubation;
     setSaving(true);
+    // Two requests, not atomic: say exactly which half landed.
     try {
-      await api.updateRisk(payload as any);
-      await api.updateGeminiSettings({ enabled: geminiEnabled, model: geminiModel });
+      await api.updateRisk(payload as Partial<RiskConfig>);
+    } catch (e) {
+      showToast("error", `Risk settings not saved: ${(e as Error).message}`);
+      setSaving(false);
+      return;
+    }
+    try {
+      await api.updateGeminiSettings({
+        enabled: geminiEnabled,
+        ...(geminiModel ? { model: geminiModel } : {}),
+      });
+    } catch (e) {
+      showToast("error",
+        `Risk settings saved, but Gemini settings failed: ${(e as Error).message}`);
+      setSaving(false);
+      return;
+    }
+    try {
       const s = await api.status();
       useStore.getState().setStatus(s);
       showToast("info", "Settings saved successfully");
       props.onClose();
     } catch (e) {
-      showToast("error", (e as Error).message);
+      showToast("error", `Settings saved, but status refresh failed: ${(e as Error).message}`);
     } finally {
       setSaving(false);
     }
@@ -166,7 +206,7 @@ export function SettingsModal(props: { onClose: () => void }) {
                 className="num"
                 step={f.step ?? 1}
                 value={draft[f.key] ?? ""}
-                onChange={(e) => setDraft({ ...draft, [f.key]: e.target.value })}
+                onChange={(e) => { dirty.current.draft = true; setDraft({ ...draft, [f.key]: e.target.value }); }}
               />
               {/* ============================================================================= */}
               <span className="hint">{f.hint}</span>
@@ -187,8 +227,11 @@ export function SettingsModal(props: { onClose: () => void }) {
                 {geminiEnabled ? (geminiHasKey ? `Live LLM (${geminiModel})` : "Local Quant Council") : "Disabled"}
               </span>
               <button
+                type="button"
+                aria-pressed={geminiEnabled}
+                aria-label="Toggle Gemini Council"
                 className={`switch ${geminiEnabled ? "on" : ""}`}
-                onClick={() => setGeminiEnabled(!geminiEnabled)}
+                onClick={() => { dirty.current.gemini = true; setGeminiEnabled(!geminiEnabled); }}
                 title={geminiEnabled ? "Disable Gemini Council" : "Enable Gemini Council"}
               />
             </div>
@@ -215,7 +258,7 @@ export function SettingsModal(props: { onClose: () => void }) {
                 id="settings-gemini-model-select"
                 name="geminiModel"
                 value={geminiModel}
-                onChange={(e) => setGeminiModel(e.target.value)}
+                onChange={(e) => { dirty.current.gemini = true; setGeminiModel(e.target.value); }}
                 disabled={!geminiEnabled}
                 style={{
                   padding: "6px 8px",
@@ -225,7 +268,11 @@ export function SettingsModal(props: { onClose: () => void }) {
                   color: "var(--text)",
                 }}
               >
-                <option value="gemini-3.8-flash">gemini-3.8-flash (Recommended: Fast & High Conviction)</option>
+                {!geminiModel && <option value="">(backend default)</option>}
+                {geminiModel && !["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-pro-latest"].includes(geminiModel) && (
+                  <option value={geminiModel}>{geminiModel} (current)</option>
+                )}
+                <option value="gemini-3.5-flash">gemini-3.5-flash (Recommended: Fast & High Conviction)</option>
                 <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Ultra Low Latency)</option>
                 <option value="gemini-pro-latest">gemini-pro-latest (Deep Macro Reasoning)</option>
               </select>
@@ -249,7 +296,7 @@ export function SettingsModal(props: { onClose: () => void }) {
                 id="settings-direction-mandate-select"
                 name="directionMandate"
                 value={allowShorts ? "both" : "long_only"}
-                onChange={(e) => setAllowShorts(e.target.value === "both")}
+                onChange={(e) => { dirty.current.shorts = true; setAllowShorts(e.target.value === "both"); }}
                 style={{
                   padding: "6px 8px",
                   background: "var(--panel-2)",
@@ -289,7 +336,7 @@ export function SettingsModal(props: { onClose: () => void }) {
                 max="120"
                 step="1"
                 value={incubationMinutes}
-                onChange={(e) => setIncubationMinutes(Number(e.target.value))}
+                onChange={(e) => { dirty.current.incubation = true; setIncubationMinutes(e.target.value); }}
                 style={{
                   padding: "6px 8px",
                   background: "var(--panel-2)",
@@ -318,6 +365,10 @@ export function SettingsModal(props: { onClose: () => void }) {
                   <div className="desc" title={s.description}>{s.description}</div>
                 </div>
                 <button
+                  type="button"
+                  aria-pressed={s.enabled}
+                  aria-label={`Toggle strategy ${s.name}`}
+                  disabled={toggling === s.name}
                   className={`switch ${s.enabled ? "on" : ""}`}
                   onClick={() => toggleStrategy(s.name, !s.enabled)}
                   title={s.enabled ? "Disable" : "Enable"}
@@ -351,8 +402,8 @@ export function SettingsModal(props: { onClose: () => void }) {
         </div>
       </div>
       <div className="modal-foot">
-        <button className="btn ghost" onClick={props.onClose}>Cancel</button>
-        <button className="btn primary" onClick={save} disabled={saving}>
+        <button type="button" className="btn ghost" onClick={props.onClose}>Cancel</button>
+        <button type="button" className="btn primary" onClick={save} disabled={saving}>
           {saving ? "Saving…" : "Save settings"}
         </button>
       </div>

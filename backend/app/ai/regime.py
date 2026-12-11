@@ -8,15 +8,14 @@ system adapts as conditions change.
 
 from __future__ import annotations
 
+import copy
 import math
-import os
 
 import pandas as pd
 
 from app.core.domain import Regime
 
 ER_TREND_THRESHOLD = 0.30
-ER_TREND_ENTER = 0.32
 ER_TREND_EXIT = 0.22
 VOL_PERCENTILE_THRESHOLD = 0.85
 SLOPE_LOOKBACK = 10
@@ -334,7 +333,16 @@ class DynamicMarketRegimeEngine:
         watchlist_regimes: dict[str, Regime],
         prev_close: float | None = None
     ) -> tuple[str, dict]:
-        """Classifies the broad market into BULL_TREND, BEAR_TREND, SIDEWAYS_CHOP, or HIGH_VOLATILITY."""
+        """Classifies the broad market into BULL_TREND, BEAR_TREND, SIDEWAYS_CHOP, or HIGH_VOLATILITY.
+
+        Macro inputs the caller (engine) must supply, enriched:
+        ``spy_df`` = SPY bars for the *current session only* with
+        open/high/low/close and a session ``vwap`` column (missing vwap
+        degrades the VWAP bias to neutral -- enrich SPY before calling),
+        ``watchlist_regimes`` = per-symbol :class:`Regime`, and
+        ``prev_close`` = SPY prior-session close for the gap (falls back
+        to the session open, i.e. gap 0, when not supplied).
+        """
         total_watchlist = max(len(watchlist_regimes), 1)
         range_pct = sum(1 for r in watchlist_regimes.values() if r == Regime.RANGE) / total_watchlist
         vol_count = sum(1 for r in watchlist_regimes.values() if r == Regime.VOLATILE) / total_watchlist
@@ -384,10 +392,15 @@ class DynamicMarketRegimeEngine:
         high_max = _fin(spy_df["high"].max(), close) if "high" in spy_df.columns else close
         low_min = _fin(spy_df["low"].min(), close) if "low" in spy_df.columns else close
         vwap = _fin(last.get("vwap", close), close)
+        if vwap <= 0:
+            vwap = close  # unknown VWAP is neutral, not "below VWAP"
+        if high_max < low_min:
+            high_max, low_min = low_min, high_max
         if close <= 0 or open_px <= 0:
             return "SIDEWAYS_CHOP", {"reason": "SPY tape non-finite/non-positive; defensive SIDEWAYS_CHOP mode"}
 
-        p_close = prev_close or open_px
+        _pc = _fin(prev_close, 0.0) if prev_close is not None else 0.0
+        p_close = _pc if _pc > 0 else open_px
         gap_pct = (open_px - p_close) / p_close * 100.0 if p_close > 0 else 0.0
         day_ret_pct = (close - open_px) / open_px * 100.0 if open_px > 0 else 0.0
         intraday_range_pct = (high_max - low_min) / open_px * 100.0 if open_px > 0 else 0.0
@@ -418,11 +431,51 @@ class DynamicMarketRegimeEngine:
         return "SIDEWAYS_CHOP", meta
 
     def get_regime_strategy_policy(self, macro_regime: str) -> dict:
-        """Returns the optimal strategy and risk policy for the prevailing market condition."""
-        return self._regime_policies.get(macro_regime, self._regime_policies["SIDEWAYS_CHOP"])
+        """Strategy/risk policy for a macro regime, as a deep copy.
+
+        Consume-ready fields: ``active_strategies`` /
+        ``quarantined_strategies`` (sets), ``max_open_positions``,
+        ``consecutive_loss_limit``, ``rationale``. The copy is load-
+        bearing: callers used to receive the live dict, so any mutation
+        (e.g. discarding a strategy) permanently poisoned the policy
+        for every later call.
+        """
+        policy = self._regime_policies.get(
+            str(macro_regime or "").upper(), self._regime_policies["SIDEWAYS_CHOP"])
+        return copy.deepcopy(policy)
+
+    # Short alias for new call sites.
+    def policy_for(self, macro_regime: str) -> dict:
+        return self.get_regime_strategy_policy(macro_regime)
+
+    def active_strategies(self, macro_regime: str) -> set[str]:
+        return set(self.get_regime_strategy_policy(macro_regime)["active_strategies"])
+
+    def quarantined_strategies(self, macro_regime: str) -> set[str]:
+        return set(self.get_regime_strategy_policy(macro_regime)["quarantined_strategies"])
 
     def is_strategy_quarantined(self, strategy_name: str, macro_regime: str) -> bool:
-        """Determines if a strategy should be prevented from executing in this market condition."""
+        """True when the strategy is quarantined in this macro regime."""
+        if not strategy_name:
+            return False
+        return strategy_name.lower() in self.quarantined_strategies(macro_regime)
+
+    def strategy_multiplier(self, strategy_name: str, macro_regime: str) -> float:
+        """No-halt sizing multiplier for a strategy in a macro regime.
+
+        Quarantined strategies derisk to the 0.30x floor (never a hard
+        block), active strategies trade full size, and strategies in
+        neither list (no regime evidence either way) trade at 0.5x.
+        Engine hook: multiply into ``dynamic_size_multiplier`` instead
+        of skipping quarantined signals.
+        """
+        if not strategy_name:
+            return 0.5
+        name = strategy_name.lower()
         policy = self.get_regime_strategy_policy(macro_regime)
-        return strategy_name.lower() in policy.get("quarantined_strategies", set())
+        if name in policy["quarantined_strategies"]:
+            return 0.30
+        if name in policy["active_strategies"]:
+            return 1.0
+        return 0.5
 # =============================================================================

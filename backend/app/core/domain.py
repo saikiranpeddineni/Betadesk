@@ -125,6 +125,9 @@ class OrderRequest(BaseModel):
     client_order_id: str = Field(default_factory=new_id)
     strategy: str = "manual"
     reason: str = ""
+    # Additive/defaulted: brokers that support TIF map this through;
+    # brokers that ignore it keep day-order behavior. Kept (not removed)
+    # so order payloads/DB rows round-trip; validate at the broker edge.
     time_in_force: str = "day"
     ai_verdict: str | None = None
     ai_confidence: float | None = None
@@ -132,6 +135,10 @@ class OrderRequest(BaseModel):
     ml_probability: float | None = None
     quality_multiplier: float | None = None
     predicted_peak: float | None = None
+    vol_z: float | None = None
+    ext_vwap_atr: float | None = None
+    features: dict[str, float] = Field(default_factory=dict)
+    decay: float | None = None
 
 
 class Order(BaseModel):
@@ -284,6 +291,14 @@ class TradeRecord(BaseModel):
     mfe_r: float | None = None
     mae_r: float | None = None
     capture_ratio: float | None = None
+    # Entry-context features for expectancy/ML attribution (additive;
+    # old payloads load with None / empty). vol_z = entry volume z-score,
+    # ext_vwap_atr = entry extension from VWAP in ATR units.
+    vol_z: float | None = None
+    ext_vwap_atr: float | None = None
+    features: dict[str, float] = Field(default_factory=dict)
+    decay: float | None = None
+    episode_complete: bool | None = None  # None = unknown; tracker sets True/False
     # =============================================================================
 
 

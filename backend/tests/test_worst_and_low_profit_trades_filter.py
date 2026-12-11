@@ -21,7 +21,7 @@ def test_config_min_bank_profit_usd_default():
 
 def test_orb_suppresses_longs_in_macro_spy_downtrend():
     """Verify ORB suppresses long breakouts when SPY is below VWAP, unless idiosyncratic catalyst."""
-    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 0.0})
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 20.0, "max_stretch_atr": 20.0})
     df = enrich(session_bars("breakout_up", n=60))
     event_type, facts = detect_event_and_facts("XYZ", df)
 

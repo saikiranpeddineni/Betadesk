@@ -12,6 +12,8 @@ API, UI and backtester.
 
 from __future__ import annotations
 
+import logging
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, time as dt_time
@@ -130,8 +132,19 @@ class Strategy(ABC):
     description: str = ""
     default_params: dict = {}
 
-    # --- Self-describing strategy traits (read by the pipeline and engine) ---
+    # --- Self-describing strategy traits ---
+    # NOTE (wiring audit): is_breakout / is_structural_breakout /
+    # is_mean_reversion / skip_location_veto / evaluation_horizons /
+    # max_allocation are DESCRIPTIVE METADATA ONLY. Nothing in the pipeline,
+    # engine or risk manager reads them (risk hardcodes its own breakout
+    # strategy set for order-type choice); they are surfaced via describe()
+    # for API/UI/self-improve introspection and must not be assumed to gate
+    # or size anything. ml_threshold and regime_weights ARE read, by
+    # SignalPipeline (class-level, by strategy name).
     is_breakout: bool = False                   # True for breakout-style entries
+    is_structural_breakout: bool = False
+    is_mean_reversion: bool = False
+    skip_location_veto: bool = False
     # Hard ET entry window: preset/DB params may narrow it, never widen it.
     # 09:30-09:45 was the toxic bucket in the DB forensic; entries after
     # 15:30 run into the 15:55 flatten with no time to work.
@@ -161,33 +174,117 @@ class Strategy(ABC):
         Regime.VOLATILE: 1.0,
     }
 
+    # Param keys holding "HH:MM" ET wall-clock strings.
+    _TIME_PARAM_KEYS = frozenset(
+        {"start_time", "end_time", "entry_cutoff_time", "early_confirmation_until"})
+
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
-        self.params: dict = {**self.default_params, **(params or {})}
+        self.params: dict = dict(self.default_params)
+        self._apply_param_overrides(params or {})
         self.enabled = enabled
+        # Target lifecycle (see _set_target / note_entry_result /
+        # _clear_flat_state): pending -> approved -> active -> cleared flat.
+        self._pending_targets: dict[str, float] = {}
+        self._target_state: dict[str, str] = {}
+        self._entry_risk: dict[str, float] = {}
         self._clamp_params()
 
+    def _apply_param_overrides(self, overrides: dict) -> None:
+        """Validate preset/DB overrides against default_params.
+
+        Unknown keys are dropped (logged) instead of silently riding along
+        unread -- a preset key with no matching default is exactly how
+        intended settings (e.g. entry_cutoff_time) used to no-op. Values of
+        the wrong type / non-finite / unparseable times fall back to the
+        default rather than crashing on_bar later. A None default means
+        "unset, inherit elsewhere" and accepts any finite value or None.
+        """
+        log = logging.getLogger(__name__)
+        if not isinstance(overrides, dict):
+            log.warning("%s: ignoring non-dict params override %r", self.name, overrides)
+            return
+        for key, value in overrides.items():
+            if key not in self.default_params:
+                log.warning("%s: dropping unknown param %r (not in default_params)",
+                            self.name, key)
+                continue
+            default = self.default_params[key]
+            if key in self._TIME_PARAM_KEYS:
+                try:
+                    dt_time.fromisoformat(str(value))
+                except (TypeError, ValueError):
+                    log.warning("%s: param %r=%r is not a valid time; using default %r",
+                                self.name, key, value, default)
+                    continue
+                self.params[key] = str(value)
+            elif default is None:
+                if value is None or (isinstance(value, (int, float))
+                                     and not isinstance(value, bool)
+                                     and math.isfinite(float(value))):
+                    self.params[key] = value
+                else:
+                    log.warning("%s: param %r=%r invalid; keeping unset", self.name, key, value)
+            elif isinstance(default, bool):
+                if isinstance(value, bool):
+                    self.params[key] = value
+                else:
+                    log.warning("%s: param %r=%r is not bool; using default %r",
+                                self.name, key, value, default)
+            elif isinstance(default, (int, float)):
+                try:
+                    num = float(value)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    num = math.nan
+                if isinstance(value, bool) or not math.isfinite(num):
+                    log.warning("%s: param %r=%r is not a finite number; using default %r",
+                                self.name, key, value, default)
+                else:
+                    self.params[key] = int(num) if isinstance(default, int) else num
+            elif isinstance(default, str):
+                if isinstance(value, str):
+                    self.params[key] = value
+                else:
+                    log.warning("%s: param %r=%r is not str; using default %r",
+                                self.name, key, value, default)
+            else:
+                self.params[key] = value
+
     def _clamp_params(self) -> None:
-        """Preset/DB params cannot widen the hard window or invert R:R."""
-        for key in ("start_time",):
-            if self.params.get(key):
-                try:
-                    t = dt_time.fromisoformat(str(self.params[key]))
-                except ValueError:
-                    t = self.hard_entry_start
-                self.params[key] = max(t, self.hard_entry_start).isoformat(timespec="minutes")
-        for key in ("end_time", "entry_cutoff_time"):
-            if self.params.get(key):
-                try:
-                    t = dt_time.fromisoformat(str(self.params[key]))
-                except ValueError:
-                    t = self.hard_entry_end
-                self.params[key] = min(t, self.hard_entry_end).isoformat(timespec="minutes")
-        for key in ("reward_risk", "chop_reward_risk"):
+        """Preset/DB params cannot widen the hard window or invert R:R.
+
+        Null/invalid time params are replaced with the strategy default
+        (not the hard bound, and never left to crash fromisoformat in
+        on_bar). chop_reward_risk is exempt from the min_reward_risk floor:
+        it is a deliberate sub-1R chop scale-out (0.75R), floored at 0.5.
+        """
+        for key in ("start_time", "end_time", "entry_cutoff_time",
+                    "early_confirmation_until"):
+            if key not in self.params:
+                continue
+            try:
+                t = dt_time.fromisoformat(str(self.params[key]))
+            except (TypeError, ValueError):
+                default = self.default_params.get(key)
+                if default is None:
+                    self.params[key] = None
+                    continue
+                t = dt_time.fromisoformat(str(default))
+            if key == "start_time":
+                t = max(t, self.hard_entry_start)
+            elif key in ("end_time", "entry_cutoff_time"):
+                t = min(t, self.hard_entry_end)
+            self.params[key] = t.isoformat(timespec="minutes")
+        for key, floor in (("reward_risk", self.min_reward_risk),
+                           ("chop_reward_risk", 0.5)):
             if self.params.get(key) is not None:
                 try:
-                    self.params[key] = max(float(self.params[key]), self.min_reward_risk)
+                    value = float(self.params[key])
+                    if not math.isfinite(value):
+                        raise ValueError
+                    self.params[key] = max(value, floor)
                 except (TypeError, ValueError):
-                    self.params[key] = self.min_reward_risk
+                    default = self.default_params.get(key, floor)
+                    self.params[key] = max(float(default), floor)
 
     def entry_window_ok(self, now_time: dt_time) -> bool:
         return self.hard_entry_start <= now_time <= self.hard_entry_end
@@ -204,15 +301,89 @@ class Strategy(ABC):
 
         Strategies that gate entries with a per-(symbol, day) set should record
         here ONLY when approved=True so rejected orders don't burn the day.
+        A target stashed by _set_target at signal time is promoted on
+        approval and discarded on rejection, so a rejected signal never
+        leaves a stale scale-out target for the next trade.
         """
+        sym = symbol.upper()
+        pending = self._pending_targets.pop(sym, None)
         if approved:
+            if pending is not None:
+                self._target_state[sym] = "approved"
             self.mark_traded(symbol, session_date)
+        elif pending is not None:
+            targets = getattr(self, "_targets", None)
+            if isinstance(targets, dict) and targets.get(sym) == pending:
+                targets.pop(sym, None)
+            self._target_state.pop(sym, None)
+            self._entry_risk.pop(sym, None)
+
+    def _set_target(self, symbol: str, target: float,
+                    risk: float | None = None) -> None:
+        """Record a scale-out target for a just-emitted entry signal.
+
+        Visible in _targets immediately (position management may run before
+        the engine's approval callback), but tagged pending: rejection via
+        note_entry_result removes it, and _clear_flat_state keeps it only
+        while pending/approved/active. Overwrite guard: an approved/active
+        target (order working or position open) is never overwritten by a
+        later signal for the same symbol.
+        """
+        sym = symbol.upper()
+        if self._target_state.get(sym) in ("approved", "active"):
+            return
+        targets = getattr(self, "_targets", None)
+        if isinstance(targets, dict):
+            targets[sym] = target
+        self._pending_targets[sym] = target
+        self._target_state[sym] = "pending"
+        if risk is not None and math.isfinite(risk) and risk > 0:
+            self._entry_risk[sym] = float(risk)
+
+    def _clear_flat_state(self, symbol: str) -> None:
+        """Clear per-trade state when flat (or another strategy holds it).
+
+        Stale _scaled_out/_breakeven/_vwap_fade_count from a closed trade
+        must not suppress scale-outs / arm breakeven / count fades on the
+        next entry in the same symbol. _targets/_entry_risk survive only
+        while a signal is pending or approved-but-unfilled; once the
+        position has been seen active and then goes flat they are cleared.
+        Call from the entry path (position None or not ours) and from the
+        own-position path via _note_own_position.
+        """
+        sym = symbol.upper()
+        for attr in ("_scaled_out", "_breakeven"):
+            state = getattr(self, attr, None)
+            if isinstance(state, set):
+                state.discard(sym)
+                state.difference_update(
+                    k for k in list(state)
+                    if isinstance(k, tuple) and k and str(k[0]).upper() == sym)
+        fade = getattr(self, "_vwap_fade_count", None)
+        if isinstance(fade, dict):
+            fade.pop(sym, None)
+            fade.pop(symbol, None)
+        if self._target_state.get(sym) not in ("pending", "approved"):
+            targets = getattr(self, "_targets", None)
+            if isinstance(targets, dict):
+                targets.pop(sym, None)
+                targets.pop(symbol, None)
+            self._pending_targets.pop(sym, None)
+            self._target_state.pop(sym, None)
+            self._entry_risk.pop(sym, None)
+
+    def _note_own_position(self, symbol: str) -> None:
+        """Mark a pending/approved target active once our position is seen,
+        so the subsequent flat bar clears it instead of keeping it forever."""
+        sym = symbol.upper()
+        if sym in self._target_state:
+            self._target_state[sym] = "active"
 
     def mark_traded(self, symbol: str, session_date: object) -> None:
         """Record a symbol/day as consumed. Override in strategies that track it."""
         traded = getattr(self, "_traded", None)
         if isinstance(traded, set):
-            traded.add((symbol, session_date))
+            traded.add((symbol.upper(), session_date))
 
     def _entry_allowed(self, ctx: StrategyContext, symbol: str, session_date: object) -> bool:
         """Once-per-day gate with time-based unlock (BOT_RELOCK_MIN).
@@ -303,20 +474,25 @@ class Strategy(ABC):
             return True
         return False
 
-        exit_at = ctx.last_trade_exit_at.get((self.name, symbol.upper()))
-        if exit_at is not None and (ctx.now - exit_at).total_seconds() >= required_wait * 60.0:
-            traded = getattr(self, "_traded", None)
-            if isinstance(traded, set):
-                traded.discard(key)
-            return True
-        return False
-
     def describe(self) -> dict:
         return {
             "name": self.name,
             "description": self.description,
             "enabled": self.enabled,
             "params": self.params,
+            # Descriptive metadata only (see trait note above): surfaced for
+            # introspection, not read by pipeline/engine/risk gating.
+            "traits": {
+                "is_breakout": self.is_breakout,
+                "is_structural_breakout": self.is_structural_breakout,
+                "is_mean_reversion": self.is_mean_reversion,
+                "skip_location_veto": self.skip_location_veto,
+                "evaluation_horizons": list(self.evaluation_horizons),
+                "max_allocation": self.max_allocation,
+                "ml_threshold": self.ml_threshold,
+                "hard_entry_start": self.hard_entry_start.isoformat(timespec="minutes"),
+                "hard_entry_end": self.hard_entry_end.isoformat(timespec="minutes"),
+            },
         }
 
 
@@ -333,6 +509,11 @@ def register(cls: type[Strategy]) -> type[Strategy]:
 def create_strategies(overrides: dict[str, dict] | None = None) -> list[Strategy]:
     """Instantiate every registered strategy, applying {name: {enabled, params}} overrides."""
     overrides = overrides or {}
+    log = logging.getLogger(__name__)
+    for name in overrides:
+        if name not in REGISTRY:
+            log.warning("create_strategies: ignoring overrides for unknown "
+                        "strategy %r (registered: %s)", name, sorted(REGISTRY))
     out: list[Strategy] = []
     for name, cls in REGISTRY.items():
         cfg = overrides.get(name, {})

@@ -72,7 +72,7 @@ def test_registry_has_all_builtins():
 def test_orb_long_on_confirmed_breakout():
     # Extension cap disabled: this test covers day-gate/reset mechanics, not
     # entry-location policy (the crafted 30-bar linear push is a blowoff).
-    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 0.0})
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 20.0, "max_stretch_atr": 20.0})
     df = session_bars("breakout_up", n=60)
     event_type, facts = detect_event_and_facts("TEST", df)
     assert event_type == EventType.EXPANSION, "crafted breakout must classify as EXPANSION"

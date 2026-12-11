@@ -8,6 +8,7 @@ Alpaca, and the backtester.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -29,6 +30,9 @@ class _OpenLot:
     telemetry: dict = field(default_factory=dict)
     entry_commission: float = 0.0
     entry_order_id: str | None = None
+    initial_qty: float | None = None   # signed qty at episode open (adds accumulate)
+    trail_high: float | None = None    # favorable watermark (low for shorts)
+    partial_exit_hit: bool = False
 
 
 @dataclass
@@ -120,9 +124,22 @@ class PortfolioTracker:
 
     def note_stop(self, symbol: str, stop_loss: float | None) -> None:
         lot = self._lots.get(symbol.upper())
-        if lot and stop_loss is not None:
-            lot.stop_loss = stop_loss
-            lot.initial_risk_per_share = max(1e-4, abs(lot.avg_price - stop_loss))
+        if lot and stop_loss is not None and math.isfinite(float(stop_loss)):
+            lot.stop_loss = float(stop_loss)  # trailing updates allowed
+            if lot.initial_risk_per_share is None:
+                # Set ONCE per lot: ratcheted stops must not rewrite the
+                # original 1R unit (R multiples inflated as stop tightened).
+                lot.initial_risk_per_share = max(1e-4, abs(lot.avg_price - float(stop_loss)))
+
+    def note_trail_high(self, symbol: str, price: float) -> None:
+        lot = self._lots.get(symbol.upper())
+        if lot is not None and price and math.isfinite(float(price)):
+            if lot.trail_high is None:
+                lot.trail_high = float(price)
+            elif lot.qty > 0:
+                lot.trail_high = max(lot.trail_high, float(price))
+            else:
+                lot.trail_high = min(lot.trail_high, float(price))
 
     def note_telemetry(self, symbol: str, telemetry: dict) -> None:
         lot = self._lots.get(symbol.upper())
@@ -133,14 +150,14 @@ class PortfolioTracker:
 
     def update_excursion(self, symbol: str, cur_r: float) -> None:
         lot = self._lots.get(symbol.upper())
-        if lot is not None:
+        if lot is not None and cur_r is not None and math.isfinite(float(cur_r)):
             lot.peak_r = max(getattr(lot, "peak_r", 0.0) or 0.0, cur_r)
             lot.mae_r = min(getattr(lot, "mae_r", 0.0) or 0.0, cur_r)
 
     def update_peak_r(self, symbol: str, peak_r: float) -> None:
         """Update intra-trade peak R-multiple on active open lot (P1-14)."""
         lot = self._lots.get(symbol.upper())
-        if lot is not None and peak_r > getattr(lot, "peak_r", 0.0):
+        if lot is not None and peak_r is not None and math.isfinite(float(peak_r)) and peak_r > getattr(lot, "peak_r", 0.0):
             lot.peak_r = peak_r
 
     # ---- fills ----
@@ -155,6 +172,9 @@ class PortfolioTracker:
     def on_fill(self, fill: Fill) -> TradeRecord | None:
         """Apply a fill and return the ledger record for any closed quantity."""
         self.last_close_execution = None
+        if not fill.qty or not math.isfinite(float(fill.qty)) or not fill.price \
+                or not math.isfinite(float(fill.price)):
+            return None  # zero/NaN fill must not open or flip a lot
         symbol = fill.symbol.upper()
         signed = fill.qty if fill.side == OrderSide.BUY else -fill.qty
         lot = self._lots.get(symbol)
@@ -165,13 +185,18 @@ class PortfolioTracker:
                 # qty=signed, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy
                 qty=signed, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy,
                 entry_commission=fill.commission, entry_order_id=fill.order_id,
+                initial_qty=signed, trail_high=float(fill.price),
             )
             return None
 
-        if (lot.qty > 0) == (signed > 0):  # add to existing direction
+        if (lot.qty > 0) == (signed > 0):  # add: preserve risk/telemetry state
             total = lot.qty + signed
+            if abs(total) < 1e-9:
+                return None
             lot.avg_price = (lot.avg_price * lot.qty + fill.price * signed) / total
             lot.qty = total
+            lot.initial_qty = (lot.initial_qty + signed) if lot.initial_qty is not None else total
+            self.note_trail_high(symbol, float(fill.price))
             lot.entry_commission += fill.commission
             return None
 
@@ -246,7 +271,32 @@ class PortfolioTracker:
         # [MODIFIED 2026-12-09]: Save the incremental close before merging.
         # Risk checks need this fill alone; the returned ledger record may
         # include realized amounts from fills they have already processed.
+        _remainder_pre = lot.qty + signed
+        _episode_done = abs(_remainder_pre) < 1e-9 or (_remainder_pre > 0) != (lot.qty > 0)
+        # Carry entry features (vol_z/ext/features/decay) to learning loops.
+        # TradeRecord has no such fields (domain-owned); object.__setattr__
+        # keeps them in-memory for normalize_trade without schema change.
+        _tele = dict(getattr(lot, "telemetry", None) or {})
+        for _obj in (trade,):
+            try:
+                object.__setattr__(_obj, "features", dict(_tele.get("features") or {}))
+                object.__setattr__(_obj, "vol_z", _tele.get("vol_z"))
+                object.__setattr__(_obj, "ext_vwap_atr", _tele.get("ext_vwap_atr"))
+                object.__setattr__(_obj, "decay", _tele.get("decay"))
+                object.__setattr__(_obj, "episode_complete", _episode_done)
+                object.__setattr__(_obj, "partial_exit_hit",
+                                   bool(lot.partial_exit_hit or not _episode_done))
+            except Exception:
+                pass
         self.last_close_execution = trade.model_copy()
+        try:
+            object.__setattr__(self.last_close_execution, "features", dict(_tele.get("features") or {}))
+            object.__setattr__(self.last_close_execution, "vol_z", _tele.get("vol_z"))
+            object.__setattr__(self.last_close_execution, "ext_vwap_atr", _tele.get("ext_vwap_atr"))
+            object.__setattr__(self.last_close_execution, "decay", _tele.get("decay"))
+            object.__setattr__(self.last_close_execution, "episode_complete", _episode_done)
+        except Exception:
+            pass
 
         # [MODIFIED 2026-12-09]: Keep rapid partial-fill consolidation,
         # but separate broker orders and position lots. Matching only the
@@ -294,8 +344,10 @@ class PortfolioTracker:
             trade = prev
         else:
             self.trades.append(trade)
-            if trade.entry_at.date() == trade.exit_at.date():
-                self.day_trades_today += 1
+        # Day trade = one completed same-day round-trip EPISODE (PDT
+        # definition), not one per partial leg / consolidated fill.
+        if _episode_done and trade.entry_at.date() == trade.exit_at.date():
+            self.day_trades_today += 1
 
         self.realized_pnl += pnl
         self.day_realized_pnl += pnl
@@ -304,14 +356,17 @@ class PortfolioTracker:
         if abs(remainder) < 1e-9:
             del self._lots[symbol]
         elif (remainder > 0) == (lot.qty > 0):
-            lot.qty = remainder  # partial close keeps basis
+            lot.qty = remainder  # partial close keeps basis/risk/telemetry
+            lot.partial_exit_hit = True
             lot.entry_commission -= entry_fee
         else:
-            # Flip: remainder opens a fresh lot at the fill price
+            # Flip: remainder opens a fresh lot; initialise (not lose)
+            # initial_qty/trail watermark, carry telemetry forward.
             self._lots[symbol] = _OpenLot(
-                # qty=remainder, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy
                 qty=remainder, avg_price=fill.price, entry_ts=fill.ts, strategy=fill.strategy,
                 entry_commission=fill.commission - exit_fee, entry_order_id=fill.order_id,
+                initial_qty=remainder, trail_high=float(fill.price),
+                telemetry=dict(getattr(lot, "telemetry", None) or {}),
             )
         applog.info(
             "portfolio",

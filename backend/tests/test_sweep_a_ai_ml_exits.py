@@ -461,4 +461,4 @@ def test_peak_nan_guards():
     assert capture_ratio(100.0, float("nan"), 110.0, True) is None
     bars = make_bars(30)
     bars.loc[bars.index[-1], "close"] = float("nan")
-    assert momentum_decay_score(bars, True) == 0.0
+    assert momentum_decay_score(bars, True) == 0.5  # NaN/missing data = neutral, not healthy

@@ -6,6 +6,7 @@ Looks for an asset that is lagging the market but starting to catch up.
 
 from __future__ import annotations
 
+import math
 from datetime import time
 from zoneinfo import ZoneInfo
 
@@ -41,6 +42,7 @@ class RelativeStrength(Strategy):
         "long_vwap_tolerance_atr": 0.5,  # near-reclaim ok, deep lag below VWAP no
         "start_time": "10:00",
         "end_time": "13:30",
+        "entry_cutoff_time": "13:30",  # preset sets this; must exist in defaults or validation drops it
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -62,6 +64,7 @@ class RelativeStrength(Strategy):
 
         # --- Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
+            self._note_own_position(symbol)
             # EOD Exit
             if now_time >= time(15, 55):
                 return Signal(
@@ -99,6 +102,13 @@ class RelativeStrength(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        if ctx.position is not None:
+            # Another strategy holds this symbol: never generate an entry
+            # against its position; just drop our stale per-trade state.
+            self._clear_flat_state(symbol)
+            return None
+        self._clear_flat_state(symbol)
+
         if not self._entry_allowed(ctx, symbol, today):
             return None
         # Log-driven cutoff 2026-12-11: no late-morning/midday entries.
@@ -133,6 +143,10 @@ class RelativeStrength(Strategy):
 
         dist_vwap = ctx.facts.distance_from_vwap_pct
         atr = float(last_row.get("atr14", close_px * 0.015))
+        _vwap_chk = float(last_row.get("vwap", close_px))
+        if not (math.isfinite(close_px) and math.isfinite(atr) and atr > 0
+                and math.isfinite(_vwap_chk) and _vwap_chk > 0):
+            return None  # NaN atr/vwap would emit a Signal with a NaN stop
         # =============================================================================
 
         # Local 30-bar high/low for breakout confirmation

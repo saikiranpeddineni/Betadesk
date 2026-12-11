@@ -69,6 +69,7 @@ export function Watchlist() {
   const selectSymbol = useStore((s) => s.selectSymbol);
   const showToast = useStore((s) => s.showToast);
   const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
 
   const watchlist = status?.watchlist ?? [];
   const pinnedSymbols = new Set(status?.pinned_symbols ?? []);
@@ -117,6 +118,8 @@ export function Watchlist() {
       }
       return;
     }
+    if (busy) return;
+    setBusy("add");
     try {
       const merged = Array.from(new Set([...watchlist, ...newItems]));
       await api.setWatchlist(merged);
@@ -124,36 +127,50 @@ export function Watchlist() {
       showToast("info", `Added ${newItems.length} symbol${newItems.length > 1 ? "s" : ""}: ${newItems.join(", ")}`);
     } catch (e) {
       showToast("error", (e as Error).message);
+    } finally {
+      setBusy(null);
     }
   }
   // =============================================================================
 
   async function removeSymbol(sym: string) {
+    if (busy || !window.confirm(`Remove ${sym} from the watchlist?`)) return;
+    setBusy(sym);
     try {
       await api.setWatchlist(watchlist.filter((s) => s !== sym));
     } catch (e) {
       showToast("error", (e as Error).message);
+    } finally {
+      setBusy(null);
     }
   }
 
   async function togglePin(e: React.MouseEvent, sym: string) {
     e.stopPropagation();
+    if (busy) return;
     const isPinned = pinnedSymbols.has(sym);
+    setBusy(sym);
     try {
       await api.togglePin(sym, !isPinned);
       showToast("info", !isPinned ? `Pinned ${sym} (will not be purged)` : `Unpinned ${sym}`);
     } catch (e) {
       showToast("error", (e as Error).message);
+    } finally {
+      setBusy(null);
     }
   }
 
   async function purgeDead(e: React.MouseEvent) {
     e.stopPropagation();
+    if (busy || !window.confirm("Purge all unpinned tickers from today's watchlist?")) return;
+    setBusy("purge");
     try {
       const res = await api.purgeWatchlist();
       showToast("info", `Purged ${res.purged.length} unpinned tickers (${res.remaining.length} remaining)`);
     } catch (e) {
       showToast("error", (e as Error).message);
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -164,6 +181,8 @@ export function Watchlist() {
         <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
           <span className="faint">{watchlist.length}</span>
           <button
+            type="button"
+            disabled={busy === "purge"}
             className="btn xs purge-btn"
             title="Purge unpinned dead tickers from today's watchlist"
             onClick={purgeDead}
@@ -229,6 +248,10 @@ export function Watchlist() {
                   // Vol {q ? fmtCompact(q.volume) : "—"}
                   // ----------------------------------------------------------------------------- */}
                   <button
+                    type="button"
+                    aria-pressed={isPinned}
+                    aria-label={`${isPinned ? "Unpin" : "Pin"} ${sym}`}
+                    disabled={busy === sym}
                     className={`pin-btn ${isPinned ? "is-pinned" : ""}`}
                     title={isPinned ? `Pinned (permanent, never purged) — click to unpin` : `Click to pin ${sym} to permanent watchlist`}
                     onClick={(e) => togglePin(e, sym)}
@@ -237,6 +260,9 @@ export function Watchlist() {
                   </button>
                   Vol {q ? fmtCompact(q.volume) : "—"}
                   <button
+                    type="button"
+                    aria-label={`Remove ${sym}`}
+                    disabled={busy === sym}
                     className="del"
                     title={`Remove ${sym}`}
                     onClick={(e) => {
@@ -282,7 +308,7 @@ export function Watchlist() {
           onKeyDown={(e) => e.key === "Enter" && addSymbol()}
         />
         {/* ============================================================================= */}
-        <button className="btn sm" onClick={addSymbol} title="Add symbol(s)">+</button>
+        <button type="button" className="btn sm" disabled={busy === "add"} onClick={addSymbol} title="Add symbol(s)" aria-label="Add symbol(s)">+</button>
       </div>
     </div>
   );

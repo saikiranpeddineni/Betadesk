@@ -1,3 +1,4 @@
+"""Historical one-off Nov 5, 2026 session analysis. Paths anchored to repo root; mode/date bounds explicit."""
 import sqlite3
 import json
 import os
@@ -20,7 +21,7 @@ def extract_trades():
     c.execute("""
         SELECT id, exit_at, symbol, pnl, mode, payload 
         FROM trades 
-        WHERE exit_at >= '2026-11-05 00:00:00' AND exit_at <= '2026-11-05 23:59:59'
+        WHERE exit_at >= '2026-11-05' AND exit_at < '2026-11-06' AND mode = 'paper'
         ORDER BY exit_at ASC
     """)
     rows = c.fetchall()
@@ -39,12 +40,12 @@ def extract_trades():
             "exit_reason": payload.get("exit_reason"),
             "entry_price": payload.get("entry_price"),
             "exit_price": payload.get("exit_price"),
-            "shares": payload.get("shares"),
-            "entry_time": payload.get("entry_time"),
-            "exit_time": payload.get("exit_time"),
-            "stop_loss": payload.get("stop_loss"),
+            "qty": payload.get("qty"),
+            "entry_at": payload.get("entry_at"),
+            "exit_at": payload.get("exit_at"),
+            "stop_loss": payload.get("stop_loss"),  # not on TradeRecord; None for ledger rows
             "take_profit": payload.get("take_profit"),
-            "initial_risk": payload.get("initial_risk"),
+            "initial_risk_per_share": payload.get("initial_risk_per_share"),
             "r_multiple": payload.get("r_multiple"),
             "pnl_pct": payload.get("pnl_pct"),
             "full_payload": payload
@@ -55,7 +56,7 @@ def extract_trades():
     c.execute("""
         SELECT id, ts, mode, payload
         FROM orders
-        WHERE ts >= '2026-11-05 00:00:00' AND ts <= '2026-11-05 23:59:59'
+        WHERE ts >= '2026-11-05' AND ts < '2026-11-06' AND mode = 'paper'
         ORDER BY ts ASC
     """)
     order_rows = c.fetchall()
@@ -149,15 +150,15 @@ def analyze_trades_and_market():
             "symbol": sym,
             "side": t["side"],
             "strategy": t["strategy"],
-            "shares": t["shares"],
+            "qty": t["qty"],
             "entry_price": t["entry_price"],
             "exit_price": t["exit_price"],
-            "entry_time": t["entry_time"],
-            "exit_time": t["exit_time"],
+            "entry_at": t["entry_at"],
+            "exit_at": t["exit_at"],
             "exit_reason": t["exit_reason"],
             "pnl": t["pnl"],
             "pnl_pct": t["pnl_pct"],
-            "initial_risk": t["initial_risk"],
+            "initial_risk_per_share": t["initial_risk_per_share"],
             "r_multiple": t["r_multiple"],
             "stop_loss": t["stop_loss"],
             "take_profit": t["take_profit"]

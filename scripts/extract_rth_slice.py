@@ -1,7 +1,10 @@
+"""Historical one-off Nov 5, 2026 session analysis. Paths anchored to repo root; mode/date bounds explicit."""
 import re
 import json
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
 
-LOG_PATH = "data/logs/alphadesk.log"
+LOG_PATH = ROOT / "data" / "logs" / "alphadesk.log"
 SYMBOLS = ["NBIS", "QQQ", "NET", "MU", "COST", "MRVL", "CRWD", "META", "PEP", "CL", "ACN"]
 
 with open(LOG_PATH, "r", encoding="utf-8", errors="ignore") as f:
@@ -16,7 +19,8 @@ for l in lines:
 print(f"Total lines in Nov 5 morning RTH window: {len(rth_lines)}")
 
 # Save to a scratch file so we can analyze cleanly
-with open("scratch/nov5_rth_log_slice.txt", "w", encoding="utf-8") as f:
+(ROOT / "scratch").mkdir(parents=True, exist_ok=True)
+with open(ROOT / "scratch" / "nov5_rth_log_slice.txt", "w", encoding="utf-8") as f:
     for l in rth_lines:
         f.write(l + "\n")
 

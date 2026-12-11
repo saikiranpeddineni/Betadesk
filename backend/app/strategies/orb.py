@@ -6,6 +6,7 @@ and price is accepted outside the range.
 
 from __future__ import annotations
 
+import math
 from datetime import time
 from zoneinfo import ZoneInfo
 
@@ -161,6 +162,15 @@ class OpeningRangeBreakout(Strategy):
         # or institutional volume; first-break chases wait one bar instead
         # of being banned. Weak relative strength vs SPY also waits.
         "long_confirmation": True,
+        # Promoted from hidden params.get() defaults so preset/DB values
+        # validate against default_params instead of being dropped/no-op.
+        "start_time": "09:30",                  # clamped to hard start 09:45
+        "block_lunch": False,
+        "regime_adaptive_continuation": True,   # post-cutoff continuation in aligned trend
+        "skip_range_regime": False,
+        "midday_max_stretch_atr": 3.0,
+        "vwap_fade_atr": None,                  # None = use vwap_fade_atr_mult
+        "vwap_fade_bars": 2,
         "long_min_rs_score": 0.45,
         "institutional_vol_z": 2.0,
         "early_confirmation_until": "10:00",   # both sides pre-10:00 (09:30 bucket toxic)
@@ -238,6 +248,9 @@ class OpeningRangeBreakout(Strategy):
         self._targets.clear()
         self._scaled_out.clear()
         self._vwap_fade_count.clear()
+        self._pending_targets.clear()
+        self._target_state.clear()
+        self._entry_risk.clear()
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty or ctx.event_type is None or ctx.facts is None:
@@ -281,6 +294,7 @@ class OpeningRangeBreakout(Strategy):
 
         # --- Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
+            self._note_own_position(symbol)
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price
             atr_val = float(last.get("atr14", close * 0.01))
@@ -436,7 +450,7 @@ class OpeningRangeBreakout(Strategy):
             #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            target = self._targets.get(symbol)
+            target = self._targets.get(symbol.upper()) or self._targets.get(symbol)
             # =============================================================================
             # [MODIFIED 2026-11-06]: Restore Benchmark 0.75R Chop Defense Target
             # ORIGINAL INTENT: Used 1.0R chop target and er_val < 0.22.
@@ -783,7 +797,9 @@ class OpeningRangeBreakout(Strategy):
             # bulk of -$6,882 momentum-fade exits. Master param name is
             # vwap_fade_atr_mult; legacy vwap_fade_atr still honoured.
             _atr = float(last.get("atr14", 0.0) or 0.0)
-            _fade_mult = self.params.get("vwap_fade_atr", self.params.get("vwap_fade_atr_mult", 0.5))
+            _fade_mult = self.params.get("vwap_fade_atr")
+            if _fade_mult is None:
+                _fade_mult = self.params.get("vwap_fade_atr_mult", 0.5)
             _buf = float(_fade_mult or 0.0) * _atr
             if ctx.position.qty > 0 and close < vwap - _buf:
                 self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
@@ -872,6 +888,11 @@ class OpeningRangeBreakout(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        if ctx.position is not None:
+            # Another strategy holds this symbol: no entry generation.
+            self._clear_flat_state(symbol)
+            return None
+        self._clear_flat_state(symbol)
         if not self._entry_allowed(ctx, symbol, today):
             return None
 
@@ -1012,6 +1033,8 @@ class OpeningRangeBreakout(Strategy):
 
         # Get ATR for risk
         atr = float(last.get("atr14", close * 0.01))
+        if not (math.isfinite(close) and math.isfinite(atr) and atr > 0):
+            return None  # NaN atr would emit a Signal with a NaN stop
 
         # =============================================================================
         # [MODIFIED 2026-11-04]: Isolate Structural Stop Range to RTH 15m Bars (09:30-16:00 ET)
@@ -1376,12 +1399,14 @@ class OpeningRangeBreakout(Strategy):
                 return None
             if max_ext_long > 0 and ext_atr > max_ext_long:
                 return None
-            if max_ext_long > 0:
-                if max_dist_orb > 0 and atr > 0 and (close - or_high) > max_dist_orb * atr:
-                    return None
-                is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=max_stretch_atr)
-                if not is_sound:
-                    return None
+            # max_dist_orb / location checks are independent of the
+            # max_ext cap: max_ext_long=0 disables only the extension cap,
+            # not these (they were nested under it and silently skipped).
+            if max_dist_orb > 0 and atr > 0 and (close - or_high) > max_dist_orb * atr:
+                return None
+            is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=max_stretch_atr)
+            if not is_sound:
+                return None
             # =============================================================================
             # PMH guard: do not buy directly into overhead premarket resistance
             if pm_high is not None and pm_high > 0 and close < pm_high and (pm_high - close) < 0.15 * atr:
@@ -1550,7 +1575,7 @@ class OpeningRangeBreakout(Strategy):
             else:
                 rr_mult = float(self.params.get("reward_risk", 2.5))
             macro_target_dist = rr_mult * risk
-            self._targets[symbol] = close + macro_target_dist
+            self._set_target(symbol, close + macro_target_dist, risk=risk)
             # =============================================================================
             # =============================================================================
             # =============================================================================
@@ -1835,21 +1860,22 @@ class OpeningRangeBreakout(Strategy):
             #     return None
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if max_ext > 0:
-                if max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
-                    return None
-                # [MODIFIED 2026-10-15]: Calibrate short stretch to max_stretch_atr (6.0)
-                # ORIGINAL INTENT: max_stretch_atr=3.5 blocked large-cap short momentum runners (DELL, IONQ, META).
-                # SAFE ROLLBACK: Set max_stretch_atr=3.5
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
-                is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=max_stretch_atr)
-                # =============================================================================
-                if not is_sound:
-                    return None
+            # Independent of max_ext (see long side): 0 disables only the
+            # extension cap, not max_dist_orb / location checks.
+            if max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
+                return None
+            # [MODIFIED 2026-10-15]: Calibrate short stretch to max_stretch_atr (6.0)
+            # ORIGINAL INTENT: max_stretch_atr=3.5 blocked large-cap short momentum runners (DELL, IONQ, META).
+            # SAFE ROLLBACK: Set max_stretch_atr=3.5
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=max_stretch_atr)
+            # =============================================================================
+            if not is_sound:
+                return None
             # =============================================================================
             # PML guard: do not short directly into premarket support
             if pm_low is not None and pm_low > 0 and close > pm_low and (close - pm_low) < 0.15 * atr:
@@ -2018,7 +2044,7 @@ class OpeningRangeBreakout(Strategy):
             else:
                 rr_mult = float(self.params.get("reward_risk", 2.5))
             macro_target_dist = rr_mult * risk
-            self._targets[symbol] = close - macro_target_dist
+            self._set_target(symbol, close - macro_target_dist, risk=risk)
             # =============================================================================
             # =============================================================================
             # =============================================================================

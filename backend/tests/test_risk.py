@@ -155,12 +155,12 @@ def test_consecutive_loss_cooldown(rm: RiskManager, bars):
     )
     rm.on_trade_closed(losing, now=now)
     assert not rm.in_cooldown(now)
-    rm.on_trade_closed(losing, now=now)  # limit = 2
+    rm.on_trade_closed(losing.model_copy(update={"id": "loss-2"}), now=now)  # limit = 2
     assert rm.in_cooldown(now)
     decision = rm.evaluate_entry(long_signal(), ctx(), bars, now=now)
     assert decision.approved, decision.reason  # cooldown derisks, never pauses
     assert not rm.in_cooldown(now + timedelta(minutes=31))
-    winner = losing.model_copy(update={"pnl": 50.0})
+    winner = losing.model_copy(update={"pnl": 50.0, "id": "win-1"})
     rm.cooldown_until = None
     rm.on_trade_closed(winner, now=now)
     assert rm.consecutive_losses == 0

@@ -97,15 +97,15 @@ def test_losing_streak_and_cooldown_derisk_and_recover(bars):
                        exit_price=98, entry_at=MID_SESSION, exit_at=MID_SESSION,
                        pnl=-200.0, pnl_pct=-2.0, r_multiple=-1.0,
                        strategy="momentum")
-    for _ in range(8):
-        rm.on_trade_closed(loss, now=MID_SESSION)
+    for i in range(8):
+        rm.on_trade_closed(loss.model_copy(update={"id": f"loss-{i}"}), now=MID_SESSION)
     assert rm.in_cooldown(MID_SESSION)  # former pause window is active...
     d = rm.evaluate_entry(_sig(), _ctx(day_pnl=-1_600.0), bars, now=MID_SESSION)
     assert d.approved, d.reason  # ...but entries still happen, smaller
     assert d.order.qty < _baseline_qty(bars)
     stressed = rm.risk_appetite(_ctx(day_pnl=-1_600.0), _sig(), MID_SESSION)
     # Recovery: cooldown window elapses and a win resets the streak.
-    win = loss.model_copy(update={"pnl": 300.0, "pnl_pct": 3.0, "r_multiple": 1.5})
+    win = loss.model_copy(update={"pnl": 300.0, "pnl_pct": 3.0, "r_multiple": 1.5, "id": "win-1"})
     rm.on_trade_closed(win, now=MID_SESSION + timedelta(minutes=31))
     recovered = rm.risk_appetite(
         _ctx(day_pnl=0.0), _sig(), MID_SESSION + timedelta(minutes=31))

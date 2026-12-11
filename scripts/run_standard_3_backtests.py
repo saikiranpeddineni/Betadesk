@@ -4,10 +4,15 @@ Executes the 3 official benchmark backtests with exact historical dates, symbols
 and risk parameters from the Peak Benchmark records in data/alphadesk.db:
   - Run 4: 11 Symbols, 5 Days (2026-10-12 to 2026-10-17) | Benchmark: +6.46% ($6,001.09)
   - Run 3: 19 Symbols, 14 Days (2026-09-30 to 2026-10-14) | Benchmark: +7.82% ($5,689.73)
-  - Run 1: 22 Symbols, 14 Days (2026-09-30 to 2026-10-14) | Benchmark: -0.37% (-$22.03)
+  - Run 1: 22 Symbols, 14 Days (2026-09-30 to 2026-10-14) | Benchmark: +7.59% ($7,593.31)
 
-Usage:
-    .venv\\Scripts\\python scripts/run_standard_3_backtests.py
+Benchmark payloads are read from data/alphadesk.db by run id; a missing id
+aborts with a clear error naming the run. Costs default to the honest
+replay defaults (slippage 5.0 bps, commission $0.0035/share) when the
+saved payload omits them.
+
+Usage (any cwd; paths are anchored to the repo root):
+    .venv/bin/python scripts/run_standard_3_backtests.py
 """
 
 from __future__ import annotations
@@ -21,8 +26,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-# Add backend to path
-sys.path.insert(0, "backend")
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "backend"))
 
 from app.ai.model import SignalModel
 from app.backtest.engine import BacktestParams, run_backtest
@@ -77,14 +82,21 @@ BENCHMARK_RUNS = {
 }
 
 
-def load_exact_benchmark_payload(bench_id: str) -> dict:
-    conn = sqlite3.connect("file:data/alphadesk.db?mode=ro", uri=True)
+def load_exact_benchmark_payload(bench_id: str, name: str = "") -> dict:
+    db_path = ROOT / "data" / "alphadesk.db"
+    if not db_path.exists():
+        raise SystemExit(f"ERROR: benchmark database not found: {db_path}")
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     c = conn.cursor()
     c.execute("SELECT payload FROM backtest_runs WHERE id = ?", (bench_id,))
     row = c.fetchone()
     conn.close()
     if not row or not row[0]:
-        raise ValueError(f"Could not find payload for benchmark {bench_id}")
+        raise SystemExit(
+            f"ERROR: benchmark run id {bench_id} ({name or 'unnamed'}) not found in "
+            f"{db_path} backtest_runs -- restore the DB snapshot containing the "
+            "standard-3 benchmark runs before re-running."
+        )
     data = json.loads(row[0])
     return data.get("params", {})
 
@@ -92,7 +104,7 @@ def load_exact_benchmark_payload(bench_id: str) -> dict:
 async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: SignalModel, db: Database) -> dict:
     print("\n" + "=" * 80)
     print(f"EXECUTING: {name}")
-    payload = load_exact_benchmark_payload(info["id"])
+    payload = load_exact_benchmark_payload(info["id"], name)
 
     symbols = payload["symbols"]
     start_dt = datetime.fromisoformat(payload["start"].replace("Z", "+00:00"))
@@ -136,8 +148,8 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
         starting_cash=payload.get("starting_cash", 100_000.0),
         # [MODIFIED 2026-12-09]: Reuse saved execution costs when present.
         # Older runs omitted some costs and used the replay defaults.
-        slippage_bps=payload.get("slippage_bps", 2.0),
-        commission_per_share=payload.get("commission_per_share", 0.0),
+        slippage_bps=payload.get("slippage_bps", 5.0),
+        commission_per_share=payload.get("commission_per_share", 0.0035),
         risk=risk_config,
         strategies=strategies_dict,
         disable_scanner=payload.get("disable_scanner", True),
@@ -166,7 +178,8 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
     db.save_backtest(res.id, res.created_at, summary, payload_dump)
 
     print(f"\n--> {name} FINISHED in {elapsed:.1f}s | Run ID: {res.id}")
-    print(f"    Return %:       {m.get('total_return_pct'):+.2f}% (Profit: ${pnl:+,.2f})")
+    ret = m.get("total_return_pct") or 0.0
+    print(f"    Return %:       {ret:+.2f}% (Profit: ${pnl:+,.2f})")
     print(f"    Trades:         {m.get('total_trades')} (Win Rate: {m.get('win_rate')}%)")
     print(f"    Profit Factor:  {m.get('profit_factor')}")
     print(f"    Max Drawdown:   {m.get('max_drawdown_pct')}%")
@@ -192,10 +205,10 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
 async def main() -> None:
     s = get_settings()
     provider = make_provider(s.resolve_data_provider("paper"), s)
-    dm = DataManager(provider, Path("data/bars_cache.db"))
+    dm = DataManager(provider, ROOT / "data" / "bars_cache.db")
     dm.offline = True
-    model = SignalModel(Path("data/models"))
-    db = Database(Path("data/alphadesk.db"))
+    model = SignalModel(ROOT / "data" / "models")
+    db = Database(ROOT / "data" / "alphadesk.db")
 
     # The 3 standard backtests (skipping 90-day per instructions)
     order = [
@@ -224,13 +237,15 @@ async def main() -> None:
     for r in results:
         b = r["benchmark"]
         delta_p = r["profit"] - b["benchmark_profit"]
-        delta_r = r["return_pct"] - b["benchmark_return"]
+        delta_r = (r["return_pct"] or 0.0) - b["benchmark_return"]
         print(
-            f"{r['name']:<28} | {r['trades']:<7} | {r['win_rate']:<7.1f}% | {r['return_pct']:<+8.2f}% | ${r['profit']:<+11.2f} | {r['profit_factor']:<5.2f} | {r['max_drawdown']:<6.2f}% | ${delta_p:+,.2f} ({delta_r:+.2f}%)"
+            f"{r['name']:<28} | {r['trades'] or 0:<7} | {r['win_rate'] or 0:<7.1f}% | {r['return_pct'] or 0:<+8.2f}% | ${r['profit']:<+11.2f} | {(r['profit_factor'] if r['profit_factor'] is not None else float('nan')):<5.2f} | {r['max_drawdown'] or 0:<6.2f}% | ${delta_p:+,.2f} ({delta_r:+.2f}%)"
         )
     print("=" * 105)
 
-    output_summary_path = "scratch/standard_3_backtests_results.json"
+    scratch = ROOT / "scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    output_summary_path = scratch / "standard_3_backtests_results.json"
     with open(output_summary_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\nDetailed results saved to {output_summary_path}")

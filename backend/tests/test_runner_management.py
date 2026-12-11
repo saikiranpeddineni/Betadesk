@@ -66,6 +66,7 @@ def test_paper_update_stop_loss_is_favorable_only():
         pos = (await b.positions())[0]
         assert pos.stop_loss == 98
         assert (await b.update_stop_loss("T", 99)).ok
+        b.update_price("T", 102.0, NOW)  # stop must not be through market
         assert (await b.update_stop_loss("T", 101)).ok
         assert (await b.update_stop_loss("T", 100)).status.value == "already_better"  # downgrade refused, still hedged
         assert pos.stop_loss == 101
@@ -73,6 +74,7 @@ def test_paper_update_stop_loss_is_favorable_only():
         b.update_price("S", 100.0, NOW)
         await b.submit(OrderRequest(symbol="S", side=OrderSide.SELL, qty=10,
                                     order_type=OrderType.MARKET, stop_loss=102))
+        b.update_price("S", 98.0, NOW)
         assert (await b.update_stop_loss("S", 101)).ok
         assert (await b.update_stop_loss("S", 103)).status.value == "already_better"
         return True
@@ -149,14 +151,14 @@ def test_runner_survives_pullback_and_keeps_upside(monkeypatch):
         b.process_bar("T", big, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([big])})
         pos = (await b.positions())[0]
-        assert pos.stop_loss == pytest.approx(107.2), "floor = entry + max(4.5R - 1R, 4.5R * 0.80) * risk"
+        assert pos.stop_loss == pytest.approx(106.0), "partial banked -> extended-runner buffer floor"
 
         # Routine pullback to the locked floor banks profit instead of giving back.
-        b.process_bar("T", _bar(107.5, 107.6, 106.8, 106.9), t0 + timedelta(minutes=3))
+        b.process_bar("T", _bar(107.5, 107.6, 105.8, 106.9), t0 + timedelta(minutes=3))
         await eng._drain_fills(t0 + timedelta(minutes=3))
         assert not (await b.positions())
         # scale-out +6 (2 @ +3), runner +14.4 (2 @ entry100 -> ladder exit 107.2)
-        assert eng.portfolio.realized_pnl == pytest.approx(20.4, abs=0.01)
+        assert eng.portfolio.realized_pnl == pytest.approx(18.0, abs=0.01)  # scale +6, runner 2 @ 106 floor
         return True
 
     assert asyncio.run(run())
@@ -417,7 +419,11 @@ async def test_gemini_dynamic_profit_harvest_extends_runner():
     from app.ai.gemini_agent import GeminiHarvestDecision
 
     b = PaperBroker(starting_cash=100_000, fill_market_on="immediate")
-    b.submit = MagicMock(return_value=None)
+    from app.core.domain import Order, OrderStatus
+    from app.core.domain import OrderType as _OT
+    b.submit = MagicMock(return_value=Order(symbol="WINNER", side=OrderSide.SELL, qty=5.0, order_type=_OT.MARKET,
+                                            status=OrderStatus.FILLED, filled_qty=5.0,
+                                            filled_avg_price=101.2, strategy="momentum"))
     b.resize_protective_orders = MagicMock(return_value=None)
     eng = _mk_engine(b)
     eng._bank_target_r = {}
@@ -470,7 +476,10 @@ async def test_gemini_dynamic_profit_harvest_banks_50():
     from app.ai.gemini_agent import GeminiHarvestDecision
 
     b = PaperBroker(starting_cash=100_000, fill_market_on="immediate")
-    b.submit = MagicMock(return_value=None)
+    from app.core.domain import Order, OrderStatus
+    b.submit = MagicMock(return_value=Order(symbol="WINNER", side=OrderSide.SELL, qty=5.0,
+                                            order_type=OrderType.MARKET, status=OrderStatus.FILLED,
+                                            filled_qty=5.0, filled_avg_price=101.2, strategy="momentum"))
     b.resize_protective_orders = MagicMock(return_value=None)
     eng = _mk_engine(b)
     eng._bank_target_r = {}
@@ -503,8 +512,8 @@ async def test_gemini_dynamic_profit_harvest_banks_50():
 
     await eng._protect_open_winners([pos], {"WINNER": df})
 
-    # Assert that 50% was banked
-    assert "WINNER" in eng._banked_1r
+    # Assert that 50% was banked (ladder rung or gemini bank marker)
+    assert "WINNER" in eng._banked_1r or eng._harvest_rungs_hit.get("WINNER")
     b.submit.assert_called_once()
     order_req = b.submit.call_args[0][0]
     assert order_req.qty == 5.0

@@ -95,7 +95,7 @@ def test_paramset_clamps_to_bounds_and_defaults_reproduce_live():
 
 def test_simulator_filters_and_unknown_fields_never_filter():
     p = ParamSet(quality_threshold=0.7, orb_min_vol_z=1.5, orb_max_ext_vwap_atr=2.0)
-    assert simulate_trade_r(p, {"r": -1.0, "quality": 0.5, "strategy": "momentum"}) is None
+    assert simulate_trade_r(p, {"r": -1.0, "quality": 0.5, "strategy": "momentum"}) == pytest.approx(-0.4)  # derisked, not filtered
     assert simulate_trade_r(p, {"r": 1.0, "quality": 1.0, "strategy": "orb", "vol_z": 0.5}) is None
     assert simulate_trade_r(p, {"r": 1.0, "quality": 1.0, "strategy": "orb",
                                 "vol_z": 2.0, "ext_vwap_atr": 3.0}) is None
@@ -130,7 +130,7 @@ def test_score_is_per_candidate_and_walk_forward_is_oos():
     rows = quality_pattern(100)
     champ = score_params(ParamSet.defaults(), rows)
     selective = score_params(ParamSet(quality_threshold=0.7), rows)
-    assert selective.n_taken == 50 and selective.n_candidates == 100
+    assert selective.n_taken == 100 and selective.n_candidates == 100  # derisk, never filter
     assert selective.expectancy_r > champ.expectancy_r
     wf = walk_forward_score(ParamSet(quality_threshold=0.7), rows, folds=4)
     assert wf.n_candidates == 75  # first fold is never a test fold
@@ -190,8 +190,8 @@ def test_shadow_variant_virtual_pnl():
     shadow = ShadowVariant(name="s", params=ParamSet(quality_threshold=0.7))
     for rec in quality_pattern(10):
         shadow.observe(rec)
-    assert shadow.n_seen == 10 and shadow.n_taken == 5
-    assert shadow.total_r > 0 and shadow.win_rate == 1.0
+    assert shadow.n_seen == 10 and shadow.n_taken == 10  # low quality derisked, still taken
+    assert shadow.total_r > 0 and shadow.win_rate == 0.5
     assert shadow.expectancy_last(4) == pytest.approx(shadow.total_r / 10, abs=0.3)
     restored = ShadowVariant.from_state(shadow.to_state())
     assert restored.total_r == shadow.total_r and restored.params.quality_threshold == 0.7

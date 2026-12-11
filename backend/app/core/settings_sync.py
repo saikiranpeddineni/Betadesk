@@ -45,9 +45,38 @@ def get_preset_path() -> Path:
     return DEFAULT_PRESET_FILE
 
 
+def _canonical(payload: dict[str, Any]) -> dict[str, Any]:
+    """Canonical form for hashing, so equivalent configs hash equal.
+
+    - risk_config is expanded through RiskConfig: the preset file may be
+      sparse while a UI edit saves the full model_dump() to the DB; raw
+      hashing made those differ, so every restart re-imported the preset
+      and silently reverted UI edits.
+    - gemini_settings.has_key is a derived display flag (routes inject
+      it), not configuration; it must not change the hash.
+    - pinned_symbols order/case/duplicates are not meaningful.
+    Invalid risk_config falls back to the raw dict (validate_preset
+    reports it separately; hashing must not crash).
+    """
+    out: dict[str, Any] = {}
+    for key in _HASH_KEYS:
+        val = payload.get(key)
+        if key == "risk_config" and isinstance(val, dict):
+            try:
+                from app.config import RiskConfig
+                val = RiskConfig(**val).model_dump(mode="json")
+            except Exception:  # noqa: BLE001 - invalid: hash raw, validation flags it
+                pass
+        elif key == "gemini_settings" and isinstance(val, dict):
+            val = {k: v for k, v in val.items() if k != "has_key"}
+        elif key == "pinned_symbols" and isinstance(val, list):
+            val = sorted({str(x).strip().upper() for x in val if str(x).strip()})
+        out[key] = val
+    return out
+
+
 def preset_hash(payload: dict[str, Any]) -> str:
-    canonical = json.dumps(
-        {k: payload.get(k) for k in _HASH_KEYS}, sort_keys=True, default=str)
+    canonical = json.dumps(_canonical(payload), sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
@@ -116,8 +145,10 @@ def export_active_preset(db: Database, mode: str, path: Path | None = None) -> d
         return {}
     errors = validate_preset(payload)
     if errors:
+        # Explicit failure: returning the payload made callers believe the
+        # preset was written. {} + exported=False cannot be mistaken.
         applog.error("settings_sync", f"refusing to export invalid preset: {errors}")
-        return payload
+        return {"exported": False, "errors": errors}
     target_path = path or get_preset_path()
     if target_path.exists():
         try:
@@ -174,7 +205,9 @@ def import_active_preset(db: Database, mode: str, path: Path | None = None,
                                         "re-export to stamp it")
 
     for key in ("risk_config", "strategies", "pinned_symbols", "gemini_settings"):
-        if data.get(key):
+        # Write empty values too: clearing pinned_symbols/strategies in
+        # the preset must clear them in the DB, not leave stale rows.
+        if key in data and data[key] is not None:
             db.set_setting(key, data[key], mode=mode)
     db.set_setting("preset_hash", actual, mode=mode)
     applog.info("settings_sync", f"Imported active preset from {target_path} into "
@@ -203,27 +236,36 @@ def seed_or_sync_settings(db: Database, mode: str) -> None:
         import_active_preset(db, mode, preset_file)
         return
     try:
-        _data = json.loads(preset_file.read_text(encoding="utf-8"))
-    except Exception:
-        _data = {}
-    _missing = [k for k in ("strategies", "pinned_symbols", "gemini_settings")
-                if _data.get(k) and not db.get_setting(k, mode=mode)]
-    if _missing:
-        for _k in _missing:
-            db.set_setting(_k, _data[_k], mode=mode)
-        applog.warning("settings_sync", f"partial DB: imported missing {_missing} from preset")
-    try:
         data = json.loads(preset_file.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         applog.error("settings_sync", f"unreadable preset {preset_file}: {exc}")
         return
+    # Validate BEFORE any seed write: a corrupt preset must change nothing.
+    _errors = validate_preset(data)
+    if _errors:
+        applog.error("settings_sync",
+                     f"preset validation failed, nothing seeded: {_errors}")
+        return
+    if data.get("mode") and data["mode"] != mode:
+        applog.error("settings_sync",
+                     f"preset mode {data['mode']!r} != engine mode {mode!r}; "
+                     "refusing seed")
+        return
+    _missing = [k for k in ("strategies", "pinned_symbols", "gemini_settings")
+                if k in data and data[k] is not None
+                and db.get_setting(k, mode=mode) is None]
+    if _missing:
+        for _k in _missing:
+            db.set_setting(_k, data[_k], mode=mode)
+        applog.warning("settings_sync", f"partial DB: imported missing {_missing} from preset")
     file_hash = preset_hash(data)
     db_hash = preset_hash(_db_payload(db, mode))
     if file_hash == db_hash:
         return
-    preset_risk = data.get("risk_config") or {}
-    diff = sorted(k for k in set(preset_risk) | set(existing_risk or {})
-                  if preset_risk.get(k) != (existing_risk or {}).get(k))
+    preset_risk = _canonical(data).get("risk_config") or {}
+    db_risk = _canonical(_db_payload(db, mode)).get("risk_config") or {}
+    diff = sorted(k for k in set(preset_risk) | set(db_risk)
+                  if preset_risk.get(k) != db_risk.get(k))
     _env = os.environ.get("AUTO_SYNC_SETTINGS_FROM_PRESET")
     # Preset wins by default for paper; explicit false/0/no opts out.
     auto_sync = (_env.lower() in ("true", "1", "yes")) if _env is not None else (mode == "paper")

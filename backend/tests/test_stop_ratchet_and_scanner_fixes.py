@@ -390,12 +390,13 @@ def test_rsi2_reversion_anti_micro_slicing():
     bars["rsi2"] = 85.0  # Above 80 exit
     bars["atr14"] = 1.0
     bars["ema50"] = 98.0
+    bars.loc[bars.index[-1], "close"] = 100.0  # 2R profit vs 94 stop: clears 1.75R gate
 
     from datetime import UTC, datetime
     from app.core.domain import Regime
 
     # Default scale_out_half is False: must emit full EXIT
-    pos = Position(symbol="AAPL", qty=66, avg_entry_price=96.0, market_price=100.0, strategy="rsi2_reversion")
+    pos = Position(symbol="AAPL", qty=66, avg_entry_price=96.0, market_price=100.0, stop_loss=94.0, strategy="rsi2_reversion")
     sctx = StrategyContext(
         position=pos,
         equity=100_000.0,

@@ -40,15 +40,6 @@ MIN_COMPOSITE_SCORE = 0.15
 # =============================================================================
 
 
-def _regime_weights() -> dict[str, dict[Regime, float]]:
-    """Build the regime-weight table from strategy class declarations.
-
-    Falls back to uniform 1.0 for any strategy not in the registry.
-    This replaces the old hardcoded REGIME_WEIGHTS dict.
-    """
-    return {name: cls.regime_weights for name, cls in REGISTRY.items()}
-
-
 class SignalPipeline:
     # =============================================================================
     # [MODIFIED 2026-10-12]: Calibrate Pipeline Default ML Threshold to 0.48
@@ -91,9 +82,21 @@ class SignalPipeline:
         return max(self.ml_threshold, per_strategy)
 
     @staticmethod
-    def _volatile_derisk(strategy: str, regime: Regime) -> float:
-        cls = REGISTRY.get(strategy)
-        if regime == Regime.VOLATILE and cls is not None and cls.default_params.get("skip_volatile_regime"):
+    def _volatile_derisk(strategy: str, regime: Regime,
+                         params: dict | None = None) -> float:
+        """Volatile-regime derisk from the strategy INSTANCE params.
+
+        Reading class default_params ignored preset/DB overrides (e.g. a
+        preset turning skip_volatile_regime off still derisked). Callers
+        pass instance params via process(strategies=...); the class-default
+        fallback only applies when no instance was supplied.
+        """
+        if regime != Regime.VOLATILE:
+            return 1.0
+        if params is None:
+            cls = REGISTRY.get(strategy)
+            params = cls.default_params if cls is not None else {}
+        if params.get("skip_volatile_regime"):
             return 0.60  # was a hard skip; now a derisk
         return 1.0
     def process(
@@ -103,12 +106,27 @@ class SignalPipeline:
         signals: list[Signal],
         regime: Regime,
         features: pd.Series | None = None,
+        strategies=None,
     ) -> tuple[list[Signal], list[tuple[Signal, str]]]:
         """Returns (accepted, rejected_with_reason).
 
         `features` may be precomputed (backtests) to avoid recomputation;
-        when None it is derived from the frame tail.
+        when None it is derived from the frame tail. `strategies` carries
+        the live strategy instances (iterable of Strategy, or {name:
+        Strategy|params-dict}) so per-instance params -- not class
+        defaults -- drive param-dependent derisks. Engine call sites
+        should pass strategies=self.strategies.
         """
+        instance_params: dict[str, dict] = {}
+        if strategies:
+            items = strategies.items() if isinstance(strategies, dict) else (
+                (getattr(s, "name", None), s) for s in strategies)
+            for _name, _obj in items:
+                if _name is None:
+                    continue
+                _params = _obj if isinstance(_obj, dict) else getattr(_obj, "params", None)
+                if isinstance(_params, dict):
+                    instance_params[str(_name)] = _params
         if not signals:
             return [], []
 
@@ -184,7 +202,8 @@ class SignalPipeline:
             threshold = self._effective_threshold(sig.strategy)
             # ML + composite fold into a floored dynamic size multiplier
             # instead of rejecting (both directions, missing features too).
-            derisk = self._volatile_derisk(sig.strategy, regime)
+            derisk = self._volatile_derisk(
+                sig.strategy, regime, instance_params.get(sig.strategy))
             if features is None and sig.confidence < 0.65:
                 derisk = min(derisk, 0.50)  # warmup uncalibrated ML
             if threshold > 0.0 and ml < threshold:

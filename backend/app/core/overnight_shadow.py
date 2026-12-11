@@ -16,17 +16,26 @@ ever holds a real position overnight.
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from datetime import datetime
 
 
+def _fin(value, default=0.0):
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
 def _cur_r(pos) -> tuple[float, float]:
     """(current R, risk per share) with sane fallbacks."""
-    entry = float(pos.avg_entry_price or 0.0)
-    px = float(pos.market_price or 0.0)
-    risk = float(getattr(pos, "initial_risk", None) or 0.0)
+    entry = _fin(getattr(pos, "avg_entry_price", None))
+    px = _fin(getattr(pos, "market_price", None))
+    risk = _fin(getattr(pos, "initial_risk", None))
     if risk <= 0 and getattr(pos, "stop_loss", None):
-        risk = abs(entry - float(pos.stop_loss))
+        risk = abs(entry - _fin(pos.stop_loss))
     if risk <= 0:
         risk = abs(entry) * 0.01
     if entry <= 0 or px <= 0 or risk <= 0:
@@ -39,10 +48,26 @@ class OvernightShadowTracker:
     """Virtual overnight outcomes for EOD-flattened strong winners."""
 
     def __init__(self, min_cur_r: float = 1.0, max_candidates: int = 500) -> None:
-        self.min_cur_r = float(min_cur_r)
-        self.max_candidates = int(max_candidates)
+        self.min_cur_r = _fin(min_cur_r, 1.0)
+        try:
+            self.max_candidates = max(0, int(max_candidates))
+        except (TypeError, ValueError):
+            self.max_candidates = 500
         self.candidates: list[dict] = []
         self.resolved: deque[dict] = deque(maxlen=1000)
+        # Eviction drops oldest (often unscored) rows first, biasing the
+        # scored sample toward recent sessions; count it so summary
+        # consumers can see the censoring instead of trusting avg R.
+        self.evicted_count = 0
+        self.evicted_unscored = 0
+
+    def _trim(self) -> None:
+        overflow = len(self.candidates) - self.max_candidates
+        if overflow > 0:
+            dropped = self.candidates[:overflow]
+            self.evicted_count += len(dropped)
+            self.evicted_unscored += sum(1 for c in dropped if c.get("next_open_r") is None)
+            self.candidates = self.candidates[overflow:] if self.max_candidates else []
 
     def record_eod(self, positions, session, now: datetime | None = None,
                    peak_r_by_symbol: dict | None = None) -> list[dict]:
@@ -52,22 +77,24 @@ class OvernightShadowTracker:
         seen |= {(c["session"], c["symbol"]) for c in self.resolved}
         out = []
         for pos in positions or []:
-            if not pos.qty:
+            qty = _fin(getattr(pos, "qty", None))
+            if not qty or not getattr(pos, "symbol", None):
                 continue
-            symbol = pos.symbol.upper()
+            symbol = str(pos.symbol).upper()
             if (session_s, symbol) in seen:
                 continue
             cur_r, risk = _cur_r(pos)
-            peak_r = float((peak_r_by_symbol or {}).get(symbol, cur_r) or cur_r)
-            if cur_r < self.min_cur_r:
+            peak_r = _fin((peak_r_by_symbol or {}).get(symbol), cur_r)
+            if not math.isfinite(cur_r) or cur_r < self.min_cur_r or risk <= 0:
                 continue
+            seen.add((session_s, symbol))  # dup symbol within one EOD call
             row = {
                 "session": session_s, "symbol": symbol,
                 "strategy": getattr(pos, "strategy", "manual") or "manual",
-                "side": "long" if pos.qty > 0 else "short",
-                "qty": abs(float(pos.qty)),
-                "entry_price": float(pos.avg_entry_price),
-                "eod_price": float(pos.market_price),
+                "side": "long" if qty > 0 else "short",
+                "qty": abs(qty),
+                "entry_price": _fin(pos.avg_entry_price),
+                "eod_price": _fin(pos.market_price),
                 "risk_per_share": risk,
                 "cur_r": round(cur_r, 3), "peak_r": round(peak_r, 3),
                 "recorded_at": now.isoformat() if now else None,
@@ -78,9 +105,10 @@ class OvernightShadowTracker:
             }
             self.candidates.append(row)
             out.append(row)
-        if len(self.candidates) > self.max_candidates:
-            self.candidates = self.candidates[-self.max_candidates:]
-        return out
+        self._trim()  # max_candidates=0 keeps none ([-0:] kept ALL before)
+        if self.max_candidates == 0:
+            return []
+        return [r for r in out if r in self.candidates]
 
     def observe(self, symbol: str, price: float, session,
                 now: datetime | None = None) -> list[dict]:
@@ -91,15 +119,20 @@ class OvernightShadowTracker:
         EOD flatten price, so positive means holding would have beaten
         flattening).
         """
-        if not price or price <= 0:
+        price = _fin(price)
+        if price <= 0:
             return []
         session_s = str(session)
         out = []
         for c in self.candidates:
             if c["symbol"] != symbol.upper() or c["session"] >= session_s:
                 continue
+            if _fin(c.get("risk_per_share")) <= 0 or _fin(c.get("eod_price")) <= 0:
+                continue
             direction = 1.0 if c["side"] == "long" else -1.0
-            inc_r = direction * (float(price) - c["eod_price"]) / c["risk_per_share"]
+            inc_r = direction * (price - c["eod_price"]) / c["risk_per_share"]
+            if not math.isfinite(inc_r):
+                continue
             if c["next_open_price"] is None:
                 c["next_open_price"] = float(price)
                 c["next_open_r"] = round(inc_r, 3)
@@ -129,13 +162,16 @@ class OvernightShadowTracker:
         rows = list(self.resolved) + [c for c in self.candidates
                                       if c["next_open_r"] is not None]
         def _avg(key, subset):
-            vals = [r[key] for r in subset if r.get(key) is not None]
+            vals = [r[key] for r in subset
+                    if r.get(key) is not None and math.isfinite(_fin(r[key], float("nan")))]
             return round(sum(vals) / len(vals), 3) if vals else None
         by: dict[str, list[dict]] = {}
         for r in rows:
             by.setdefault(r["strategy"], []).append(r)
         return {
             "open_candidates": len(self.candidates),
+            "evicted_count": self.evicted_count,
+            "evicted_unscored": self.evicted_unscored,
             "scored": len(rows),
             "avg_next_open_r": _avg("next_open_r", rows),
             "avg_next_day_r": _avg("next_day_r", rows),
@@ -151,15 +187,38 @@ class OvernightShadowTracker:
 
     def to_state(self) -> dict:
         return {"candidates": list(self.candidates),
-                "resolved": list(self.resolved)}
+                "resolved": list(self.resolved),
+                "evicted_count": self.evicted_count,
+                "evicted_unscored": self.evicted_unscored}
+
+    @staticmethod
+    def _valid_row(c) -> bool:
+        if not isinstance(c, dict):
+            return False
+        if not c.get("session") or not c.get("symbol"):
+            return False
+        if c.get("side") not in ("long", "short"):
+            return False
+        if _fin(c.get("risk_per_share")) <= 0 or _fin(c.get("eod_price")) <= 0:
+            return False
+        if _fin(c.get("entry_price")) <= 0 or _fin(c.get("qty")) <= 0:
+            return False
+        for k in ("cur_r", "peak_r", "next_open_r", "next_day_r",
+                  "overnight_mfe_r", "overnight_mae_r"):
+            if c.get(k) is not None and not math.isfinite(_fin(c[k], float("nan"))):
+                return False
+        return True
 
     def load_state(self, data) -> None:
         if not isinstance(data, dict):
             return
         cands = data.get("candidates")
         if isinstance(cands, list):
-            self.candidates = [c for c in cands if isinstance(c, dict)][-self.max_candidates:]
+            rows = [dict(c) for c in cands if self._valid_row(c)]
+            self.candidates = rows[-self.max_candidates:] if self.max_candidates else []
         resolved = data.get("resolved")
         if isinstance(resolved, list):
             self.resolved = deque(
-                (c for c in resolved if isinstance(c, dict)), maxlen=1000)
+                (dict(c) for c in resolved if self._valid_row(c)), maxlen=1000)
+        self.evicted_count = max(0, int(_fin(data.get("evicted_count"))))
+        self.evicted_unscored = max(0, int(_fin(data.get("evicted_unscored"))))

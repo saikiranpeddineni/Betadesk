@@ -11,7 +11,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import String, Text, create_engine, event, select
+from sqlalchemy import String, Text, create_engine, event, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from app.core.domain import Order, TradeRecord
@@ -19,6 +19,44 @@ from app.core.domain import Order, TradeRecord
 
 class Base(DeclarativeBase):
     pass
+
+
+def _utc_naive(ts: datetime) -> datetime:
+    """Normalize to naive UTC for SQLite storage (naive input = UTC)."""
+    if ts.tzinfo is None:
+        return ts
+    return ts.astimezone(UTC).replace(tzinfo=None)
+
+
+def _utc_aware(ts: datetime) -> datetime:
+    return ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+
+
+def _assert_json_types(value, path: str = "value") -> None:  # noqa: ANN001
+    """Reject values json would silently coerce (datetime/set/tuple/...)."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return
+    if isinstance(value, list):
+        for i, v in enumerate(value):
+            _assert_json_types(v, f"{path}[{i}]")
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"set_setting {path}: dict keys must be str, got {type(k).__name__}")
+            _assert_json_types(v, f"{path}.{k}")
+        return
+    raise TypeError(
+        f"set_setting {path}: {type(value).__name__} is not JSON-type-preserving; "
+        "convert explicitly (e.g. isoformat/list) before storing")
+
+
+def _loads_dict(payload) -> dict | None:  # noqa: ANN001
+    try:
+        data = json.loads(payload)
+    except Exception:  # noqa: BLE001
+        return None
+    return data if isinstance(data, dict) else None
 
 
 # =============================================================================
@@ -129,6 +167,22 @@ class Database:
             cursor.close()
 
         Base.metadata.create_all(self.engine)
+        # Index migration for pre-existing DBs (create_all never alters).
+        with self.engine.begin() as conn:
+            for stmt in (
+                "CREATE INDEX IF NOT EXISTS ix_orders_ts ON orders (ts)",
+                "CREATE INDEX IF NOT EXISTS ix_orders_mode ON orders (mode)",
+                "CREATE INDEX IF NOT EXISTS ix_trades_exit_at ON trades (exit_at)",
+                "CREATE INDEX IF NOT EXISTS ix_trades_symbol ON trades (symbol)",
+                "CREATE INDEX IF NOT EXISTS ix_trades_mode ON trades (mode)",
+                "CREATE INDEX IF NOT EXISTS ix_equity_snapshots_ts ON equity_snapshots (ts)",
+                "CREATE INDEX IF NOT EXISTS ix_equity_snapshots_mode ON equity_snapshots (mode)",
+                "CREATE INDEX IF NOT EXISTS ix_backtest_runs_created_at ON backtest_runs (created_at)",
+            ):
+                try:
+                    conn.execute(text(stmt))
+                except Exception:  # noqa: BLE001 - legacy schema variant; non-fatal
+                    pass
 # =============================================================================
 
     def _session(self) -> Session:
@@ -141,9 +195,11 @@ class Database:
             row = s.get(OrderRow, order.id)
             payload = order.model_dump_json()
             if row is None:
-                s.add(OrderRow(id=order.id, ts=order.submitted_at, mode=mode, payload=payload))
+                s.add(OrderRow(id=order.id, ts=_utc_naive(order.submitted_at), mode=mode, payload=payload))
             else:
                 row.payload = payload
+                row.mode = mode
+                row.ts = _utc_naive(order.submitted_at)
             s.commit()
 
     def get_order_by_id(self, order_id: str, mode: str) -> Order | None:
@@ -152,18 +208,18 @@ class Database:
             row = s.get(OrderRow, order_id)
             if row is None or row.mode != mode:
                 return None
-            return Order.model_validate_json(row.payload)
+            try:
+                return Order.model_validate_json(row.payload)
+            except Exception:  # noqa: BLE001 - corrupt row must not crash restore
+                return None
 
     def get_last_strategy(self, symbol: str, mode: str) -> str:
         with self._session() as s:
             stmt = select(OrderRow).where(OrderRow.mode == mode).order_by(OrderRow.ts.desc()).limit(100)
             for row in s.scalars(stmt):
-                try:
-                    payload = json.loads(row.payload)
-                    if payload.get("symbol") == symbol:
-                        return payload.get("strategy", "alpaca")
-                except Exception:
-                    continue
+                payload = _loads_dict(row.payload)
+                if payload and payload.get("symbol") == symbol:
+                    return payload.get("strategy", "alpaca")
         return "alpaca"
 
     def save_trade(self, trade: TradeRecord, mode: str) -> None:
@@ -171,7 +227,7 @@ class Database:
             s.merge(
                 TradeRow(
                     id=trade.id,
-                    exit_at=trade.exit_at,
+                    exit_at=_utc_naive(trade.exit_at),
                     symbol=trade.symbol,
                     pnl=trade.pnl,
                     mode=mode,
@@ -185,18 +241,18 @@ class Database:
             stmt = select(TradeRow).order_by(TradeRow.exit_at.desc()).limit(limit)
             if mode:
                 stmt = stmt.where(TradeRow.mode == mode)
-            return [json.loads(r.payload) for r in s.scalars(stmt)]
+            return [d for r in s.scalars(stmt) if (d := _loads_dict(r.payload)) is not None]
 
     def recent_orders(self, mode: str | None = None, limit: int = 200) -> list[dict]:
         with self._session() as s:
             stmt = select(OrderRow).order_by(OrderRow.ts.desc()).limit(limit)
             if mode:
                 stmt = stmt.where(OrderRow.mode == mode)
-            return [json.loads(r.payload) for r in s.scalars(stmt)]
+            return [d for r in s.scalars(stmt) if (d := _loads_dict(r.payload)) is not None]
 
     def save_equity(self, equity: float, cash: float, mode: str, ts: datetime | None = None) -> None:
         with self._session() as s:
-            s.add(EquityRow(ts=ts or datetime.now(UTC), mode=mode, equity=equity, cash=cash))
+            s.add(EquityRow(ts=_utc_naive(ts or datetime.now(UTC)), mode=mode, equity=equity, cash=cash))
             s.commit()
 
     def equity_history(self, mode: str, limit: int = 2000) -> list[tuple[datetime, float]]:
@@ -208,7 +264,7 @@ class Database:
                 .limit(limit)
             )
             rows = list(s.scalars(stmt))
-        return [(r.ts.replace(tzinfo=UTC), r.equity) for r in reversed(rows)]
+        return [(_utc_aware(r.ts), r.equity) for r in reversed(rows)]
 
     # ---- backtests ----
 
@@ -217,7 +273,7 @@ class Database:
             s.merge(
                 BacktestRow(
                     id=run_id,
-                    created_at=created_at,
+                    created_at=_utc_naive(created_at),
                     summary=json.dumps(summary, default=str),
                     payload=json.dumps(payload, default=str),
                 )
@@ -247,17 +303,14 @@ class Database:
             stmt = select(BacktestRow).order_by(BacktestRow.created_at.desc()).limit(limit)
             out: list[dict] = []
             for r in s.scalars(stmt):
-                try:
-                    summary_dict = json.loads(r.summary) if r.summary else {}
-                except Exception:
-                    summary_dict = {}
+                summary_dict = _loads_dict(r.summary) or {}
 
                 # Guarantee symbols is always a list of strings
                 symbols = summary_dict.get("symbols")
                 if not symbols:
                     try:
-                        p = json.loads(r.payload) if r.payload else {}
-                        params = p.get("params", {})
+                        p = _loads_dict(r.payload) or {}
+                        params = p.get("params", {}) if isinstance(p.get("params", {}), dict) else {}
                         raw_syms = params.get("symbols") or p.get("symbols") or []
                         symbols = list(raw_syms) if isinstance(raw_syms, (list, tuple, set)) else []
                         if not summary_dict.get("days"):
@@ -269,7 +322,9 @@ class Database:
                     symbols = [str(symbols)] if symbols else []
 
                 summary_dict["symbols"] = symbols
-                out.append({"id": r.id, "created_at": r.created_at.isoformat(), **summary_dict})
+                # Row identity wins over any id/created_at inside summary.
+                out.append({**summary_dict, "id": r.id,
+                            "created_at": _utc_aware(r.created_at).isoformat()})
             return out
     # =============================================================================
 
@@ -313,49 +368,29 @@ class Database:
     # ---- settings ----
 
     def get_setting(self, key: str, default=None, mode: str | None = None):  # noqa: ANN001, ANN201
-        """Read a setting. Mode-scoped keys fall back to the legacy bare key."""
+        """Read a setting. Mode-scoped keys fall back to the legacy bare key;
+        a corrupt scoped value also falls back to legacy, then default."""
         with self._session() as s:
             if mode:
                 row = s.get(SettingRow, f"{mode}:{key}")
                 if row:
-                    # =============================================================================
-                    # [MODIFIED 2026-10-14]: Safeguard Against Corrupt Setting JSON (Audit Finding 2.3)
-                    # ORIGINAL INTENT: Direct json.loads call on row.value.
-                    # REASON FOR CHANGE: Corrupt or truncated JSON in app_settings table crashed engine.start().
-                    # SAFE ROLLBACK: Original return preserved below as comment.
-                    # -----------------------------------------------------------------------------
-                    # [PREVIOUS CODE - PRESERVED]:
-                    # return json.loads(row.value)
-                    # -----------------------------------------------------------------------------
-                    # [NEW CODE]:
                     try:
                         return json.loads(row.value)
-                    except Exception:
-                        return default
-                    # =============================================================================
+                    except Exception:  # noqa: BLE001 - fall through to legacy
+                        pass
             row = s.get(SettingRow, key)
             if row:
-                # =============================================================================
-                # [MODIFIED 2026-10-14]: Safeguard Against Corrupt Setting JSON (Audit Finding 2.3)
-                # ORIGINAL INTENT: Direct json.loads call on row.value.
-                # REASON FOR CHANGE: Corrupt or truncated JSON in app_settings table crashed engine.start().
-                # SAFE ROLLBACK: Original return preserved below as comment.
-                # -----------------------------------------------------------------------------
-                # [PREVIOUS CODE - PRESERVED]:
-                # return json.loads(row.value) if row else default
-                # -----------------------------------------------------------------------------
-                # [NEW CODE]:
                 try:
                     return json.loads(row.value)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     return default
-                # =============================================================================
             return default
 
     def set_setting(self, key: str, value, mode: str | None = None) -> None:  # noqa: ANN001
+        _assert_json_types(value)
         with self._session() as s:
             k = f"{mode}:{key}" if mode else key
-            s.merge(SettingRow(key=k, value=json.dumps(value, default=str)))
+            s.merge(SettingRow(key=k, value=json.dumps(value)))
             s.commit()
 
     # =============================================================================
@@ -371,7 +406,7 @@ class Database:
         from datetime import timedelta
 
         from sqlalchemy import delete, text
-        cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+        cutoff = _utc_naive(datetime.now(UTC) - timedelta(days=retention_days))
         purged = {"orders": 0, "equity_snapshots": 0}
         with self._session() as s:
             res_orders = s.execute(delete(OrderRow).where(OrderRow.ts < cutoff))

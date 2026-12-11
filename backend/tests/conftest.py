@@ -71,3 +71,10 @@ def open_clock() -> MarketClock:
 @pytest.fixture
 def real_clock() -> MarketClock:
     return MarketClock(always_open=False)
+
+
+def pytest_collection_modifyitems(items):
+    """Mark the slow backtest replay suite so `addopts -m "not slow"` skips it."""
+    for item in items:
+        if item.path.name == "test_backtest.py":
+            item.add_marker(pytest.mark.slow)

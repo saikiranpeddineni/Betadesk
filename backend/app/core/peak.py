@@ -53,7 +53,13 @@ def estimate_peak(price: float, atr: float, bars: pd.DataFrame | None,
             if lows:
                 reach = min(reach, max(0.3 * atr, price - max(lows)))
     reach = max(0.3 * atr, min(reach, 1.5 * atr))
-    return round(price + reach, 2) if is_long else round(price - reach, 2)
+    if not math.isfinite(reach) or reach <= 0:
+        return None
+    out = round(price + reach, 2) if is_long else round(price - reach, 2)
+    # Rounding must not erase the target (tiny ATR) or cross zero.
+    if out <= 0 or (is_long and out <= price) or (not is_long and out >= price):
+        return None
+    return out
 
 
 def momentum_decay_score(bars: pd.DataFrame | None, is_long: bool) -> float:
@@ -63,14 +69,17 @@ def momentum_decay_score(bars: pd.DataFrame | None, is_long: bool) -> float:
     volume fade after climax, RSI extreme, VWAP extension mean-reversion
     pressure. Each contributes; no single signal forces an exit.
     """
+    # Missing/insufficient data is UNKNOWN, not healthy: 0.0 disabled every
+    # harvest/scratch guard. Neutral-high 0.5 lets giveback/scratch logic
+    # engage without forcing an exhaustion exit on absent evidence.
     if bars is None or len(bars) < 10 or not {"close", "high", "low"}.issubset(bars.columns):
-        return 0.0
+        return 0.5
     score = 0.0
     closes = pd.to_numeric(bars["close"], errors="coerce")
     highs = pd.to_numeric(bars["high"], errors="coerce")
     lows = pd.to_numeric(bars["low"], errors="coerce")
-    if closes.tail(10).isna().any():
-        return 0.0  # NaN closes make every decay comparison False = "healthy"
+    if closes.tail(10).isna().any() or highs.tail(10).isna().any() or lows.tail(10).isna().any():
+        return 0.5  # NaN bars make every decay comparison False = "healthy"
     # Structure: last 5-bar extreme vs prior 5-bar extreme
     if is_long and highs.iloc[-5:].max() < highs.iloc[-10:-5].max():
         score += 0.25
@@ -87,8 +96,8 @@ def momentum_decay_score(bars: pd.DataFrame | None, is_long: bool) -> float:
     # Volume fade after participation
     if "volume" in bars:
         vol = pd.to_numeric(bars["volume"], errors="coerce")
-        recent_vol = float(vol.iloc[-3:].mean())
-        prior_vol = float(vol.iloc[-10:-3].mean())
+        recent_vol = float(vol.iloc[-3:].mean()) if vol.iloc[-3:].notna().any() else float("nan")
+        prior_vol = float(vol.iloc[-10:-3].mean()) if vol.iloc[-10:-3].notna().any() else float("nan")
         if prior_vol > 0 and recent_vol < 0.6 * prior_vol:
             score += 0.2
     last = bars.iloc[-1]
@@ -96,7 +105,7 @@ def momentum_decay_score(bars: pd.DataFrame | None, is_long: bool) -> float:
     if (is_long and rsi >= 75) or (not is_long and rsi <= 25):
         score += 0.15
     vwap = _finite(last.get("vwap"))
-    atr = float(last.get("atr14", 0.0) or 0.0)
+    atr = _finite(last.get("atr14"))  # str/NaN atr14 must not crash/poison
     if vwap > 0 and atr > 0 and abs(float(closes.iloc[-1]) - vwap) > 2.5 * atr:
         score += 0.15
     return min(1.0, score)
@@ -107,7 +116,7 @@ def harvest_action(cur_r: float, peak_r: float, decay: float,
                    giveback_peak_r: float = 0.5, giveback_frac: float = 0.5,
                    decay_harvest: float = 0.75, decay_exit: float = 0.75,
                    scratch_minutes: float = 15.0, scratch_peak_r: float = 0.25,
-                   scratch_exit_r: float = -0.10) -> str | None:
+                   scratch_exit_r: float = -0.30) -> str | None:  # align ParamSet/engine
     """Decide peak-harvest action from R excursion + momentum decay.
 
     DB evidence: median capture ratio 0.42; 101 trades peaked >=0.5R and
@@ -118,7 +127,9 @@ def harvest_action(cur_r: float, peak_r: float, decay: float,
     or None (let it work). Never caps a healthy runner: decay must be
     high before any action fires.
     """
-    if not all(math.isfinite(v) for v in (cur_r, peak_r, decay, age_minutes)):
+    if not all(math.isfinite(v) for v in (
+            cur_r, peak_r, decay, age_minutes, giveback_peak_r, giveback_frac,
+            decay_harvest, decay_exit, scratch_minutes, scratch_peak_r, scratch_exit_r)):
         return None
     decay = max(0.0, min(1.0, decay))
     # Giveback guard: had a real peak, retraced most of it, momentum dying.

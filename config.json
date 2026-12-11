@@ -1,12 +1,13 @@
 {
-  "betadesk_url": "http://127.0.0.1:8788",
+  "betadesk_url": "http://127.0.0.1:8742",
   "betadesk_peak_url": "http://127.0.0.1:8789",
-  "host": "0.0.0.0",
+  "host": "127.0.0.1",
   "port": 8800,
   "market_start": "09:00",
   "market_end": "16:30",
   "poll_interval_open_sec": 15,
   "poll_interval_closed_sec": 60,
   "ntfy_server": "https://ntfy.sh",
-  "ntfy_topic": "pnl-hub-820109221f82"
+  "ntfy_topic": "",
+  "_comment": "ntfy_topic intentionally empty in git: set NTFY_TOPIC in the environment (or a local untracked override) -- a committed topic is a public subscription channel for P&L alerts."
 }

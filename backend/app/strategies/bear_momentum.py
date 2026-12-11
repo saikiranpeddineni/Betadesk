@@ -90,6 +90,9 @@ class BearMomentum(Strategy):
         self._targets.clear()
         self._scaled_out.clear()
         self._breakeven.clear()
+        self._pending_targets.clear()
+        self._target_state.clear()
+        self._entry_risk.clear()
 
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
@@ -127,7 +130,9 @@ class BearMomentum(Strategy):
         # Early exit management for an open momentum position
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
+                self._clear_flat_state(symbol)
                 return None
+            self._note_own_position(symbol)
 
             vwap_val = float(last.get("vwap", close))
 
@@ -147,8 +152,32 @@ class BearMomentum(Strategy):
                 )
 
             # Breakeven Stop Logic
-            if ctx.position.stop_loss:
-                risk = abs(ctx.position.avg_entry_price - ctx.position.stop_loss)
+            # reward_risk target: bank half at target, runner rides with
+            # breakeven protection (previously reward_risk/_targets/
+            # _scaled_out were defined but never wired).
+            _target = self._targets.get(symbol.upper()) or self._targets.get(symbol)
+            _today_be = df.index[-1].astimezone(ET).date()
+            if (_target and (symbol, _today_be) not in self._scaled_out
+                    and (symbol.upper(), _today_be) not in self._scaled_out
+                    and ((ctx.position.qty > 0 and close >= _target)
+                         or (ctx.position.qty < 0 and close <= _target))):
+                self._scaled_out.add((symbol, _today_be))
+                return Signal(
+                    symbol=symbol, action=SignalAction.SCALE_OUT_HALF,
+                    confidence=1.0, strategy=self.name,
+                    reason=f"Scaled out 50% at {float(p.get('reward_risk', 1.8)):.1f}R target",
+                    price=close,
+                )
+
+            # Breakeven arms at +1.5R of the INITIAL risk unit. The live
+            # stop_loss ratchets (trailing/breakeven), so deriving R from it
+            # shrinks the unit as the trade works and arms far too early.
+            _init_risk = self._entry_risk.get(symbol.upper()) or getattr(
+                ctx.position, "initial_risk", None)
+            if _init_risk is None and ctx.position.stop_loss:
+                _init_risk = abs(ctx.position.avg_entry_price - ctx.position.stop_loss)
+            if _init_risk:
+                risk = float(_init_risk)
                 today = df.index[-1].astimezone(ET).date()
                 if (symbol, today) not in self._breakeven:
                     if (ctx.position.qty > 0 and close >= ctx.position.avg_entry_price + 1.5 * risk) or \
@@ -272,6 +301,7 @@ class BearMomentum(Strategy):
         # SAFE ROLLBACK: Remove this check.
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        self._clear_flat_state(symbol)
         today = df.index[-1].tz_convert(ET).date()
         if not self._entry_allowed(ctx, symbol, today):
             return None
@@ -452,6 +482,9 @@ class BearMomentum(Strategy):
             # =============================================================================
 
             stop = close + p["atr_stop_mult"] * effective_atr
+            self._set_target(
+                symbol, close - float(p.get("reward_risk", 1.8)) * (stop - close),
+                risk=stop - close)
 
             trigger_reason = "EMA9<EMA20 cross" if crossed_down else "EMA9 rejection continuation"
             return Signal(

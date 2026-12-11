@@ -238,9 +238,9 @@ class TestOrbRegimeAndVolumeParity(unittest.TestCase):
         sig_chop = strat.on_bar(ctx_chop, "NVDA", df)
         assert sig_chop is not None, "Valid breakout in RANGE should generate signal"
         risk_chop = sig_chop.price - sig_chop.stop_loss
-        expected_chop_target = 1.2 * risk_chop  # R:R floor clamp lifts 0.75R chop scalp
+        expected_chop_target = 0.75 * risk_chop  # chop scalp target as designed (no clamp lift)
         actual_chop_target = strat._targets["NVDA"] - sig_chop.price
-        assert abs(actual_chop_target - expected_chop_target) < 1e-4, f"Expected 1.2R target {expected_chop_target}, got {actual_chop_target}"
+        assert abs(actual_chop_target - expected_chop_target) < 1e-4, f"Expected 0.75R target {expected_chop_target}, got {actual_chop_target}"
 
 
 class TestDynamicConvictionSizing(unittest.TestCase):

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { fmtDateTime } from "../format";
 import { useStore } from "../store";
@@ -38,14 +38,18 @@ export function BacktestModal(props: { onClose: () => void }) {
 
   const watchlist = status?.watchlist ?? [];
   const [symbols, setSymbols] = useState<string[]>(watchlist.slice(0, 3));
+  const symbolsTouched = useRef(false);
   const [rangeMode, setRangeMode] = useState<"days" | "dates">("days");
-  const [days, setDays] = useState(5);
+  const [days, setDays] = useState("5");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [mlGate, setMlGate] = useState(true);
-  const [cash, setCash] = useState(100000);
-  const [disableScanner, setDisableScanner] = useState(false);
+  const [cash, setCash] = useState("100000");
+  // Default scanner OFF, matching BacktestParams.disable_scanner=True;
+  // scanner-on replays load the whole candidate pool and run far slower.
+  const [disableScanner, setDisableScanner] = useState(true);
   const [running, setRunning] = useState(false);
+  const [loadingRun, setLoadingRun] = useState(false);
   const [result, setResult] = useState<BacktestResult | null>(null);
   
   const [activeTab, setActiveTab] = useState<"new" | "history">("new");
@@ -122,8 +126,19 @@ export function BacktestModal(props: { onClose: () => void }) {
   }, [activeTab]);
   // =============================================================================
 
+  // Status may arrive after mount (WS bootstrap); seed symbols then,
+  // unless the user already picked their own set.
+  useEffect(() => {
+    if (!symbolsTouched.current && symbols.length === 0 && watchlist.length > 0) {
+      setSymbols(watchlist.slice(0, 3));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchlist.join(",")]);
+
   async function loadRun(id: string) {
-    setRunning(true);
+    // Separate flag from `running`: loading a saved run is not a replay,
+    // and conflating them disabled/enabled the wrong controls.
+    setLoadingRun(true);
     setResult(null);
     try {
       const res = await api.backtest(id);
@@ -132,11 +147,12 @@ export function BacktestModal(props: { onClose: () => void }) {
     } catch (e) {
       showToast("error", (e as Error).message);
     } finally {
-      setRunning(false);
+      setLoadingRun(false);
     }
   }
 
   function toggleSymbol(sym: string) {
+    symbolsTouched.current = true;
     setSymbols((prev) => (prev.includes(sym) ? prev.filter((s) => s !== sym) : [...prev, sym]));
   }
 
@@ -171,26 +187,46 @@ export function BacktestModal(props: { onClose: () => void }) {
       showToast("error", "Select at least one symbol");
       return;
     }
+    // Blank is invalid, not 0 (Number("") === 0).
+    const cashNum = Number(cash.trim());
+    if (cash.trim() === "" || !Number.isFinite(cashNum) || cashNum <= 0) {
+      showToast("error", "Starting cash must be a positive number");
+      return;
+    }
+    const payload: {
+      symbols: string[]; starting_cash: number; use_ml_gate: boolean;
+      disable_scanner: boolean; days?: number;
+      start_date?: string; end_date?: string;
+    } = {
+      symbols: effectiveSymbols,
+      starting_cash: cashNum,
+      use_ml_gate: mlGate,
+      disable_scanner: disableScanner,
+    };
+    if (rangeMode === "days") {
+      const daysNum = Number(days.trim());
+      if (days.trim() === "" || !Number.isInteger(daysNum) || daysNum < 1 || daysNum > 90) {
+        showToast("error", "Lookback days must be an integer 1-90");
+        return;
+      }
+      payload.days = daysNum;
+    } else {
+      if (!startDate || !endDate) {
+        showToast("error", "Please select both start and end dates");
+        return;
+      }
+      const start = new Date(`${startDate}T00:00:00`);
+      const end = new Date(`${endDate}T00:00:00`);
+      if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) {
+        showToast("error", "Start date must be on or before end date");
+        return;
+      }
+      payload.start_date = startDate;
+      payload.end_date = endDate;
+    }
     setRunning(true);
     setResult(null);
     try {
-      const payload: any = {
-        symbols: effectiveSymbols,
-        starting_cash: cash,
-        use_ml_gate: mlGate,
-        disable_scanner: disableScanner,
-      };
-      if (rangeMode === "days") {
-        payload.days = days;
-      } else {
-        if (!startDate || !endDate) {
-          showToast("error", "Please select both start and end dates");
-          setRunning(false);
-          return;
-        }
-        payload.start_date = startDate;
-        payload.end_date = endDate;
-      }
       const res = await api.runBacktest(payload);
       setResult(res);
     } catch (e) {
@@ -205,12 +241,14 @@ export function BacktestModal(props: { onClose: () => void }) {
       <div className="modal-body">
         <div style={{ display: "flex", gap: 16, marginBottom: 16, borderBottom: "1px solid var(--border)" }}>
           <button
+            type="button"
             style={{ padding: "8px 0", background: "none", border: "none", color: activeTab === "new" ? "var(--fg)" : "var(--muted)", fontWeight: activeTab === "new" ? "bold" : "normal", cursor: "pointer", borderBottom: activeTab === "new" ? "2px solid var(--primary)" : "2px solid transparent" }}
             onClick={() => setActiveTab("new")}
           >
             New Run
           </button>
           <button
+            type="button"
             style={{ padding: "8px 0", background: "none", border: "none", color: activeTab === "history" ? "var(--fg)" : "var(--muted)", fontWeight: activeTab === "history" ? "bold" : "normal", cursor: "pointer", borderBottom: activeTab === "history" ? "2px solid var(--primary)" : "2px solid transparent" }}
             onClick={() => setActiveTab("history")}
           >
@@ -234,6 +272,7 @@ export function BacktestModal(props: { onClose: () => void }) {
                   type="button"
                   className="btn xs ghost"
                   onClick={() => {
+                    symbolsTouched.current = true;
                     const all = Array.from(new Set([...watchlist, ...symbols]));
                     setSymbols(all);
                   }}
@@ -244,7 +283,7 @@ export function BacktestModal(props: { onClose: () => void }) {
                 <button
                   type="button"
                   className="btn xs ghost"
-                  onClick={() => setSymbols([])}
+                  onClick={() => { symbolsTouched.current = true; setSymbols([]); }}
                   title="Clear all selected symbols"
                 >
                   Clear all
@@ -255,6 +294,8 @@ export function BacktestModal(props: { onClose: () => void }) {
             <div className="row" style={{ flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
               {Array.from(new Set([...watchlist, ...symbols])).map((sym) => (
                 <button
+                  type="button"
+                  aria-pressed={symbols.includes(sym)}
                   key={sym}
                   className={`btn sm ${symbols.includes(sym) ? "primary" : "ghost"}`}
                   onClick={() => toggleSymbol(sym)}
@@ -336,7 +377,7 @@ export function BacktestModal(props: { onClose: () => void }) {
                 id="backtest-days-input"
                 name="lookbackDays"
                 type="number" className="num" min={1} max={90} value={days}
-                onChange={(e) => setDays(Number(e.target.value))}
+                onChange={(e) => setDays(e.target.value)}
               />
               <span className="hint">Demo/synthetic: any range. Yahoo 1m data: ≤7 days.</span>
             </div>
@@ -374,20 +415,20 @@ export function BacktestModal(props: { onClose: () => void }) {
               id="backtest-cash-input"
               name="startingCash"
               type="number" className="num" min={1000} step={1000} value={cash}
-              onChange={(e) => setCash(Number(e.target.value))}
+              onChange={(e) => setCash(e.target.value)}
             />
           </div>
           <div className="field">
             <label>AI signal gate</label>
             <div className="row">
-              <button className={`switch ${mlGate ? "on" : ""}`} onClick={() => setMlGate(!mlGate)} />
+              <button type="button" aria-pressed={mlGate} aria-label="Toggle AI signal gate" className={`switch ${mlGate ? "on" : ""}`} onClick={() => setMlGate(!mlGate)} />
               <span className="muted">{mlGate ? "ML/heuristic gate on" : "raw strategy signals"}</span>
             </div>
           </div>
           <div className="field">
             <label>Disable scanner</label>
             <div className="row">
-              <button className={`switch ${disableScanner ? "on" : ""}`} onClick={() => setDisableScanner(!disableScanner)} />
+              <button type="button" aria-pressed={disableScanner} aria-label="Toggle disable scanner" className={`switch ${disableScanner ? "on" : ""}`} onClick={() => setDisableScanner(!disableScanner)} />
               <span className="muted">{disableScanner ? "Scanner off" : "Dynamic scanning on"}</span>
             </div>
           </div>
@@ -518,7 +559,7 @@ export function BacktestModal(props: { onClose: () => void }) {
                     const winRate = typeof h.win_rate === "number" && !isNaN(h.win_rate)
                       ? `${h.win_rate.toFixed(1)}%`
                       : "—";
-                    const totalTrades = typeof h.total_trades === "number" ? h.total_trades : 0;
+                    const totalTrades = typeof h.total_trades === "number" ? h.total_trades : "—";
 
                     return (
                       <tr key={h.id}>
@@ -550,7 +591,7 @@ export function BacktestModal(props: { onClose: () => void }) {
                           {winRate}
                         </td>
                         <td className="r" style={{ width: historyColWidths[7], textAlign: "center" }}>
-                          <button className="btn sm ghost" onClick={() => loadRun(h.id)}>View</button>
+                          <button type="button" className="btn sm ghost" disabled={loadingRun || running} onClick={() => loadRun(h.id)}>{loadingRun ? "Loading…" : "View"}</button>
                         </td>
                       </tr>
                     );
@@ -562,10 +603,11 @@ export function BacktestModal(props: { onClose: () => void }) {
         )}
       </div>
       <div className="modal-foot">
-        <button className="btn ghost" onClick={props.onClose}>Close</button>
+        <button type="button" className="btn ghost" onClick={props.onClose}>Close</button>
         {activeTab === "new" && (
-          <button className="btn primary" onClick={run} disabled={running}>
-            {running ? "Running…" : "Run backtest"}
+          <button type="button" className="btn primary" onClick={run}
+            disabled={running || loadingRun || progress != null}>
+            {running || progress != null ? "Running…" : "Run backtest"}
           </button>
         )}
       </div>

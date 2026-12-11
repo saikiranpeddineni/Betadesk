@@ -77,7 +77,7 @@ def test_harvest_action_giveback_decay_scratch():
     assert harvest_action(0.5, 0.55, 0.8) == "harvest_tranche"
     # Underwater + decay -> thesis exit; aged nowhere trade -> scratch.
     assert harvest_action(-0.4, 0.1, 0.8) == "exit"
-    assert harvest_action(-0.2, 0.1, 0.6, age_minutes=20) == "scratch"
+    assert harvest_action(-0.35, 0.1, 0.6, age_minutes=20) == "scratch"
     # Young trade gets room.
     assert harvest_action(-0.2, 0.1, 0.6, age_minutes=5) is None
 

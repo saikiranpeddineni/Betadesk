@@ -46,7 +46,9 @@ def extract_premarket_levels(df: pd.DataFrame, session_date: date | None = None)
         "pm_vwap": None,
         "pm_bars": 0,
     }
-    if df.empty:
+    if df is None or getattr(df, "empty", True):
+        return empty_result
+    if not {"high", "low", "close", "volume"}.issubset(df.columns):
         return empty_result
 
     idx = df.index
@@ -91,7 +93,8 @@ def extract_premarket_levels(df: pd.DataFrame, session_date: date | None = None)
     pm_vol = float(vol.sum())
 
     typical = (high + low + close) / 3.0
-    pm_vwap = float((typical * vol).sum() / pm_vol) if pm_vol > 0 else (float(close.iloc[-1]) if not close.empty else None)
+    _last_close = close.dropna()
+    pm_vwap = float((typical * vol).sum() / pm_vol) if pm_vol > 0 else (float(_last_close.iloc[-1]) if not _last_close.empty else None)
     if pm_vwap is not None and not np.isfinite(pm_vwap):
         pm_vwap = None
     if pm_high is not None and not np.isfinite(pm_high):
@@ -127,8 +130,9 @@ def rsi(series: pd.Series, period: int = 14) -> pd.Series:
     avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
     out = 100.0 - 100.0 / (1.0 + rs)
-    # When avg_loss == 0 (straight-up move), RSI is 100 by definition.
-    out = out.where(avg_loss != 0.0, 100.0)
+    # avg_loss == 0 with gains = straight-up move -> 100. Flat series
+    # (both zero) is neutral 50, not overbought 100.
+    out = out.where(avg_loss != 0.0, np.where(avg_gain > 0.0, 100.0, 50.0))
     out[avg_gain.isna() | avg_loss.isna()] = np.nan
     return out
 
@@ -212,16 +216,27 @@ def bollinger(series: pd.Series, period: int = 20, num_std: float = 2.0) -> pd.D
 # [NEW CODE]:
 def session_vwap_bands(df: pd.DataFrame) -> pd.DataFrame:
     """Volume-weighted average price and standard deviation dispersion bands anchored to ET date and RTH."""
+    cols = ["vwap", "vwap_std", "vwap_upper_1", "vwap_lower_1",
+            "vwap_upper_2", "vwap_lower_2"]
+    if df is None or not {"high", "low", "close", "volume"}.issubset(
+            getattr(df, "columns", [])) or not isinstance(df.index, pd.DatetimeIndex):
+        idx = df.index if df is not None else pd.RangeIndex(0)
+        return pd.DataFrame({c: pd.Series(np.nan, index=idx, dtype=float) for c in cols})
     high = pd.to_numeric(df["high"], errors="coerce")
     low = pd.to_numeric(df["low"], errors="coerce")
     close = pd.to_numeric(df["close"], errors="coerce")
     typical = (high + low + close) / 3.0
     vol = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
-    
-    et_index = df.index.tz_convert(ET)
+
+    # Convention: naive index = UTC (tz_convert would raise otherwise).
+    idx = df.index.tz_localize("UTC") if df.index.tz is None else df.index
+    et_index = idx.tz_convert(ET)
     session_date = et_index.date
-    is_rth = et_index.time >= time(9, 30)
-    session_group = [session_date, is_rth]
+    # Three segments: premarket / RTH / after-hours. After-hours volume
+    # previously accumulated into the RTH VWAP group (>=09:30).
+    _mins = et_index.hour * 60 + et_index.minute
+    segment = np.where(_mins < 9 * 60 + 30, 0, np.where(_mins < 16 * 60, 1, 2))
+    session_group = [session_date, segment]
 
     pv_cum = (typical * vol).groupby(session_group).cumsum()
     v_cum = vol.groupby(session_group).cumsum().replace(0.0, np.nan)
@@ -318,6 +333,10 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     out["ret_60"] = close.pct_change(60)
     out["ema9_dist_pct"] = (close / out["ema9"] - 1.0) * 100.0
     out["ema20_dist_pct"] = (close / out["ema20"] - 1.0) * 100.0
+    try:  # fingerprint so in-place bar mutation invalidates is_enriched
+        out.attrs["_enrich_fp"] = _enrich_fingerprint(out)
+    except Exception:
+        pass
     return out
 
 
@@ -341,10 +360,32 @@ REQUIRED_ENRICHED_COLUMNS = (
 #     return all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS)
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
+def _enrich_fingerprint(df: pd.DataFrame):
+    close = pd.to_numeric(df["close"], errors="coerce")
+    return (len(df), str(df.index[-1]) if len(df) else "",
+            float(close.iloc[-1]) if len(df) and pd.notna(close.iloc[-1]) else None,
+            float(close.tail(5).sum()) if len(df) else 0.0)
+
+
 def is_enriched(df: pd.DataFrame) -> bool:
-    if not all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS):
+    if df is None or not all(c in df.columns for c in REQUIRED_ENRICHED_COLUMNS):
         return False
-    if not df.empty and pd.isna(df["ema9"].iloc[-1]):
+    if df.empty:
         return False
+    fp = getattr(df, "attrs", {}).get("_enrich_fp")
+    if fp is not None:
+        try:
+            if tuple(fp) != _enrich_fingerprint(df):
+                return False  # bars mutated/appended in place since enrich
+        except Exception:
+            return False
+    if pd.isna(df["ema9"].iloc[-1]):
+        return False
+    # Stale in-place updates leave NaN core indicators on the last bar
+    # even when ema9 was pre-filled; check the warmup-complete set.
+    if len(df) >= 20:
+        for col in ("ema20", "rsi14", "atr14"):
+            if pd.isna(df[col].iloc[-1]):
+                return False
     return True
 # =============================================================================

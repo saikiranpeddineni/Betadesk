@@ -89,6 +89,15 @@ def is_entry_order(order: Order, positions: list[Position]) -> bool:
     return True
 
 
+def _fin(value, default: float = 0.0) -> float:
+    """Finite float or default; NaN multipliers must derisk, not clamp to cap."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
 def _aware(now: datetime | None) -> datetime:
     """Naive datetimes are UTC by convention here; astimezone() on a naive
     value would silently assume the host's local zone (UAE host = +4h error)."""
@@ -107,11 +116,11 @@ def pending_entry_risk(orders: list[Order], positions: list[Position]) -> tuple[
     for o in orders or []:
         if not is_entry_order(o, positions):
             continue
-        ref = o.limit_price or o.filled_avg_price
-        if not ref or ref <= 0 or not o.qty:
+        ref = _fin(o.limit_price or o.filled_avg_price)
+        if ref <= 0 or not _fin(o.qty):
             continue
-        remaining = max(0.0, float(o.qty) - float(o.filled_qty or 0.0))
-        if o.stop_loss and o.stop_loss > 0:
+        remaining = max(0.0, _fin(o.qty) - _fin(o.filled_qty))
+        if o.stop_loss and _fin(o.stop_loss) > 0:
             risk = remaining * abs(ref - o.stop_loss)
         else:
             risk = remaining * ref * 0.02
@@ -128,9 +137,9 @@ def pending_entry_notional(orders: list[Order], positions: list[Position]) -> fl
     for o in orders or []:
         if not is_entry_order(o, positions):
             continue
-        ref = o.limit_price or o.filled_avg_price
-        if ref and ref > 0:
-            total += max(0.0, float(o.qty) - float(o.filled_qty or 0.0)) * ref
+        ref = _fin(o.limit_price or o.filled_avg_price)
+        if ref > 0:
+            total += max(0.0, _fin(o.qty) - _fin(o.filled_qty)) * ref
     return total
 
 
@@ -246,6 +255,9 @@ class RiskManager:
         # full trade inflated win-rate evidence (DB: 2,540 closes vs
         # 2,146 episodes, multi-leg legs are winners by construction).
         self._episode_partials: dict[tuple, list[dict]] = {}
+        self._seen_close_keys: list[str] = []  # dedupe before side effects
+        self._pending_episode_aggregates: list[dict] = []
+        self._rejection_rollback_marks: dict[str, tuple] = {}
         # All-strategies participation: telemetry + anti-starvation allocation.
         self.participation = ParticipationTracker()
         self.enabled_strategies: list[str] = list(STRATEGY_NAMES)
@@ -272,18 +284,17 @@ class RiskManager:
 
     @staticmethod
     def _self_improve_config(config: RiskConfig, mode: str) -> SelfImproveConfig:
-        return SelfImproveConfig(
-            enabled=bool(getattr(config, "self_improve_enabled", True)),
-            mode=mode,
-            auto_promote_paper=bool(getattr(config, "self_improve_auto_promote_paper", True)),
-            auto_promote_live=bool(getattr(config, "self_improve_auto_promote_live", False)),
-            promotion_margin_r=float(getattr(config, "self_improve_promotion_margin_r", 0.05)),
-            min_oos_trades=int(getattr(config, "self_improve_min_oos_trades", 40)),
-            min_shadow_trades=int(getattr(config, "self_improve_min_shadow_trades", 30)),
-            rollback_threshold_r=float(getattr(config, "self_improve_rollback_threshold_r", -0.15)),
-            retune_every_trades=int(getattr(config, "self_improve_retune_every_trades", 50)),
-            retune_every_hours=float(getattr(config, "self_improve_retune_every_hours", 24.0)),
-        )
+        # Map ALL 17 SelfImproveConfig fields (self_improve_<field> on the
+        # risk config when present; defaults otherwise) with bool parsing.
+        defaults = SelfImproveConfig(mode=mode)
+        mapping = {}
+        for field_name in defaults.__dataclass_fields__:
+            if field_name == "mode":
+                continue
+            attr = f"self_improve_{field_name}"
+            if hasattr(config, attr):
+                mapping[field_name] = getattr(config, attr)
+        return SelfImproveConfig.from_mapping(mapping, mode=mode)
 
     def self_improve_periodic_check(self, now: datetime | None = None,
                                     force: bool = False) -> dict | None:
@@ -408,13 +419,78 @@ class RiskManager:
             "symbol_fast_failures": dict(self.symbol_fast_failures),
             "participation": self.participation.to_state(),
             "self_improve": self.self_improve.to_state(),
+            "seen_close_keys": list(self._seen_close_keys),
         }
         # =============================================================================
+
+    @staticmethod
+    def _clean_risk_state(data: dict) -> dict:
+        """Per-field validation/coerce BEFORE any assignment (atomic-ish:
+        malformed fields are dropped/coerced, never half-applied)."""
+        out = dict(data)
+        def _int_map(v, upper=False):
+            if not isinstance(v, dict):
+                return {}
+            res = {}
+            for k, val in v.items():
+                fv = _fin(val, float("nan"))
+                if math.isfinite(fv):
+                    res[str(k).upper() if upper else str(k)] = max(0, int(fv))
+            return res
+        def _float_map(v, upper=False):
+            if not isinstance(v, dict):
+                return {}
+            return {(str(k).upper() if upper else str(k)): _fin(val)
+                    for k, val in v.items() if math.isfinite(_fin(val, float("nan")))}
+        def _ts_map(v, upper=False):
+            if not isinstance(v, dict):
+                return {}
+            res = {}
+            for k, val in v.items():
+                try:
+                    datetime.fromisoformat(str(val))
+                except (TypeError, ValueError):
+                    continue
+                res[str(k).upper() if upper else str(k)] = str(val)
+            return res
+        out["consecutive_losses"] = max(0, int(_fin(data.get("consecutive_losses"))))
+        out["strategy_consecutive_losses"] = _int_map(data.get("strategy_consecutive_losses"))
+        out["session_peak_pnl"] = _fin(data.get("session_peak_pnl"))
+        for f in ("symbol_loss_streaks", "symbol_daily_trades", "symbol_daily_losses",
+                  "symbol_daily_loss_count", "entries_today_by_symbol", "symbol_fast_failures"):
+            out[f] = _int_map(data.get(f), upper=True)
+        for f in ("symbol_daily_profits", "symbol_daily_pnl"):
+            out[f] = _float_map(data.get(f), upper=True)
+        out["symbol_cooldowns"] = _ts_map(data.get("symbol_cooldowns"), upper=True)
+        out["strategy_cooldowns"] = _ts_map(data.get("strategy_cooldowns"))
+        if data.get("cooldown_until") is not None:
+            try:
+                datetime.fromisoformat(str(data["cooldown_until"]))
+                out["cooldown_until"] = str(data["cooldown_until"])
+            except (TypeError, ValueError):
+                out["cooldown_until"] = None
+        out["exit_order_losses"] = (
+            {str(k): bool(v) for k, v in data["exit_order_losses"].items()}
+            if isinstance(data.get("exit_order_losses"), dict) else {})
+        out["live_mover_symbols"] = (
+            [str(x).upper() for x in data["live_mover_symbols"]]
+            if isinstance(data.get("live_mover_symbols"), (list, tuple, set)) else [])
+        out["manual_kill_switch"] = bool(data.get("manual_kill_switch", False))
+        out["manual_kill_reason"] = str(data.get("manual_kill_reason") or "")
+        out["seen_close_keys"] = (
+            [str(x) for x in data["seen_close_keys"]][-2000:]
+            if isinstance(data.get("seen_close_keys"), list) else [])
+        if not isinstance(data.get("rejection_cooldowns"), dict):
+            out["rejection_cooldowns"] = {}
+        if not isinstance(data.get("episode_partials"), list):
+            out["episode_partials"] = []
+        return out
 
     def restore_risk_state(self, data: dict, current_session_date: date | None = None) -> None:
         """Restore safety-critical risk state from a durable checkpoint with session isolation."""
         if not isinstance(data, dict):
             return
+        data = self._clean_risk_state(data)
 
         if current_session_date is None and hasattr(self, "clock") and self.clock is not None:
             try:
@@ -438,10 +514,16 @@ class RiskManager:
         )
 
         now_dt = None
-        if hasattr(self, "clock") and self.clock is not None and hasattr(self.clock, "now"):
-            now_dt = self.clock.now
+        if hasattr(self, "clock") and self.clock is not None:
+            _now_fn = getattr(self.clock, "now_utc", None) or getattr(self.clock, "now", None)
+            if callable(_now_fn):
+                try:
+                    now_dt = _now_fn()
+                except Exception:
+                    now_dt = None
         if now_dt is None:
             now_dt = datetime.now(UTC)
+        now_dt = _aware(now_dt)
 
         # Persistent safety halts survive across sessions until manually reset
         # No-halt: a legacy persisted automatic hard halt must never
@@ -613,8 +695,12 @@ class RiskManager:
                     pass
         if "pdt_warned" in data:
             self._pdt_warned = bool(data["pdt_warned"])
+        self._seen_close_keys = list(data.get("seen_close_keys") or [])
         # Learned expectancy survives sessions/restarts (it decays itself).
-        self.expectancy.load_state(data.get("expectancy"))
+        try:
+            self.expectancy.load_state(data.get("expectancy"))
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("risk", f"expectancy restore failed: {exc}")
         self._episode_partials = {}
         for item in data.get("episode_partials") or []:
             try:
@@ -622,48 +708,68 @@ class RiskManager:
                 self._episode_partials[(str(k[0]), str(k[1]), str(k[2]), str(k[3]))] = list(item["legs"])
             except Exception:  # noqa: BLE001 - corrupt checkpoint entry
                 continue
-        self.participation.load_state(data.get("participation"))
+        try:
+            self.participation.load_state(data.get("participation"))
+        except Exception as exc:  # noqa: BLE001 - participation-owned validation
+            applog.warning("risk", f"participation restore failed: {exc}")
         # Self-improvement champion/shadows/proposals also survive sessions.
         if getattr(self, "self_improve", None) is not None:
-            self.self_improve.load_state(data.get("self_improve"))
+            try:
+                self.self_improve.load_state(data.get("self_improve"))
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("risk", f"self-improve restore failed: {exc}")
             self.expectancy.set_prior_weight(
                 self.self_improve.champion.expectancy_prior_strength)
 
     # ---- lifecycle hooks ----
 
     def _record_episode_expectancy(self, trade: TradeRecord, strategy: str,
-                                   now: datetime | None, episode_complete: bool) -> None:
-        """Aggregate partial closes; learn once per episode at weighted R."""
+                                   now: datetime | None, episode_complete: bool) -> dict | None:
+        """Aggregate partial closes; learn once per episode at weighted R.
+        Returns the episode aggregate on completion, else None."""
         key = (trade.symbol.upper(), trade.side, strategy,
                trade.entry_at.isoformat() if trade.entry_at else "")
         legs = self._episode_partials.setdefault(key, [])
-        legs.append({"qty": abs(float(trade.qty or 0.0)),
-                     "r": trade.r_multiple, "pnl": float(trade.pnl or 0.0)})
+        legs.append({"qty": abs(_fin(trade.qty)),
+                     "r": trade.r_multiple, "pnl": _fin(trade.pnl),
+                     "pnl_pct": trade.pnl_pct})
         if not episode_complete:
             # Bound memory if a final leg never arrives (broker/restart gap):
             # flush oldest buffered episode as-is rather than growing forever.
             if len(self._episode_partials) > 200:
                 oldest = next(iter(self._episode_partials))
                 if oldest != key:
-                    self._flush_episode(oldest, now)
-            return
-        self._flush_episode(key, now, entry_at=trade.entry_at)
+                    flushed = self._flush_episode(oldest, now)
+                    if flushed:
+                        self._pending_episode_aggregates.append(flushed)
+            return None
+        return self._flush_episode(key, now, entry_at=trade.entry_at)
 
     def _flush_episode(self, key: tuple, now: datetime | None,
-                       entry_at: datetime | None = None) -> None:
+                       entry_at: datetime | None = None) -> dict | None:
         legs = self._episode_partials.pop(key, [])
+        if not legs:
+            return None
         total_qty = sum(leg["qty"] for leg in legs)
-        weighted = [(leg["qty"], leg["r"]) for leg in legs if leg["r"] is not None]
-        if not weighted or total_qty <= 0:
-            return
-        episode_r = sum(q * float(r) for q, r in weighted) / total_qty
+        total_pnl = sum(leg["pnl"] for leg in legs)
+        weighted = [(leg["qty"], leg["r"]) for leg in legs
+                    if leg["r"] is not None and math.isfinite(_fin(leg["r"], float("nan")))]
+        episode_r = (sum(q * float(r) for q, r in weighted) / total_qty
+                     if weighted and total_qty > 0 else None)
+        pct_weighted = [(leg["qty"], leg["pnl_pct"]) for leg in legs
+                        if leg.get("pnl_pct") is not None]
+        episode_pct = (sum(q * float(v) for q, v in pct_weighted) / total_qty
+                       if pct_weighted and total_qty > 0 else None)
         if entry_at is None and key[3]:
             try:
                 entry_at = datetime.fromisoformat(key[3])
             except ValueError:
                 entry_at = None
-        self.expectancy.record(key[2], key[1] == "long", episode_r,
-                               entry_at=entry_at, symbol=key[0], now=now)
+        if episode_r is not None:
+            self.expectancy.record(key[2], key[1] == "long", episode_r,
+                                   entry_at=entry_at, symbol=key[0], now=now)
+        return {"key": key, "qty": total_qty, "pnl": total_pnl, "r": episode_r,
+                "pnl_pct": episode_pct, "entry_at": entry_at, "legs": len(legs)}
 
     def on_trade_closed(self, trade: TradeRecord, now: datetime | None = None,
                         episode_complete: bool = True) -> bool:
@@ -675,7 +781,40 @@ class RiskManager:
         """
         strategy = trade.strategy or "manual"
         symbol = trade.symbol.upper()
-        self._record_episode_expectancy(trade, strategy, now, episode_complete)
+        # Dedupe BEFORE any side effect (replayed/consolidated closes).
+        _close_key = "|".join(str(x) for x in (
+            getattr(trade, "id", ""), trade.exit_order_id, trade.qty,
+            trade.pnl, trade.exit_at))
+        if _close_key in self._seen_close_keys:
+            return False
+        self._seen_close_keys = (self._seen_close_keys + [_close_key])[-2000:]
+        # Tracker knows flip-completion (new lot exists but episode ended).
+        _tracker_done = getattr(trade, "episode_complete", None)
+        if _tracker_done is not None:
+            episode_complete = bool(_tracker_done)
+        aggregate = self._record_episode_expectancy(trade, strategy, now, episode_complete)
+        # Daily P&L is a per-leg DELTA (correct to add each leg once);
+        # every count/streak/learning feed below gates on completion.
+        self.symbol_daily_pnl[symbol] = self.symbol_daily_pnl.get(symbol, 0.0) + _fin(trade.pnl)
+        if not episode_complete or aggregate is None:
+            return False
+        # Downstream logic operates on the aggregated episode trade.
+        _final_leg = trade
+        trade = trade.model_copy()
+        trade.qty = aggregate["qty"] or trade.qty
+        trade.pnl = round(aggregate["pnl"], 2)
+        trade.r_multiple = aggregate["r"]
+        if aggregate["pnl_pct"] is not None:
+            trade.pnl_pct = aggregate["pnl_pct"]
+        trade.id = f"episode:{symbol}:{aggregate['key'][3]}:{_final_leg.id}"
+        for _attr in ("features", "vol_z", "ext_vwap_atr", "decay"):
+            try:
+                object.__setattr__(trade, _attr, getattr(_final_leg, _attr, None))
+            except Exception:
+                pass
+        for _pending in self._pending_episode_aggregates:
+            self.participation.note_closed(_pending["key"][2], _pending["pnl"], _pending["r"])
+        self._pending_episode_aggregates = []
         self.participation.note_closed(strategy, trade.pnl, trade.r_multiple)
         # Feed shadow variants + drift monitor; promotion/rollback of the
         # bounded parameter champion happens inside. Never break the
@@ -700,8 +839,7 @@ class RiskManager:
         elif trade.pnl > 0:
             self.symbol_fast_failures.pop(symbol, None)
         now_dt = _aware(now)
-        # True daily P&L accounting for every close (wins, losses, scratches).
-        self.symbol_daily_pnl[symbol] = self.symbol_daily_pnl.get(symbol, 0.0) + float(trade.pnl or 0.0)
+        # symbol_daily_pnl already delta-added per leg above.
         if trade.pnl is not None and trade.pnl < 0:
             self.symbol_daily_loss_count[symbol] = self.symbol_daily_loss_count.get(symbol, 0) + 1
 
@@ -761,9 +899,7 @@ class RiskManager:
         # ticker. Keep adding actual profit on every qualifying execution.
         # self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
         order_id = trade.exit_order_id
-        prior_loss = self._exit_order_losses.get(order_id) if order_id else None
-        if prior_loss is None:
-            self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
+        self.symbol_daily_trades[symbol] = self.symbol_daily_trades.get(symbol, 0) + 1
         if trade.pnl > 0 and not is_scratch:
             self.symbol_daily_profits[symbol] = self.symbol_daily_profits.get(symbol, 0.0) + trade.pnl
         # =============================================================================
@@ -771,9 +907,7 @@ class RiskManager:
         # if trade.pnl <= 0 and not is_scratch:
         is_loss = trade.pnl < 0 and not is_scratch
         if order_id:
-            self._exit_order_losses[order_id] = bool(prior_loss) or is_loss
-        if prior_loss is not None and (prior_loss or not is_loss):
-            return False
+            self._exit_order_losses[order_id] = is_loss
         if is_loss:
             self.symbol_daily_losses[symbol] = self.symbol_daily_losses.get(symbol, 0) + 1
             streak = self.symbol_loss_streaks.get(symbol, 0) + 1
@@ -993,11 +1127,11 @@ class RiskManager:
         cfg = self.config
         if ctx is not None:
             self._appetite_ctx = {
-                "equity": float(ctx.equity or 0.0),
-                "day_pnl": float(ctx.day_pnl or 0.0),
-                "session_start_equity": float(ctx.session_start_equity or 0.0),
-                "peak_equity": float(getattr(ctx, "session_peak_equity", 0.0)
-                                     or ctx.peak_equity or 0.0),
+                "equity": _fin(ctx.equity),
+                "day_pnl": _fin(ctx.day_pnl),
+                "session_start_equity": _fin(ctx.session_start_equity),
+                "peak_equity": _fin(getattr(ctx, "session_peak_equity", 0.0))
+                or _fin(ctx.peak_equity),
             }
             if ctx.day_pnl > self._session_peak_pnl:
                 self._session_peak_pnl = float(ctx.day_pnl)
@@ -1086,12 +1220,12 @@ class RiskManager:
                 signal is not None
                 and getattr(signal, "ai_verdict", None) in {"APPROVED", "DERISK"}
                 and str(getattr(signal, "ai_trap_risk", "")).upper() == "LOW"
-                and float(getattr(signal, "ai_confidence", 0.0) or 0.0) >= 0.70)
+                and _fin(getattr(signal, "ai_confidence", 0.0)) >= 0.70)
             factors.append(("opening derisk window", 0.85 if catalyst else 0.60))
         if time(11, 30) <= local_t <= time(13, 30):
             if getattr(cfg, "midday_liquidity_gate", False):
                 min_conf = float(getattr(cfg, "midday_min_confidence", 0.5) or 0.5)
-                conf = float(getattr(signal, "confidence", 0.5) or 0.5) if signal else 0.5
+                conf = _fin(getattr(signal, "confidence", 0.5), 0.0)  # NaN conf derisks if signal else 0.5
                 factors.append(("midday liquidity lull",
                                 0.85 if conf >= min_conf else 0.55))
             if symbol and self.symbol_daily_profits.get(symbol, 0.0) >= 100.0:
@@ -1107,9 +1241,10 @@ class RiskManager:
 
         appetite = 1.0
         for _, f in factors:
-            appetite *= max(0.05, min(1.0, f))
-        floor = float(getattr(cfg, "risk_appetite_floor", 0.30) or 0.30)
-        appetite = max(floor, min(1.0, appetite))
+            appetite *= max(0.05, min(1.0, _fin(f, 0.30)))
+        _floor_cfg = getattr(cfg, "risk_appetite_floor", 0.30)
+        floor = 0.30 if _floor_cfg is None else max(0.05, min(1.0, _fin(_floor_cfg, 0.30)))
+        appetite = max(floor, min(1.0, appetite)) if math.isfinite(appetite) else floor
         reasons = [f"{name} x{f:.2f}" for name, f in factors if f < 0.999]
         self._last_appetite = appetite
         self._last_appetite_reasons = reasons
@@ -1177,7 +1312,8 @@ class RiskManager:
     # ---- broker rejection handling (decaying blacklist) ----
 
     def record_broker_rejection(self, symbol: str, reason: str,
-                                now: datetime | None = None) -> str:
+                                now: datetime | None = None,
+                                order_id: str | None = None) -> str:
         """Register a broker rejection; returns its classification.
 
         Non-shortable and insufficient-buying-power rejections previously
@@ -1190,10 +1326,23 @@ class RiskManager:
         from app.brokers.base import classify_rejection
         sym = symbol.upper()
         kind = classify_rejection(reason)
-        if self.entries_today_by_symbol.get(sym, 0) > 0:
+        # Rollback guard: insufficient_qty is an exit-leg rejection (entry
+        # counter untouched); identical repeat reports of the same
+        # rejection must not roll back other entries. Dedupe by order_id
+        # when given, else by (kind, reason, entries-value) within 2 min.
+        _now_aware = _aware(now)
+        _mark_key = order_id or f"{kind}:{reason}"
+        _prev_mark = self._rejection_rollback_marks.get(sym)
+        _already = bool(_prev_mark and _prev_mark[0] == _mark_key
+                        and _prev_mark[2] == self.entries_today_by_symbol.get(sym, 0)
+                        and (_now_aware - _prev_mark[1]).total_seconds() < 120)
+        if kind != "insufficient_qty" and not _already \
+                and self.entries_today_by_symbol.get(sym, 0) > 0:
             self.entries_today_by_symbol[sym] -= 1
             if self.entries_today_by_symbol[sym] <= 0:
                 del self.entries_today_by_symbol[sym]
+            self._rejection_rollback_marks[sym] = (
+                _mark_key, _now_aware, self.entries_today_by_symbol.get(sym, 0))
         if kind in ("non_shortable", "insufficient_buying_power"):
             base = float(getattr(self.config, "rejection_cooldown_minutes", 15.0) or 0.0)
             if base > 0:
@@ -1235,7 +1384,8 @@ class RiskManager:
         # return self.clock.in_flatten_window(self.config.flatten_minutes_before_close, now)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        flatten_mins = int(getattr(self.config, "flatten_minutes_before_close", 3) or 3)
+        _fm = getattr(self.config, "flatten_minutes_before_close", 3)
+        flatten_mins = 3 if _fm is None else int(_fm)  # 0 disables flatten window
         return self.clock.in_flatten_window(flatten_mins, now)
         # =============================================================================
 
@@ -1247,11 +1397,18 @@ class RiskManager:
             raw = str(getattr(self.config, "entry_block_windows", "") or "")
             for chunk in raw.split(","):
                 chunk = chunk.strip()
+                if not chunk:
+                    continue
                 if "-" not in chunk:
+                    applog.warning("risk", f"Ignoring malformed entry_block_windows chunk: {chunk!r}")
                     continue
                 try:
                     start_s, end_s = chunk.split("-", 1)
-                    windows.append((time.fromisoformat(start_s.strip()), time.fromisoformat(end_s.strip())))
+                    _st, _en = time.fromisoformat(start_s.strip()), time.fromisoformat(end_s.strip())
+                    if _en <= _st:
+                        applog.warning("risk", f"Ignoring entry_block_windows chunk with end<=start: {chunk!r}")
+                        continue
+                    windows.append((_st, _en))
                 except ValueError:
                     applog.warning("risk", f"Ignoring malformed entry_block_windows chunk: {chunk!r}")
             self._blocked_windows = windows
@@ -1433,8 +1590,11 @@ class RiskManager:
         #             stop_loss = round(price + min_dist, 4)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        floor_baseline = getattr(cfg, "min_stop_pct", 0.45) or 0.45
-        eff_min_pct = max(floor_baseline, 0.80) if price < 5.0 else max(floor_baseline, 0.45)
+        _msp = getattr(cfg, "min_stop_pct", 0.45)
+        floor_baseline = 0.45 if _msp is None else _fin(_msp, 0.45)
+        # Explicit 0 disables the pct floor (truthiness resurrected 0.45).
+        eff_min_pct = (max(floor_baseline, 0.80) if price < 5.0 else max(floor_baseline, 0.45)) \
+            if floor_baseline > 0 else 0.0
         min_pct_dist = price * (eff_min_pct / 100.0)
         min_dist = max(min_pct_dist, daily_floor_dist)
 
@@ -1448,7 +1608,7 @@ class RiskManager:
                 price - synth_dist if signal.action == SignalAction.ENTER_LONG else price + synth_dist
             )
         else:
-            if cfg.min_stop_pct > 0 or daily_floor_dist > 0:
+            if floor_baseline > 0 or daily_floor_dist > 0:
                 if signal.action == SignalAction.ENTER_LONG and stop_loss > price - min_dist:
                     actual_dist = price - stop_loss
                     self._last_stop_reject_reason = f"stop distance {actual_dist:.4f} below minimum floor {min_dist:.4f} ({eff_min_pct:.2f}%)"
@@ -1536,17 +1696,17 @@ class RiskManager:
         # (consistent Oct-Dec; likely regime mix, so derisk, never ban).
         if weekday is not None:
             mult *= {0: 0.65, 1: 0.95, 2: 0.85, 3: 1.05, 4: 1.1}.get(weekday, 1.0)
-        conf = float(getattr(signal, "confidence", 0.5) or 0.5)
+        conf = _fin(getattr(signal, "confidence", 0.5), 0.0)  # NaN conf derisks
         mult *= 0.7 + 0.6 * max(0.0, min(1.0, conf))          # 0.7-1.3
         ml = getattr(signal, "ml_probability", None)
         if ml is not None:
-            mult *= 0.8 + 0.4 * max(0.0, min(1.0, float(ml)))  # 0.8-1.2
+            mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))  # 0.8-1.2
         if bars is not None and not bars.empty:
             last = bars.iloc[-1]
-            vol_z = float(last.get("vol_z", 0.0) or 0.0)
+            vol_z = _fin(last.get("vol_z"), -1.0)  # NaN vol derisks
             mult *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
-            vwap = float(last.get("vwap", 0.0) or 0.0)
-            px = float(last.get("close", 0.0) or 0.0)
+            vwap = _fin(last.get("vwap"))
+            px = _fin(last.get("close"))
             if vwap > 0 and px > 0:
                 aligned = px > vwap if signal.action == SignalAction.ENTER_LONG else px < vwap
                 mult *= 1.1 if aligned else 0.75
@@ -1569,22 +1729,22 @@ class RiskManager:
             elif now_et_time >= _t(11, 30):
                 # Midday shorts worked in DB (+$2,994 at 12:00); longs decay.
                 mult *= 0.6 if signal.action == SignalAction.ENTER_LONG else 0.95
-        return max(0.4, min(1.6, mult))
+        return max(0.4, min(1.6, mult)) if math.isfinite(mult) else 0.4
 
     @staticmethod
     def _setup_factor(signal, bars) -> float:
         """Setup-quality component only (confidence/ML/vol/VWAP/regime)."""
-        conf = float(getattr(signal, "confidence", 0.5) or 0.5)
+        conf = _fin(getattr(signal, "confidence", 0.5), 0.0)  # NaN conf derisks
         mult = 0.7 + 0.6 * max(0.0, min(1.0, conf))
         ml = getattr(signal, "ml_probability", None)
         if ml is not None:
-            mult *= 0.8 + 0.4 * max(0.0, min(1.0, float(ml)))
+            mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))
         if bars is not None and not bars.empty:
             last = bars.iloc[-1]
-            vol_z = float(last.get("vol_z", 0.0) or 0.0)
+            vol_z = _fin(last.get("vol_z"), -1.0)  # NaN vol derisks
             mult *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
-            vwap = float(last.get("vwap", 0.0) or 0.0)
-            px = float(last.get("close", 0.0) or 0.0)
+            vwap = _fin(last.get("vwap"))
+            px = _fin(last.get("close"))
             if vwap > 0 and px > 0:
                 aligned = px > vwap if signal.action == SignalAction.ENTER_LONG else px < vwap
                 mult *= 1.1 if aligned else 0.75
@@ -1595,7 +1755,7 @@ class RiskManager:
             counter = (regime == Regime.TREND_DOWN and signal.action == SignalAction.ENTER_LONG) or \
                       (regime == Regime.TREND_UP and signal.action == SignalAction.ENTER_SHORT)
             mult *= 1.15 if aligned else 0.7 if counter else 0.9
-        return mult
+        return mult if math.isfinite(mult) else 0.4
 
     def learned_quality_multiplier(self, signal, bars, now_et_time, weekday=None,
                                    now: datetime | None = None) -> float:
@@ -1617,10 +1777,12 @@ class RiskManager:
             n_enabled=max(1, len(self.enabled_strategies)))
         # Self-improved quality threshold: derisk, never ban; floor
         # stays at the 0.30 exploration floor (all strategies trade).
+        if not math.isfinite(mult):
+            return ALLOCATION_FLOOR
         threshold = self.self_improve.champion.quality_threshold
         if mult < threshold:
             mult = max(0.30, mult * 0.6)
-        return mult
+        return mult if math.isfinite(mult) else ALLOCATION_FLOOR
 
     def reentry_factor(self, symbol: str) -> float:
         """Adaptive re-entry sizing: 2nd entry boosted, 3rd+ and
@@ -1669,7 +1831,7 @@ class RiskManager:
             return RiskDecision(False, f"order already pending for {symbol}")
 
         # 3. Exposure limits
-        if any(p.symbol == symbol for p in ctx.positions):
+        if any(str(p.symbol).upper() == symbol for p in ctx.positions):
             return RiskDecision(False, f"position already open in {symbol}")
         # =============================================================================
         # [MODIFIED 2026-10-17]: Tiered Capacity & Priority Slot Reservation
@@ -1709,8 +1871,9 @@ class RiskManager:
 
         # Tiered Capacity Gate: slots 11+ reserved for institutional volume or high conviction
         if len(ctx.positions) >= 10:
-            vol_z = signal.metrics.get("vol_z", 0.0) if hasattr(signal, "metrics") and signal.metrics else 0.0
-            conf = getattr(signal, "confidence", 0.0) or getattr(signal, "ai_confidence", 0.0) or 0.0
+            # Signal has no .metrics; read vol_z from the bar frame.
+            vol_z = _fin(bars.iloc[-1].get("vol_z"), -1.0) if bars is not None and not bars.empty else -1.0
+            conf = _fin(getattr(signal, "confidence", 0.0), 0.0) or _fin(getattr(signal, "ai_confidence", 0.0), 0.0)
             if conf < 0.60 and vol_z < 0.5:
                 _overflow.append((f"tiered capacity slot {len(ctx.positions)+1}", 0.60))
         # =============================================================================
@@ -1811,9 +1974,27 @@ class RiskManager:
         # =============================================================================
 
         # 4. Market data quality & instrument liquidity
-        if bars.empty:
+        if bars is None or bars.empty or "close" not in bars.columns:
             return RiskDecision(False, "no market data")
-        price = signal.price or float(bars["close"].iloc[-1])
+        _bar_close = _fin(bars["close"].iloc[-1])
+        _sig_px = _fin(getattr(signal, "price", None))
+        # Stale signal price: signal formed well before the last bar, so
+        # its price no longer reflects the market; use bar close instead.
+        _stale_sig = False
+        try:
+            _sig_ts = _aware(getattr(signal, "ts", None))
+            _bar_ts = bars.index[-1]
+            _bar_ts = _bar_ts.tz_localize(UTC) if _bar_ts.tzinfo is None else _bar_ts.tz_convert(UTC)
+            _stale_sig = (_bar_ts.to_pydatetime() - _sig_ts).total_seconds() > 120
+        except Exception:
+            _stale_sig = False
+        if _stale_sig and _bar_close > 0:
+            applog.warning("risk", f"{symbol}: stale signal price {_sig_px:.2f} vs bar close "
+                           f"{_bar_close:.2f}; using bar close")
+            price = _bar_close
+            object.__setattr__(signal, "_stale_price", True)
+        else:
+            price = _sig_px if _sig_px > 0 else _bar_close
         if price is None or not math.isfinite(float(price)) or float(price) <= 0:
             return RiskDecision(False, "invalid/non-positive price in market data")
         price = float(price)
@@ -1957,11 +2138,15 @@ class RiskManager:
             allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
             if not allow_pm:
                 return RiskDecision(False, "premarket trading disabled in risk configuration")
-            min_pm_vol = float(getattr(cfg, "premarket_min_volume", 25000.0) or 25000.0)
-            if not bars.empty:
+            _mpv = getattr(cfg, "premarket_min_volume", 25000.0)
+            min_pm_vol = 25000.0 if _mpv is None else _fin(_mpv, 25000.0)  # 0 disables
+            if not bars.empty and min_pm_vol > 0:
                 try:
-                    et_times = bars.index.tz_convert(ET).time
-                    pm_vol = float(bars[et_times < time(9, 30)]["volume"].sum())
+                    _et_idx = bars.index.tz_convert(ET)
+                    _today = _aware(now).astimezone(ET).date() if now is not None else _et_idx[-1].date()
+                    _pm_mask = ((_et_idx.date == _today)
+                                & (_et_idx.time >= time(4, 0)) & (_et_idx.time < time(9, 30)))
+                    pm_vol = _fin(bars[_pm_mask]["volume"].sum())
                     if pm_vol < min_pm_vol:
                         _overflow.append((f"premarket volume {pm_vol:,.0f} below {min_pm_vol:,.0f}",
                                           max(0.30, pm_vol / min_pm_vol) if min_pm_vol > 0 else 0.50))
@@ -1980,7 +2165,7 @@ class RiskManager:
         is_mover = symbol in self.live_mover_symbols
         if not is_mover and not bars.empty:
             last_bar = bars.iloc[-1]
-            if float(last_bar.get("vol_z", 0.0) or 0.0) >= 1.2:
+            if _fin(last_bar.get("vol_z"), -1.0) >= 1.2:
                 is_mover = True
 
         # $5 evidence floor wins over a stale DB min_price (pinned symbols
@@ -2059,9 +2244,13 @@ class RiskManager:
         # Sub-$5 dollar-volume tiers removed 2026-12-11 (penny churn losses).
         # =============================================================================
         # =============================================================================
-        if dvol_floor > 0:
+        if _fin(dvol_floor) > 0:
             recent = bars.tail(30)
-            avg_dollar_vol = float((recent["close"] * recent["volume"]).mean()) if not recent.empty else 0.0
+            _dvol_series = recent["close"] * recent["volume"]
+            avg_dollar_vol = (_fin(_dvol_series.mean(), float("nan"))
+                              if not recent.empty and _dvol_series.notna().all() else float("nan"))
+            if not math.isfinite(avg_dollar_vol):
+                return RiskDecision(False, f"illiquid: dollar volume unknown/NaN for {symbol}")
             if avg_dollar_vol < dvol_floor:
                 return RiskDecision(False, f"illiquid: avg ${avg_dollar_vol:,.0f}/min below minimum ${dvol_floor:,.0f}")
 
@@ -2132,7 +2321,9 @@ class RiskManager:
         # stop_distance = abs(price - stop_loss)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        sig_price = getattr(signal, "price", price) or price
+        sig_price = _fin(getattr(signal, "price", None), price) or price
+        if getattr(signal, "_stale_price", False):
+            sig_price = price  # stale: ignore for drift widening too
         effective_entry = max(price, sig_price) if signal.action == SignalAction.ENTER_LONG else min(price, sig_price)
         stop_distance = abs(effective_entry - stop_loss)
         # =============================================================================
@@ -2181,7 +2372,8 @@ class RiskManager:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         if atr is not None and atr > 0:
-            min_floor_frac = (cfg.min_stop_pct / 100.0) if getattr(cfg, "min_stop_pct", 0.0) > 0 else 0.0045
+            _msp2 = getattr(cfg, "min_stop_pct", None)
+            min_floor_frac = (_fin(_msp2) / 100.0) if _msp2 is not None else 0.0045  # 0 disables
             min_noise = max(0.60 * atr, price * min_floor_frac, 0.01)
             if stop_distance < min_noise:
                 stop_distance = min_noise
@@ -2246,7 +2438,8 @@ class RiskManager:
         _quality_mult = self.learned_quality_multiplier(
             signal, bars, _now_et,
             weekday=(_aware(now).astimezone(ET).weekday() if now is not None else None), now=now)
-        _quality_mult = max(ALLOCATION_FLOOR, min(ALLOCATION_CAP, _quality_mult * self.reentry_factor(signal.symbol)))
+        _quality_mult = _fin(_quality_mult * self.reentry_factor(signal.symbol), ALLOCATION_FLOOR)
+        _quality_mult = max(ALLOCATION_FLOOR, min(ALLOCATION_CAP, _quality_mult))
         # Per-strategy heat soft cap: if this strategy already holds >40% of
         # open stop-risk while peers are under their probe slots, halve size
         # instead of rejecting (dynamic yield, never a hard ban).
@@ -2265,9 +2458,11 @@ class RiskManager:
         _overflow_factor = 1.0
         for _name, _f in _overflow:
             _overflow_factor *= _f
-        _overflow_factor = max(float(getattr(cfg, "risk_appetite_floor", 0.30) or 0.30),
-                               _overflow_factor)
-        _dyn = float(getattr(signal, "dynamic_size_multiplier", 1.0) or 1.0)
+        _of_cfg = getattr(cfg, "risk_appetite_floor", 0.30)
+        _overflow_factor = max(0.30 if _of_cfg is None else _fin(_of_cfg, 0.30),
+                               _fin(_overflow_factor, 0.30))
+        _dyn_raw = getattr(signal, "dynamic_size_multiplier", 1.0)
+        _dyn = 1.0 if _dyn_raw is None else _fin(_dyn_raw, 0.30)
         _dyn = max(0.30, min(1.0, _dyn))
         _top_quality = (
             float(getattr(signal, "confidence", 0.0) or 0.0)
@@ -2319,7 +2514,7 @@ class RiskManager:
         if getattr(cfg, "enable_strategy_risk_multipliers", False):
             strat_name = (getattr(signal, "strategy", None) or "").lower()
             strat_mults = getattr(cfg, "strategy_risk_multipliers", {}) or {}
-            strat_edge_mult = float(strat_mults.get(strat_name, 1.0))
+            strat_edge_mult = max(0.30, min(1.60, _fin(strat_mults.get(strat_name, 1.0), 0.30)))
 
         # =============================================================================
         # [MODIFIED 2026-11-24]: Dynamic Conviction Sizing for High-Score Setups
@@ -2538,11 +2733,13 @@ class RiskManager:
         # if getattr(cfg, "enable_ai_size_multiplier", True) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and 0.0 < ai_mult < 1.0:
+        if getattr(cfg, "enable_ai_size_multiplier", False) and ai_mult is not None and isinstance(ai_mult, (int, float)) and (not math.isfinite(float(ai_mult)) or 0.0 < ai_mult < 1.0):
         # =============================================================================
         # =============================================================================
         # =============================================================================
-            risk_amount = risk_amount * max(0.30, float(ai_mult))
+            risk_amount = risk_amount * max(0.30, _fin(ai_mult, 0.30))
+        if not math.isfinite(risk_amount) or risk_amount <= 0 or not math.isfinite(stop_distance) or stop_distance <= 0:
+            return RiskDecision(False, "invalid/non-finite sizing inputs")
         qty = int(risk_amount / stop_distance)
         # =============================================================================
         max_notional = ctx.equity * cfg.max_position_pct / 100.0 * _overflow_factor  # capacity derisk only
@@ -2782,11 +2979,11 @@ class RiskManager:
                     continue
                 _remaining = _cap_dollars - _heat
                 if _remaining >= stop_distance:
-                    qty = max(1, int(_remaining / stop_distance))
+                    qty = min(qty, max(1, int(_remaining / stop_distance)))  # never INCREASE past cap
                 else:
                     # Heat overflow derisks to floor for every setup; never rejects.
-                    qty = max(1, int(qty * float(
-                        getattr(cfg, "risk_appetite_floor", 0.30) or 0.30)))
+                    _hf = getattr(cfg, "risk_appetite_floor", 0.30)
+                    qty = min(qty, max(1, int(qty * (0.30 if _hf is None else _fin(_hf, 0.30)))))
                 actual_dollar_risk = round(qty * stop_distance, 2)
                 applog.info(
                     "risk",
@@ -3004,6 +3201,25 @@ class RiskManager:
             predicted_peak=estimate_peak(price, atr or 0.0, bars,
                                          signal.action == SignalAction.ENTER_LONG),
         )
+        # Persist entry features for self-improve simulation (ORB vol_z /
+        # VWAP extension / decay). OrderRequest has no such fields
+        # (domain-owned); stash in-memory for engine -> note_telemetry.
+        try:
+            _last = bars.iloc[-1]
+            _vz = _fin(_last.get("vol_z"), float("nan"))
+            _vw = _fin(_last.get("vwap"))
+            _ext = ((price - _vw) / atr) if (_vw > 0 and atr and _fin(atr) > 0) else None
+            _feats = {k: _fin(_last.get(k), float("nan")) for k in
+                      ("vol_z", "rsi14", "atr14", "vwap_dist_pct", "er20")}
+            _feats = {k: v for k, v in _feats.items() if math.isfinite(v)}
+            if _ext is not None and math.isfinite(_ext):
+                _feats["ext_vwap_atr"] = _ext
+            object.__setattr__(order, "vol_z", _vz if math.isfinite(_vz) else None)
+            object.__setattr__(order, "ext_vwap_atr", _ext)
+            object.__setattr__(order, "features", _feats)
+            object.__setattr__(order, "decay", None)
+        except Exception:
+            pass
         self.entries_today_by_symbol[symbol] = self.entries_today_by_symbol.get(symbol, 0) + 1
         self.participation.note_submitted(signal.strategy)
         return RiskDecision(True, f"sized {qty} shares, risk ${risk_amount:,.0f}", order)

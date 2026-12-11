@@ -6,6 +6,7 @@ that show signs of rejection (exhaustion).
 
 from __future__ import annotations
 
+import math
 from datetime import time
 from zoneinfo import ZoneInfo
 
@@ -99,6 +100,7 @@ class VwapReversion(Strategy):
         "min_reward_risk": 1.2,         # VWAP target must pay vs the stop
         "short_min_target_atr": 2.0,  # shorts -$691 vs longs +$1,358
         "end_time": "14:30",
+        "entry_cutoff_time": "14:30",  # alias of end_time; in defaults so preset values validate
     }
     # =============================================================================
     # =============================================================================
@@ -185,6 +187,7 @@ class VwapReversion(Strategy):
 
         # --- Position Management (Thesis Scale-Out & Runner Management) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
+            self._note_own_position(symbol)
             vwap = float(last.get("vwap", close))
             today = df.index[-1].tz_convert(ET).date()
 
@@ -289,18 +292,33 @@ class VwapReversion(Strategy):
         # SAFE ROLLBACK: Remove start_t check.
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        configured_start = time.fromisoformat(self.params.get("start_time", "09:50"))
+        configured_start = time.fromisoformat(str(self.params.get("start_time") or "09:50"))
         start_t = max(configured_start, time(9, 50))
         if now_time < start_t:
+            return None
+        # end_time (14:30) was defined but never read; enforce it like
+        # relative_strength does (entry_cutoff_time accepted as alias).
+        _end = self.params.get("end_time") or self.params.get("entry_cutoff_time")
+        if _end and now_time >= time.fromisoformat(str(_end)):
             return None
         # =============================================================================
 
         today = df.index[-1].astimezone(ET).date()
+        if ctx.position is not None:
+            # Another strategy holds this symbol: never generate an entry
+            # against its position; just drop our stale per-trade state.
+            self._clear_flat_state(symbol)
+            return None
+        self._clear_flat_state(symbol)
+
         if not self._entry_allowed(ctx, symbol, today):
             return None
 
         atr = float(last.get("atr14", close * 0.01))
         vwap = float(last.get("vwap", close))
+        if not (math.isfinite(close) and math.isfinite(atr) and atr > 0
+                and math.isfinite(vwap) and vwap > 0):
+            return None  # NaN atr/vwap would emit a Signal with a NaN stop
         dist_vwap = ctx.facts.distance_from_vwap_pct if ctx.facts is not None else ((close / vwap - 1.0) * 100.0 if vwap else 0.0)
 
         # =============================================================================

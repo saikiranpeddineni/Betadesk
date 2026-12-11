@@ -1,5 +1,7 @@
 # AlphaDesk installer (Windows PowerShell)
 # Creates the Python venv, installs backend + frontend deps, builds the UI.
+# Usage: .\install.ps1 [-Dev]   (-Dev also installs test/lint dependencies)
+param([switch]$Dev)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -10,7 +12,6 @@ function Find-Python {
     $candidates = @(
         @{ cmd = "py";      args = @("-3.12") },
         @{ cmd = "py";      args = @("-3.11") },
-        @{ cmd = "py";      args = @("-3.10") },
         @{ cmd = "python3"; args = @() },
         @{ cmd = "python";  args = @() }
     )
@@ -19,7 +20,7 @@ function Find-Python {
             $out = & $c.cmd @($c.args + "--version") 2>$null
             if ($out -match "Python (\d+)\.(\d+)") {
                 $major = [int]$Matches[1]; $minor = [int]$Matches[2]
-                if ($major -eq 3 -and $minor -ge 10) {
+                if ($major -eq 3 -and $minor -ge 11) {
                     return ,($c.cmd, $c.args, "$($Matches[1]).$($Matches[2])")
                 }
             }
@@ -30,7 +31,7 @@ function Find-Python {
 
 $py = Find-Python
 if (-not $py) {
-    Write-Host "ERROR: Python 3.10+ not found. Install it from https://www.python.org/downloads/" -ForegroundColor Red
+    Write-Host "ERROR: Python 3.11+ not found (3.12 preferred). Install it from https://www.python.org/downloads/" -ForegroundColor Red
     exit 1
 }
 $pyCmd = $py[0]; $pyArgs = $py[1]; $pyVer = $py[2]
@@ -41,8 +42,9 @@ if (-not (Test-Path ".venv")) {
 }
 $venvPy = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 & $venvPy -m pip install --upgrade pip --quiet
-Write-Host "[2/4] Installing backend dependencies (this can take a few minutes)..."
-& $venvPy -m pip install -r requirements-dev.txt --quiet
+$reqFile = if ($Dev) { "requirements-dev.txt" } else { "requirements.txt" }
+Write-Host "[2/4] Installing backend dependencies from $reqFile (this can take a few minutes)..."
+& $venvPy -m pip install -r $reqFile --quiet
 if ($LASTEXITCODE -ne 0) { Write-Host "pip install failed" -ForegroundColor Red; exit 1 }
 
 $node = Get-Command node -ErrorAction SilentlyContinue
@@ -50,10 +52,16 @@ if (-not $node) {
     Write-Host "ERROR: Node.js 18+ not found. Install it from https://nodejs.org/" -ForegroundColor Red
     exit 1
 }
+$nodeVer = (node --version).Trim()
+if ($nodeVer -match '^v(\d+)\.' -and [int]$Matches[1] -lt 18) {
+    Write-Host "ERROR: Node.js 18+ required, found $nodeVer. Install it from https://nodejs.org/" -ForegroundColor Red
+    exit 1
+}
 Write-Host "[3/4] Installing frontend dependencies (node $(node --version))..."
 Push-Location frontend
-npm install --no-fund --no-audit --loglevel=error
-if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Host "npm install failed" -ForegroundColor Red; exit 1 }
+if (Test-Path "package-lock.json") { npm ci --no-fund --no-audit --loglevel=error }
+else { npm install --no-fund --no-audit --loglevel=error }
+if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Host "npm dependency install failed" -ForegroundColor Red; exit 1 }
 Write-Host "[4/4] Building the UI..."
 npm run build --silent
 if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Host "frontend build failed" -ForegroundColor Red; exit 1 }
@@ -67,5 +75,5 @@ if (-not (Test-Path ".env")) {
 Write-Host ""
 Write-Host "Install complete." -ForegroundColor Green
 Write-Host "  Start the platform:  .\start.ps1   (or start.cmd)"
-Write-Host "  Then open:           http://127.0.0.1:8000"
+Write-Host "  Then open:           http://127.0.0.1:8742"
 Write-Host ""

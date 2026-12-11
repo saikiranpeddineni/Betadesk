@@ -51,9 +51,12 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     out = df if is_enriched(df) else enrich(df)
     out = out.copy()
 
-    close = out["close"].replace(0.0, np.nan)
-    out["macd_hist_norm"] = out["macd_hist"] / close * 1000.0
-    out["atr_pct"] = out["atr14"] / close * 100.0
+    # Non-positive / non-finite close is missing data, not a divisor:
+    # macd/atr features become NaN and the gate fails closed downstream.
+    close = pd.to_numeric(out["close"], errors="coerce")
+    close = close.where(np.isfinite(close) & (close > 0))
+    out["macd_hist_norm"] = pd.to_numeric(out["macd_hist"], errors="coerce") / close * 1000.0
+    out["atr_pct"] = pd.to_numeric(out["atr14"], errors="coerce") / close * 100.0
 
     if isinstance(out.index, pd.DatetimeIndex):
         # Naive indexes are treated as UTC, matching extract_premarket_levels;
@@ -139,8 +142,17 @@ def build_training_set(
     label = np.zeros(n, dtype=int)
     usable = np.zeros(n, dtype=bool)
     for t in range(n - horizon_bars):
+        # Truncated-horizon rows are excluded outright: if the full
+        # t+1..t+horizon window does not fit inside t's session, the
+        # label would be a fabricated "chop" (session ended) rather
+        # than an observed outcome, biasing training toward class 0
+        # for every late-session bar.
+        if session[t + horizon_bars] != session[t]:
+            continue
         c = close[t]
-        if not np.isfinite(c) or c <= 0 or not np.isfinite(atr_pct[t]):
+        if not np.isfinite(c) or c <= 0 or not np.isfinite(atr_pct[t]) or atr_pct[t] <= 0:
+            continue
+        if not (np.isfinite(high[t]) and np.isfinite(low[t])) or high[t] < low[t]:
             continue
         stop_dist = 1.5 * (atr_pct[t] / 100.0)
         up_target, down_target = c * (1.0 + target), c * (1.0 - target)
@@ -151,7 +163,7 @@ def build_training_set(
             if session[k] != session[t]:
                 break  # intraday label: never across the overnight gap
             hi, lo = high[k], low[k]
-            if not (np.isfinite(hi) and np.isfinite(lo)):
+            if not (np.isfinite(hi) and np.isfinite(lo)) or hi < lo or lo <= 0:
                 usable[t] = False
                 break
             long_hit, short_hit = hi >= up_target, lo <= down_target

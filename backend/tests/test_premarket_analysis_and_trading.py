@@ -483,7 +483,7 @@ async def test_emergency_market_exit_on_unhedged_stop_failure():
     from unittest.mock import AsyncMock, MagicMock
     from collections import deque
     from app.core.engine import TradingEngine
-    from app.core.domain import Order, OrderSide, OrderStatus, OrderType
+    from app.core.domain import Order, OrderStatus, OrderType
     from app.brokers.base import Fill
 
     eng = object.__new__(TradingEngine)

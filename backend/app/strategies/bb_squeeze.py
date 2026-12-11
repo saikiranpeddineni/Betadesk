@@ -111,22 +111,28 @@ class BollingerBandSqueeze(Strategy):
         # {symbol: {"long": {"ts": Timestamp, "emitted": bool}, ...}}
         self._events: dict[str, dict[str, dict]] = {}
         self._vwap_fade_count: dict[str, int] = {}
+        self._traded: set[tuple[str, object]] = set()
 
     def reset(self) -> None:
         self._events.clear()
         self._vwap_fade_count.clear()
+        self._traded.clear()
 
     def _set_event(self, symbol: str, side: str, event_ts, bar_idx: int) -> None:
         if symbol not in self._events:
             self._events[symbol] = {}
         self._events[symbol][side] = {"ts": event_ts, "emitted": False}
 
-    def _check_and_consume_event(self, symbol: str, side: str, current_ts, window: int) -> bool:
-        """Timestamp-based confirmation: works with any window length.
+    def _peek_event(self, symbol: str, side: str, current_ts, window: int) -> bool:
+        """True if a breakout event is confirmable on this bar, WITHOUT
+        consuming it. Timestamp-based: works with any window length (the
+        old bar-index version compared against len(df), constant on the
+        engine's rolling window, so it could never confirm).
 
-        The old bar-index version compared against len(df), which is constant
-        on the engine's rolling window -- elapsed was always 0 and the
-        strategy could never confirm a breakout.
+        Peek/consume split: on_bar runs many gates after confirmation; if
+        the event were consumed up front, any gate rejecting this bar
+        would burn the confirmation for the whole window. The event is
+        consumed only when a Signal is actually returned.
         """
         if symbol not in self._events or side not in self._events[symbol]:
             return False
@@ -138,10 +144,21 @@ class BollingerBandSqueeze(Strategy):
         except Exception:
             return False
         if 1 <= elapsed <= window:
-            event["emitted"] = True
             return True
         if elapsed > window:
             self._events[symbol].pop(side, None)
+        return False
+
+    def _consume_event(self, symbol: str, side: str) -> None:
+        event = self._events.get(symbol, {}).get(side)
+        if event is not None:
+            event["emitted"] = True
+
+    def _check_and_consume_event(self, symbol: str, side: str, current_ts, window: int) -> bool:
+        """Back-compat wrapper: peek + consume in one step."""
+        if self._peek_event(symbol, side, current_ts, window):
+            self._consume_event(symbol, side)
+            return True
         return False
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
@@ -153,7 +170,9 @@ class BollingerBandSqueeze(Strategy):
         # Early exit management for open positions (VWAP Trailing Runner)
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
+                self._clear_flat_state(symbol)
                 return None
+            self._note_own_position(symbol)
 
             from datetime import time
             from zoneinfo import ZoneInfo
@@ -221,6 +240,7 @@ class BollingerBandSqueeze(Strategy):
         # SAFE ROLLBACK: Remove this check.
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        self._clear_flat_state(symbol)
         today = now_et.date()
         if not self._entry_allowed(ctx, symbol, today):
             return None
@@ -282,8 +302,9 @@ class BollingerBandSqueeze(Strategy):
                 self._set_event(symbol, "short", current_ts, None)
         # =============================================================================
 
-        confirmed_long = self._check_and_consume_event(symbol, "long", current_ts, window)
-        confirmed_short = self._check_and_consume_event(symbol, "short", current_ts, window)
+        # Peek only: consumption happens at Signal return (see _peek_event).
+        confirmed_long = self._peek_event(symbol, "long", current_ts, window)
+        confirmed_short = self._peek_event(symbol, "short", current_ts, window)
 
         if not confirmed_long and not confirmed_short:
             return None
@@ -306,13 +327,15 @@ class BollingerBandSqueeze(Strategy):
         if "open" in df.columns and len(df) > 0:
             try:
                 from zoneinfo import ZoneInfo as _ZI
-                _et_dates = df.index.tz_convert(_ZI("America/New_York")).date
-                _today_df = df[_et_dates == _et_dates[-1]]
-                session_open = float(_today_df["open"].iloc[0]) if not _today_df.empty else float(df["open"].iloc[0])
+                from app.strategies.events import rth_session_bars as _rth
+                _today_rth, _ = _rth(df)
+                session_open = float(_today_rth["open"].iloc[0]) if not _today_rth.empty else None
             except Exception:
                 session_open = float(df["open"].iloc[0])
-        is_gainer = getattr(ctx, "mover_bias", None) == "gainer" or getattr(ctx, "is_gainer", False)
-        is_loser = getattr(ctx, "mover_bias", None) == "loser" or getattr(ctx, "is_loser", False)
+        # mover_bias is the only populated source; ctx has no is_gainer /
+        # is_loser attributes (dead fallbacks removed).
+        is_gainer = getattr(ctx, "mover_bias", None) == "gainer"
+        is_loser = getattr(ctx, "mover_bias", None) == "loser"
 
         if confirmed_long:
             if vwap_px > 0 and close < vwap_px:
@@ -363,6 +386,11 @@ class BollingerBandSqueeze(Strategy):
                 return None
 
         # Structural VWAP vs EMA20 Trend Filter (with 30 min morning gap grace period)
+        # Volatile-regime skip is independent of the trend filter (it was
+        # nested inside it, so use_trend_filter=False silently disabled it).
+        if ctx.regime == Regime.VOLATILE:
+            return None
+
         if p.get("use_trend_filter", True):
             ema20 = float(last.get("ema20", 0.0))
             vwap = float(last.get("vwap", 0.0))
@@ -377,8 +405,6 @@ class BollingerBandSqueeze(Strategy):
                         return None
 
             # Skip volatile regime (high false-positive rate for breakouts)
-            if ctx.regime == Regime.VOLATILE:
-                return None
 
         # VWAP confirmation: breakout must hold the right side of VWAP;
         # shorts additionally need institutional volume (forensic asymmetry).
@@ -447,6 +473,7 @@ class BollingerBandSqueeze(Strategy):
             if min_t_atr > 0 and (target - close) < min_t_atr * atr:
                 return None
 
+            self._consume_event(symbol, "long")
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -473,6 +500,7 @@ class BollingerBandSqueeze(Strategy):
             if min_t_atr > 0 and (close - target) < min_t_atr * atr:
                 return None
 
+            self._consume_event(symbol, "short")
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

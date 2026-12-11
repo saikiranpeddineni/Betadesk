@@ -66,7 +66,7 @@ def long_sig(**kw) -> Signal:
 def test_classify_rejection():
     assert classify_rejection("asset is not shortable") == "non_shortable"
     assert classify_rejection("insufficient buying power") == "insufficient_buying_power"
-    assert classify_rejection("40310000 insufficient qty available") == "insufficient_buying_power"
+    assert classify_rejection("40310000 insufficient qty available") == "insufficient_qty"
     assert classify_rejection("whatever") == "other"
 
 

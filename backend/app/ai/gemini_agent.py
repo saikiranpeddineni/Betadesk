@@ -42,30 +42,67 @@ DERISK_FLOOR = 0.30
 MECHANICAL_INVALID = "mechanical_invalid"
 
 
-def derisk_floor(dec: GeminiDecision, cap: float = DERISK_FLOOR) -> GeminiDecision:
-    """Convert a council REJECTED to a floored DERISK (Sai no-halt directive).
+def derisk_floor(dec: GeminiDecision) -> GeminiDecision:
+    """Normalise a council decision (Sai no-halt derisk semantics).
 
     Only mechanically invalid inputs (empty/no history, NaN telemetry,
-    wrong-side stop, non-entry action) keep REJECTED; every quality/trap
-    judgment becomes dynamic selection at >=0.30x size.
+    wrong-side stop, non-entry action) keep REJECTED at 0.0x; every
+    other verdict is clamped to a finite multiplier in
+    [DERISK_FLOOR, 1.0]:
+
+    * quality/trap REJECTED -> DERISK at the floor;
+    * DERISK with NaN/inf/tiny multiplier -> floor (NaN used to clamp
+      to 1.0: ``max(0.3, min(1.0, nan))`` is 1.0);
+    * APPROVED with a tiny (<0.5x) or non-finite multiplier is an
+      inconsistent approval -> DERISK, preserving the intended sizing
+      within [floor, 0.5];
+    * unknown verdicts -> DERISK at the floor;
+    * confidence is clamped finite to [0, 1], trap_risk to its enum.
     """
-    if dec.verdict != "REJECTED" or dec.key_observation.startswith(MECHANICAL_INVALID):
-        if dec.verdict == "DERISK":
-            dec.recommended_size_multiplier = max(
-                DERISK_FLOOR, min(1.0, dec.recommended_size_multiplier or DERISK_FLOOR))
+    dec.verdict = str(dec.verdict or "").upper().strip()
+    try:
+        conf = float(dec.confidence)
+    except (TypeError, ValueError):
+        conf = 0.0
+    dec.confidence = max(0.0, min(1.0, conf)) if math.isfinite(conf) else 0.0
+    dec.trap_risk = dec.trap_risk if dec.trap_risk in ("LOW", "MEDIUM", "HIGH") else "HIGH"
+    try:
+        mult = float(dec.recommended_size_multiplier)
+    except (TypeError, ValueError):
+        mult = float("nan")
+    mechanical = str(dec.key_observation or "").startswith(MECHANICAL_INVALID)
+    if dec.verdict == "REJECTED" and mechanical:
+        dec.recommended_size_multiplier = 0.0
         return dec
+    if dec.verdict == "APPROVED" and math.isfinite(mult) and mult >= 0.5:
+        dec.recommended_size_multiplier = min(1.0, mult)
+        return dec
+    if dec.verdict == "DERISK" and math.isfinite(mult):
+        dec.recommended_size_multiplier = max(DERISK_FLOOR, min(1.0, mult))
+        return dec
+    # REJECTED (non-mechanical), unknown verdict, inconsistent APPROVED,
+    # or DERISK with non-finite sizing.
+    was = dec.verdict
     dec.verdict = "DERISK"
-    dec.recommended_size_multiplier = max(DERISK_FLOOR, min(cap, DERISK_FLOOR))
-    dec.reason = f"[derisked at {DERISK_FLOOR:.2f}x floor] {dec.reason}"
+    if was == "APPROVED" and math.isfinite(mult):
+        dec.recommended_size_multiplier = max(DERISK_FLOOR, min(0.5, mult))
+        dec.reason = f"[downgraded: approved at {mult:.2f}x] {dec.reason}"
+    else:
+        dec.recommended_size_multiplier = DERISK_FLOOR
+        if was == "REJECTED":
+            dec.reason = f"[derisked at {DERISK_FLOOR:.2f}x floor] {dec.reason}"
     return dec
 
 
 @dataclass
 class GeminiExitDecision:
     should_exit: bool
-    urgency: str  # "HOLD" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW"
+    urgency: str  # "HOLD" | "EXIT_CONFIRMED" | "SCRATCH_EARLY" | "TAKE_PROFIT_NOW" | "EXTEND_RUNNER"
     confidence: float
     reason: str
+    # Runner milestone the exit prompt asks for (3.0/5.0/8.0) -- parsed
+    # and validated instead of being requested then discarded.
+    target_r: float | None = None
 
 
 @dataclass
@@ -155,6 +192,12 @@ class GeminiAgentCouncil:
         # In-memory circuit breaker: model -> cooldown expiration timestamp (time.time())
         self._model_cooldown: dict[str, float] = {}
         self._last_circuit_log_ts: float = 0.0
+        # Bounded concurrency: at most 2 in-flight Gemini calls; extra
+        # evaluations degrade to the deterministic council instead of
+        # queueing behind network latency. Created per event loop.
+        self._call_semaphore: asyncio.Semaphore | None = None
+        self._call_semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self._max_concurrent_calls = 2
         # =============================================================================
         # [ADDED 2026-11-18]: Symbol Rejection Cooldown (Trader-Risk / Gemini Agent)
         # ORIGINAL INTENT: No symbol-level rejection cooldown existed; symbols rejected by Gemini
@@ -191,84 +234,59 @@ class GeminiAgentCouncil:
             await self._client.aclose()
             self._client = None
 
-    async def _call_gemini(self, payload: dict, label: str = "") -> httpx.Response:
-        """Try primary model then each fallback in order; return first 200-OK response.
+    # HTTP status -> cooldown seconds. A bad/deprecated model (404),
+    # bad request (400) or bad key (401) must not be retried on every
+    # signal; transient 5xx get a short cooldown; 429 quota is long.
+    _STATUS_COOLDOWN: dict[int, float] = {
+        400: 900.0, 401: 900.0, 403: 900.0, 404: 900.0,
+        429: 900.0, 500: 60.0, 502: 60.0, 503: 60.0, 504: 60.0,
+    }
 
-        Args:
-            payload: The JSON body to POST to the Gemini API.
-            label:   Short tag used in log messages (e.g. "entry", "exit", "harvest").
+    def _semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._call_semaphore is None or self._call_semaphore_loop is not loop:
+            self._call_semaphore = asyncio.Semaphore(self._max_concurrent_calls)
+            self._call_semaphore_loop = loop
+        return self._call_semaphore
 
-        Returns:
-            The first response with status_code 200, or the last response received
-            if all models are exhausted (caller must handle non-200 gracefully).
+    async def _call_gemini(self, payload: dict, label: str = "") -> httpx.Response | None:
+        """Try primary model then each fallback; return first 200 response.
+
+        Returns None when the circuit breaker is open (all models on
+        cooldown) or the concurrency guard is saturated -- callers fall
+        back to the deterministic council. Cancellation cools down the
+        in-flight model and re-raises.
         """
-        # =============================================================================
-        # [MODIFIED 2026-10-22]: Instant 429/503 Circuit Breaker (Zero Latency Penalty)
-        # ORIGINAL INTENT: Repeatedly hit 429/503 endpoints on every bar across all models,
-        # incurring 12-16 seconds of network latency and timeouts per trade before quant fallback.
-        # REASON FOR CHANGE: When free tier quota is exhausted (429) or servers are overloaded (503),
-        # placing models on temporary cooldown (15m for 429, 1m for 503/timeout) allows the agent to
-        # bypass remote network calls in 0.00s and instantly execute the local deterministic quant council.
-        # SAFE ROLLBACK: Previous waterfall loop preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # client = await self._get_client()
-        # models_to_try = [self.model] + self._fallback_models
-        # resp: httpx.Response | None = None
-        # last_exc: Exception | None = None
-        # for i, model in enumerate(models_to_try):
-        #     url = f"{GEMINI_API_URL.format(model=model)}?key={self.api_key}"
-        #     try:
-        #         resp = await client.post(url, json=payload)
-        #     except (httpx.TimeoutException, httpx.ReadTimeout, asyncio.TimeoutError) as exc:
-        #         last_exc = exc
-        #         next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
-        #         if next_model:
-        #             applog.info("gemini_agent", f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s -- cascading to {next_model}")
-        #         else:
-        #             applog.info("gemini_agent", f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s -- engaging deterministic quant council")
-        #         continue
-        #     except Exception as exc:  # noqa: BLE001
-        #         last_exc = exc
-        #         next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
-        #         if next_model:
-        #             applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- cascading to {next_model}")
-        #         else:
-        #             applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- engaging deterministic quant council")
-        #         continue
-        #     if resp.status_code == 200:
-        #         if i > 0:
-        #             applog.info("gemini_agent", f"[{label}] {model} succeeded after {i} failover(s)")
-        #         return resp
-        #     if resp.status_code in (503, 429):
-        #         next_model = models_to_try[i + 1] if i + 1 < len(models_to_try) else None
-        #         if next_model:
-        #             applog.info("gemini_agent", f"[{label}] {model} capacity spike ({resp.status_code}) -- cascading to {next_model}")
-        #             continue
-        #         applog.info("gemini_agent", f"[{label}] All Gemini models at capacity ({resp.status_code}) -- engaging deterministic quant council")
-        #         return resp
-        #     applog.warning("gemini_agent", f"[{label}] {model} returned {resp.status_code}: {resp.text[:120]}")
-        #     return resp
-        # if resp is None and last_exc is not None:
-        #     if isinstance(last_exc, asyncio.TimeoutError):
-        #         raise last_exc
-        #     return None
-        # return resp
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
+        sem = self._semaphore()
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=self.timeout_sec)
+        except TimeoutError:
+            applog.info(
+                "gemini_agent",
+                f"[{label}] Gemini concurrency guard saturated "
+                f"({self._max_concurrent_calls} in flight) -- deterministic council")
+            return None
+        except asyncio.CancelledError:
+            for model in dict.fromkeys([self.model] + self._fallback_models):
+                self._model_cooldown[model] = time.time() + 60.0
+            raise
+        try:
+            return await self._call_gemini_inner(payload, label)
+        finally:
+            sem.release()
+
+    async def _call_gemini_inner(self, payload: dict, label: str = "") -> httpx.Response | None:
         now = time.time()
-        # Dedupe (primary may equal a fallback after a settings override) so
-        # a dead model is not retried under a second name in the same call.
+        # Dedupe (primary may equal a fallback after a settings override).
         models_to_try = list(dict.fromkeys([self.model] + self._fallback_models))
         available_models = [m for m in models_to_try if now >= self._model_cooldown.get(m, 0.0)]
-
         if not available_models:
             if now - self._last_circuit_log_ts >= 60.0:
                 self._last_circuit_log_ts = now
                 applog.info(
                     "gemini_agent",
-                    f"[{label}] Gemini circuit breaker ACTIVE (all models on quota/load cooldown) -- instantly engaging deterministic quant council (0.00s)",
-                )
+                    f"[{label}] Gemini circuit breaker ACTIVE (all models on cooldown) "
+                    "-- instantly engaging deterministic quant council (0.00s)")
             return None
 
         client = await self._get_client()
@@ -278,34 +296,37 @@ class GeminiAgentCouncil:
         for i, model in enumerate(available_models):
             url = GEMINI_API_URL.format(model=model)
             try:
-                # API key in a header, not the query string: URLs end up in
-                # exception messages and proxy logs, headers do not.
+                # API key in a header, not the query string: URLs end up
+                # in exception messages and proxy logs, headers do not.
                 resp = await client.post(
-                    url, json=payload, headers={"x-goog-api-key": self.api_key}
-                )
-            except (httpx.TimeoutException, httpx.ReadTimeout, asyncio.TimeoutError) as exc:
+                    url, json=payload, headers={"x-goog-api-key": self.api_key})
+            except asyncio.CancelledError:
+                # A cancelled call (engine timeout/shutdown) must still
+                # cool the model down, else the next signal retries a
+                # hanging endpoint at full latency. CancelledError is a
+                # BaseException: the generic handler below never saw it.
+                self._model_cooldown[model] = time.time() + 60.0
+                raise
+            except (TimeoutError, httpx.TimeoutException, httpx.ReadTimeout) as exc:
                 last_exc = exc
-                self._model_cooldown[model] = time.time() + 60.0  # 1-minute cooldown on timeout
-                next_model = available_models[i + 1] if i + 1 < len(available_models) else None
-                if next_model:
-                    applog.info(
-                        "gemini_agent",
-                        f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s (cooling down 60s) -- cascading to {next_model}",
-                    )
-                else:
-                    applog.info(
-                        "gemini_agent",
-                        f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s (cooling down 60s) -- engaging deterministic quant council",
-                    )
+                self._model_cooldown[model] = time.time() + 60.0
+                applog.info(
+                    "gemini_agent",
+                    f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s "
+                    "(cooling down 60s)"
+                    + (f" -- cascading to {available_models[i + 1]}"
+                       if i + 1 < len(available_models)
+                       else " -- engaging deterministic quant council"))
                 continue
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 self._model_cooldown[model] = time.time() + 60.0
-                next_model = available_models[i + 1] if i + 1 < len(available_models) else None
-                if next_model:
-                    applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- cascading to {next_model}")
-                else:
-                    applog.info("gemini_agent", f"[{label}] {model} error ({type(exc).__name__}) -- engaging deterministic quant council")
+                applog.info(
+                    "gemini_agent",
+                    f"[{label}] {model} error ({type(exc).__name__})"
+                    + (f" -- cascading to {available_models[i + 1]}"
+                       if i + 1 < len(available_models)
+                       else " -- engaging deterministic quant council"))
                 continue
 
             if resp.status_code == 200:
@@ -314,40 +335,18 @@ class GeminiAgentCouncil:
                     applog.info("gemini_agent", f"[{label}] {model} succeeded after failover")
                 return resp
 
-            if resp.status_code == 429:
-                # Quota exceeded on free tier -- place model on 15-minute cooldown
-                self._model_cooldown[model] = time.time() + 900.0
-                next_model = available_models[i + 1] if i + 1 < len(available_models) else None
-                if next_model:
-                    applog.info(
-                        "gemini_agent",
-                        f"[{label}] {model} quota exhausted (429, cooling down 15m) -- cascading to {next_model}",
-                    )
-                    continue
+            cooldown = self._STATUS_COOLDOWN.get(resp.status_code, 60.0)
+            self._model_cooldown[model] = time.time() + cooldown
+            if i + 1 < len(available_models):
                 applog.info(
                     "gemini_agent",
-                    f"[{label}] All Gemini models at capacity (429) -- engaging deterministic quant council",
-                )
-                return resp
-
-            if resp.status_code == 503:
-                # Capacity spike / temporary load -- place model on 1-minute cooldown
-                self._model_cooldown[model] = time.time() + 60.0
-                next_model = available_models[i + 1] if i + 1 < len(available_models) else None
-                if next_model:
-                    applog.info(
-                        "gemini_agent",
-                        f"[{label}] {model} capacity spike (503, cooling down 60s) -- cascading to {next_model}",
-                    )
-                    continue
-                applog.info(
-                    "gemini_agent",
-                    f"[{label}] All Gemini models at capacity (503) -- engaging deterministic quant council",
-                )
-                return resp
-
-            # Any other non-200 (400, 401, etc.) — no point retrying other models
-            applog.warning("gemini_agent", f"[{label}] {model} returned {resp.status_code}: {resp.text[:120]}")
+                    f"[{label}] {model} returned {resp.status_code} "
+                    f"(cooling down {cooldown:.0f}s) -- cascading to {available_models[i + 1]}")
+                continue
+            applog.warning(
+                "gemini_agent",
+                f"[{label}] {model} returned {resp.status_code} "
+                f"(cooling down {cooldown:.0f}s): {resp.text[:120]}")
             return resp
 
         if resp is None and last_exc is not None:
@@ -355,7 +354,6 @@ class GeminiAgentCouncil:
                 raise last_exc
             return None
         return resp
-        # =============================================================================
 
     # ------------------------------------------------------------------
     # Entry Evaluation
@@ -373,13 +371,15 @@ class GeminiAgentCouncil:
     ) -> GeminiDecision:
         """Evaluate a candidate entry signal using Gemini AI or deterministic quant reasoning."""
         if not self.enabled:
-            return GeminiDecision(
-                verdict="APPROVED",
-                confidence=0.75,
-                trap_risk="LOW",
-                reason="Gemini council inactive (deterministic local rules active)",
-                recommended_size_multiplier=1.0,
-            )
+            # Disabled council = deterministic local rules decide.
+            # (This used to return APPROVED at 1.0x unconditionally,
+            # bypassing every trap/quality rule while claiming the
+            # deterministic rules were active.)
+            dec = self._deterministic_evaluate_entry(
+                signal, symbol, df, account_equity, spy_regime,
+                spy_vwap_bias, prior_ticker_loss)
+            dec.reason = f"[Gemini council inactive: deterministic local rules] {dec.reason}"
+            return dec
 
         # =============================================================================
         # [MODIFIED 2026-11-18]: Bar-Timestamp Aware Symbol Rejection Cooldown Check
@@ -603,7 +603,6 @@ class GeminiAgentCouncil:
     _QUALITY_APPROVE = 6.0
     _QUALITY_DERISK = 4.5
     _DEGRADED_DERISK_HALF = 7.0
-    _DEGRADED_MIN = 5.5
 
     def _entry_quality_score(self, signal: Signal, t: dict, df: pd.DataFrame) -> float:
         """0-10 setup quality: alignment, volume, RSI zone, conviction, stop geometry."""
@@ -619,13 +618,14 @@ class GeminiAgentCouncil:
 
         reversion = strategy in ("vwap_reversion", "rsi2_reversion")
         if reversion:
-            on_side = close < vwap if side == "LONG" else close > vwap
-            near = abs(t["vwap_distance_in_atr"]) < 0.5
+            on_side = (vwap is not None and (close < vwap if side == "LONG" else close > vwap))
+            dist = t.get("vwap_distance_in_atr")
+            near = dist is not None and abs(dist) < 0.5
             alignment = 2.0 if on_side else 1.0 if near else 0.0
         elif side == "LONG":
-            alignment = (1.0 if close > vwap else 0.0) + (1.0 if ema_cross == "BULLISH_CROSS" else 0.0)
+            alignment = (1.0 if vwap is not None and close > vwap else 0.0) + (1.0 if ema_cross == "BULLISH_CROSS" else 0.0)
         else:
-            alignment = (1.0 if close < vwap else 0.0) + (1.0 if ema_cross == "BEARISH_CROSS" else 0.0)
+            alignment = (1.0 if vwap is not None and close < vwap else 0.0) + (1.0 if ema_cross == "BEARISH_CROSS" else 0.0)
         if not (_present("ema9") and _present("ema20")):
             alignment = min(alignment, 1.0)
 
@@ -807,17 +807,22 @@ class GeminiAgentCouncil:
         if degraded:
             # Degraded mode derisks by quality; it does not raise the bar.
             cap = 0.5 if quality >= self._DEGRADED_DERISK_HALF else 0.35
-            return GeminiDecision(
+            return derisk_floor(GeminiDecision(
                 "DERISK", min(dec.confidence, 0.75),
                 dec.trap_risk if dec.trap_risk in ("LOW", "MEDIUM", "HIGH") else "MEDIUM",
                 f"{prefix}{dec.reason} (quality {quality:.1f}/10; sized down to {cap:.2f}x)",
                 min(dec.recommended_size_multiplier, cap),
                 key_observation=dec.key_observation,
-            )
+            ))
         # Normal local mode: only the generic default approval is quality-
         # gated here; named high-conviction patterns and explicit DERISK
         # branches above already carry their own evidence/sizing.
-        if dec.key_observation == "Technical validation passed":
+        # Quality gate applies to every APPROVED, including the named
+        # approvals (premarket breakout/breakdown, prime momentum):
+        # they used to bypass it entirely, so a named pattern with a
+        # missing stop / dead volume / unknown indicators still traded
+        # full size.
+        if dec.verdict == "APPROVED":
             if quality < self._QUALITY_DERISK:
                 return GeminiDecision(
                     "DERISK", 0.80, "HIGH",
@@ -884,12 +889,28 @@ class GeminiAgentCouncil:
         )
         side = t["side"]  # "LONG" or "SHORT"
         strategy = t["strategy"]
-        vwap_dist = t["vwap_distance_in_atr"]
+        # close/vwap/atr are mechanically validated above; vol_z/rsi/ema
+        # may be UNKNOWN (None). Unknown never triggers a trap rule and
+        # never satisfies an approval/reclaim/catalyst condition.
+        vwap_dist = t["vwap_distance_in_atr"] or 0.0
         vol_z = t["volume_z_score"]
         rsi14 = t["rsi14"]
-        ema_cross = t["ema9_vs_ema20"]  # "BULLISH_CROSS" or "BEARISH_CROSS"
+        ema_cross = t["ema9_vs_ema20"]  # BULLISH/BEARISH_CROSS, FLAT, UNKNOWN
         close = t["proposed_price"]
         vwap = t["vwap"]
+        reversion = strategy in ("rsi2_reversion", "vwap_reversion")
+
+        def vol_ge(x: float) -> bool:
+            return vol_z is not None and vol_z >= x
+
+        def vol_lt(x: float) -> bool:
+            return vol_z is not None and vol_z < x
+
+        def rsi_gt(x: float) -> bool:
+            return rsi14 is not None and rsi14 > x
+
+        def rsi_lt(x: float) -> bool:
+            return rsi14 is not None and rsi14 < x
 
         # =============================================================================
         # [MODIFIED 2026-10-26]: SEC EDGAR 8-K Regulatory & Dilution Hazard Gate
@@ -907,13 +928,17 @@ class GeminiAgentCouncil:
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.98,
-                    trap_risk="CRITICAL",
+                    trap_risk="HIGH",  # enum is LOW/MEDIUM/HIGH only
                     reason=sec_msg,
                     recommended_size_multiplier=0.0,
                     key_observation="SEC 8-K Dilution Hazard",
                 )
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            # Not a silent pass: a broken shield is visible in logs.
+            applog.warning(
+                "gemini_agent",
+                f"{symbol}: SEC dilution shield check failed "
+                f"({type(exc).__name__}: {exc}); proceeding without it")
         # =============================================================================
 
         # =============================================================================
@@ -1005,14 +1030,22 @@ class GeminiAgentCouncil:
         prior_loss = t.get("prior_session_ticker_loss", 0.0)
         if prior_loss > 0.0:
             req_vol = 0.5
-            is_long_reclaimed = (side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z >= req_vol)
-            is_short_reclaimed = (side == "SHORT" and ((strategy == "vwap_reversion" and close > vwap) or (close < vwap and ema_cross == "BEARISH_CROSS")) and vol_z >= req_vol)
-            if not (is_long_reclaimed or is_short_reclaimed or vol_z >= 2.0):
+            # Reversion entries are counter-trend by design: a long dip
+            # below VWAP / short pop above VWAP *is* the setup, so the
+            # reclaim test uses the reversion side for both
+            # rsi2_reversion and vwap_reversion, long and short.
+            is_long_reclaimed = (side == "LONG" and vol_ge(req_vol) and (
+                (reversion and close < vwap)
+                or (close > vwap and ema_cross == "BULLISH_CROSS")))
+            is_short_reclaimed = (side == "SHORT" and vol_ge(req_vol) and (
+                (strategy == "vwap_reversion" and close > vwap)
+                or (close < vwap and ema_cross == "BEARISH_CROSS")))
+            if not (is_long_reclaimed or is_short_reclaimed or vol_ge(2.0)):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
                     trap_risk="HIGH",
-                    reason=f"Repeat ticker loss guard: {symbol} lost ${prior_loss:.2f} earlier; price has not reclaimed structural trend (VWAP/EMA alignment, vol_z {vol_z:.1f} < {req_vol:.1f})",
+                    reason=f"Repeat ticker loss guard: {symbol} lost ${prior_loss:.2f} earlier; price has not reclaimed structural trend (VWAP/EMA alignment, vol_z {vol_z if vol_z is not None else 'unknown'} < {req_vol:.1f})",
                     recommended_size_multiplier=0.0,
                     key_observation="Repeat loss chop lockout",
                 )
@@ -1084,7 +1117,7 @@ class GeminiAgentCouncil:
         #             verdict="REJECTED",
         #             confidence=0.92,
         #             trap_risk="HIGH",
-        #             reason=f"Parabolic exhaustion: price {vwap_dist:.1f} ATR above VWAP (RSI14={rsi14:.0f})",
+        #             reason=f"Parabolic exhaustion: price {vwap_dist:.1f} ATR above VWAP (RSI14={rsi14 if rsi14 is not None else 'unknown'})",
         #             recommended_size_multiplier=0.0,
         #             key_observation="Blow-off top trap risk",
         #         )
@@ -1118,7 +1151,7 @@ class GeminiAgentCouncil:
         #     if (
         #         vwap_dist > 15.0
         #         or (vwap_dist > 3.5 and not is_momentum_runner)
-        #         or (vwap_dist > 4.0 and rsi14 > 80.0)
+        #         or (vwap_dist > 4.0 and rsi_gt(80.0))
         #         or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.5)
         #     ):
         #         return GeminiDecision(
@@ -1307,14 +1340,14 @@ class GeminiAgentCouncil:
                 # [PREVIOUS CODE - PRESERVED]:
                 # if atr_val > 0 and session_high > close:
                 #     peak_vwap_dist = (session_high - vwap) / atr_val if vwap else 0.0
-                #     is_trend_continuation = (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS") and close >= vwap
+                #     is_trend_continuation = (vol_ge(0.8) or ema_cross == "BULLISH_CROSS") and close >= vwap
                 #     if peak_vwap_dist > 4.0 and (session_high - close) > 1.5 * atr_val and not is_trend_continuation:
                 #         return GeminiDecision(...)
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
                 if atr_val > 0 and session_high > close:
                     peak_vwap_dist = (session_high - vwap) / atr_val if vwap else 0.0
-                    is_trend_continuation = (vol_z >= 0.8 or ema_cross == "BULLISH_CROSS") and close >= vwap
+                    is_trend_continuation = (vol_ge(0.8) or ema_cross == "BULLISH_CROSS") and close >= vwap
                     is_true_climax = (session_high >= vwap * 1.05 or peak_vwap_dist > 6.0) and ((session_high - close) >= max(close * 0.02, 2.5 * atr_val))
                     if is_true_climax and not is_trend_continuation:
                         return GeminiDecision(
@@ -1396,29 +1429,29 @@ class GeminiAgentCouncil:
             #     vwap_dist > 10.0
             #     or (vwap_dist > 4.0 and not is_momentum_runner)
             #     or (vwap_dist > 3.5 and (not is_momentum_runner or vol_z < 0.8))
-            #     or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.0)
+            #     or (vwap_dist > 3.0 and rsi_gt(75.0) and vol_lt(1.0))
             # ):
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             if (
                 vwap_dist > 10.0
                 or (vwap_dist > 4.0 and not is_momentum_runner)
-                or (vwap_dist > 4.0 and rsi14 > 80.0)
-                or (vwap_dist > 3.5 and (not is_momentum_runner or vol_z < -0.5))
-                or (vwap_dist > 3.0 and rsi14 > 75.0 and vol_z < 1.0)
+                or (vwap_dist > 4.0 and rsi_gt(80.0))
+                or (vwap_dist > 3.5 and (not is_momentum_runner or vol_lt(-0.5)))
+                or (vwap_dist > 3.0 and rsi_gt(75.0) and vol_lt(1.0))
             ):
             # =============================================================================
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.92,
                     trap_risk="HIGH",
-                    reason=f"Parabolic exhaustion: price {vwap_dist:.1f} ATR above VWAP (RSI14={rsi14:.0f})",
+                    reason=f"Parabolic exhaustion: price {vwap_dist:.1f} ATR above VWAP (RSI14={rsi14 if rsi14 is not None else 'unknown'})",
                     recommended_size_multiplier=0.0,
                     key_observation="Blow-off top trap risk",
                 )
             # For momentum runners with volume (vol_z >= 1.5), allow RSI up to 90. For others, cap at 80.
-            rsi_cap = 90.0 if (is_momentum_runner and vol_z >= 1.5) else 80.0
-            if rsi14 > rsi_cap:
+            rsi_cap = 90.0 if (is_momentum_runner and vol_ge(1.5)) else 80.0
+            if rsi_gt(rsi_cap):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.88,
@@ -1489,6 +1522,9 @@ class GeminiAgentCouncil:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         # 2. BEAR TRAP INTO BULL MOMENTUM (Short Trap for Trend-Following Strategies)
+        # Short reversion exemption is vwap_reversion only: rsi2_reversion
+        # is a long-only strategy, a short rsi2 signal is not a reversion
+        # setup and the bear-trap rule applies.
         if side == "SHORT" and strategy != "vwap_reversion":
             if close > vwap and ema_cross == "BULLISH_CROSS":
                 return GeminiDecision(
@@ -1512,13 +1548,13 @@ class GeminiAgentCouncil:
             # SAFE ROLLBACK: Previous code preserved below as comments.
             # -----------------------------------------------------------------------------
             # [PREVIOUS CODE - PRESERVED]:
-            # is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
+            # is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_ge(1.5))
             # if not is_penny_liquidation and (vwap_dist < -3.0 or (vwap_dist < -2.5 and rsi14 < 25.0)):
             #     return GeminiDecision(
             #         verdict="REJECTED",
             #         confidence=0.90,
             #         trap_risk="HIGH",
-            #         reason=f"Oversold exhaustion: price {vwap_dist:.1f} ATR below VWAP (RSI14={rsi14:.0f})",
+            #         reason=f"Oversold exhaustion: price {vwap_dist:.1f} ATR below VWAP (RSI14={rsi14 if rsi14 is not None else 'unknown'})",
             #         recommended_size_multiplier=0.0,
             #         key_observation="Oversold climax bottom trap",
             #     )
@@ -1540,7 +1576,7 @@ class GeminiAgentCouncil:
             #     if vwap_dist < -8.0 or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
             #         is_exhausted = True
             # else:
-            #     if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+            #     if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi_lt(25.0))):
             #         is_exhausted = True
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
@@ -1565,7 +1601,7 @@ class GeminiAgentCouncil:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             is_bear_runner = strategy in ("bear_momentum", "momentum", "news_breakout", "orb")
-            is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_z >= 1.5)
+            is_penny_liquidation = (t.get("stock_tier") == "PENNY_STOCK" and vol_ge(1.5))
             is_exhausted = False
             if is_bear_runner:
                 # =============================================================================
@@ -1595,7 +1631,7 @@ class GeminiAgentCouncil:
                 # -----------------------------------------------------------------------------
                 # [PREVIOUS CODE - PRESERVED]:
                 # is_midday = bool(t.get("is_midday"))
-                # if is_midday and vol_z < 0.8 and vwap_dist < -3.0:
+                # if is_midday and vol_lt(0.8) and vwap_dist < -3.0:
                 #     is_exhausted = True
                 # elif vwap_dist < -12.0 or (vwap_dist < -6.0 and is_midday) or (vwap_dist < -4.5 and rsi14 < 20.0 and not is_penny_liquidation):
                 #     is_exhausted = True
@@ -1643,20 +1679,20 @@ class GeminiAgentCouncil:
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
                 is_midday = bool(t.get("is_midday"))
-                if is_midday and vol_z < 0.8 and vwap_dist < -3.0:
+                if is_midday and vol_lt(0.8) and vwap_dist < -3.0:
                     is_exhausted = True
                 elif is_midday and vwap_dist < -5.0:
                     is_exhausted = True
                 elif vwap_dist < -6.0:
                     is_exhausted = True
-                elif vwap_dist < -4.0 and rsi14 < 20.0 and not is_penny_liquidation:
+                elif vwap_dist < -4.0 and rsi_lt(20.0) and not is_penny_liquidation:
                     is_exhausted = True
                 # =============================================================================
                 # =============================================================================
                 # =============================================================================
                 # =============================================================================
             else:
-                if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi14 < 25.0)):
+                if not is_penny_liquidation and (vwap_dist < -3.5 or (vwap_dist < -2.5 and rsi_lt(25.0))):
                     is_exhausted = True
             # =============================================================================
 
@@ -1665,7 +1701,7 @@ class GeminiAgentCouncil:
                     verdict="REJECTED",
                     confidence=0.90,
                     trap_risk="HIGH",
-                    reason=f"Oversold exhaustion: price {vwap_dist:.1f} ATR below VWAP (RSI14={rsi14:.0f})",
+                    reason=f"Oversold exhaustion: price {vwap_dist:.1f} ATR below VWAP (RSI14={rsi14 if rsi14 is not None else 'unknown'})",
                     recommended_size_multiplier=0.0,
                     key_observation="Oversold climax bottom trap",
                 )
@@ -1691,8 +1727,8 @@ class GeminiAgentCouncil:
             #     )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            rsi_short_floor = 15.0 if (strategy in ("news_breakout", "bear_momentum") or vol_z >= 1.5) else 18.0
-            if rsi14 < rsi_short_floor:
+            rsi_short_floor = 15.0 if (strategy in ("news_breakout", "bear_momentum") or vol_ge(1.5)) else 18.0
+            if rsi_lt(rsi_short_floor):
                 return GeminiDecision(
                     verdict="REJECTED",
                     confidence=0.88,
@@ -1717,6 +1753,17 @@ class GeminiAgentCouncil:
 
         # 4. VOLUME QUALITY (Fakeout Guard on Breakouts)
         if strategy in ("orb", "gap_and_go", "news_breakout", "bb_squeeze"):
+            if vol_z is None:
+                # Unknown volume is not dead volume (no fakeout trap)
+                # and not participation either: derisk, don't approve.
+                return GeminiDecision(
+                    verdict="DERISK",
+                    confidence=0.60,
+                    trap_risk="MEDIUM",
+                    reason="Volume telemetry unknown on breakout entry; scaling to 0.35x",
+                    recommended_size_multiplier=0.35,
+                    key_observation="Unknown volume telemetry",
+                )
             if vol_z < -0.8:
                 return GeminiDecision(
                     verdict="REJECTED",
@@ -1851,7 +1898,7 @@ class GeminiAgentCouncil:
         spy_reg_str = str(spy_regime or t.get("spy_regime") or "").lower()
         is_market_bearish = spy_bias_str in ("below", "below_vwap") or "trend_down" in spy_reg_str
         if side == "LONG" and is_market_bearish and strategy in ("orb", "gap_and_go", "momentum"):
-            is_idiosyncratic_catalyst = (vol_z >= 2.0 or float(t.get("pm_volume", 0.0) or 0.0) >= 25000.0)
+            is_idiosyncratic_catalyst = (vol_ge(2.0) or float(t.get("pm_volume", 0.0) or 0.0) >= 25000.0)
             if not is_idiosyncratic_catalyst:
                 return GeminiDecision(
                     verdict="REJECTED",
@@ -1861,7 +1908,7 @@ class GeminiAgentCouncil:
                     recommended_size_multiplier=0.0,
                     key_observation="Macro broad market divergence trap",
                 )
-        elif side == "LONG" and is_market_bearish and strategy not in ("relative_strength", "rsi2_reversion"):
+        elif side == "LONG" and is_market_bearish and strategy not in ("relative_strength", "rsi2_reversion", "vwap_reversion"):
             return GeminiDecision(
                 verdict="DERISK",
                 confidence=0.70,
@@ -1894,8 +1941,10 @@ class GeminiAgentCouncil:
         # [NEW CODE]:
         if (
             side == "LONG"
+            and strategy in ("orb", "gap_and_go", "news_breakout", "momentum",
+                             "bb_squeeze", "trend_pullback", "relative_strength")
             and t.get("is_pm_breakout")
-            and (t.get("pm_volume", 0.0) >= 25_000.0 or vol_z >= 1.0)
+            and (t.get("pm_volume", 0.0) >= 25_000.0 or vol_ge(1.0))
             and close > vwap
             and ema_cross == "BULLISH_CROSS"
         ):
@@ -1911,8 +1960,10 @@ class GeminiAgentCouncil:
             )
         if (
             side == "SHORT"
+            and strategy in ("orb", "gap_and_go", "news_breakout", "momentum",
+                             "bb_squeeze", "trend_pullback", "bear_momentum")
             and t.get("is_pm_breakdown")
-            and (t.get("pm_volume", 0.0) >= 25_000.0 or vol_z >= 1.0)
+            and (t.get("pm_volume", 0.0) >= 25_000.0 or vol_ge(1.0))
             and close < vwap
             and ema_cross == "BEARISH_CROSS"
         ):
@@ -1926,7 +1977,12 @@ class GeminiAgentCouncil:
                 recommended_size_multiplier=1.0,
                 key_observation="Unencumbered premarket catalyst breakdown",
             )
-        if side == "LONG" and close > vwap and ema_cross == "BULLISH_CROSS" and vol_z > 1.0 and 45.0 <= rsi14 <= 70.0:
+        if (side == "LONG"
+                and strategy in ("momentum", "orb", "gap_and_go", "news_breakout",
+                                 "trend_pullback", "relative_strength", "bb_squeeze")
+                and close > vwap and ema_cross == "BULLISH_CROSS"
+                and vol_z is not None and vol_z > 1.0
+                and rsi14 is not None and 45.0 <= rsi14 <= 70.0):
             return GeminiDecision(
                 verdict="APPROVED",
                 confidence=0.90,
@@ -1962,12 +2018,8 @@ class GeminiAgentCouncil:
     ) -> GeminiExitDecision:
         """Evaluate whether a trade should be exited now or held as a profitable runner."""
         if not self.enabled:
-            return GeminiExitDecision(
-                should_exit=True if strategy_reason else False,
-                urgency="EXIT_CONFIRMED" if strategy_reason else "HOLD",
-                confidence=0.5,
-                reason="Gemini inactive",
-            )
+            return self._deterministic_evaluate_exit(
+                position, df, age_minutes, cur_r, peak_r, strategy_reason)
 
         if not self.api_key:
             return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r, strategy_reason)
@@ -2018,14 +2070,63 @@ class GeminiAgentCouncil:
                 urgency = "EXIT_CONFIRMED"
             if not should_exit and urgency in ("EXIT_CONFIRMED", "SCRATCH_EARLY", "TAKE_PROFIT_NOW"):
                 urgency = "HOLD"
-            conf = _clamp01(result.get("confidence"), default=0.5)
+            conf = _clamp01(result.get("confidence"), default=0.0)
             reason = str(result.get("reason", "Position telemetry normal"))
-
-            return GeminiExitDecision(should_exit=should_exit, urgency=urgency, confidence=conf, reason=reason)
+            # Confidence is used, not decorative: a low-conviction LLM
+            # verdict (either way) defers to the deterministic arbiter.
+            if conf < 0.40:
+                return self._deterministic_evaluate_exit(
+                    position, df, age_minutes, cur_r, peak_r, strategy_reason)
+            # Deterministic cap: the LLM cannot HOLD through a breached
+            # stop or >=1.0 ATR adverse VWAP break.
+            struct = self._exit_structure(position, df)
+            if not should_exit and struct["broken"]:
+                detail = (
+                    "structural stop breached" if struct["stop_breached"]
+                    else "price >=1.0 ATR adversely beyond VWAP")
+                return GeminiExitDecision(
+                    should_exit=True, urgency="EXIT_CONFIRMED",
+                    confidence=max(conf, 0.85),
+                    reason=f"[deterministic cap: {detail}] {reason}")
+            target_r = _finite_float(result.get("target_r"), None)
+            if target_r not in (3.0, 5.0, 8.0):
+                target_r = None
+            return GeminiExitDecision(
+                should_exit=should_exit, urgency=urgency, confidence=conf,
+                reason=reason, target_r=target_r)
 
         except Exception as exc:  # noqa: BLE001
             applog.warning("gemini_agent", f"{position.symbol}: Exit check failed ({type(exc).__name__}): {exc} -- deterministic exit arbiter")
             return self._deterministic_evaluate_exit(position, df, age_minutes, cur_r, peak_r, strategy_reason)
+
+    def _exit_structure(self, position: Position, df: pd.DataFrame) -> dict[str, Any]:
+        """Mechanical structure state used to cap LLM HOLD decisions.
+
+        ``broken`` = stop breached, or price adversely beyond VWAP by
+        >= 1.0 ATR. Unknown VWAP/ATR cannot prove structure intact.
+        """
+        last = df.iloc[-1] if df is not None and not df.empty else {}
+        close = _finite_float(last.get("close"), None)
+        if close is None:
+            close = _finite_float(position.market_price, 0.0) or 0.0
+        vwap = _finite_float(last.get("vwap"), None)
+        atr = _finite_float(last.get("atr14"), None)
+        if atr is None or atr <= 0:
+            atr = close * 0.01 if close > 0 else 0.0
+        direction = "LONG" if position.qty > 0 else "SHORT"
+        stop_px = _finite_float(position.stop_loss, None)
+        stop_breached = stop_px is not None and (
+            close <= stop_px if direction == "LONG" else close >= stop_px)
+        adverse = None
+        if vwap is not None:
+            adverse = (vwap - close) if direction == "LONG" else (close - vwap)
+        vwap_broken = adverse is not None and atr > 0 and adverse >= 1.0 * atr
+        return {
+            "direction": direction, "close": close, "vwap": vwap, "atr": atr,
+            "stop_px": stop_px, "stop_breached": bool(stop_breached),
+            "adverse_dist": adverse, "vwap_broken": bool(vwap_broken),
+            "broken": bool(stop_breached or vwap_broken),
+        }
 
     def _deterministic_evaluate_exit(
         self,
@@ -2055,6 +2156,7 @@ class GeminiAgentCouncil:
         close = t["current_price"]
         vwap = t["vwap"]
         vol_z = t["volume_z_score"]
+        struct = self._exit_structure(position, df)
 
         # Strategy exit verification -- merged veto semantics:
         # * Master anti-panic structural veto: within 1.0 ATR of VWAP on
@@ -2067,15 +2169,19 @@ class GeminiAgentCouncil:
         # branch), rather than vetoing (master <=). Engine veto budget
         # (gemini_exit_veto_max/minutes) bounds any veto streak.
         if strategy_reason:
-            atr_val = _finite_float(df.iloc[-1].get("atr14"), None) if "atr14" in df.columns else None
-            if atr_val is None or atr_val <= 0:
-                atr_val = close * 0.01 if close > 0 else 0.0
-            stop_px = _finite_float(position.stop_loss, None)
-            stop_intact = stop_px is None or (
-                close > stop_px if direction == "LONG" else close < stop_px)
-            holding_vwap = close >= vwap if direction == "LONG" else close <= vwap
-            adverse_dist = (vwap - close) if direction == "LONG" else (close - vwap)
-            if stop_intact and adverse_dist < 1.0 * atr_val:
+            atr_val = struct["atr"]
+            stop_intact = not struct["stop_breached"]
+            adverse_dist = struct["adverse_dist"]
+            if vwap is None:
+                return GeminiExitDecision(
+                    should_exit=True,
+                    urgency="EXIT_CONFIRMED",
+                    confidence=0.70,
+                    reason=(
+                        "VWAP telemetry unknown; cannot verify runner structure "
+                        f"-- confirming strategy exit ({strategy_reason})"),
+                )
+            if stop_intact and adverse_dist is not None and adverse_dist < 1.0 * atr_val:
                 side_word = "above" if direction == "LONG" else "below"
                 struct_word = "support" if direction == "LONG" else "resistance"
                 return GeminiExitDecision(
@@ -2101,9 +2207,18 @@ class GeminiAgentCouncil:
                 reason=f"Confirmed exit: {detail} with strategy thesis exhausted ({strategy_reason})",
             )
 
+        if struct["stop_breached"]:
+            return GeminiExitDecision(
+                should_exit=True,
+                urgency="EXIT_CONFIRMED",
+                confidence=0.90,
+                reason="Structural stop breached; exiting regardless of routine monitor",
+            )
         if age_minutes >= 8.0 and peak_r < 0.20:
-            lost_vwap = (direction == "LONG" and close < vwap) or (direction == "SHORT" and close > vwap)
-            if lost_vwap and vol_z < 0.0:
+            lost_vwap = vwap is not None and (
+                (direction == "LONG" and close < vwap)
+                or (direction == "SHORT" and close > vwap))
+            if lost_vwap and vol_z is not None and vol_z < 0.0:
                 return GeminiExitDecision(
                     should_exit=True,
                     urgency="SCRATCH_EARLY",
@@ -2132,12 +2247,8 @@ class GeminiAgentCouncil:
     ) -> GeminiHarvestDecision:
         """Evaluate whether to extend the runner to higher R-targets, bank 50%, or harvest 100% at peak."""
         if not self.enabled:
-            return GeminiHarvestDecision(
-                action="BANK_50",
-                target_r=current_target_r + 1.0,
-                confidence=0.5,
-                reason="Gemini inactive -- fallback to standard bank",
-            )
+            return self._deterministic_evaluate_profit_harvest(
+                position, df, cur_r, peak_r, current_target_r)
 
         if not self.api_key:
             return self._deterministic_evaluate_profit_harvest(position, df, cur_r, peak_r, current_target_r)
@@ -2177,11 +2288,14 @@ class GeminiAgentCouncil:
             # Anti-Decapitation Rule: NEVER allow 100% full liquidation (HARVEST_ALL) below +3.0R!
             # Forensic audit showed full liquidations at +1.0R / +1.2R (e.g. PICS at +1.19R)
             # cut off massive +7.8R to +16R runners. At most BANK_50, letting the remaining 50% ride.
-            if action == "HARVEST_ALL" and peak_r < 3.0:
-                action = "BANK_50"
-
+            # Sanitise BEFORE the HARVEST_ALL downgrade: NaN peak_r
+            # compared False against < 3.0, so a NaN peak let a full
+            # harvest through at any actual peak.
             current_target_r = _finite_float(current_target_r, 1.0) or 1.0
             peak_r = _finite_float(peak_r, 0.0) or 0.0
+            cur_r = _finite_float(cur_r, 0.0) or 0.0
+            if action == "HARVEST_ALL" and peak_r < 3.0:
+                action = "BANK_50"
             target_r = _finite_float(
                 result.get("target_r"),
                 3.0 if current_target_r < 3.0 else 5.0 if current_target_r < 5.0 else 8.0,
@@ -2192,9 +2306,22 @@ class GeminiAgentCouncil:
             if target_r <= current_target_r:
                 target_r = 8.0
 
-            conf = _clamp01(result.get("confidence"), default=0.5)
+            conf = _clamp01(result.get("confidence"), default=0.0)
             reason = str(result.get("reason", "Profit harvesting telemetry processed"))
-
+            # Confidence is used: low-conviction LLM harvest defers to
+            # the deterministic arbiter.
+            if conf < 0.40:
+                return self._deterministic_evaluate_profit_harvest(
+                    position, df, cur_r, peak_r, current_target_r)
+            # Deterministic cap: cannot EXTEND a runner through broken
+            # structure (breached stop / >=1 ATR adverse VWAP), and a
+            # deterministic exhaustion HARVEST_ALL cannot be extended.
+            struct = self._exit_structure(position, df)
+            det = self._deterministic_evaluate_profit_harvest(
+                position, df, cur_r, peak_r, current_target_r)
+            if action == "EXTEND_RUNNER" and (struct["broken"] or det.action == "HARVEST_ALL"):
+                action = det.action if det.action != "EXTEND_RUNNER" else "BANK_50"
+                reason = f"[deterministic cap: broken/exhausted structure] {reason}"
             return GeminiHarvestDecision(action=action, target_r=target_r, confidence=conf, reason=reason)
 
         except Exception as exc:  # noqa: BLE001
@@ -2225,12 +2352,18 @@ class GeminiAgentCouncil:
         close = _finite_float(last.get("close"), None)
         if close is None or close <= 0:
             close = _finite_float(position.market_price, 0.0) or 0.0
-        vwap = _finite_float(last.get("vwap"), close)
-        vol_z = _finite_float(last.get("vol_z"), 0.0)
-        rsi14 = _finite_float(last.get("rsi14"), 50.0)
+        # Unknown telemetry cannot prove a runner healthy: bank, don't
+        # extend on fabricated neutral VWAP/vol/RSI.
+        vwap = _finite_float(last.get("vwap"), None)
+        vol_z = _finite_float(last.get("vol_z"), None)
+        rsi14 = _finite_float(last.get("rsi14"), None)
         direction = 1 if position.qty > 0 else -1
-
-        atr14 = _finite_float(last.get("atr14"), close * 0.01)
+        if vwap is None or vol_z is None or rsi14 is None:
+            next_t = next((m for m in (3.0, 5.0, 8.0) if m > current_target_r), 8.0)
+            return GeminiHarvestDecision(
+                "BANK_50", next_t, 0.60,
+                "Harvest telemetry incomplete (unknown VWAP/vol/RSI); banking half")
+        atr14 = _finite_float(last.get("atr14"), close * 0.01) or (close * 0.01)
         vwap_dist = abs(close - vwap) / atr14 if atr14 > 0 else 0.0
         # True parabolic blow-off climax harvest requires at least +3.0R
         if vwap_dist >= 3.0 and (rsi14 >= 85 if direction > 0 else rsi14 <= 15) and peak_r >= 3.0:
@@ -2264,18 +2397,29 @@ class GeminiAgentCouncil:
         close = _finite_float(last.get("close"), None)
         if close is None:
             close = _finite_float(getattr(signal, "price", None), 0.0) or 0.0
-        open_px = _finite_float(last.get("open"), close)
-        vwap = _finite_float(last.get("vwap"), close)
-        atr = _finite_float(last.get("atr14"), close * 0.01)
-        vol_z = _finite_float(last.get("vol_z"), 0.0)
-        rsi = _finite_float(last.get("rsi14"), 50.0)
-        ema9 = _finite_float(last.get("ema9"), close)
-        ema20 = _finite_float(last.get("ema20"), close)
+        # Missing indicators stay UNKNOWN (None), never fabricated
+        # neutrals: vol_z=0.0 / rsi=50 / ema=close invented a neutral
+        # tape, and ema9 == ema20 == close read as BEARISH_CROSS,
+        # triggering bear-trap / trend-breakdown rules on absent data.
+        open_px = _finite_float(last.get("open"), None)
+        vwap = _finite_float(last.get("vwap"), None)
+        atr = _finite_float(last.get("atr14"), None)
+        vol_z = _finite_float(last.get("vol_z"), None)
+        rsi = _finite_float(last.get("rsi14"), None)
+        ema9 = _finite_float(last.get("ema9"), None)
+        ema20 = _finite_float(last.get("ema20"), None)
+        unknown_fields = [name for name, val in (
+            ("open", open_px), ("vwap", vwap), ("atr14", atr),
+            ("vol_z", vol_z), ("rsi14", rsi), ("ema9", ema9), ("ema20", ema20),
+        ) if val is None]
         prior_ticker_loss = max(0.0, _finite_float(prior_ticker_loss, 0.0) or 0.0)
         account_equity = _finite_float(account_equity, 0.0) or 0.0
 
-        vwap_dist_atr = (close - vwap) / atr if atr > 0 else 0.0
-        bar_return_pct = (close - open_px) / open_px * 100.0 if open_px > 0 else 0.0
+        vwap_dist_atr = (
+            (close - vwap) / atr if vwap is not None and atr is not None and atr > 0 else None)
+        bar_return_pct = (
+            (close - open_px) / open_px * 100.0
+            if open_px is not None and open_px > 0 else None)
         _stop = _finite_float(getattr(signal, "stop_loss", None), None)
         stop_dist_pct = (abs(close - _stop) / close * 100.0) if _stop and close > 0 else None
         tier = "PENNY_STOCK" if close < 5.0 else ("SMALL_CAP" if close < 10.0 else "MID_LARGE_CAP")
@@ -2381,10 +2525,10 @@ class GeminiAgentCouncil:
             elif close <= pm_l * 1.002:
                 pm_status = "BELOW_PM_LOW"
                 is_pm_breakdown = True
-            elif close < pm_h and atr > 0 and (pm_h - close) < 0.35 * atr:
+            elif close < pm_h and atr is not None and atr > 0 and (pm_h - close) < 0.35 * atr:
                 pm_status = "TRAPPED_UNDER_PM_HIGH"
                 overhead_pm_resistance = True
-            elif close > pm_l and atr > 0 and (close - pm_l) < 0.35 * atr:
+            elif close > pm_l and atr is not None and atr > 0 and (close - pm_l) < 0.35 * atr:
                 pm_status = "TRAPPED_ABOVE_PM_LOW"
                 bounce_pm_support = True
             else:
@@ -2399,12 +2543,17 @@ class GeminiAgentCouncil:
             "stop_loss": round(_stop, 4) if _stop else None,
             "stop_distance_pct": round(stop_dist_pct, 2) if stop_dist_pct is not None else None,
             "target": round(_finite_float(signal.scale_out_target, 0.0), 4) if _finite_float(signal.scale_out_target, None) else None,
-            "vwap": round(vwap, 4),
-            "vwap_distance_in_atr": round(vwap_dist_atr, 2),
-            "volume_z_score": round(vol_z, 2),
-            "rsi14": round(rsi, 1),
-            "ema9_vs_ema20": "BULLISH_CROSS" if ema9 > ema20 else "BEARISH_CROSS",
-            "current_bar_return_pct": round(bar_return_pct, 2),
+            "vwap": round(vwap, 4) if vwap is not None else None,
+            "vwap_distance_in_atr": round(vwap_dist_atr, 2) if vwap_dist_atr is not None else None,
+            "volume_z_score": round(vol_z, 2) if vol_z is not None else None,
+            "rsi14": round(rsi, 1) if rsi is not None else None,
+            "ema9_vs_ema20": (
+                "UNKNOWN" if ema9 is None or ema20 is None
+                else "BULLISH_CROSS" if ema9 > ema20
+                else "BEARISH_CROSS" if ema9 < ema20 else "FLAT"),
+            "current_bar_return_pct": (
+                round(bar_return_pct, 2) if bar_return_pct is not None else None),
+            "unknown_fields": unknown_fields,
             "spy_regime": str(spy_regime or "UNKNOWN"),
             "spy_vwap_bias": str(spy_vwap_bias or "UNKNOWN"),
             # =============================================================================
@@ -2447,11 +2596,12 @@ class GeminiAgentCouncil:
         close = _finite_float(last.get("close"), None)
         if close is None:
             close = _finite_float(pos.market_price, 0.0) or 0.0
-        vwap = _finite_float(last.get("vwap"), close)
-        vol_z = _finite_float(last.get("vol_z"), 0.0)
-        rsi = _finite_float(last.get("rsi14"), 50.0)
-        ema9 = _finite_float(last.get("ema9"), close)
-        ema20 = _finite_float(last.get("ema20"), close)
+        # Unknown stays unknown (no fabricated neutral VWAP/vol/RSI/EMA).
+        vwap = _finite_float(last.get("vwap"), None)
+        vol_z = _finite_float(last.get("vol_z"), None)
+        rsi = _finite_float(last.get("rsi14"), None)
+        ema9 = _finite_float(last.get("ema9"), None)
+        ema20 = _finite_float(last.get("ema20"), None)
         age_min = _finite_float(age_min, 0.0) or 0.0
         cur_r = _finite_float(cur_r, 0.0) or 0.0
         peak_r = _finite_float(peak_r, 0.0) or 0.0
@@ -2484,7 +2634,8 @@ class GeminiAgentCouncil:
         entry_px = _finite_float(pos.avg_entry_price, 0.0) or 0.0
         risk_per_share = abs(entry_px - stop_px) if stop_px is not None else (entry_px * 0.01)
         dist_to_stop_r = round(abs(close - stop_px) / risk_per_share, 2) if (stop_px is not None and risk_per_share > 0) else None
-        holding_vwap = (close >= vwap) if pos.qty > 0 else (close <= vwap)
+        holding_vwap = (
+            None if vwap is None else (close >= vwap) if pos.qty > 0 else (close <= vwap))
 
         return {
             "symbol": pos.symbol,
@@ -2492,16 +2643,19 @@ class GeminiAgentCouncil:
             "direction": "LONG" if pos.qty > 0 else "SHORT",
             "entry_price": round(entry_px, 4),
             "current_price": round(close, 4),
-            "vwap": round(vwap, 4),
+            "vwap": round(vwap, 4) if vwap is not None else None,
             "stop_loss": round(stop_px, 4) if stop_px is not None else None,
             "dist_to_stop_r": dist_to_stop_r,
             "holding_vwap": holding_vwap,
             "age_minutes": round(age_min, 1),
             "current_r": round(cur_r, 2),
             "peak_r": round(peak_r, 2),
-            "volume_z_score": round(vol_z, 2),
-            "rsi14": round(rsi, 1),
-            "trend": "BULLISH_TREND" if ema9 >= ema20 else "BEARISH_TREND",
+            "volume_z_score": round(vol_z, 2) if vol_z is not None else None,
+            "rsi14": round(rsi, 1) if rsi is not None else None,
+            "trend": (
+                "UNKNOWN" if ema9 is None or ema20 is None
+                else "BULLISH_TREND" if ema9 > ema20
+                else "BEARISH_TREND" if ema9 < ema20 else "FLAT"),
             "strategy_reason": strategy_reason or "None (Routine Thesis Monitor)",
         }
         # =============================================================================
@@ -2690,16 +2844,26 @@ Output STRICT JSON only:
         close = _finite_float(last.get("close"), None)
         if close is None:
             close = _finite_float(pos.market_price, 0.0) or 0.0
-        vwap = _finite_float(last.get("vwap"), close)
-        vol_z = _finite_float(last.get("vol_z"), 0.0)
-        rsi = _finite_float(last.get("rsi14"), 50.0)
-        ema9 = _finite_float(last.get("ema9"), close)
-        ema20 = _finite_float(last.get("ema20"), close)
+        vwap = _finite_float(last.get("vwap"), None)
+        vol_z = _finite_float(last.get("vol_z"), None)
+        rsi = _finite_float(last.get("rsi14"), None)
+        ema9 = _finite_float(last.get("ema9"), None)
+        ema20 = _finite_float(last.get("ema20"), None)
         cur_r = _finite_float(cur_r, 0.0) or 0.0
         peak_r = _finite_float(peak_r, 0.0) or 0.0
         current_target_r = _finite_float(current_target_r, 1.0) or 1.0
-        atr = _finite_float(last.get("atr14"), close * 0.01)
-        vwap_dist = abs(close - vwap) / atr if atr > 0 else 0.0
+        atr = _finite_float(last.get("atr14"), None)
+        vwap_dist = (
+            abs(close - vwap) / atr
+            if vwap is not None and atr is not None and atr > 0 else None)
+        if ema9 is None or ema20 is None or vwap is None:
+            trend = "UNKNOWN"
+        elif pos.qty > 0:
+            trend = ("STRONG_BULLISH" if ema9 > ema20 and close > vwap
+                     else "BULLISH" if close > vwap else "BEARISH")
+        else:
+            trend = ("STRONG_BEARISH" if ema9 < ema20 and close < vwap
+                     else "BEARISH" if close < vwap else "BULLISH")
 
         return {
             "symbol": pos.symbol.upper(),
@@ -2707,18 +2871,14 @@ Output STRICT JSON only:
             "qty": abs(pos.qty),
             "entry_price": round(_finite_float(pos.avg_entry_price, 0.0) or 0.0, 2),
             "current_price": round(close, 2),
-            "vwap": round(vwap, 2),
-            "vwap_dist_atr": round(vwap_dist, 2),
+            "vwap": round(vwap, 2) if vwap is not None else None,
+            "vwap_dist_atr": round(vwap_dist, 2) if vwap_dist is not None else None,
             "current_r": round(cur_r, 2),
             "peak_r": round(peak_r, 2),
             "current_target_r": round(current_target_r, 1),
-            "volume_z_score": round(vol_z, 2),
-            "rsi14": round(rsi, 1),
-            "trend": (
-                ("STRONG_BULLISH" if ema9 > ema20 and close > vwap else "BULLISH" if close > vwap else "BEARISH")
-                if pos.qty > 0 else
-                ("STRONG_BEARISH" if ema9 < ema20 and close < vwap else "BEARISH" if close < vwap else "BULLISH")
-            ),
+            "volume_z_score": round(vol_z, 2) if vol_z is not None else None,
+            "rsi14": round(rsi, 1) if rsi is not None else None,
+            "trend": trend,
         }
 
     def _build_harvest_prompt(self, t: dict[str, Any]) -> str:

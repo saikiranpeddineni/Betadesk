@@ -1,3 +1,6 @@
+# line-length is the formatter target; E501 is deliberately not enforced
+# (legacy modules carry ~1.8k over-long lines) -- do not re-enable E501
+# without a dedicated reformat pass.
 line-length = 110
 target-version = "py312"
 
@@ -6,4 +9,4 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 ignore = ["E501", "B008", "SIM108"]
 
 [lint.isort]
-known-first-party = ["app"]
+known-first-party = ["app", "tests"]

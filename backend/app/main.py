@@ -1,10 +1,16 @@
 """AlphaDesk application entrypoint.
 
 Run from the repo root:
-    uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+    uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8742
 
 The FastAPI app serves the REST API, the /ws event stream, and (when built)
 the production frontend from frontend/dist.
+
+Security model: local-only, no login. Mutating requests and the /ws
+upgrade must carry a local Origin/Host (or no Origin at all, for local
+non-browser clients); see _LocalOriginGuardMiddleware. Widget/mobile reads
+keep their optional WIDGET_SECRET_TOKEN. Do not bind beyond localhost
+without adding real authentication first.
 """
 
 from __future__ import annotations
@@ -29,7 +35,11 @@ if sys.platform == "win32":
     except ImportError:
         pass
 
+from urllib.parse import urlparse
+
 from fastapi import FastAPI, WebSocket
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -42,13 +52,73 @@ from app.core.logging import applog, configure_std_logging
 from app.db.database import Database
 
 
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1",
+                # Starlette TestClient default host; a browser cannot be
+                # made to send this Host to 127.0.0.1 by a rebinding site
+                # (Host comes from the URL hostname), so tests keep working.
+                "testserver"}
+
+
+def _host_is_local(host_header: str | None) -> bool:
+    if not host_header:
+        return True  # HTTP/1.0-style local clients; Origin check still applies
+    host = host_header.strip().lower()
+    if host.startswith("["):  # [::1]:8742
+        host = host[1:].split("]", 1)[0]
+    else:
+        host = host.split(":", 1)[0]
+    return host in _LOCAL_HOSTS
+
+
+def _origin_is_local(origin: str | None) -> bool:
+    if not origin:
+        return True  # no-Origin local clients (curl/scripts/widget poller)
+    parsed = urlparse(origin)
+    return (parsed.hostname or "").lower() in _LOCAL_HOSTS
+
+
+def _request_is_local(headers) -> bool:  # noqa: ANN001
+    return (_origin_is_local(headers.get("origin"))
+            and _host_is_local(headers.get("host")))
+
+
+class _LocalOriginGuardMiddleware(BaseHTTPMiddleware):
+    """CSRF / DNS-rebinding guard for mutating routes.
+
+    A cross-site page in the operator's browser can POST to localhost, but
+    it cannot forge a local Origin/Host; reject those with 403. Reads are
+    left alone (widget token flow + dashboard GETs unchanged).
+    """
+
+    async def dispatch(self, request, call_next):  # noqa: ANN001, ANN202
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") \
+                and not _request_is_local(request.headers):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Forbidden: mutating requests require a "
+                                   "local Origin/Host"})
+        return await call_next(request)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     db = Database(settings.resolved_db_path)
     engine = TradingEngine(settings, db)
     hub = EventHub()
     engine.publish = hub.publish
-    applog.subscribe(lambda entry: hub.publish("log", entry.model_dump(mode="json")))
+    # Dedupe applog sinks across create_app() calls (tests/reloads): prune
+    # sinks bound to closed hubs, subscribe exactly one sink for this hub.
+    sinks = getattr(applog, "_sinks", None)
+    if isinstance(sinks, list):
+        sinks[:] = [fn for fn in sinks
+                    if not getattr(getattr(fn, "_event_hub", None),
+                                   "closed", False)]
+
+    def _log_sink(entry, _hub=hub):  # noqa: ANN001, ANN202
+        _hub.publish("log", entry.model_dump(mode="json"))
+
+    _log_sink._event_hub = hub  # type: ignore[attr-defined]
+    applog.subscribe(_log_sink)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -57,9 +127,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # loggers -- the 2026-08-25 session produced a 0-byte log file.
         configure_std_logging()
         hub.set_loop(asyncio.get_running_loop())
-        await engine.ensure_data()
+        # Data warmup failure must not prevent the API from starting: the
+        # dashboard/status endpoints stay up in a degraded state and the
+        # engine retries ensure_data() on start.
+        try:
+            await engine.ensure_data()
+            app.state.data_ready = True
+        except Exception as exc:  # noqa: BLE001
+            app.state.data_ready = False
+            applog.error("app", f"ensure_data failed at startup; API up in "
+                                f"degraded mode: {exc}")
         applog.info("app", f"AlphaDesk v{__version__} ready -- mode={settings.mode}")
         yield
+        try:
+            await hub.close_all()
+        except Exception as exc:  # noqa: BLE001
+            applog.error("app", f"hub shutdown failed: {exc}")
         await engine.shutdown()
 
     app = FastAPI(title="AlphaDesk", version=__version__, lifespan=lifespan)
@@ -69,15 +152,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.hub = hub
     app.state.backtest_lock = asyncio.Lock()
     app.state.train_lock = asyncio.Lock()
+    app.state.data_ready = False
 
+    app.add_middleware(_LocalOriginGuardMiddleware)
+    # CORS origins cover the Vite dev server, the actual bind port
+    # (settings.port, used by `python -m app.main`), and canonical 8742.
+    _cors_ports = {5173, 8742, settings.port}
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            f"http://localhost:{settings.port}",
-            f"http://127.0.0.1:{settings.port}",
-        ],
+        allow_origins=[f"http://{host}:{port}"
+                       for port in sorted(_cors_ports)
+                       for host in ("localhost", "127.0.0.1")],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -101,6 +186,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
+        if not _request_is_local(ws.headers):
+            await ws.close(code=4403)
+            return
         bootstrap = {
             "status": engine.status(),
             "quotes": engine.quotes_payload(),
@@ -134,8 +222,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "day_pnl_pct": round(day_pnl / base_eq * 100.0, 3),
                     "drawdown_pct": round(engine.portfolio.drawdown_pct(account.equity), 2) if engine.portfolio else 0.0,
                 }
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("app", f"WS bootstrap broker fetch failed; "
+                                      f"sending bootstrap without "
+                                      f"positions/account: {exc}")
         await hub.handle(ws, bootstrap)
 
     if FRONTEND_DIST.exists():

@@ -149,7 +149,7 @@ class SyntheticProvider(DataProvider):
         self._live: dict[str, pd.DataFrame] = {}
         self._today_frames: dict[str, pd.DataFrame] = {}
         self._max_live_rows = MINUTES_PER_SESSION * (lookback_days + 2)
-        self._range_cache: dict[tuple[str, str, date, date], pd.DataFrame] = {}
+        self._range_cache: dict[tuple, pd.DataFrame] = {}
 
     # ---- virtual clock ----
 
@@ -197,14 +197,19 @@ class SyntheticProvider(DataProvider):
         limit: int | None = None,
     ) -> pd.DataFrame:
         symbol = symbol.upper()
-        if start is not None:
+        if start is not None or end is not None:
             end = end or datetime.now(UTC)
+            start = start or (end - timedelta(days=7))
+            start = start if start.tzinfo else start.replace(tzinfo=UTC)
+            end = end if end.tzinfo else end.replace(tzinfo=UTC)
             start_d = start.astimezone(ET).date()
             end_d = end.astimezone(ET).date()
-            cache_key = (symbol, timeframe, start_d, end_d)
+            # Exact range in key: same-day different windows must not collide.
+            cache_key = (symbol, timeframe, start.isoformat(), end.isoformat())
             cached = self._range_cache.get(cache_key)
             if cached is not None:
-                return cached
+                df = cached.copy()
+                return df.iloc[-limit:] if limit else df
             days = _weekdays_between(start_d, end_d)
             if not days:
                 return empty_bars()
@@ -214,12 +219,12 @@ class SyntheticProvider(DataProvider):
             df = resample_bars(df, timeframe)
             if len(self._range_cache) > 1024:
                 self._range_cache.clear()
-            self._range_cache[cache_key] = df
+            self._range_cache[cache_key] = df.copy()
             if limit:
                 df = df.iloc[-limit:]
             return df
         self._ensure(symbol)
-        df = normalize_bars(self._live[symbol])
+        df = resample_bars(normalize_bars(self._live[symbol]), timeframe)
         if limit:
             df = df.iloc[-limit:]
         return df
@@ -235,13 +240,16 @@ class SyntheticProvider(DataProvider):
             last = df.iloc[-1]
             session = df.index.tz_convert(ET).date
             today_mask = session == session[-1]
-            day_open = float(df.loc[today_mask, "open"].iloc[0])
             price = float(last["close"])
+            prev = df.loc[~today_mask, "close"]
+            prev_close = float(prev.iloc[-1]) if len(prev) else float(df.loc[today_mask, "open"].iloc[0])
+            half_spread = max(price * 0.00025, 0.01)
             out[symbol] = Quote(
                 symbol=symbol,
                 price=round(price, 2),
-                change_pct=round((price / day_open - 1.0) * 100.0, 3) if day_open else 0.0,
+                change_pct=round((price / prev_close - 1.0) * 100.0, 3) if prev_close else 0.0,
                 volume=float(df.loc[today_mask, "volume"].sum()),
+                bid=round(price - half_spread, 4), ask=round(price + half_spread, 4),
                 ts=df.index[-1].to_pydatetime(),
             )
         return out

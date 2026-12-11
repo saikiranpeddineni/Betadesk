@@ -1,4 +1,5 @@
 import logging
+import math
 
 from app.core.domain import OrderSide
 
@@ -29,8 +30,13 @@ def _entry_location_assessment(
     #     return True, "Missing VWAP or ATR, allowing by default"
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    if vwap is None or effective_atr is None or effective_atr <= 0:
-        return False, "Missing VWAP or ATR: entry location unverified"
+    # NaN/inf must fail closed too: NaN comparisons are all False, so a
+    # NaN price/vwap/atr would otherwise sail through the stretch check.
+    if (vwap is None or effective_atr is None
+            or not math.isfinite(price) or not math.isfinite(vwap)
+            or not math.isfinite(effective_atr) or effective_atr <= 0
+            or not math.isfinite(max_stretch_atr)):
+        return False, "Missing/non-finite price, VWAP or ATR: entry location unverified"
     # =============================================================================
 
     distance_to_vwap = price - vwap

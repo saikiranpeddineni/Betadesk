@@ -24,7 +24,8 @@ class MomentumCross(Strategy):
         "vol_z_min": 0.0,
         "atr_stop_mult": 2.0,
         "reward_risk": 2.5,
-        "incubation_minutes": 15.0,
+        "incubation_minutes": 15.0,      # post-entry shield before fade exits
+        "entry_delay_minutes": None,     # minutes after open before entries; None = inherit incubation_minutes
         "entry_cutoff_time": "15:58",
     }
 
@@ -40,6 +41,9 @@ class MomentumCross(Strategy):
         self._targets.clear()
         self._scaled_out.clear()
         self._vwap_fade_count.clear()
+        self._pending_targets.clear()
+        self._target_state.clear()
+        self._entry_risk.clear()
 
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
@@ -76,7 +80,9 @@ class MomentumCross(Strategy):
         # Position Management (Runner Scaling & Incubation Protection)
         if ctx.position is not None:
             if ctx.position.strategy != self.name:
+                self._clear_flat_state(symbol)
                 return None
+            self._note_own_position(symbol)
 
             if now_time >= time(15, 55):
                 return Signal(
@@ -94,7 +100,7 @@ class MomentumCross(Strategy):
             today = df.index[-1].tz_convert(ET).date()
 
             # Target Scale-Out (50% at 2.5R to lock in gains and fund runner)
-            target = self._targets.get(symbol)
+            target = self._targets.get(symbol.upper()) or self._targets.get(symbol)
             if target and (symbol, today) not in self._scaled_out:
                 if (ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target):
                     self._scaled_out.add((symbol, today))
@@ -135,7 +141,8 @@ class MomentumCross(Strategy):
             # Do NOT panic exit during the incubation window!
             opened_at = getattr(ctx.position, "opened_at", None)
             trade_age_mins = (ctx.now - opened_at).total_seconds() / 60.0 if (opened_at is not None and ctx.now >= opened_at) else 999.0
-            incubation = float(p.get("incubation_minutes", 15.0))
+            _inc = p.get("incubation_minutes", 15.0)
+            incubation = 15.0 if _inc is None else float(_inc)
 
             if trade_age_mins < incubation:
                 # Under incubation: let the position breathe, protected solely by the structural stop
@@ -230,6 +237,7 @@ class MomentumCross(Strategy):
         # # (Removed once-per-day block that was added later)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        self._clear_flat_state(symbol)
         today = df.index[-1].tz_convert(ET).date()
         if not self._entry_allowed(ctx, symbol, today):
             return None
@@ -266,7 +274,12 @@ class MomentumCross(Strategy):
         # # No incubation check was enforced here
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        incubation_min = float(p.get("incubation_minutes", 15.0) or 15.0)
+        # Entry delay is separate from the post-entry incubation shield;
+        # explicit 0 means "enter from the open", not 15 (old `or 15` bug).
+        _delay = p.get("entry_delay_minutes")
+        if _delay is None:
+            _delay = p.get("incubation_minutes", 15.0)
+        incubation_min = 15.0 if _delay is None else float(_delay)
         if minutes_from_open < incubation_min:
             return None
         # =============================================================================
@@ -387,7 +400,7 @@ class MomentumCross(Strategy):
             reason = f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}"
 
             target_px = round(close + p["reward_risk"] * normal_risk, 4)
-            self._targets[symbol] = target_px
+            self._set_target(symbol, target_px, risk=close - stop)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -418,7 +431,7 @@ class MomentumCross(Strategy):
             )
 
             target_px = round(close - p["reward_risk"] * normal_risk, 4)
-            self._targets[symbol] = target_px
+            self._set_target(symbol, target_px, risk=stop - close)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,

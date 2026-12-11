@@ -1,10 +1,13 @@
+"""Historical one-off Nov 5, 2026 session analysis. Paths anchored to repo root; mode/date bounds explicit."""
 import json
 import sqlite3
+from pathlib import Path
 
-conn = sqlite3.connect("data/alphadesk.db")
+ROOT = Path(__file__).resolve().parent.parent
+conn = sqlite3.connect(ROOT / "data" / "alphadesk.db")
 c = conn.cursor()
 
-c.execute("SELECT ts, mode, payload FROM orders WHERE ts >= '2026-11-05' ORDER BY ts ASC")
+c.execute("SELECT ts, mode, payload FROM orders WHERE ts >= '2026-11-05' AND ts < '2026-11-06' AND mode = 'paper' ORDER BY ts ASC")
 rows = c.fetchall()
 print("=== NBIS ORDERS ===")
 for r in rows:

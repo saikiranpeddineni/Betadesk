@@ -64,7 +64,7 @@ def _breakout_df(bearish: bool = False):
 def test_orb_blocks_breakdown_far_above_daily_drift():
     """Historical bleed: shorting breakdowns in names trading way above their 20d mean."""
     # Extension guard off: this test isolates the daily-drift filter.
-    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr": 0.0})
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr": 20.0, "max_stretch_atr": 20.0})
     df = _breakout_df(bearish=True)
     event, facts = detect_event_and_facts("TEST", df)
     assert event.value == "expansion" and facts.distance_from_orb_pct < 0
@@ -87,7 +87,7 @@ def test_orb_min_risk_floor_skips_tight_stops():
 def test_orb_normal_breakout_still_fires():
     # Extension cap disabled: isolates breakout mechanics (see the dedicated
     # extension-guard test below for location policy).
-    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 0.0})
+    strat = OpeningRangeBreakout(params={"max_ext_vwap_atr_long": 20.0, "max_stretch_atr": 20.0})
     df = _breakout_df()
     event, facts = detect_event_and_facts("TEST", df)
     assert event.value == "expansion"

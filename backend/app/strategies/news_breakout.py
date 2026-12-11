@@ -14,7 +14,7 @@ import pandas as pd
 from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
-from app.strategies.events import EventType
+from app.strategies.events import EventType, rth_session_bars
 
 ET = ZoneInfo("America/New_York")
 
@@ -81,6 +81,7 @@ class NewsBreakout(Strategy):
 
         # --- Active Position Management (Thesis Exit) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
+            self._note_own_position(symbol)
             # Force exit at 15:55 ET so we don't hold overnight
             if now_time >= time(15, 55):
                 return Signal(
@@ -182,6 +183,13 @@ class NewsBreakout(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        if ctx.position is not None:
+            # Another strategy holds this symbol: never generate an entry
+            # against its position; just drop our stale per-trade state.
+            self._clear_flat_state(symbol)
+            return None
+        self._clear_flat_state(symbol)
+
         if not self._entry_allowed(ctx, symbol, today):
             return None
         # =============================================================================
@@ -276,7 +284,8 @@ class NewsBreakout(Strategy):
         )
 
         rr = self.params.get("reward_risk", 2.0)
-        today_df = df[et_dates == today]
+        # Session open / extremes from RTH bars only (premarket excluded).
+        today_df, _prev_rth = rth_session_bars(df)
         open_today = float(today_df.iloc[0]["open"]) if not today_df.empty else close_px
         is_green_bar = close_px >= float(last_row["open"])
         is_red_bar = close_px <= float(last_row["open"])

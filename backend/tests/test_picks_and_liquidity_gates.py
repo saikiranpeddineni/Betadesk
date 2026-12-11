@@ -248,6 +248,7 @@ def test_rsi2_reversion_breathing_room_and_vwap_alignment():
     bars_bull.loc[bars_bull.index[-1], "close"] = 101.0
     bars_bull.loc[bars_bull.index[-1], "rsi2"] = 3.0
     bars_bull.loc[bars_bull.index[-2], "rsi2"] = 4.0
+    bars_bull["ema50"] = [95.0 + i * 0.05 for i in range(len(bars_bull))]  # rising EMA50 slope
 
     sig_bull = strat.on_bar(ctx, "CRWD", bars_bull)
     assert sig_bull is not None

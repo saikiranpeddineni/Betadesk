@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { ErrorBoundary } from "./ErrorBoundary";
 
 export function Modal(props: {
@@ -7,6 +7,14 @@ export function Modal(props: {
   children: ReactNode;
   narrow?: boolean;
 }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") props.onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [props.onClose]);
+
   return (
     <div
       className="modal-overlay"
@@ -14,10 +22,10 @@ export function Modal(props: {
         if (e.target === e.currentTarget) props.onClose();
       }}
     >
-      <div className={`modal ${props.narrow ? "narrow" : ""}`}>
+      <div className={`modal ${props.narrow ? "narrow" : ""}`} role="dialog" aria-modal="true" aria-label={props.title}>
         <div className="modal-head">
           <span>{props.title}</span>
-          <button className="x" onClick={props.onClose} aria-label="Close">✕</button>
+          <button type="button" className="x" onClick={props.onClose} aria-label="Close">✕</button>
         </div>
         {/* =============================================================================
         // [MODIFIED 2026-11-12]: Wrap Modal Children in ErrorBoundary

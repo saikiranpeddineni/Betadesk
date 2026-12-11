@@ -41,14 +41,88 @@ PREMARKET_OPEN = time(4, 0)
 MARKET_OPEN = time(9, 30)
 MARKET_CLOSE = time(16, 0)
 
-# Fixed-date NYSE full-day holidays (observed dates shift; this covers the
-# common ones -- brokers/data providers are the authority for live trading).
+# NYSE calendar, computed (no dependency): fixed-date holidays with
+# weekend observance, floating Mondays/Thursday, and Good Friday via
+# the Gregorian computus. Early closes (13:00 ET): Jul 3, the day after
+# Thanksgiving, and Dec 24 -- each only when it is a trading day and not
+# itself the observed full holiday (e.g. Jul 3 is a full holiday when
+# Jul 4 falls on Saturday; Dec 24 is when Dec 25 falls on Saturday).
+EARLY_CLOSE = time(13, 0)
 _FIXED_HOLIDAYS: set[tuple[int, int]] = {
     (1, 1),    # New Year's Day
     (6, 19),   # Juneteenth
     (7, 4),    # Independence Day
     (12, 25),  # Christmas
 }
+
+
+def _observed(d: date) -> date:
+    """Weekend observance: Sat -> preceding Fri, Sun -> following Mon."""
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    nxt = date(year + (month == 12), month % 12 + 1, 1)
+    last = nxt - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _good_friday(year: int) -> date:
+    """Anonymous Gregorian computus for Easter Sunday, minus 2 days."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    ell = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * ell) // 451
+    month = (h + ell - 7 * m + 114) // 31
+    day = (h + ell - 7 * m + 114) % 31 + 1
+    return date(year, month, day) - timedelta(days=2)
+
+
+def nyse_holidays(year: int) -> set[date]:
+    """Full-day NYSE closures whose observed date falls in `year`.
+
+    Adjacent years are included because observance can cross the year
+    boundary (Jan 1 on Saturday is observed Fri Dec 31 of the prior year).
+    """
+    out: set[date] = set()
+    for y in (year - 1, year, year + 1):
+        for month, day in _FIXED_HOLIDAYS:
+            obs = _observed(date(y, month, day))
+            if obs.year == year:
+                out.add(obs)
+        floating = (
+            _nth_weekday(y, 1, 0, 3),    # MLK Day: 3rd Mon Jan
+            _nth_weekday(y, 2, 0, 3),    # Presidents Day: 3rd Mon Feb
+            _good_friday(y),
+            _last_weekday(y, 5, 0),      # Memorial Day: last Mon May
+            _nth_weekday(y, 9, 0, 1),    # Labor Day: 1st Mon Sep
+            _nth_weekday(y, 11, 3, 4),   # Thanksgiving: 4th Thu Nov
+        )
+        out.update(d for d in floating if d.year == year)
+    return out
+
+
+def nyse_early_close(d: date) -> bool:
+    """13:00 ET early close: Jul 3 / day after Thanksgiving / Dec 24,
+    when that date is a trading day (not weekend, not a full holiday)."""
+    if d.weekday() >= 5 or d in nyse_holidays(d.year):
+        return False
+    if (d.month, d.day) in ((7, 3), (12, 24)):
+        return True
+    return d == _nth_weekday(d.year, 11, 3, 4) + timedelta(days=1)
 
 
 class MarketClock:
@@ -66,7 +140,10 @@ class MarketClock:
     def is_trading_day(self, d: date) -> bool:
         if d.weekday() >= 5:
             return False
-        return (d.month, d.day) not in _FIXED_HOLIDAYS
+        return d not in nyse_holidays(d.year)
+
+    def close_time(self, d: date) -> time:
+        return EARLY_CLOSE if nyse_early_close(d) else MARKET_CLOSE
 
     def is_premarket(self, dt: datetime | None = None) -> bool:
         """True when current time is within US premarket (04:00 - 09:30 ET)."""
@@ -84,11 +161,12 @@ class MarketClock:
         if not self.is_trading_day(et.date()):
             return False
         earliest = PREMARKET_OPEN if allow_premarket else MARKET_OPEN
-        return earliest <= et.time() < MARKET_CLOSE
+        return earliest <= et.time() < self.close_time(et.date())
 
     def session_close(self, dt: datetime | None = None) -> datetime:
         et = self.to_et(dt or self.now_utc())
-        return et.replace(hour=MARKET_CLOSE.hour, minute=MARKET_CLOSE.minute, second=0, microsecond=0)
+        close = self.close_time(et.date())
+        return et.replace(hour=close.hour, minute=close.minute, second=0, microsecond=0)
 
     def minutes_to_close(self, dt: datetime | None = None) -> float:
         """Minutes until today's close; large sentinel when always_open."""

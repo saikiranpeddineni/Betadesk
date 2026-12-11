@@ -92,21 +92,21 @@ class AlpacaDataProvider(DataProvider):
         """ONE rate-limited request for every symbol's bars (alpaca-py native batching)."""
         if not symbols:
             return {}
+        if timeframe not in _TF_MAP:
+            raise ValueError(f"Unsupported timeframe {timeframe!r}")
         from alpaca.data.requests import StockBarsRequest
         from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
         end = end or datetime.now(UTC)
         unit_name, amount = _TF_MAP[timeframe]
         tf = TimeFrame(amount, TimeFrameUnit.Minute if unit_name == "Minute" else TimeFrameUnit.Day)
-        req = StockBarsRequest(
-            symbol_or_symbols=[s.upper() for s in symbols],
-            timeframe=tf,
-            start=start,
-            end=end,
-            feed=self._data_feed(),
-        )
 
         def fetch() -> dict[str, pd.DataFrame]:
+            # Build request per attempt so a SIP->IEX downgrade takes effect.
+            req = StockBarsRequest(
+                symbol_or_symbols=[s.upper() for s in symbols],
+                timeframe=tf, start=start, end=end, feed=self._data_feed(),
+            )
             result = self._client.get_stock_bars(req)
             df = result.df
             out: dict[str, pd.DataFrame] = {}
@@ -123,10 +123,12 @@ class AlpacaDataProvider(DataProvider):
             out[key] = normalize_bars(df[["open", "high", "low", "close", "volume"]])
             return out
 
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 return await asyncio.to_thread(fetch)
             except Exception as exc:  # noqa: BLE001
+                if self._maybe_downgrade_feed(exc):
+                    continue  # immediate retry on IEX, like get_bars
                 if attempt == 0:
                     await asyncio.sleep(0.5)
                     continue

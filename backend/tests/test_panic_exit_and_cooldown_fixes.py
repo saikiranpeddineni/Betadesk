@@ -54,6 +54,7 @@ def test_rsi_reversion_does_not_panic_exit_on_early_noise():
         qty=100,
         avg_entry_price=entry_px,
         market_price=102.0,
+        stop_loss=98.0,
         strategy="rsi2_reversion",
     )
     ctx = StrategyContext(

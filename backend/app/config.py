@@ -59,7 +59,9 @@ class RiskConfig(BaseModel):
     max_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled in base model; seeded to $300 by Settings / .env")
     # =============================================================================
     min_reward_risk: float = Field(1.0, ge=0.0, le=10.0, description="Min take-profit reward / executable stop risk after widening+rounding for signals carrying a hard take-profit; 0 disables. Scale-out tranches/runner targets exempt")
-    min_dollar_risk: float = Field(0.0, ge=0.0, description="0 = disabled (calibrated to $200 in production/paper config to prevent single/double-digit churn)")
+    # min_dollar_risk removed 2026-12-11: no live consumer (manager floor was
+    # commented out); legacy DB/preset copies are ignored on load (extra=ignore)
+    # and rejected explicitly by PUT /settings/risk.
     max_position_pct: float = Field(35.0, ge=0.01, le=500.0)
     max_open_positions: int = Field(4, ge=1, le=10000)
     max_portfolio_heat_pct: float = Field(0.0, ge=0.0, le=100.0, description='SOFT nominal total open stop risk as % of equity (no-halt: beyond it only top-expectancy setups enter, sized down to fit/floor; 0=disabled)')
@@ -81,7 +83,7 @@ class RiskConfig(BaseModel):
     max_bar_age_minutes: float = Field(10.0, ge=0.0, description="Reject entries on intraday bars older than this vs evaluation time; 0=disabled")
     symbol_max_daily_loss_dollars: float = Field(0.0, ge=0.0, description="Symbol derisk reference: net daily P&L at/below -this scales that symbol size down (no lockout); 0=derive 2x max_dollar_risk if set")
     rejection_cooldown_minutes: float = Field(15.0, ge=0.0, description="Base decaying cooldown after non-shortable / insufficient-buying-power broker rejection (doubles per repeat, capped 4h)")
-    data_feed: str = Field("iex", description="Market data feed (iex|sip); IEX volume floors scale by iex_volume_fraction")
+    data_feed: str = Field("iex", pattern="^(iex|sip)$", description="Market data feed (iex|sip); IEX volume floors scale by iex_volume_fraction")
     iex_volume_fraction: float = Field(0.50, ge=0.05, le=1.0, description="Conservative IEX share of consolidated volume for dollar-volume floor scaling")
     bot_time_stop_min: float = Field(30.0, ge=0.0, le=390.0, description="Time-stop minutes (preset-pinned, not launcher-env dependent); 0 disables")
     bot_proof_r: float = Field(0.5, ge=0.0, le=5.0, description="Proof R required within bot_time_stop_min")
@@ -441,7 +443,8 @@ class RiskConfig(BaseModel):
     # [NEW CODE]:
     enable_native_bracket_targets: bool = Field(False, description="Allow hard broker take_profit caps on runner strategies (False = uncapped OTO runners)")
     enable_anti_panic_mode: bool = Field(True, description="Protect consolidating positions from premature 10m VWAP cuts and green time-stop cutouts")
-    enable_pullback_rearm: bool = Field(True, description="Allow pullback-rearm strategy entries (master preset carries this key)")
+    # enable_pullback_rearm removed at risk level 2026-12-11: the strategy-level
+    # param + ENABLE_PULLBACK_REARM env in strategies/pullback_rearm.py remain.
     # =============================================================================
 
     # =============================================================================
@@ -593,16 +596,19 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=str(REPO_ROOT / ".env"),
         env_file_encoding="utf-8",
+        # extra="ignore" (not forbid): .env is shared with widget/peak/ntfy
+        # tooling keys (WIDGET_SECRET_TOKEN, BOT_*, ...) that are consumed
+        # via os.environ elsewhere; forbidding them would break boot.
         extra="ignore",
         case_sensitive=False,
     )
 
     # Server
-    host: str = Field("127.0.0.1", validation_alias=AliasChoices("ALPHADESK_HOST", "HOST"))
-    port: int = Field(8742, validation_alias=AliasChoices("ALPHADESK_PORT", "PORT"))
+    host: str = Field("127.0.0.1", validation_alias="ALPHADESK_HOST")  # generic HOST alias dropped: collides with other tools' env
+    port: int = Field(8742, ge=1, le=65535, validation_alias="ALPHADESK_PORT")  # generic PORT alias dropped
 
     # Mode / integrations
-    mode: str = Field("demo", validation_alias=AliasChoices("ALPHADESK_MODE", "MODE"))
+    mode: str = Field("demo", validation_alias="ALPHADESK_MODE")  # generic MODE alias dropped
     data_provider: str = Field("auto", validation_alias="DATA_PROVIDER")
     broker: str = Field("paper_sim", validation_alias="BROKER")
 
@@ -613,7 +619,7 @@ class Settings(BaseSettings):
     # (paid plan, consolidated tape -- fuller volume/spread picture). Default
     # iex so a free-plan account never hard-fails; set ALPACA_DATA_FEED=sip
     # only with an Algo Trader Plus (or equivalent) subscription.
-    alpaca_data_feed: str = Field("iex", validation_alias="ALPACA_DATA_FEED")
+    alpaca_data_feed: str = Field("iex", pattern="^(?i:iex|sip)$", validation_alias="ALPACA_DATA_FEED")
 
     enable_live_trading: bool = Field(False, validation_alias="ENABLE_LIVE_TRADING")
 
@@ -630,7 +636,7 @@ class Settings(BaseSettings):
     # max_dollar_risk: float = Field(300.0, validation_alias="MAX_DOLLAR_RISK")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    risk_per_trade_pct: float = Field(3.00, validation_alias="RISK_PER_TRADE_PCT")
+    risk_per_trade_pct: float = Field(0.50, ge=0.001, le=10.0, validation_alias="RISK_PER_TRADE_PCT")  # seed aligned to RiskConfig; preset (paper) wins
     max_dollar_risk: float = Field(0.0, validation_alias="MAX_DOLLAR_RISK", description="0 = uncapped percentage risk")
     # =============================================================================
     # =============================================================================
@@ -645,7 +651,6 @@ class Settings(BaseSettings):
     # min_dollar_risk: float = Field(100.0, validation_alias="MIN_DOLLAR_RISK")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    min_dollar_risk: float = Field(50.0, validation_alias="MIN_DOLLAR_RISK")
     # =============================================================================
     # [MODIFIED 2026-10-13]: Raise default max_position_pct to 100.0% for Full Capital Deployment
     # ORIGINAL INTENT: Default was 35.0% to enforce diversification across multiple concurrent slots.
@@ -657,12 +662,12 @@ class Settings(BaseSettings):
     # max_position_pct: float = Field(35.0, validation_alias="MAX_POSITION_PCT")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_position_pct: float = Field(100.0, validation_alias="MAX_POSITION_PCT")
+    max_position_pct: float = Field(35.0, ge=0.01, le=500.0, validation_alias="MAX_POSITION_PCT")
     # =============================================================================
-    max_order_shares: int = Field(20000, validation_alias="MAX_ORDER_SHARES")
-    max_open_positions: int = Field(20, validation_alias="MAX_OPEN_POSITIONS")
+    max_order_shares: int = Field(20000, ge=1, le=100000, validation_alias="MAX_ORDER_SHARES")
+    max_open_positions: int = Field(4, ge=1, le=10000, validation_alias="MAX_OPEN_POSITIONS")
     max_daily_loss_pct: float = Field(1.50, validation_alias="MAX_DAILY_LOSS_PCT")
-    max_drawdown_pct: float = Field(15.0, validation_alias="MAX_DRAWDOWN_PCT")
+    max_drawdown_pct: float = Field(15.0, ge=0.01, le=100.0, validation_alias="MAX_DRAWDOWN_PCT")  # seed stricter than RiskConfig 20.0 on purpose; preset pins 15
     # =============================================================================
     # [MODIFIED 2026-10-28]: Align Settings Defaults with Active Circuit Breakers
     # ORIGINAL INTENT: consecutive_loss_limit was 1000, cooldown_minutes was 0.
@@ -680,7 +685,7 @@ class Settings(BaseSettings):
     symbol_cooldown_minutes: int = Field(30, validation_alias="SYMBOL_COOLDOWN_MINUTES")
     # =============================================================================
     symbol_win_cooldown_minutes: int = Field(0, validation_alias="SYMBOL_WIN_COOLDOWN_MINUTES")
-    symbol_quarantine_minutes: int = Field(0, validation_alias="SYMBOL_QUARANTINE_MINUTES")
+    symbol_quarantine_minutes: int = Field(60, ge=0, le=1440, validation_alias="SYMBOL_QUARANTINE_MINUTES")
     strategy_consecutive_loss_limit: int = Field(1000, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
     strategy_cooldown_minutes: int = Field(0, validation_alias="STRATEGY_COOLDOWN_MINUTES")
     max_daily_trades: int = Field(1000, validation_alias="MAX_DAILY_TRADES")
@@ -735,7 +740,7 @@ class Settings(BaseSettings):
     # reject_sub_floor_stops: bool = Field(True, validation_alias="REJECT_SUB_FLOOR_STOPS")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    reject_sub_floor_stops: bool = Field(False, validation_alias="REJECT_SUB_FLOOR_STOPS")
+    reject_sub_floor_stops: bool = Field(True, validation_alias="REJECT_SUB_FLOOR_STOPS")  # seed aligned to RiskConfig; preset sets false in paper
     # =============================================================================
     # =============================================================================
     # Missing Settings Fields Forwarded to RiskConfig (Audit Finding 2.2):
@@ -764,7 +769,7 @@ class Settings(BaseSettings):
     # REASON FOR CHANGE: Exclude ultra-high priced stocks (> $600) like SNDK with wide spreads.
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    max_price: float = Field(600.0, validation_alias="MAX_PRICE")
+    max_price: float = Field(0.0, ge=0.0, validation_alias="MAX_PRICE")  # 0 = no ceiling, aligned to RiskConfig/preset
     # =============================================================================
     min_avg_dollar_volume: float = Field(15000.0, validation_alias="MIN_AVG_DOLLAR_VOLUME")
     # =============================================================================
@@ -869,8 +874,8 @@ class Settings(BaseSettings):
     bot_be_arm_r: float = Field(1.35, validation_alias="BOT_BE_ARM_R")
     # =============================================================================
     # =============================================================================
-    bot_time_stop_min: float = Field(30.0, validation_alias="BOT_TIME_STOP_MIN")
-    bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")
+    bot_time_stop_min: float = Field(30.0, ge=0.0, le=390.0, validation_alias="BOT_TIME_STOP_MIN")  # 0 disables (honoured, not coerced to 30)
+    bot_proof_r: float = Field(0.5, ge=0.0, le=5.0, validation_alias="BOT_PROOF_R")
     bot_trail_after_proof: bool = Field(True, validation_alias="BOT_TRAIL_AFTER_PROOF")
     bot_incubation_minutes: float = Field(15.0, validation_alias="BOT_INCUBATION_MINUTES")
     bot_adaptive_reentry: bool = Field(True, validation_alias="BOT_ADAPTIVE_REENTRY")
@@ -922,13 +927,14 @@ class Settings(BaseSettings):
     # =============================================================================
 
     # Paper simulator
-    paper_starting_cash: float = Field(100_000.0, validation_alias="PAPER_STARTING_CASH")
-    paper_slippage_bps: float = Field(2.0, validation_alias="PAPER_SLIPPAGE_BPS")
-    paper_commission_per_share: float = Field(0.0, validation_alias="PAPER_COMMISSION_PER_SHARE")
+    paper_starting_cash: float = Field(100_000.0, gt=0, validation_alias="PAPER_STARTING_CASH")
+    paper_slippage_bps: float = Field(2.0, ge=0.0, le=1000.0, validation_alias="PAPER_SLIPPAGE_BPS")
+    paper_allow_margin: bool = Field(True, validation_alias="PAPER_ALLOW_MARGIN")
+    paper_commission_per_share: float = Field(0.0, ge=0.0, validation_alias="PAPER_COMMISSION_PER_SHARE")
 
     # Engine
-    poll_interval_sec: float = Field(5.0, validation_alias="POLL_INTERVAL_SEC")
-    demo_bar_seconds: float = Field(5.0, validation_alias="DEMO_BAR_SECONDS")
+    poll_interval_sec: float = Field(5.0, gt=0, le=300.0, validation_alias="POLL_INTERVAL_SEC")
+    demo_bar_seconds: float = Field(5.0, gt=0, le=86400.0, validation_alias="DEMO_BAR_SECONDS")
     # =============================================================================
     # [MODIFIED 2026-11-24]: Synchronize Default Watchlist with Alpha-Bot High-Profit Universe
     # ORIGINAL INTENT: Contained only 8 mega-cap tickers.
@@ -946,7 +952,7 @@ class Settings(BaseSettings):
         "SPY,QQQ,AAPL,NVDA,TSLA,MSFT,AMD,META,AMZN,AVGO,BABA,PLTR,ARM,MARA,RIOT,CORZ,WULF,HUT", validation_alias="DEFAULT_WATCHLIST"
     )
     # =============================================================================
-    scanner_refresh_minutes: int = Field(5, validation_alias="SCANNER_REFRESH_MINUTES")
+    scanner_refresh_minutes: int = Field(5, ge=1, le=1440, validation_alias="SCANNER_REFRESH_MINUTES")
     # Live top-mover injection into the watchlist. Disable for closer
     # backtest/live parity (backtests never see screener-driven symbols).
     enable_mover_screener: bool = Field(True, validation_alias="ENABLE_MOVER_SCREENER")
@@ -1000,9 +1006,8 @@ class Settings(BaseSettings):
 
 
     # AI
-    ml_confidence_threshold: float = Field(0.48, validation_alias="ML_CONFIDENCE_THRESHOLD")
-    ml_horizon_bars: int = Field(15, validation_alias="ML_HORIZON_BARS")
-    anthropic_api_key: str = Field("", validation_alias="ANTHROPIC_API_KEY")
+    ml_confidence_threshold: float = Field(0.48, ge=0.0, le=1.0, validation_alias="ML_CONFIDENCE_THRESHOLD")
+    ml_horizon_bars: int = Field(15, ge=1, le=500, validation_alias="ML_HORIZON_BARS")
     gemini_api_key: str = Field("", validation_alias="GEMINI_API_KEY")
     gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
     enable_ai_agent_gate: bool = Field(True, validation_alias="ENABLE_AI_AGENT_GATE")
@@ -1056,7 +1061,7 @@ class Settings(BaseSettings):
     max_spread_atr_mult: float = Field(0.75, ge=0.0, validation_alias="MAX_SPREAD_ATR_MULT")
     min_reward_risk: float = Field(1.0, ge=0.0, validation_alias="MIN_REWARD_RISK")
     max_bar_age_minutes: float = Field(10.0, ge=0.0, validation_alias="MAX_BAR_AGE_MINUTES")
-    symbol_max_daily_loss_dollars: float = Field(600.0, ge=0.0, validation_alias="SYMBOL_MAX_DAILY_LOSS_DOLLARS")
+    symbol_max_daily_loss_dollars: float = Field(0.0, ge=0.0, validation_alias="SYMBOL_MAX_DAILY_LOSS_DOLLARS")  # seed aligned to RiskConfig (0=derive 2x max_dollar_risk); preset pins 600 in paper
     rejection_cooldown_minutes: float = Field(15.0, ge=0.0, validation_alias="REJECTION_COOLDOWN_MINUTES")
     # Master RiskConfig-only fields get Settings producers (defaults equal
     # RiskConfig defaults, so behavior-neutral) so env/preset values are
@@ -1068,7 +1073,9 @@ class Settings(BaseSettings):
         validation_alias="STRATEGY_RISK_MULTIPLIERS")
     enable_ai_size_multiplier: bool = Field(False, validation_alias="ENABLE_AI_SIZE_MULTIPLIER")
     enable_conviction_sizing: bool = Field(False, validation_alias="ENABLE_CONVICTION_SIZING")
-    enable_pullback_rearm: bool = Field(True, validation_alias="ENABLE_PULLBACK_REARM")
+    iex_volume_fraction: float = Field(0.50, ge=0.05, le=1.0, validation_alias="IEX_VOLUME_FRACTION")
+    orb_excluded_symbols: list[str] = Field(default_factory=list, validation_alias="ORB_EXCLUDED_SYMBOLS")
+    # ENABLE_PULLBACK_REARM is read directly by the strategy; no Settings producer.
     # =============================================================================
 
 
@@ -1087,6 +1094,15 @@ class Settings(BaseSettings):
     db_path: str = Field("", validation_alias="ALPHADESK_DB_PATH")
 
     def model_post_init(self, __context) -> None:  # noqa: ANN001
+        # Case/whitespace normalization for enum-like settings.
+        self.mode = str(self.mode).strip().lower()
+        self.data_provider = str(self.data_provider).strip().lower()
+        self.broker = str(self.broker).strip().lower()
+        self.alpaca_data_feed = str(self.alpaca_data_feed).strip().lower()
+        self.entry_order_type = str(self.entry_order_type).strip().lower()
+        self.orb_excluded_symbols = [str(s).strip().upper() for s in self.orb_excluded_symbols if str(s).strip()]
+        if self.entry_order_type not in ("market", "limit", "marketable_limit"):
+            raise ValueError(f"ENTRY_ORDER_TYPE invalid: {self.entry_order_type!r}")
         if self.mode not in VALID_MODES:
             raise ValueError(f"ALPHADESK_MODE must be one of {VALID_MODES}, got {self.mode!r}")
         if self.data_provider not in VALID_PROVIDERS:
@@ -1123,7 +1139,6 @@ class Settings(BaseSettings):
             entry_order_type=self.entry_order_type,
             risk_per_trade_pct=self.risk_per_trade_pct,
             max_dollar_risk=self.max_dollar_risk,
-            min_dollar_risk=self.min_dollar_risk,
             max_position_pct=self.max_position_pct,
             max_open_positions=self.max_open_positions,
             max_daily_loss_pct=self.max_daily_loss_pct,
@@ -1209,20 +1224,21 @@ class Settings(BaseSettings):
             midday_liquidity_gate=self.midday_liquidity_gate,
             midday_min_confidence=self.midday_min_confidence,
             min_price=self.min_price,
-            max_price=getattr(self, "max_price", 600.0),
+            max_price=getattr(self, "max_price", 0.0),
             min_avg_dollar_volume=self.min_avg_dollar_volume,
             bot_incubation_minutes=self.bot_incubation_minutes,
-            data_feed=getattr(self, "alpaca_data_feed", "iex"),
-            bot_time_stop_min=getattr(self, "bot_time_stop_min", 30.0) or 30.0,
+            data_feed=str(getattr(self, "alpaca_data_feed", "iex")).lower(),
+            iex_volume_fraction=getattr(self, "iex_volume_fraction", 0.50),
+            orb_excluded_symbols=list(getattr(self, "orb_excluded_symbols", []) or []),
+            bot_time_stop_min=getattr(self, "bot_time_stop_min", 30.0),  # explicit 0 disables
             bot_proof_r=getattr(self, "bot_proof_r", 0.5),
             enable_native_bracket_targets=self.enable_native_bracket_targets,
             enable_anti_panic_mode=self.enable_anti_panic_mode,
             max_correlated_sector_positions=getattr(self, "max_correlated_sector_positions", 4),
             enable_strategy_risk_multipliers=getattr(self, "enable_strategy_risk_multipliers", False),
-            strategy_risk_multipliers=getattr(self, "strategy_risk_multipliers", None) or {"news_breakout": 1.25, "bear_momentum": 1.15, "orb": 1.0, "rsi2_reversion": 0.85},
+            strategy_risk_multipliers=(getattr(self, "strategy_risk_multipliers", None) if getattr(self, "strategy_risk_multipliers", None) is not None else {"news_breakout": 1.25, "bear_momentum": 1.15, "orb": 1.0, "rsi2_reversion": 0.85}),  # explicit {} stays empty
             enable_ai_size_multiplier=getattr(self, "enable_ai_size_multiplier", False),
             enable_conviction_sizing=getattr(self, "enable_conviction_sizing", False),
-            enable_pullback_rearm=getattr(self, "enable_pullback_rearm", True),
             max_correlated_entries_per_window=getattr(self, "max_correlated_entries_per_window", 2),
             max_portfolio_heat_pct=getattr(self, "max_portfolio_heat_pct", 0.0),
             max_same_direction_heat_pct=getattr(self, "max_same_direction_heat_pct", 0.0),
@@ -1266,7 +1282,122 @@ def get_settings() -> Settings:
     return Settings()
 
 
-def reload_settings() -> Settings:
-    """Clear lru_cache and return fresh Settings instance (P1-11)."""
-    get_settings.cache_clear()
-    return get_settings()
+
+
+# ---------------------------------------------------------------------------
+# Preset validation (routes/config side).
+#
+# NOTE (overlap): app.core.settings_sync.validate_preset (core-owned) checks
+# risk ranges/unknown risk keys, strategy enabled/params container types and
+# pinned list-of-strings at import/export time. This stricter validator is
+# used by the API sync/export routes BEFORE applying anything, adding:
+# unknown top-level keys, version/mode, strategy names + param names/types
+# (against live strategy defaults), gemini_settings shape, duplicate pins.
+# The two should converge in settings_sync; until then routes use this one
+# so a bad preset is refused with 422 instead of partially applied.
+# ---------------------------------------------------------------------------
+
+PRESET_TOP_LEVEL_KEYS = frozenset({
+    "_comment", "version", "updated_at", "mode", "risk_config",
+    "strategies", "pinned_symbols", "gemini_settings", "content_hash",
+    "exported_to", "diverted",
+})
+
+
+def _param_type_ok(default: object, value: object) -> bool:
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(default, str):
+        return isinstance(value, str)
+    if isinstance(default, list):
+        return isinstance(value, list)
+    if isinstance(default, dict):
+        return isinstance(value, dict)
+    return True
+
+
+def validate_preset_payload(
+    data: object,
+    strategy_defaults: dict[str, dict] | None = None,
+) -> list[str]:
+    """Return validation errors for a preset payload (empty = valid)."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["preset is not a JSON object"]
+    unknown_top = set(data) - PRESET_TOP_LEVEL_KEYS
+    if unknown_top:
+        errors.append(f"unknown top-level keys: {sorted(unknown_top)}")
+    version = data.get("version")
+    if version is not None and not (isinstance(version, str) and version.strip()):
+        errors.append("version must be a non-empty string")
+    mode = data.get("mode")
+    if mode is not None and mode not in VALID_MODES:
+        errors.append(f"mode must be one of {VALID_MODES}, got {mode!r}")
+
+    risk = data.get("risk_config") or {}
+    if not isinstance(risk, dict):
+        errors.append("risk_config is not an object")
+    elif risk:
+        unknown_risk = set(risk) - set(RiskConfig.model_fields)
+        if unknown_risk:
+            errors.append(f"risk_config unknown keys (typos?): {sorted(unknown_risk)}")
+        try:
+            RiskConfig(**{k: v for k, v in risk.items()
+                          if k in RiskConfig.model_fields})
+        except Exception as exc:  # noqa: BLE001 - pydantic ValidationError
+            errors.append(f"risk_config invalid: {exc}")
+
+    strategies = data.get("strategies") or {}
+    if not isinstance(strategies, dict):
+        errors.append("strategies is not an object")
+    else:
+        for name, cfg in strategies.items():
+            if strategy_defaults is not None and name not in strategy_defaults:
+                errors.append(f"unknown strategy {name!r}")
+                continue
+            if not isinstance(cfg, dict):
+                errors.append(f"strategy {name}: config is not an object")
+                continue
+            unknown_cfg = set(cfg) - {"enabled", "params"}
+            if unknown_cfg:
+                errors.append(f"strategy {name}: unknown keys {sorted(unknown_cfg)}")
+            if "enabled" in cfg and not isinstance(cfg["enabled"], bool):
+                errors.append(f"strategy {name}: enabled must be bool")
+            params = cfg.get("params") or {}
+            if not isinstance(params, dict):
+                errors.append(f"strategy {name}: params must be an object")
+            elif strategy_defaults is not None and name in strategy_defaults:
+                defaults = strategy_defaults[name] or {}
+                for key, value in params.items():
+                    if key not in defaults:
+                        errors.append(f"strategy {name}: unknown param {key!r}")
+                    elif not _param_type_ok(defaults[key], value):
+                        errors.append(
+                            f"strategy {name}: param {key!r} type "
+                            f"{type(value).__name__} != default "
+                            f"{type(defaults[key]).__name__}")
+
+    pinned = data.get("pinned_symbols") or []
+    if not isinstance(pinned, list) or not all(
+            isinstance(x, str) and x.strip() for x in pinned):
+        errors.append("pinned_symbols must be a list of non-empty strings")
+    else:
+        upper = [x.strip().upper() for x in pinned]
+        if len(set(upper)) != len(upper):
+            errors.append("pinned_symbols contains duplicates")
+
+    gemini = data.get("gemini_settings") or {}
+    if not isinstance(gemini, dict):
+        errors.append("gemini_settings is not an object")
+    else:
+        unknown_g = set(gemini) - {"enabled", "model", "has_key"}
+        if unknown_g:
+            errors.append(f"gemini_settings unknown keys: {sorted(unknown_g)}")
+        if "enabled" in gemini and not isinstance(gemini["enabled"], bool):
+            errors.append("gemini_settings.enabled must be bool")
+        if "model" in gemini and not (
+                isinstance(gemini["model"], str) and gemini["model"].strip()):
+            errors.append("gemini_settings.model must be a non-empty string")
+    return errors

@@ -18,6 +18,7 @@ import pandas as pd
 from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
 from app.strategies.entry_intelligence import _entry_location_assessment
+from app.strategies.events import rth_session_bars
 
 ET = ZoneInfo("America/New_York")
 
@@ -189,14 +190,14 @@ class GapAndGo(Strategy):
         # Gap context: prioritize scanner mover % if available, otherwise compute from today's open vs yesterday's close
         gap_pct = ctx.mover_change_pct
         if not gap_pct:
-            today_df = df[et_dates == today]
-            if not today_df.empty:
-                prev_df = df[et_dates < today]
-                if not prev_df.empty:
-                    prev_close = float(prev_df["close"].iloc[-1])
-                    day_open = float(today_df["open"].iloc[0])
-                    if prev_close > 0:
-                        gap_pct = round((day_open - prev_close) / prev_close * 100.0, 2)
+            # Fallback gap from the RTH open vs prior RTH close; premarket
+            # bars in the frame must not anchor the day open.
+            today_rth, prev_rth = rth_session_bars(df)
+            if not today_rth.empty and not prev_rth.empty:
+                prev_close = float(prev_rth["close"].iloc[-1])
+                day_open = float(today_rth["open"].iloc[0])
+                if prev_close > 0:
+                    gap_pct = round((day_open - prev_close) / prev_close * 100.0, 2)
 
         if not gap_pct:
             return None
@@ -287,7 +288,7 @@ class GapAndGo(Strategy):
         # [NEW CODE]:
         max_dist_extreme = float(p.get("max_dist_high_atr") or 0.0)
         if max_dist_extreme > 0 and atr > 0:
-            today_df = df[et_dates == today]
+            today_df, _prev_rth = rth_session_bars(df)
             if len(today_df) >= 5:
                 if is_gap_up:
                     day_high = float(today_df["high"].max())

@@ -1,8 +1,10 @@
 // Verification script for new UI features
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 
-const root = process.cwd();
+// Anchor to repo root (parent of scripts/), independent of caller cwd.
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const frontendSrc = path.join(root, "frontend", "src");
 
 function checkBacktestButtons() {

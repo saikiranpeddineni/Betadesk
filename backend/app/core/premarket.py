@@ -34,6 +34,25 @@ from app.indicators.ta import extract_premarket_levels
 ET = ZoneInfo("America/New_York")
 
 
+def _prior_session_close(df: pd.DataFrame, session_date) -> float | None:
+    """Last close BEFORE `session_date` (ET). The first bar of the frame
+    is usually today's 04:00 premarket print, not yesterday's close --
+    using it understated every gap. None when no prior-session bar exists
+    (gap unknown, not zero-by-fabrication from the first print)."""
+    try:
+        idx = df.index
+        if not isinstance(idx, pd.DatetimeIndex) or df.empty:
+            return None
+        idx_et = (idx.tz_localize("UTC") if idx.tz is None else idx).tz_convert(ET)
+        prior = df[idx_et.date < session_date]
+        if prior.empty:
+            return None
+        close = float(prior["close"].iloc[-1])
+        return close if close > 0 else None
+    except Exception:  # noqa: BLE001 - gap reference must never crash briefing
+        return None
+
+
 class PremarketTradePlan(BaseModel):
     symbol: str
     tier: str = "TIER_2"  # TIER_1 (A+ Focus), TIER_2 (Secondary), BLACKLIST
@@ -99,12 +118,15 @@ class PremarketEngine:
         # spy_df = bars_dict.get("SPY") if bars_dict else None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        spy_df = (bars_dict.get("SPY") if bars_dict else None) or (self.data.frame("SPY", "1Min") if hasattr(self, "data") and self.data is not None else None)
+        spy_df = bars_dict.get("SPY") if bars_dict else None
+        if spy_df is None and getattr(self, "data", None) is not None:
+            # `df or fallback` raises on DataFrame truthiness; is-None only.
+            spy_df = self.data.frame("SPY", "1Min")
         # =============================================================================
         if spy_df is not None and not spy_df.empty:
             pm_spy = extract_premarket_levels(spy_df, now_et.date())
-            prev_close = float(spy_df["close"].iloc[0])
-            if pm_spy.get("pm_vwap") and prev_close > 0:
+            prev_close = _prior_session_close(spy_df, now_et.date())
+            if pm_spy.get("pm_vwap") and prev_close:
                 spy_gap = (float(pm_spy["pm_vwap"]) - prev_close) / prev_close * 100.0
 
         macro_regime = "BULLISH" if spy_gap >= 0.25 else ("BEARISH" if spy_gap <= -0.25 else "NEUTRAL")
@@ -132,7 +154,9 @@ class PremarketEngine:
             # df = bars_dict.get(sym_clean) if bars_dict else None
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            df = (bars_dict.get(sym_clean) if bars_dict else None) or (self.data.frame(sym_clean, "1Min") if hasattr(self, "data") and self.data is not None else None)
+            df = bars_dict.get(sym_clean) if bars_dict else None
+            if df is None and getattr(self, "data", None) is not None:
+                df = self.data.frame(sym_clean, "1Min")
             # =============================================================================
             if df is None or df.empty:
                 continue
@@ -144,23 +168,39 @@ class PremarketEngine:
             pm_vwap = pm_info.get("pm_vwap")
 
             curr_price = float(df["close"].iloc[-1])
-            prev_close = float(df["close"].iloc[0]) if len(df) > 1 else curr_price
-            gap_pct = (curr_price - prev_close) / prev_close * 100.0 if prev_close > 0 else 0.0
+            prev_close = _prior_session_close(df, now_et.date())
+            gap_pct = ((curr_price - prev_close) / prev_close * 100.0
+                       if prev_close else 0.0)
 
             # Catalyst classification
             catalyst = "SEC Earnings 8-K (Item 2.02)" if sec_info.get("is_earnings") else ("Pre-market Gap Mover" if abs(gap_pct) >= 1.0 else "Technical Setup")
 
             # Entry, Stop, Target Geometry
             # For ORB / Gap continuation: Planned Entry = PMH + 0.05, Stop = PM VWAP or PM Midpoint
+            # Geometry mirrors with gap direction: a negative-gap plan is
+            # a short breakdown (entry below PM low, stop above, target
+            # below). The old code kept long entry/stop and only flipped
+            # the target, producing stop < entry and target < entry.
+            is_short_plan = gap_pct < 0
             if pm_high and pm_low and pm_high > pm_low:
-                planned_entry = round(pm_high + max(curr_price * 0.001, 0.05), 2)
                 midpoint = (pm_high + pm_low) / 2.0
-                planned_stop = round(min(pm_vwap or midpoint, midpoint), 2)
-                risk_per_share = max(planned_entry - planned_stop, curr_price * 0.0045)
+                buffer = max(curr_price * 0.001, 0.05)
+                if is_short_plan:
+                    planned_entry = round(pm_low - buffer, 2)
+                    planned_stop = round(max(pm_vwap or midpoint, midpoint), 2)
+                    risk_per_share = max(planned_stop - planned_entry,
+                                         curr_price * 0.0045)
+                else:
+                    planned_entry = round(pm_high + buffer, 2)
+                    planned_stop = round(min(pm_vwap or midpoint, midpoint), 2)
+                    risk_per_share = max(planned_entry - planned_stop,
+                                         curr_price * 0.0045)
             else:
                 planned_entry = curr_price
                 risk_per_share = max(curr_price * 0.01, 0.20)
-                planned_stop = round(curr_price - risk_per_share, 2)
+                planned_stop = round(
+                    curr_price + risk_per_share if is_short_plan
+                    else curr_price - risk_per_share, 2)
 
             # =============================================================================
             # [MODIFIED 2026-10-28]: Macro Daily ATR Target Geometry for High-Margin Setups

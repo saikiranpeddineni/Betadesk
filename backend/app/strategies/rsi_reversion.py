@@ -77,6 +77,11 @@ class Rsi2Reversion(Strategy):
         # Release scale-out memory once position is flat
         if ctx.position is None or ctx.position.strategy != self.name:
             self._scaled_out.discard(symbol)
+            self._clear_flat_state(symbol)
+        else:
+            self._note_own_position(symbol)
+        if ctx.position is not None and ctx.position.strategy != self.name:
+            return None  # another strategy holds it: no entry generation
 
         # --- Position Management (Symmetric Profit Harvest) ---
         if ctx.position is not None and ctx.position.strategy == self.name:
@@ -101,8 +106,15 @@ class Rsi2Reversion(Strategy):
             is_runner = initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99
 
             # True Financial Risk Unit (in sync with portfolio tracker's initial_risk_per_share)
+            # Profit gate is in R of the ACTUAL initial stop distance.
+            # Prefer the recorded initial_risk (live stop_loss ratchets);
+            # fall back to the stop distance, then to the entry geometry
+            # (min_stop_pct cushion vs ATR stop, whichever bound at entry).
+            _init_risk = getattr(ctx.position, "initial_risk", None)
             stop_px = ctx.position.stop_loss
-            if stop_px is not None and abs(entry_px - stop_px) > 1e-4:
+            if _init_risk is not None and float(_init_risk) > 1e-4:
+                risk_unit = float(_init_risk)
+            elif stop_px is not None and abs(entry_px - stop_px) > 1e-4:
                 risk_unit = abs(entry_px - stop_px)
             else:
                 risk_unit = max(entry_px * p.get("min_stop_pct", 0.006), p.get("atr_stop_mult", 1.5) * atr)
@@ -183,8 +195,9 @@ class Rsi2Reversion(Strategy):
                     )
                 return None
 
-            min_dist = max(min_profit_r * atr, entry_px * 0.0075)
-
+            # (min_dist computed above from risk_unit; it was previously
+            # overwritten here with an ATR-based gate, so rsi2_profit_r
+            # never actually measured R vs the stop.)
             if ctx.position.qty > 0 and rsi2 >= p["rsi2_exit"]:
                 if profit_dist < min_dist:
                     return None
@@ -242,9 +255,15 @@ class Rsi2Reversion(Strategy):
             structural_uptrend = ema20_now > vwap_now
             structural_downtrend = ema20_now < vwap_now
         else:
-            session_open = float(df[df.index.tz_convert(ZoneInfo("America/New_York")).date == et_date].iloc[0]["open"])
-            structural_uptrend = session_open > ema20_now
-            structural_downtrend = session_open < ema20_now
+            from app.strategies.events import rth_session_bars as _rth
+            _today_rth, _ = _rth(df)
+            if _today_rth.empty:
+                structural_uptrend = ema20_now > vwap_now
+                structural_downtrend = ema20_now < vwap_now
+            else:
+                session_open = float(_today_rth.iloc[0]["open"])
+                structural_uptrend = session_open > ema20_now
+                structural_downtrend = session_open < ema20_now
 
         if not self._entry_allowed(ctx, symbol, et_date):
             return None
@@ -300,13 +319,26 @@ class Rsi2Reversion(Strategy):
 
         # Long Entry: RSI2 Oversold in an uptrend, with green reversal & higher low
         # Proximity to VWAP: prevent buying extended post-reclaim tops (P1-16)
+        # Rising-EMA50 trend definition: EMA50 higher than ema_slope_lookback
+        # bars ago (long) / lower (short). Both the slope param and the
+        # EMA50 itself were previously unread at entry.
+        ema50_now = float(last["ema50"])
+        _slope_lb = max(1, int(p.get("ema_slope_lookback", 15) or 15))
+        ema50_then = (float(df["ema50"].iloc[-1 - _slope_lb])
+                      if len(df) > _slope_lb and pd.notna(df["ema50"].iloc[-1 - _slope_lb])
+                      else ema50_now)
+        ema50_rising = ema50_now > ema50_then
+        ema50_falling = ema50_now < ema50_then
+
         vwap_stretch_ok = (close - vwap_now) <= 1.0 * effective_atr
-        if rsi2 <= p["rsi2_entry"] and close > vwap_now and vwap_stretch_ok and not structural_downtrend and is_green and stabilized_long:
+        if rsi2 <= p["rsi2_entry"] and close > vwap_now and ema50_rising and vwap_stretch_ok and not structural_downtrend and is_green and stabilized_long:
             is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.BUY, max_stretch_atr=3.5)
             if not is_sound:
                 return None
-            stop = close - p["atr_stop_mult"] * effective_atr
-            normal_risk = p["atr_stop_mult"] * atr
+            # min_stop_pct is a floor on stop distance (cushion vs noise).
+            stop_dist = max(p["atr_stop_mult"] * effective_atr,
+                            close * float(p.get("min_stop_pct", 0.006) or 0.0))
+            stop = close - stop_dist
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
@@ -339,12 +371,13 @@ class Rsi2Reversion(Strategy):
         if p.get("enable_short", False):
             short_entry_thresh = 100 - p["rsi2_entry"]
             vwap_stretch_short_ok = (vwap_now - close) <= 1.0 * effective_atr
-            if rsi2 >= short_entry_thresh and close < vwap_now and vwap_stretch_short_ok and not structural_uptrend and is_red and stabilized_short:
+            if rsi2 >= short_entry_thresh and close < vwap_now and ema50_falling and vwap_stretch_short_ok and not structural_uptrend and is_red and stabilized_short:
                 is_sound, _ = _entry_location_assessment(symbol, close, vwap_now, effective_atr, OrderSide.SELL, max_stretch_atr=3.5)
                 if not is_sound:
                     return None
-                stop = close + p["atr_stop_mult"] * effective_atr
-                normal_risk = p["atr_stop_mult"] * atr
+                stop_dist = max(p["atr_stop_mult"] * effective_atr,
+                                close * float(p.get("min_stop_pct", 0.006) or 0.0))
+                stop = close + stop_dist
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.ENTER_SHORT,

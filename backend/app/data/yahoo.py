@@ -96,14 +96,20 @@ class YahooProvider(DataProvider):
                         continue
                     _bid = info.get("bid")
                     _ask = info.get("ask")
+                    bid = float(_bid) if _bid and float(_bid) > 0 else None
+                    ask = float(_ask) if _ask and float(_ask) > 0 else None
+                    if bid is not None and ask is not None and ask < bid:
+                        bid = ask = None  # crossed quote is unusable
                     prev = float(info.get("previous_close") or price)
+                    # volume = session volume when available (last_volume is
+                    # only the last trade size); ts = fetch time (Yahoo
+                    # fast_info carries no trade timestamp).
+                    volume = float(info.get("volume") or info.get("last_volume") or 0.0)
                     quotes[symbol.upper()] = Quote(
                         symbol=symbol.upper(),
                         price=round(price, 2),
                         change_pct=round((price / prev - 1.0) * 100.0, 3) if prev else 0.0,
-                        volume=float(info.get("last_volume") or 0.0),
-                        bid=float(_bid) if _bid else None,
-                        ask=float(_ask) if _ask else None,
+                        volume=volume, bid=bid, ask=ask,
                         ts=datetime.now(UTC),
                     )
                 except Exception as exc:  # noqa: BLE001

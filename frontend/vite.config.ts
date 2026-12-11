@@ -20,8 +20,14 @@ export default defineConfig(({ mode }) => {
   //   },
   // -----------------------------------------------------------------------------
   // [NEW CODE]:
+  // Load the repo-root .env (where ALPHADESK_PORT lives) as well as
+  // frontend/.env; process.cwd() is frontend/, so the root file was
+  // never read and the proxy fell back to the wrong port.
+  const rootEnv = loadEnv(mode, process.cwd() + "/..", "");
   const env = loadEnv(mode, process.cwd(), "");
-  const backendPort = process.env.VITE_BACKEND_PORT || env.VITE_BACKEND_PORT || env.ALPHADESK_PORT || "8788";
+  const backendPort =
+    process.env.VITE_BACKEND_PORT || env.VITE_BACKEND_PORT ||
+    env.ALPHADESK_PORT || rootEnv.ALPHADESK_PORT || "8742";
 
   return {
     plugins: [react()],

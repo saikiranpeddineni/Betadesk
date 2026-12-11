@@ -107,11 +107,23 @@ def reward_risk(price: float, stop: float | None, target: float | None) -> float
 
 def geometry_ok(strategy: str, price: float, stop: float | None,
                 target: float | None) -> tuple[bool, float | None, float]:
-    """(ok, actual_rr, required_rr). No target -> ok (runner-managed)."""
+    """(ok, actual_rr, required_rr). No target -> ok (runner-managed).
+
+    Wrong-side geometry is never ok: reward_risk() uses abs(), so a long
+    with stop ABOVE entry and target BELOW entry (or the short mirror)
+    produced a healthy-looking RR for a trade that loses by construction.
+    Direction is inferred from the stop side; stop and target must lie on
+    opposite sides of entry.
+    """
     required = MIN_REWARD_RISK.get((strategy or "").lower(), 1.5)
     rr = reward_risk(price, stop, target)
     if rr is None:
         return True, None, required
+    assert stop is not None and target is not None
+    long_geometry = stop < price < target
+    short_geometry = target < price < stop
+    if not (long_geometry or short_geometry):
+        return False, rr, required
     return rr >= required, rr, required
 
 
@@ -321,22 +333,47 @@ class ParticipationTracker:
         }
 
     def load_state(self, state: dict | None) -> None:
+        """Restore persisted counters; corrupt fields are dropped/clamped,
+        never allowed to crash engine startup."""
         if not isinstance(state, dict):
             return
-        self.sessions = [str(s) for s in state.get("sessions", [])][-60:]
-        self._today = state.get("today")
-        self.signals_today = {str(k): int(v) for k, v in (state.get("signals_today") or {}).items()}
-        self.submitted_today = {str(k): int(v) for k, v in (state.get("submitted_today") or {}).items()}
-        for name, raw in (state.get("counters") or {}).items():
+
+        def _int(v) -> int:
+            try:
+                return max(0, int(float(v)))
+            except (TypeError, ValueError):
+                return 0
+
+        def _float(v) -> float:
+            try:
+                out = float(v)
+            except (TypeError, ValueError):
+                return 0.0
+            return out if math.isfinite(out) else 0.0
+
+        def _counts(raw) -> dict[str, int]:
+            if not isinstance(raw, dict):
+                return {}
+            return {str(k).lower(): _int(v) for k, v in raw.items()}
+
+        sessions = state.get("sessions")
+        self.sessions = [str(x) for x in sessions][-60:] if isinstance(sessions, list) else []
+        today = state.get("today")
+        self._today = str(today) if today else None
+        self.signals_today = _counts(state.get("signals_today"))
+        self.submitted_today = _counts(state.get("submitted_today"))
+        counters = state.get("counters")
+        for name, raw in (counters.items() if isinstance(counters, dict) else []):
             if not isinstance(raw, dict):
                 continue
-            c = self._c(name)
+            c = self._c(str(name))
             for f in ("signals", "submitted", "filled", "closed", "suppressed", "r_n", "shadow_n"):
-                setattr(c, f, int(raw.get(f, 0) or 0))
+                setattr(c, f, _int(raw.get(f, 0)))
             for f in ("pnl", "r_sum", "shadow_r_sum"):
-                setattr(c, f, float(raw.get(f, 0.0) or 0.0))
-            c.gate_rejections = {str(k): int(v) for k, v in (raw.get("gate_rejections") or {}).items()}
-            c.last_trade_session = raw.get("last_trade_session")
+                setattr(c, f, _float(raw.get(f, 0.0)))
+            c.gate_rejections = _counts(raw.get("gate_rejections"))
+            lts = raw.get("last_trade_session")
+            c.last_trade_session = str(lts) if lts else None
 
 
 @dataclass
@@ -352,6 +389,15 @@ class _Shadow:
     reason: str
     opened_at: datetime | None = None
     resolved_r: float | None = None
+
+
+def _resolve_shadow(callback, sh) -> None:
+    """Call on_resolve with context kwargs; older 3-arg callbacks still work."""
+    try:
+        callback(sh.strategy, sh.is_long, sh.resolved_r,
+                 symbol=sh.symbol, entry_time=sh.opened_at)
+    except TypeError:
+        callback(sh.strategy, sh.is_long, sh.resolved_r)
 
 
 class ShadowBook:
@@ -384,7 +430,11 @@ class ShadowBook:
             "reason": reason, "ts": now.isoformat() if now else None,
         }
         self.suppressed_log.append(rec)
-        if entry > 0 and signal.stop_loss:
+        # Only entries shadow-trade. EXIT / SCALE_OUT_HALF are not shorts:
+        # treating every non-long as a short invented losing "short"
+        # outcomes that poisoned expectancy for the suppressed strategy.
+        if entry > 0 and signal.stop_loss and signal.action in (
+                SignalAction.ENTER_LONG, SignalAction.ENTER_SHORT):
             self.open.append(_Shadow(
                 strategy=signal.strategy, symbol=signal.symbol.upper(),
                 is_long=signal.action == SignalAction.ENTER_LONG, entry=entry,
@@ -428,7 +478,7 @@ class ShadowBook:
             self.resolved.append(row)
             out.append(row)
             if self.on_resolve:
-                self.on_resolve(sh.strategy, sh.is_long, sh.resolved_r)
+                _resolve_shadow(self.on_resolve, sh)
         self.open = keep
         return out
 
@@ -450,8 +500,11 @@ class ShadowBook:
                    "winner": sh.winner, "shadow_r": sh.resolved_r, "expired_eod": True}
             self.resolved.append(row); out.append(row)
             if self.on_resolve:
-                self.on_resolve(sh.strategy, sh.is_long, sh.resolved_r)
+                _resolve_shadow(self.on_resolve, sh)
         self.open = []
+        # Last prices are session-scoped: carrying them into the next
+        # session would expire tomorrow's shadows at yesterday's prices.
+        self.last_prices = {}
         return out
 
     def to_state(self) -> dict:
@@ -462,6 +515,8 @@ class ShadowBook:
                 "last_prices": dict(self.last_prices)}
 
     def load_state(self, data) -> None:
+        """Restore shadows; invalid rows are dropped, never crash startup
+        and never resurrect a shadow with impossible geometry."""
         if not isinstance(data, dict):
             return
         self.open = []
@@ -470,14 +525,44 @@ class ShadowBook:
                 continue
             raw = dict(raw)
             ts = raw.get("opened_at")
-            raw["opened_at"] = datetime.fromisoformat(ts) if isinstance(ts, str) else None
             try:
-                self.open.append(_Shadow(**{k: raw.get(k) for k in _Shadow.__dataclass_fields__}))
+                raw["opened_at"] = datetime.fromisoformat(ts) if isinstance(ts, str) else None
+                sh = _Shadow(**{k: raw.get(k) for k in _Shadow.__dataclass_fields__})
+                sh.entry = float(sh.entry)
+                sh.stop = float(sh.stop) if sh.stop is not None else None
+                sh.target = float(sh.target) if sh.target is not None else None
             except Exception:
                 continue
-        self.resolved = deque(data.get("resolved") or [], maxlen=1000)
-        self.suppressed_log = deque(data.get("suppressed_log") or [], maxlen=1000)
-        self.last_prices = {str(k).upper(): float(v) for k, v in (data.get("last_prices") or {}).items()}
+            if not (math.isfinite(sh.entry) and sh.entry > 0 and sh.stop
+                    and math.isfinite(sh.stop) and sh.stop > 0
+                    and sh.stop != sh.entry and isinstance(sh.is_long, bool)
+                    and isinstance(sh.symbol, str) and sh.symbol):
+                continue
+            # Stop must be on the loss side for the recorded direction.
+            if (sh.is_long and sh.stop > sh.entry) or (not sh.is_long and sh.stop < sh.entry):
+                continue
+            sh.symbol = sh.symbol.upper()
+            self.open.append(sh)
+        self.open = self.open[-self.max_open:]
+
+        def _rows(key: str) -> deque:
+            raw_rows = data.get(key)
+            rows = [r for r in raw_rows if isinstance(r, dict)] \
+                if isinstance(raw_rows, list) else []
+            return deque(rows, maxlen=1000)
+
+        self.resolved = _rows("resolved")
+        self.suppressed_log = _rows("suppressed_log")
+        prices = data.get("last_prices")
+        self.last_prices = {}
+        if isinstance(prices, dict):
+            for k, v in prices.items():
+                try:
+                    px = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(px) and px > 0:
+                    self.last_prices[str(k).upper()] = px
     def summary(self) -> dict:
         by: dict[str, list[float]] = {}
         for row in self.resolved:

@@ -53,6 +53,16 @@ class StopUpdateResult:
     hedged: bool = False
     attempts: int = 1
     detail: str = ""
+    # True when a transient failure means we do not KNOW whether a stop is
+    # live. Distinct from confirmed-unhedged (hedged=False, unknown=False).
+    # For legacy consumers that emergency-exit on `not hedged`, hedged is
+    # coerced True while unknown (assume hedged, retry/synthetic-guard);
+    # new consumers must check hedged_unknown first.
+    hedged_unknown: bool = False
+
+    def __post_init__(self) -> None:
+        if self.hedged_unknown and not self.ok:
+            self.hedged = True
 
     def __bool__(self) -> bool:
         return self.ok
@@ -69,9 +79,13 @@ def classify_rejection(reason: str | None) -> str:
                             "easy_to_borrow", "hard to borrow", "shorting is not",
                             "cannot be sold short", "not marginable")):
         return "non_shortable"
+    if any(k in t for k in ("insufficient qty", "qty available", "held_for_orders",
+                            "held for orders", "shares held")):
+        # Shares reserved by resting protective legs: not a buying-power
+        # shortfall, must not trigger BP cooldowns/blacklists.
+        return "insufficient_qty"
     if any(k in t for k in ("insufficient buying power", "buying power",
-                            "insufficient funds", "insufficient qty available",
-                            "40310000")):
+                            "insufficient funds", "40310000")):
         return "insufficient_buying_power"
     if any(k in t for k in ("stop_loss.stop_price", "42210000", "base_price")):
         return "stop_geometry"
@@ -121,13 +135,13 @@ class Broker(ABC):
     async def open_orders(self) -> list[Order]: ...
 
     @abstractmethod
-    async def submit(self, req: OrderRequest) -> Order: ...
+    async def submit(self, req: OrderRequest, leg: str | None = None) -> Order: ...
 
     @abstractmethod
     async def cancel(self, order_id: str) -> bool: ...
 
     @abstractmethod
-    async def close_position(self, symbol: str, reason: str = "manual") -> Order | None: ...
+    async def close_position(self, symbol: str, reason: str = "manual", leg: str = "exit") -> Order | None: ...
 
     @abstractmethod
     async def flatten_all(self, reason: str = "flatten") -> list[Order]: ...
@@ -143,8 +157,11 @@ class Broker(ABC):
     # SAFE ROLLBACK: Remove the get_session_closed_orders method below.
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    async def get_session_closed_orders(self, session_date) -> list:  # noqa: ANN001
-        """Query closed orders filled during session_date for reconciliation. Default empty."""
+    async def get_session_closed_orders(self, session_date, limit: int = 500) -> list:  # noqa: ANN001
+        """Query closed orders filled during session_date. Default empty.
+
+        Implementations raise on fetch failure / incomplete pagination so
+        callers can distinguish "none" from "unknown"."""
         return []
     # =============================================================================
 
@@ -176,7 +193,7 @@ class Broker(ABC):
                 res = await self.update_stop_loss(symbol, stop_price)
             except Exception as exc:  # noqa: BLE001 - converted to typed failure
                 res = StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
-                                       stop_price, hedged=False, detail=str(exc))
+                                       stop_price, hedged_unknown=True, detail=str(exc))
             if isinstance(res, bool):  # third-party/mock brokers
                 res = StopUpdateResult(
                     res,
@@ -198,23 +215,35 @@ class Broker(ABC):
     async def cancel_all(self) -> int:
         n = 0
         for order in await self.open_orders():
-            if await self.cancel(order.id):
-                n += 1
+            try:
+                if await self.cancel(order.id):
+                    n += 1
+            except Exception:  # noqa: BLE001 - one bad cancel must not strand the rest
+                continue
         return n
 
     async def close(self) -> None:  # pragma: no cover - default no-op
         return None
 
 
-def make_broker(name: str, settings) -> Broker:  # noqa: ANN001
-    """Broker factory. Register new brokers here."""
+def make_broker(name: str, settings, db=None, mode: str | None = None) -> Broker:  # noqa: ANN001
+    """Broker factory. Register new brokers here.
+
+    Engine hook for paper-state persistence (exact):
+        make_broker(broker_name, settings, db=self.db, mode=mode)
+    Without db, the paper sim is ephemeral (backtests/demo unit use)."""
     if name == "paper_sim":
         from app.brokers.paper import PaperBroker
 
+        allow_margin = getattr(settings, "paper_allow_margin",
+                               getattr(settings, "allow_margin", True))
         return PaperBroker(
             starting_cash=settings.paper_starting_cash,
             slippage_bps=settings.paper_slippage_bps,
             commission_per_share=settings.paper_commission_per_share,
+            allow_margin=bool(allow_margin),
+            db=db if db is not None else getattr(settings, "db", None),
+            mode=mode or getattr(settings, "mode", None),
         )
     if name == "alpaca":
         from app.brokers.alpaca import AlpacaBroker
