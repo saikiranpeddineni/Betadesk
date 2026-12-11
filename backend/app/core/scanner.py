@@ -331,7 +331,10 @@ _DISCOVERY_CHUNK          = 300    # symbols per snapshot request (~0.4s each)
 _DISCOVERY_TOP_N          = 20     # gainers + losers injected per scan
 _MAX_LIVE_MOVERS          = 30     # discovered movers selected per scan (all top movers captured)
 # =============================================================================
-_ALLOWED_EXCHANGES: set[str] = {"AMEX", "ARCA", "BATS", "NYSE", "NASDAQ", "NYSEARCA"}
+# TXSE (Texas Stock Exchange) added 2026-12-11: Alpaca began listing
+# TXSE assets and older alpaca-py AssetExchange enums reject the value,
+# which used to fail the ENTIRE asset-metadata load (see _load_assets_raw).
+_ALLOWED_EXCHANGES: set[str] = {"AMEX", "ARCA", "BATS", "NYSE", "NASDAQ", "NYSEARCA", "TXSE"}
 
 # =============================================================================
 # [MODIFIED 2026-10-26]: Master Symbology Hygiene Validator (From trader-scanner)
@@ -557,6 +560,7 @@ class MarketScanner:
         # [NEW CODE]:
         self._screener_cache: list[dict] | None = None
         self._screener_cache_time: datetime | None = None
+        self._screener_unavailable_logged = False
         self._SCREENER_TTL = timedelta(minutes=5)
         # =============================================================================
         # Full-universe discovery state (lazy TradingClient + daily asset list)
@@ -620,7 +624,22 @@ class MarketScanner:
 
         def _call_screener() -> list[dict]:
             """Synchronous call to Alpaca's movers endpoint via SDK get()."""
-            resp = client.get("/v1beta1/screener/stocks/movers", {"by": "change_percent", "top": 20})
+            # StockHistoricalDataClient is pinned to api_version="v2", so
+            # get("/v1beta1/screener/...") produced /v2/v1beta1/screener/...
+            # -> 404 "endpoint not found" on every refresh (live log
+            # 2026-12-11). The screener lives under v1beta1; pass the
+            # version explicitly. Movers takes only `top` (the `by`
+            # param belongs to most-actives).
+            try:
+                resp = client.get("/screener/stocks/movers", {"top": 20},
+                                  api_version="v1beta1")
+            except TypeError:
+                # Very old alpaca-py without api_version kwarg: the
+                # screener is unreachable through this client; let the
+                # caller's discovery/snapshot fallback take over.
+                raise RuntimeError(
+                    "alpaca-py too old for screener api_version override"
+                ) from None
             movers: list[dict] = []
             raw_gainers = resp.get("gainers", []) if isinstance(resp, dict) else []
             raw_losers  = resp.get("losers",  []) if isinstance(resp, dict) else []
@@ -727,7 +746,18 @@ class MarketScanner:
             fallback = await self._snapshot_fallback_movers()
             if fallback:
                 return fallback
-            applog.debug("scanner", f"[Alpaca] Screener unavailable ({exc}) — using bar fallback")
+            # Log once at info (plan/endpoint issue is operator-visible),
+            # then debug -- not error noise every 5-minute refresh.
+            if not getattr(self, "_screener_unavailable_logged", False):
+                self._screener_unavailable_logged = True
+                applog.info(
+                    "scanner",
+                    f"[Alpaca] Screener unavailable ({exc}) — using "
+                    "discovery/snapshot/bar fallback")
+            else:
+                applog.debug(
+                    "scanner",
+                    f"[Alpaca] Screener unavailable ({exc}) — using bar fallback")
             return []
 
     async def _all_tradable_symbols(self) -> list[str]:
@@ -774,25 +804,64 @@ class MarketScanner:
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
         def _load() -> list[str]:
-            assets = self._tclient.get_all_assets(
-                GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
-            kept = [
-                a for a in assets
-                if a.tradable and is_clean_equity_symbol(a.symbol)
-                and str(getattr(a.exchange, "value", a.exchange)).upper() in _ALLOWED_EXCHANGES
-            ]
-            # Preserve shortable/easy_to_borrow instead of discarding them:
-            # non-shortable names stay in the universe for LONGS, but the
-            # metadata travels with the candidate so shorts are blocked
-            # before submission instead of rejected by the broker.
-            self.asset_metadata = {
-                str(a.symbol).upper(): {
-                    "shortable": bool(getattr(a, "shortable", False)),
-                    "easy_to_borrow": bool(getattr(a, "easy_to_borrow", False)),
-                    "tradable": bool(getattr(a, "tradable", False)),
-                } for a in kept
-            }
-            return sorted(a.symbol for a in kept)
+            # Tolerant raw parse (2026-12-11 live log): alpaca-py's Asset
+            # model validates `exchange` against a fixed enum, so when
+            # Alpaca added TXSE listings, get_all_assets() raised 23
+            # validation errors and the ENTIRE metadata load failed --
+            # shortable/easy_to_borrow went missing for every symbol and
+            # the risk shortability guard had nothing to check. Fetch the
+            # raw JSON and parse per-item instead: unknown exchanges are
+            # kept in metadata (shortability still known) and simply not
+            # admitted to the discovery universe unless allowed. Future
+            # exchange additions can no longer break the load.
+            rows: list[dict] = []
+            raw = None
+            getter = getattr(self._tclient, "get", None)
+            if callable(getter):
+                try:
+                    raw = getter("/assets", {"status": "active",
+                                             "asset_class": "us_equity"})
+                except Exception:  # noqa: BLE001 - fall back to SDK objects
+                    raw = None
+            if isinstance(raw, list) and raw and all(
+                    isinstance(r, dict) for r in raw):
+                rows = raw
+            else:
+                assets = self._tclient.get_all_assets(
+                    GetAssetsRequest(status=AssetStatus.ACTIVE,
+                                     asset_class=AssetClass.US_EQUITY))
+                for a in assets or []:
+                    exch = getattr(a, "exchange", "")
+                    rows.append({
+                        "symbol": getattr(a, "symbol", ""),
+                        "exchange": str(getattr(exch, "value", exch) or ""),
+                        "tradable": bool(getattr(a, "tradable", False)),
+                        "shortable": bool(getattr(a, "shortable", False)),
+                        "easy_to_borrow": bool(
+                            getattr(a, "easy_to_borrow", False)),
+                    })
+            metadata: dict[str, dict] = {}
+            universe: list[str] = []
+            for r in rows:
+                sym = str(r.get("symbol") or "").upper()
+                if not sym or not r.get("tradable"):
+                    continue
+                if not is_clean_equity_symbol(sym):
+                    continue
+                # Preserve shortable/easy_to_borrow instead of discarding
+                # them: non-shortable names stay eligible for LONGS, but
+                # the metadata travels with the candidate so shorts are
+                # blocked before submission instead of rejected by broker.
+                metadata[sym] = {
+                    "shortable": bool(r.get("shortable")),
+                    "easy_to_borrow": bool(r.get("easy_to_borrow")),
+                    "tradable": True,
+                }
+                exch = str(r.get("exchange") or "").upper()
+                if exch in _ALLOWED_EXCHANGES:
+                    universe.append(sym)
+            self.asset_metadata = metadata
+            return sorted(set(universe))
         # =============================================================================
 
         syms = await asyncio.to_thread(_load)

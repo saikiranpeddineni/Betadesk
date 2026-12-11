@@ -1732,8 +1732,10 @@ class TradingEngine:
                     # [NEW CODE]:
                     self._spawn_sec_warmup(new_syms)
                     # =============================================================================
-                # Sync screener-discovered live movers into the risk manager so
-                # they bypass the min_price / min_avg_dollar_volume entry floors.
+                # Sync scanner-discovered live movers into the risk manager
+                # for telemetry/context only. They get NO exemption from
+                # the min_price / min_avg_dollar_volume entry floors
+                # (removed 2026-12-11; the old log label claimed otherwise).
                 if self.risk is not None:
                     live = {
                         sym.upper()
@@ -1742,7 +1744,8 @@ class TradingEngine:
                             c.get("source") == "live"
                             # WHY: 2026-10-05 NVAX (+27.8%) came from the static pool, so it was not
                             # "live" and got blocked as illiquid ($7.8k/min) before its run.
-                            # Any >=1.5% intraday mover now gets the relaxed mover floors.
+                            # Any >=1.5% intraday mover is tracked as live
+                            # (context only; entry floors still apply).
                             or abs(float(c.get("intraday_pct", 0.0) or 0.0)) >= 1.5
                         )
                     }
@@ -1751,7 +1754,7 @@ class TradingEngine:
                     if isinstance(_meta, dict) and _meta:
                         self.risk.asset_metadata.update(_meta)
                     if live:
-                        applog.info("engine", f"[Scanner] Live movers (size-filters exempt): {sorted(live)}")
+                        applog.info("engine", f"[Scanner] Live movers tracked (no size-filter exemption): {sorted(live)}")
                 await self._refresh_daily_sma20(now)
                 self._update_mover_meta()
             elif outcome == ScannerOutcome.FAILED:

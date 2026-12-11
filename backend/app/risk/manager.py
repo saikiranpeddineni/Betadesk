@@ -215,8 +215,9 @@ class RiskManager:
         self.strategy_cooldowns: dict[str, datetime] = {}
         # Per-symbol tracking
         self.symbol_cooldowns: dict[str, datetime] = {}
-        # Symbols discovered live by the scanner/screener — exempt from
-        # min_price / min_avg_dollar_volume entry floors (synced by engine)
+        # Symbols discovered live by the scanner/screener (synced by
+        # engine). Telemetry/context only: NO exemption from min_price /
+        # min_avg_dollar_volume entry floors (removed 2026-12-11).
         self.live_mover_symbols: set[str] = set()
         self.symbol_loss_streaks: dict[str, int] = {}
         # Cumulative session tracking for daily trade quotas and hard lockout
@@ -2160,13 +2161,9 @@ class RiskManager:
                                       max(0.30, max_spread / bar_rng) if bar_rng > 0 else 0.50))
         # =============================================================================
 
-        # Live movers & active volume-surging stocks have a relaxed price floor ($0.05) and dollar volume floor ($5,000/min)
-        # to ensure high-velocity breakouts (like NVAX at $7,800/min, AGBK, DNA) are never falsely rejected as illiquid.
-        is_mover = symbol in self.live_mover_symbols
-        if not is_mover and not bars.empty:
-            last_bar = bars.iloc[-1]
-            if _fin(last_bar.get("vol_z"), -1.0) >= 1.2:
-                is_mover = True
+        # Live-mover relaxed floors were removed 2026-12-11 (penny/
+        # illiquid churn losses); movers face the same floors as any
+        # other symbol. live_mover_symbols is telemetry only now.
 
         # $5 evidence floor wins over a stale DB min_price (pinned symbols
         # included); movers get no exemption.
