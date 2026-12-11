@@ -253,7 +253,9 @@ class SignalPipeline:
                 # Shadow-score the suppressed signal: virtual outcome
                 # tracking so it still learns / proves itself.
                 try:
-                    self.shadow_book.record(loser, winner.strategy, why)
+                    self.shadow_book.record(
+                        loser, winner.strategy, why,
+                        now=(df.index[-1] if df is not None and len(df) else None))
                 except Exception:
                     pass
                 if self.participation is not None:

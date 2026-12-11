@@ -45,9 +45,10 @@ export function BacktestModal(props: { onClose: () => void }) {
   const [endDate, setEndDate] = useState("");
   const [mlGate, setMlGate] = useState(true);
   const [cash, setCash] = useState("100000");
-  // Default scanner OFF, matching BacktestParams.disable_scanner=True;
-  // scanner-on replays load the whole candidate pool and run far slower.
-  const [disableScanner, setDisableScanner] = useState(true);
+  // Default scanner ON, matching the historical UI benchmark default
+  // (scanner-off silently shrinks the universe to the picked symbols
+  // and collapses trade count vs old runs). Toggle off for speed.
+  const [disableScanner, setDisableScanner] = useState(false);
   const [running, setRunning] = useState(false);
   const [loadingRun, setLoadingRun] = useState(false);
   const [result, setResult] = useState<BacktestResult | null>(null);

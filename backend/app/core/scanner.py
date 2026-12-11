@@ -532,6 +532,7 @@ class MarketScanner:
         core_watchlist: list[str],
         risk_config=None,
         use_screener: bool = True,
+        load_asset_metadata: bool = True,
     ) -> None:
         self.data           = data_manager
         self.core_watchlist = [s.upper() for s in core_watchlist] if core_watchlist else None
@@ -541,6 +542,7 @@ class MarketScanner:
         self.fallback_universe = sorted(set(FALLBACK_UNIVERSE) | user_symbols)
         self.risk_config    = risk_config
         self.use_screener   = use_screener
+        self.load_asset_metadata = load_asset_metadata
         self._last_symbols: list[str] = []
         # Stage-1 metrics per candidate symbol (rvol, intraday_pct, gap_pct, ...)
         # consumed by the engine to feed mover/RS context into strategies.
@@ -1058,7 +1060,7 @@ class MarketScanner:
         # full-universe discovery is off (one cached asset-list call/day);
         # without it the risk shortability guard has nothing to check.
         _meta_attempt = getattr(self, "_asset_meta_attempt", None)
-        if not getattr(self, "asset_metadata", None) and (
+        if getattr(self, "load_asset_metadata", True) and not getattr(self, "asset_metadata", None) and (
                 _meta_attempt is None
                 or (datetime.now(UTC) - _meta_attempt) > timedelta(hours=1)):
             self._asset_meta_attempt = datetime.now(UTC)

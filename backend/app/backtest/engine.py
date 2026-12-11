@@ -555,6 +555,11 @@ async def _run_backtest_replay(
     if getattr(engine, "gemini_council", None):
         engine.gemini_council.api_key = ""
         engine.gemini_council.enabled = bool(getattr(risk_cfg, "enable_ai_agent_gate", False))
+        # Replay deliberately runs the deterministic council (no API calls,
+        # no present-day LLM knowledge). That is the intended replay AI,
+        # not a live outage, so it must not take the degraded 0.35-0.5x
+        # cap on every trade (that capped replay size at half of live).
+        engine.gemini_council.replay_deterministic = True
 
     # 3. Inject our Mocks
     engine.mode = "paper"
@@ -573,6 +578,10 @@ async def _run_backtest_replay(
         slippage_bps=params.slippage_bps,
         commission_per_share=params.commission_per_share,
         fill_market_on="next_open",
+        # Parity with live paper_sim (paper_allow_margin defaults True)
+        # and Alpaca paper margin: without this, replay short capacity
+        # collapsed to 1x gross equity including longs.
+        allow_margin=True,
     )
     engine.model = model
     from app.portfolio.tracker import PortfolioTracker
@@ -621,13 +630,18 @@ async def _run_backtest_replay(
             et = ts.astimezone(ZoneInfo("America/New_York"))
             return engine.risk.expectancy.multiplier(
                 sig.strategy, sig.action == SignalAction.ENTER_LONG,
-                et.time(), weekday=et.weekday(), symbol=sig.symbol)
+                et.time(), weekday=et.weekday(), symbol=sig.symbol, now=ts)
         except Exception:  # noqa: BLE001 - mirror live fail-open to 1.0
             return 1.0
 
-    def _shadow_resolved(strategy, is_long, r):
+    def _shadow_resolved(strategy, is_long, r, symbol=None, entry_time=None):
+        # Live parity: virtual outcomes half-weighted, symbol bucket and
+        # replay entry timestamp preserved (was full weight, no symbol,
+        # timestamped at the real run date).
         engine.risk.participation.note_shadow_outcome(strategy, r)
-        engine.risk.expectancy.record(strategy, is_long, r)
+        engine.risk.expectancy.record(
+            strategy, is_long, r, entry_at=entry_time, symbol=symbol,
+            weight=0.5, now=engine.clock.now())
 
     from app.core.participation import ShadowBook
 
@@ -655,6 +669,7 @@ async def _run_backtest_replay(
             core_watchlist=engine._base_watchlist,
             risk_config=risk_cfg,
             use_screener=False,  # replays can never reproduce screener-driven symbols
+            load_asset_metadata=False,  # present-day shortability is lookahead in replay
         )
     else:
         engine.scanner = None

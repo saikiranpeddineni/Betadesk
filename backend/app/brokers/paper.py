@@ -871,6 +871,11 @@ class PaperBroker(Broker):
             if str(meta.get("time_in_force", "day")).lower() != "day":
                 continue
             order = self._orders.get(oid)
+            # Market orders in next-open fill mode must survive to their
+            # fill bar (live they fill immediately); expiring a 15:59
+            # market order at the 16:00 bar is a fill-model artifact.
+            if order is not None and order.order_type == OrderType.MARKET:
+                continue
             sub = order.submitted_at if order else None
             if sub is None and meta.get("submitted_at"):
                 try:

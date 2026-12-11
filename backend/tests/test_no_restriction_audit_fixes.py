@@ -58,14 +58,19 @@ def bars():
 
 
 # 1/14 soft capacity + heat overflow: weak setup still enters floored
-def test_soft_capacity_overflow_weak_setup_enters_floored(bars):
+def test_soft_capacity_overflow_weak_setup_not_selected(bars):
     rm = _rm()
     positions = [Position(symbol=s, qty=10, avg_entry_price=100,
                           market_price=100, stop_loss=99.0)
                  for s in ("MSFT", "NVDA", "AMD", "TSLA")]
     d = rm.evaluate_entry(_sig(confidence=0.35), _ctx(positions=positions),
                           bars, now=MID_SESSION)
-    assert d.approved and d.order.qty >= 1
+    # Selection tightening (2026-12-11): beyond nominal positions only
+    # strong setups are selected; weak overflow no longer churns at
+    # floor size (191 trades/day overtrading). Within capacity it trades.
+    assert not d.approved and "selection:" in d.reason
+    within = rm.evaluate_entry(_sig(confidence=0.35), _ctx(), bars, now=MID_SESSION)
+    assert within.approved and within.order.qty >= 1
 
 
 def test_heat_uses_entry_to_stop_not_market(bars):

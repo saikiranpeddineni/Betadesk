@@ -442,6 +442,12 @@ class GeminiAgentCouncil:
         if _det_first.verdict == "REJECTED":
             return _det_first
         if not self.api_key:
+            if getattr(self, "replay_deterministic", False):
+                # Backtest replay: deterministic council IS the replay AI
+                # (no API/lookahead), not an outage — no degraded cap.
+                return self._deterministic_evaluate_entry(
+                    signal, symbol, df, account_equity, spy_regime, spy_vwap_bias,
+                    prior_ticker_loss)
             # No key = degraded derisk cap, never a full approve.
             return self._deterministic_evaluate_entry(
                 signal, symbol, df, account_equity, spy_regime, spy_vwap_bias,

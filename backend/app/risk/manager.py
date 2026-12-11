@@ -1952,7 +1952,7 @@ class RiskManager:
         if ctx.day_trades_today >= cfg.max_daily_trades:
             _excess = ctx.day_trades_today - cfg.max_daily_trades + 1
             _overflow.append((f"beyond nominal {cfg.max_daily_trades} trades/day",
-                              0.85 ** min(_excess, 10)))
+                              0.70 ** min(_excess, 10)))
 
         # =============================================================================
         # [MODIFIED 2026-10-20]: Strategy Specialization Gate (ORB Excluded Symbols)
@@ -2465,6 +2465,35 @@ class RiskManager:
             float(getattr(signal, "confidence", 0.0) or 0.0)
             >= float(getattr(cfg, "soft_capacity_min_confidence", 0.65) or 0.65)
             or _quality_mult >= 1.0)
+        # Selection tightening (2026-12-11 overtrading fix): derisk-only
+        # overflow admitted ~191 trades/day vs nominal 60 in replay —
+        # every weak setup still traded at floor size and paid costs.
+        # No halt: beyond nominal capacity only genuinely strong setups
+        # (learned quality, not raw uncalibrated confidence) are selected,
+        # and the overflow budget is bounded. Within nominal capacity
+        # every strategy still participates at exploration size.
+        _nominal_trades = int(getattr(cfg, "max_daily_trades", 0) or 0)
+        if _nominal_trades > 0 and ctx.day_trades_today >= _nominal_trades:
+            _overflow_budget = int(_nominal_trades * 1.5)
+            if ctx.day_trades_today >= _overflow_budget and _quality_mult < 0.90:
+                return RiskDecision(
+                    False,
+                    f"selection: {ctx.day_trades_today} trades today beyond "
+                    f"overflow budget {_overflow_budget}; quality "
+                    f"{_quality_mult:.2f} below exceptional 0.90")
+            if _quality_mult < 0.75:
+                return RiskDecision(
+                    False,
+                    f"selection: {ctx.day_trades_today} trades today beyond "
+                    f"nominal {_nominal_trades}; quality {_quality_mult:.2f} "
+                    "below overflow bar 0.75")
+        _nominal_pos = int(getattr(cfg, "max_open_positions", 0) or 0)
+        if (_nominal_pos > 0 and len(ctx.positions) >= _nominal_pos
+                and _quality_mult < 0.75):
+            return RiskDecision(
+                False,
+                f"selection: {len(ctx.positions)} positions beyond nominal "
+                f"{_nominal_pos}; quality {_quality_mult:.2f} below overflow bar 0.75")
         # Soft-capacity overflow NEVER rejects: weak/probe setups enter floored.
         if _appetite < 0.999 or _overflow or _dyn < 0.999:
             applog.info(
@@ -2474,10 +2503,16 @@ class RiskManager:
                 + (f", soft-capacity {_overflow_factor:.2f}x "
                    f"({'; '.join(n for n, _ in _overflow)})" if _overflow else "")
                 + (f", engine derisk {_dyn:.2f}x" if _dyn < 0.999 else ""))
-        signal.quality_multiplier = round(
-            _quality_mult * _appetite * _overflow_factor * _dyn, 3)
-        _size_factor = _appetite * _overflow_factor * _dyn
-        risk_amount *= _quality_mult * _size_factor
+        # Combined exploration floor: each layer floors at 0.30, but the
+        # product could collapse to ~0.01x (tiny churn trades where costs
+        # dominate). The stated floor applies to the combined multiplier.
+        _combined = _quality_mult * _appetite * _overflow_factor * _dyn
+        # 0.10 combined floor (not 0.30: typical stacks already sit near
+        # 0.30, and flooring there erases derisk differentiation).
+        _floor = min(0.10, _fin(getattr(cfg, "risk_appetite_floor", 0.30), 0.30))
+        _combined = max(_floor, _combined)
+        signal.quality_multiplier = round(_combined, 3)
+        risk_amount *= _combined
         max_dollar_risk = getattr(cfg, "max_dollar_risk", 0.0) or 0.0
         # =============================================================================
         # [MODIFIED 2026-10-07]: 15% Execution Slippage Buffer on Dollar Risk Ceiling
@@ -3003,6 +3038,7 @@ class RiskManager:
         # while upside remains completely uncapped so positions can compound into +3R, +5R, and +10R runners.
         side = OrderSide.BUY if signal.action == SignalAction.ENTER_LONG else OrderSide.SELL
         take_profit = signal.take_profit
+        _rr_factor_applied = 1.0
         if take_profit is None and not signal.omit_take_profit and signal.scale_out_target is None:
             # (2026-10-15: restored — bear_momentum.py:426 and orb.py:398,461 DO set
             # omit_take_profit=True; bear_momentum is outside runner_strategies so the
@@ -3024,10 +3060,12 @@ class RiskManager:
             # (VWAP-reversion class: target=VWAP, stop=max(1 ATR, 0.45%))
             # needs >50% win rate just to break even before costs.
             min_rr = getattr(cfg, "min_reward_risk", 0.0) or 0.0
+            _rr_factor_applied = 1.0
             if take_profit is not None and min_rr > 0 and stop_distance > 0:
                 reward = abs(take_profit - price)
                 if reward < min_rr * stop_distance:
-                    qty = max(1, int(qty * max(0.30, reward / (min_rr * stop_distance))))
+                    _rr_factor_applied = max(0.30, reward / (min_rr * stop_distance))
+                    qty = max(1, int(qty * _rr_factor_applied))
             # =============================================================================
             # [MODIFIED 2026-11-25]: Omit Hard Broker Take-Profit on Runner Strategies
             # ORIGINAL INTENT: Only omitted auto-synthesis when signal.take_profit was None.
@@ -3092,8 +3130,12 @@ class RiskManager:
         if _min_rr > 0 and take_profit is not None:
             _reward = abs(take_profit - price)
             if _reward < _min_rr * _exec_risk:
-                # Recheck vs widened effective stop: derisk, never reject.
-                qty = max(1, int(qty * max(0.30, _reward / (_min_rr * _exec_risk))))
+                # Recheck vs widened effective stop: apply only the
+                # INCREMENTAL derisk beyond the factor already applied
+                # above (same geometry fact must not be squared).
+                _target_factor = max(0.30, _reward / (_min_rr * _exec_risk))
+                _incremental = min(1.0, _target_factor / _rr_factor_applied) if _rr_factor_applied > 0 else _target_factor
+                qty = max(1, int(qty * _incremental))
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Premarket Order Type & Slippage Discipline

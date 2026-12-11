@@ -141,8 +141,10 @@ def test_nominal_position_and_trade_counts_are_soft(bars):
     assert d.order.qty < _baseline_qty(bars)
     weak = rm.evaluate_entry(_sig(confidence=0.40, symbol="TSLA"), ctx, bars,
                              now=MID_SESSION)
-    assert weak.approved and weak.order.qty >= 1  # weak overflow enters floored, never rejected
-    assert weak.order.qty < _baseline_qty(bars)
+    # Selection tightening (2026-12-11): weak overflow beyond the bounded
+    # budget is not selected (191 trades/day overtrading fix); top setups
+    # above still trade — selection, not a halt.
+    assert not weak.approved and "selection:" in weak.reason
 
 
 def test_heat_overflow_scales_down_top_setup(bars):
