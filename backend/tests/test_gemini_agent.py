@@ -104,9 +104,9 @@ async def test_gemini_entry_rejection_trap(sample_df):
 
     with patch("httpx.AsyncClient.post", mock_post):
         decision = await council.evaluate_entry(sig, "PUMP", sample_df)
-        assert decision.verdict == "REJECTED"
+        assert decision.verdict == "DERISK"  # no-halt: LLM reject -> floored derisk
         assert decision.trap_risk == "HIGH"
-        assert decision.recommended_size_multiplier == 0.0
+        assert decision.recommended_size_multiplier == 0.30
         assert "Parabolic" in decision.reason
     await council.close()
 
@@ -176,8 +176,9 @@ async def test_gemini_timeout_rejects_trap(sample_df):
 
     with patch("httpx.AsyncClient.post", slow_post):
         decision = await council.evaluate_entry(sig, "TRAP", sample_df)
-        assert decision.verdict == "REJECTED"
+        assert decision.verdict == "DERISK"
         assert decision.trap_risk == "HIGH"
+        assert decision.recommended_size_multiplier == 0.30
         assert "timeout" in decision.reason.lower()
         assert "micro-stop" in decision.reason.lower()
     await council.close()
@@ -261,8 +262,8 @@ async def test_engine_gates_trade_when_gemini_rejects(sample_df):
 
     await eng._handle_entries("TRAP", [sig], sample_df, Regime.TREND_UP, utcnow())
 
-    # Broker submit must NEVER be called because Gemini gate blocked it!
-    eng.broker.submit.assert_not_called()
+    # No-halt: Gemini REJECTED converts to floored DERISK and still trades.
+    eng.broker.submit.assert_called_once()
     eng.insights.on_gemini_decision.assert_called_once_with(
         symbol="TRAP", verdict="REJECTED", reason="Parabolic trap", trap_risk="HIGH"
     )
@@ -276,9 +277,9 @@ async def test_deterministic_quant_blocks_bear_trap_short(sample_df):
     short_sig = Signal(symbol="HOOD", action=SignalAction.ENTER_SHORT, confidence=0.8, strategy="rsi2_reversion", reason="Overbought", price=101.5)
 
     decision = await council.evaluate_entry(short_sig, "HOOD", sample_df)
-    assert decision.verdict == "REJECTED"
+    assert decision.verdict == "DERISK"
     assert decision.trap_risk == "HIGH"
-    assert decision.recommended_size_multiplier == 0.0
+    assert decision.recommended_size_multiplier == 0.30
     assert "bear trap" in decision.reason.lower()
 
 
@@ -293,9 +294,9 @@ async def test_deterministic_quant_blocks_parabolic_blowoff(sample_df):
     long_sig = Signal(symbol="RUNNER", action=SignalAction.ENTER_LONG, confidence=0.85, strategy="momentum", reason="High breakout", price=105.0)
 
     decision = await council.evaluate_entry(long_sig, "RUNNER", blown_df)
-    assert decision.verdict == "REJECTED"
+    assert decision.verdict == "DERISK"
     assert decision.trap_risk == "HIGH"
-    assert decision.recommended_size_multiplier == 0.0
+    assert decision.recommended_size_multiplier == 0.30
     assert "parabolic" in decision.reason.lower() or "overbought" in decision.reason.lower()
 
 

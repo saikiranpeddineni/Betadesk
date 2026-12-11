@@ -119,6 +119,18 @@ def export_active_preset(db: Database, mode: str, path: Path | None = None) -> d
         applog.error("settings_sync", f"refusing to export invalid preset: {errors}")
         return payload
     target_path = path or get_preset_path()
+    if target_path.exists():
+        try:
+            _file = json.loads(target_path.read_text(encoding="utf-8"))
+            if db.get_setting("preset_hash", mode=mode) != preset_hash(_file):
+                alt = target_path.with_name(target_path.stem + ".db-export.json")
+                alt.parent.mkdir(parents=True, exist_ok=True)
+                alt.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                applog.warning("settings_sync",
+                               f"preset export diverted to {alt}: DB not synced from preset")
+                return {**payload, "exported_to": str(alt), "diverted": True}
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("settings_sync", f"export guard check failed: {exc}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_suffix(".tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -191,6 +203,16 @@ def seed_or_sync_settings(db: Database, mode: str) -> None:
         import_active_preset(db, mode, preset_file)
         return
     try:
+        _data = json.loads(preset_file.read_text(encoding="utf-8"))
+    except Exception:
+        _data = {}
+    _missing = [k for k in ("strategies", "pinned_symbols", "gemini_settings")
+                if _data.get(k) and not db.get_setting(k, mode=mode)]
+    if _missing:
+        for _k in _missing:
+            db.set_setting(_k, _data[_k], mode=mode)
+        applog.warning("settings_sync", f"partial DB: imported missing {_missing} from preset")
+    try:
         data = json.loads(preset_file.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         applog.error("settings_sync", f"unreadable preset {preset_file}: {exc}")
@@ -202,8 +224,9 @@ def seed_or_sync_settings(db: Database, mode: str) -> None:
     preset_risk = data.get("risk_config") or {}
     diff = sorted(k for k in set(preset_risk) | set(existing_risk or {})
                   if preset_risk.get(k) != (existing_risk or {}).get(k))
-    auto_sync = os.environ.get("AUTO_SYNC_SETTINGS_FROM_PRESET", "").lower() in (
-        "true", "1", "yes")
+    _env = os.environ.get("AUTO_SYNC_SETTINGS_FROM_PRESET")
+    # Preset wins by default for paper; explicit false/0/no opts out.
+    auto_sync = (_env.lower() in ("true", "1", "yes")) if _env is not None else (mode == "paper")
     if auto_sync:
         applog.warning("settings_sync",
                        f"settings drift (preset {file_hash} vs DB {db_hash}, "

@@ -107,7 +107,7 @@ async def test_circuit_breaker_fallback_sizes_down_strong_setup():
 
 
 @pytest.mark.asyncio
-async def test_degraded_fallback_rejects_weak_setup():
+async def test_degraded_fallback_derisks_weak_setup():
     council = GeminiAgentCouncil(api_key="", enabled=True)
     # Long below VWAP, bearish EMAs, dead volume, weak conviction, no stop:
     # not an obvious trap rule hit, but quality is far below the bar.
@@ -117,7 +117,7 @@ async def test_degraded_fallback_rejects_weak_setup():
         sig, "AMD", weak, 100_000.0, None, None, 0.0,
         degraded=True, degraded_label="Timeout",
     )
-    assert dec.verdict == "REJECTED" and dec.recommended_size_multiplier == 0.0
+    assert dec.verdict == "DERISK" and 0.30 <= dec.recommended_size_multiplier <= 0.5
     # Same weak setup in normal local mode also fails the quality gate.
     dec2 = council._deterministic_evaluate_entry(sig, "AMD", weak, 100_000.0, None, None, 0.0)
     assert dec2.verdict in ("REJECTED", "DERISK")
@@ -151,7 +151,7 @@ async def test_deterministic_wrong_side_stop_and_non_entry_rejected():
     # DERISK at 1.0x used to execute full size
     ('{"verdict": "DERISK", "confidence": 0.9, "trap_risk": "MEDIUM", "reason": "x", "recommended_size_multiplier": 1.0}', "DERISK", 0.5),
     # REJECTED carries zero size regardless of the multiplier field
-    ('{"verdict": "REJECTED", "confidence": 0.9, "trap_risk": "HIGH", "reason": "x", "recommended_size_multiplier": 1.0}', "REJECTED", 0.0),
+    ('{"verdict": "REJECTED", "confidence": 0.9, "trap_risk": "HIGH", "reason": "x", "recommended_size_multiplier": 1.0}', "DERISK", 0.30),
     # NaN confidence/size: naive clamp turned NaN into 1.0/1.0
     ('{"verdict": "APPROVED", "confidence": NaN, "trap_risk": "LOW", "reason": "x", "recommended_size_multiplier": NaN}', "DERISK", 0.5),
     # Unknown trap risk is not LOW
@@ -367,7 +367,7 @@ def test_latest_feature_row_naive_index_and_inf():
     assert latest_feature_row(pd.DataFrame({"close": [1.0]})) is None
 
 
-def test_pipeline_nan_ml_score_rejected():
+def test_pipeline_nan_ml_score_floor_derisk():
     class NanModel:
         def score_action(self, features, action):
             return float("nan")
@@ -375,7 +375,7 @@ def test_pipeline_nan_ml_score_rejected():
     pipe = SignalPipeline(NanModel(), ml_threshold=0.48)
     sig = _sig()
     accepted, rejected = pipe.process("AMD", make_bars(200), [sig], Regime.TREND_UP)
-    assert accepted == [] and "non-finite" in rejected[0][1]
+    assert len(accepted) == 1 and accepted[0].dynamic_size_multiplier >= 0.30
 
 
 def test_regime_missing_columns_and_nan():

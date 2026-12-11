@@ -456,7 +456,7 @@ def test_repeat_ticker_loss_structural_reentry_unlock():
         signal=sig, symbol="TLN", df=df_broken, account_equity=100000.0,
         spy_regime=None, spy_vwap_bias=None, prior_ticker_loss=150.0
     )
-    assert dec_broken.verdict == "REJECTED"
+    assert dec_broken.verdict == "DERISK" and dec_broken.recommended_size_multiplier == 0.30
     assert "Repeat ticker loss guard" in dec_broken.reason
 
 
@@ -596,7 +596,7 @@ def test_gemini_rejects_sub_zero_volume_breakout():
         signal=sig, symbol="MRNA", df=df_trap, account_equity=100000.0,
         spy_regime=None, spy_vwap_bias=None, prior_ticker_loss=0.0
     )
-    assert dec_trap.verdict == "REJECTED"
+    assert dec_trap.verdict == "DERISK" and dec_trap.recommended_size_multiplier == 0.30
     assert dec_trap.trap_risk == "HIGH"
     assert "Sub-average volume" in dec_trap.reason
 

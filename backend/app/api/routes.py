@@ -373,6 +373,11 @@ async def put_gemini_settings(body: GeminiSettingsBody, request: Request) -> dic
     if body.api_key is not None:
         overrides["has_key"] = bool(council.api_key)
     engine.db.set_setting("gemini_settings", overrides, mode=engine.mode)
+    # Keep risk_config gate (single source) in sync with the toggle.
+    try:
+        engine.update_risk_config({"enable_ai_agent_gate": council.enabled})
+    except Exception:
+        pass
     # =============================================================================
     # [MODIFIED 2026-10-16]: Export active preset on Gemini settings update
     # ORIGINAL INTENT: Settings were saved only to local SQLite database.

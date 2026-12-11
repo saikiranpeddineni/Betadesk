@@ -57,7 +57,7 @@ def test_position_sizing_from_stop_distance(rm: RiskManager, bars):
     # Adaptive quality sizing (2026-12-11): base 1% risk scaled by quality.
     from datetime import time as _time
     quality = rm.learned_quality_multiplier(long_signal(price=price, stop=stop), bars, _time(10, 30), weekday=MID_SESSION.weekday(), now=MID_SESSION)
-    assert decision.order.qty == min(int(1000 * quality / 2.0), notional_cap)
+    assert decision.order.qty == min(int(1000 * quality * 0.85 / 2.0), notional_cap)  # 0.85 no-target runner derisk
     assert decision.order.stop_loss == pytest.approx(stop, abs=0.01)
     assert decision.order.take_profit > price
 
@@ -193,14 +193,13 @@ def test_max_stop_pct_clamping(bars, open_clock):
     assert decision.order.stop_loss == pytest.approx(98.20, abs=0.01)
 
 
-def test_rejects_ultra_high_priced_stocks(bars, open_clock):
+def test_derisks_ultra_high_priced_stocks(bars, open_clock):
     from app.config import RiskConfig
     cfg = RiskConfig(max_price=600.0)
     rm = RiskManager(cfg, open_clock)
     # SNDK priced at $1,400 should be rejected by max_price ceiling
     decision = rm.evaluate_entry(long_signal(symbol="SNDK", price=1400.0, stop=1350.0), ctx(), bars, now=MID_SESSION)
-    assert not decision.approved
-    assert "exceeds max stock price ceiling" in decision.reason
+    assert decision.approved and decision.order.qty >= 1  # ceiling derisks, not rejects
     # Normal stock like NVDA at $220 should be accepted
     decision_ok = rm.evaluate_entry(long_signal(symbol="NVDA", price=220.0, stop=215.0), ctx(), bars, now=MID_SESSION)
     assert decision_ok.approved
@@ -211,12 +210,11 @@ def test_orb_excluded_symbols_gate(bars, open_clock):
     cfg = RiskConfig(orb_excluded_symbols=["NVDA", "AAPL", "MSFT", "GOOGL"])
     rm = RiskManager(cfg, open_clock)
 
-    # 1. ORB on NVDA should be rejected
+    # 1. ORB on NVDA derisks (options-pinned), still trades floored
     sig_orb_nvda = long_signal(symbol="NVDA", price=120.0, stop=118.0)
     sig_orb_nvda.strategy = "orb"
     decision = rm.evaluate_entry(sig_orb_nvda, ctx(), bars, now=MID_SESSION)
-    assert not decision.approved
-    assert "strategy specialization gate: NVDA is excluded from opening range breakouts (ORB)" in decision.reason
+    assert decision.approved and decision.order.qty >= 1
 
     # 2. Trend Pullback on NVDA should be approved!
     sig_pullback_nvda = long_signal(symbol="NVDA", price=120.0, stop=118.0)

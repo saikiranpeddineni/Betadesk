@@ -597,17 +597,16 @@ class TestTier1FeatureCoverage:
         assert len(accepted) == 1
         assert accepted[0].action == SignalAction.EXIT
 
-    def test_r6_04_pipeline_regime_incompatible_strategy_rejected(self, tmp_path):
-        """R6.4: Verify pipeline explicitly rejects signals when strategy has 0.0 regime weight."""
+    def test_r6_04_pipeline_regime_incompatible_strategy_derisked(self, tmp_path):
+        """R6.4: 0.0 regime weight floors to derisk; signal still trades."""
         model = SignalModel(tmp_path / "models")
         pipeline = SignalPipeline(model, ml_threshold=0.48)
         # Create signal for strategy with 0 weight in current regime
         with patch.object(pipeline, "regime_weight", return_value=0.0):
             sig = Signal(symbol="AAPL", action=SignalAction.ENTER_LONG, confidence=0.9, strategy="momentum", price=150.0)
             accepted, rejected = pipeline.process("AAPL", make_bars(50), [sig], Regime.RANGE)
-            assert len(accepted) == 0
-            assert len(rejected) == 1
-            assert "incompatible" in rejected[0][1]
+            assert len(accepted) == 1
+            assert accepted[0].dynamic_size_multiplier >= 0.30
 
     def test_r6_05_heuristic_score_symmetry(self, tmp_path):
         """R6.5: Verify heuristic model scores satisfy p_short = 1 - p_long symmetry."""

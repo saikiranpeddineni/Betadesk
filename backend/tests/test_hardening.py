@@ -53,11 +53,11 @@ class _FakeModel:
         return self.p
 
 
-def test_pipeline_blocks_below_threshold(tmp_path):
+def test_pipeline_derisks_below_threshold(tmp_path):
     pipe = SignalPipeline(_FakeModel(p=0.1), ml_threshold=0.5)
     accepted, rejected = pipe.process("TEST", make_bars(50), [_mk_signal("momentum")], None)
-    assert not accepted
-    assert rejected and "below threshold" in rejected[0][1]
+    assert len(accepted) == 1  # ML low score derisks, never blocks
+    assert 0.30 <= accepted[0].dynamic_size_multiplier < 1.0
 
 
 def test_pipeline_conflict_resolution_picks_best_score():

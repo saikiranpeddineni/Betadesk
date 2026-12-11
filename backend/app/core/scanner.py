@@ -947,6 +947,9 @@ class MarketScanner:
         # hard $5 floor (penny/illiquid movers were a proven loss source).
         min_price = max(cfg.min_price, _MIN_PRICE) if _MIN_PRICE > 0 else cfg.min_price
         min_dv    = cfg.min_avg_dollar_volume * 390
+        if str(getattr(cfg, "data_feed", "iex") or "iex").lower() == "iex":
+            # IEX daily volume is a fraction of consolidated; scale floor.
+            min_dv *= max(0.05, min(1.0, float(getattr(cfg, "iex_volume_fraction", 0.25) or 0.25)))
 
         # Populate shortable/easy_to_borrow metadata once per day even when
         # full-universe discovery is off (one cached asset-list call/day);
@@ -1003,12 +1006,14 @@ class MarketScanner:
                     cached_entry = self._daily_cache.get(cache_key)
                     df = None
                     cache_fresh = False
+                    cache_age_sec = 0.0
                     if cached_entry is not None:
                         if isinstance(cached_entry, tuple):
                             cached_df, cached_at = cached_entry
                             is_intraday = time(9, 30) <= now_et.time() <= time(16, 0)
-                            ttl_sec = 900.0 if is_intraday else 3600.0
-                            if (now_et - cached_at).total_seconds() < ttl_sec:
+                            ttl_sec = 300.0 if is_intraday else 3600.0  # ranking fields refresh 5m
+                            cache_age_sec = (now_et - cached_at).total_seconds()
+                            if cache_age_sec < ttl_sec:
                                 df = cached_df
                                 cache_fresh = True
                         else:
@@ -1210,6 +1215,8 @@ class MarketScanner:
                         "mom3":         abs(mom3),
                         "mom3_signed":  mom3,
                         "intraday_pct": intraday_pct,
+                        "ranking_age_sec": cache_age_sec,
+                        "ranking_stale": cache_age_sec > 300.0,
                         "is_gap_mover": is_gap_mover,
                         "is_gainer":    is_gainer,
                         "is_loser":     is_loser,
@@ -1305,6 +1312,8 @@ class MarketScanner:
             if c["is_gainer"] or c["is_loser"]:
                 score += _MOVER_SCORE_BOOST
 
+            if c.get("ranking_stale"):
+                score *= 0.85  # stale ranking fields derisk, not exclude
             c["score"] = score
 
         ranked = sorted(candidates, key=lambda c: c["score"], reverse=True)

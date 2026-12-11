@@ -118,7 +118,7 @@ def test_gemini_gate_rejects_counter_trend_long_breakouts():
         spy_regime="RANGE",
         spy_vwap_bias="below",
     )
-    assert dec.verdict == "REJECTED"
+    assert dec.verdict == "DERISK" and dec.recommended_size_multiplier == 0.30
     assert "Macro SPY downtrend headwind" in dec.reason
 
 def test_gemini_gate_rejects_oversold_climax_flush_shorts():
@@ -148,5 +148,5 @@ def test_gemini_gate_rejects_oversold_climax_flush_shorts():
         spy_regime="TREND_DOWN",
         spy_vwap_bias="below",
     )
-    assert dec.verdict == "REJECTED"
+    assert dec.verdict == "DERISK" and dec.recommended_size_multiplier == 0.30
     assert "Oversold exhaustion" in dec.reason

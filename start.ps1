@@ -108,6 +108,7 @@ $defaults = [ordered]@{
     "BOT_GREEN_FLOOR_R"       = "0.35"
     "BOT_ADAPTIVE_REENTRY"    = "1"
     "BOT_TRAIL_AFTER_PROOF"   = "1"
+    "AUTO_SYNC_SETTINGS_FROM_PRESET" = "true"
 }
 
 foreach ($k in $defaults.Keys) {

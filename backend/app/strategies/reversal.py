@@ -141,10 +141,10 @@ class VwapReversion(Strategy):
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     regime_weights: dict[Regime, float] = {
-        Regime.TREND_UP: 0.0,     # Zero weight: NEVER fade trend-up market
-        Regime.TREND_DOWN: 0.0,   # Zero weight: NEVER fade trend-down market
+        Regime.TREND_UP: 0.30,    # floored: fade smaller, never zeroed
+        Regime.TREND_DOWN: 0.30,
         Regime.RANGE: 1.40,       # Primary sweet spot: mean reversion thrives in range chop
-        Regime.VOLATILE: 0.0,     # Zero weight: Stand aside during volatile shocks
+        Regime.VOLATILE: 0.30,
     }
     # =============================================================================
 
@@ -337,8 +337,7 @@ class VwapReversion(Strategy):
             return None
         # Dead params rewired: skip_volatile_regime / max_entry_vol_z were
         # defined but never enforced (the checks were commented out).
-        if self.params.get("skip_volatile_regime", True) and ctx.regime == Regime.VOLATILE:
-            return None
+        # Volatile regime derisks in the pipeline (was a hard skip).
         _vol_z = float(last.get("vol_z", 0.0) or 0.0)
         _max_vol_z = self.params.get("max_entry_vol_z")
         if _max_vol_z is not None and _vol_z > float(_max_vol_z):

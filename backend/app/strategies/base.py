@@ -276,7 +276,32 @@ class Strategy(ABC):
             required_wait = relock_win_min
 
         if required_wait <= 0:
+            # BOT_RELOCK_MIN=0 means relock immediately, never forever.
+            traded = getattr(self, "_traded", None)
+            if isinstance(traded, set):
+                traded.discard(key)
+            return True
+        exit_at = ctx.last_trade_exit_at.get((self.name, symbol.upper()))
+        if exit_at is not None:
+            if (ctx.now - exit_at).total_seconds() >= required_wait * 60.0:
+                traded = getattr(self, "_traded", None)
+                if isinstance(traded, set):
+                    traded.discard(key)
+                return True
             return False
+        # No recorded exit (e.g. order never filled / restart): the block
+        # expires time-based from first observation, not all day.
+        seen = getattr(self, "_relock_first_seen", None)
+        if seen is None:
+            seen = self._relock_first_seen = {}
+        first = seen.setdefault(key, ctx.now)
+        if (ctx.now - first).total_seconds() >= required_wait * 60.0:
+            seen.pop(key, None)
+            traded = getattr(self, "_traded", None)
+            if isinstance(traded, set):
+                traded.discard(key)
+            return True
+        return False
 
         exit_at = ctx.last_trade_exit_at.get((self.name, symbol.upper()))
         if exit_at is not None and (ctx.now - exit_at).total_seconds() >= required_wait * 60.0:

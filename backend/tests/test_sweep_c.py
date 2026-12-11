@@ -67,7 +67,7 @@ def test_evaluate_entry_without_scale_target_no_unbound_local(open_clock):
     assert dec.order.predicted_peak is not None
 
 
-def test_min_reward_risk_rejects_inverted_take_profit(open_clock):
+def test_min_reward_risk_derisks_low_rr(open_clock):
     rm = RiskManager(RiskConfig(risk_per_trade_pct=1.0, min_reward_risk=1.0),
                      open_clock)
     bars = enrich(make_bars(120, price=100.0))
@@ -75,7 +75,7 @@ def test_min_reward_risk_rejects_inverted_take_profit(open_clock):
                  strategy="vwap_reversion", price=100.0, stop_loss=98.0,
                  take_profit=100.5)  # 0.25R target vs 2.0 stop distance
     dec = rm.evaluate_entry(sig, _ctx(), bars, now=MID_SESSION)
-    assert not dec.approved and "reward:risk" in dec.reason
+    assert dec.approved and dec.order.qty >= 1  # low R:R derisks to floor
 
 
 def test_entry_block_windows_validated():
@@ -310,7 +310,7 @@ def test_demo_export_never_clobbers_preset(tmp_path):
     assert json.loads(path.read_text())["keep"] is True
 
 
-def test_seed_warns_on_drift_and_autosync_is_explicit(tmp_path, monkeypatch):
+def test_seed_preset_wins_by_default_paper(tmp_path, monkeypatch):
     payload = {"mode": "paper", "risk_config": {"min_price": 5.0,
                                                 "max_open_positions": 12},
                "strategies": {}, "pinned_symbols": [], "gemini_settings": {}}
@@ -320,7 +320,12 @@ def test_seed_warns_on_drift_and_autosync_is_explicit(tmp_path, monkeypatch):
                                              "max_open_positions": 20}})
     monkeypatch.delenv("AUTO_SYNC_SETTINGS_FROM_PRESET", raising=False)
     seed_or_sync_settings(db, "paper")
-    assert db.get_setting("risk_config", mode="paper")["min_price"] == 0.1
+    # Preset wins by default for paper (stale DB must not override).
+    assert db.get_setting("risk_config", mode="paper")["min_price"] == 5.0
+    monkeypatch.setenv("AUTO_SYNC_SETTINGS_FROM_PRESET", "false")
+    db.settings[("paper", "risk_config")] = {"min_price": 0.1, "max_open_positions": 20}
+    seed_or_sync_settings(db, "paper")
+    assert db.get_setting("risk_config", mode="paper")["min_price"] == 0.1  # explicit opt-out
     monkeypatch.setenv("AUTO_SYNC_SETTINGS_FROM_PRESET", "true")
     seed_or_sync_settings(db, "paper")
     assert db.get_setting("risk_config", mode="paper")["min_price"] == 5.0

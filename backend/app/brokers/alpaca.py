@@ -964,7 +964,7 @@ class AlpacaBroker(Broker):
                 return p_strat, "stop_loss"
             if "limit" in otype:
                 return p_strat, "take_profit"
-            return p_strat, p_reason or "exit"
+            return p_strat, p_reason or f"alpaca_bracket_exit:{otype or 'unknown_type'}"
         otype = _resolve_type(o.type)
         symbol = str(o.symbol).upper()
         strat = self._symbol_strategies.get(symbol, "")
@@ -984,7 +984,7 @@ class AlpacaBroker(Broker):
         is_entry = any(k in (last_reason or "").lower() for k in ("event", "broke", "breakout", "rip", "dump", "squeeze", "gap up", "gap down", "reversal", "lag"))
         if last_reason and not is_entry:
             return strat, last_reason
-        return strat, "exit"
+        return strat, f"alpaca_exit_unattributed:{otype or 'unknown_type'}"
         # ============================================================================="
 
     def drain_fills(self) -> list[Fill]:

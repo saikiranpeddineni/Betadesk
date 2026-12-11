@@ -217,6 +217,20 @@ class SecEdgarShield:
         cached = _FILING_CACHE.get(symbol.upper())
         if not cached:
             return False, ""
+        fetched_at = cached.get("fetched_at")
+        if fetched_at is not None:
+            try:
+                age = datetime.now(UTC) - fetched_at
+            except Exception:
+                age = timedelta(days=999)
+            if age > timedelta(hours=24):
+                _FILING_CACHE.pop(symbol.upper(), None)  # stale hazard expires
+                return False, ""
+        if cached.get("is_dilutive"):
+            items = cached.get("items", [])
+            lethal_hits = [it for it in items if it in cls.LETHAL_ITEMS]
+            return True, f"SEC EDGAR 8-K Regulatory Hazard: active Item {lethal_hits} (Dilution/Bankruptcy/Delisting trap)"
+        return False, ""
         if cached.get("is_dilutive"):
             items = cached.get("items", [])
             lethal_hits = [it for it in items if it in cls.LETHAL_ITEMS]

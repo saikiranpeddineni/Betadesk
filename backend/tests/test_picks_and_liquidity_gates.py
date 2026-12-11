@@ -113,8 +113,8 @@ def test_live_mover_illiquid_volume_rejected():
     assert dec_illiquid.approved is False
     assert "illiquid" in dec_illiquid.reason
 
-    # 2. Early mover $7,800/min: no mover exemption since 2026-12-11 -> REJECTED
-    bars_early_mover = _make_bars(n=40, base_px=10.0, volume=780.0)
+    # 2. Early mover $7,000/min < IEX-scaled floor $7,500 -> REJECTED
+    bars_early_mover = _make_bars(n=40, base_px=10.0, volume=700.0)
     assert rm.evaluate_entry(sig, ctx, bars_early_mover).approved is False
 
     # 3. Liquid mover: 3,000 shares/min * $10 = $30,000/min -> APPROVED
@@ -132,7 +132,7 @@ def test_non_mover_keeps_standard_liquidity_floor():
     )
     sig = Signal(symbol="QUIET", action=SignalAction.ENTER_LONG, price=10.00, stop_loss=9.50,
                  confidence=0.8, strategy="rsi2_reversion")
-    dec = rm.evaluate_entry(sig, ctx, _make_bars(n=40, base_px=10.0, volume=780.0))
+    dec = rm.evaluate_entry(sig, ctx, _make_bars(n=40, base_px=10.0, volume=700.0))
     assert dec.approved is False
     assert "illiquid" in dec.reason
 

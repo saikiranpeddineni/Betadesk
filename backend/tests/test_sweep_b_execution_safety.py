@@ -105,15 +105,16 @@ def test_shortability_metadata_guard():
 
 # ---- 4. spread gate / stale bars ----
 
-def test_spread_gate_rejects_wide_quote():
+def test_spread_gate_derisks_wide_quote():
     rm = make_rm(max_spread_pct=0.5, max_spread_atr_mult=0.0)
     b = bars()
     price = float(b["close"].iloc[-1])
     sig = long_sig(bid=price - 1.0, ask=price + 1.0)  # ~2% spread
     dec = rm.evaluate_entry(sig, ctx(), b, now=MID_SESSION)
-    assert not dec.approved and "spread" in dec.reason
+    assert dec.approved and dec.order.qty >= 1  # wide spread derisks
     sig_ok = long_sig(bid=price - 0.01, ask=price + 0.01)
-    assert rm.evaluate_entry(sig_ok, ctx(), b, now=MID_SESSION).approved
+    ok = rm.evaluate_entry(sig_ok, ctx(), b, now=MID_SESSION)
+    assert ok.approved and ok.order.qty > dec.order.qty
 
 
 def test_stale_bar_rejected():
@@ -168,11 +169,11 @@ def test_zero_buying_power_fails_closed_for_shorts():
     assert not dec.approved and "buying power" in dec.reason
 
 
-def test_pending_unknown_fails_closed():
+def test_pending_unknown_derisks_last_known():
     rm = make_rm()
     dec = rm.evaluate_entry(long_sig(), ctx(pending_unknown=True), bars(),
                             now=MID_SESSION)
-    assert not dec.approved and "unknown" in dec.reason
+    assert dec.approved and dec.order.qty >= 1  # unknown pending derisks, never blocks all
 
 
 # ---- 8. true symbol daily P&L ----
@@ -217,7 +218,7 @@ def test_symbol_daily_pnl_derisk_after_win_between_losses():
 
 # ---- 3. stop geometry: R:R + sub-$1 rounding ----
 
-def test_reward_risk_rechecked_after_widening():
+def test_reward_risk_rechecked_after_widening_derisks():
     rm = make_rm(min_reward_risk=1.0, min_stop_pct=0.45, reject_sub_floor_stops=False)
     b = bars()
     price = float(b["close"].iloc[-1])
@@ -226,7 +227,7 @@ def test_reward_risk_rechecked_after_widening():
                  strategy="test", price=price, stop_loss=price - 0.1,
                  take_profit=price + 0.3)
     dec = rm.evaluate_entry(sig, ctx(), b, now=MID_SESSION)
-    assert not dec.approved and "reward:risk" in dec.reason
+    assert dec.approved and dec.order.qty >= 1  # widened-stop R:R derisks to floor
 
 
 # ---- 5. data validity / feed ----

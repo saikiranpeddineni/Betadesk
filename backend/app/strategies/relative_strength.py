@@ -124,8 +124,7 @@ class RelativeStrength(Strategy):
         # atr = float(last_row.get("atr14", close_px * 0.015))
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if self.params.get("skip_volatile_regime", True) and ctx.regime == Regime.VOLATILE:
-            return None
+        # Volatile regime derisks in the pipeline (was a hard skip).
 
         vol_z = ctx.facts.volume_z
         vol_z_min = float(self.params.get("vol_z_min", 1.0) or 1.0)

@@ -148,6 +148,7 @@ class PaperBroker(Broker):
             stop_loss=req.stop_loss,
             take_profit=req.take_profit,
             scale_out_target=req.scale_out_target,
+            trail_stop_dist=getattr(req, "trail_stop_dist", None),
             strategy=req.strategy,
             reason=req.reason,
             status=OrderStatus.SUBMITTED,

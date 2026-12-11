@@ -10,7 +10,7 @@
     "min_dollar_risk": 50.0,
     "max_position_pct": 20.0,
     "max_open_positions": 12,
-    "max_correlated_sector_positions": 99,
+    "max_correlated_sector_positions": 4,
     "enable_strategy_risk_multipliers": false,
     "strategy_risk_multipliers": {
       "orb": 0.85
@@ -75,7 +75,19 @@
     "self_improve_min_shadow_trades": 30,
     "self_improve_rollback_threshold_r": -0.15,
     "self_improve_retune_every_trades": 50,
-    "self_improve_retune_every_hours": 24.0
+    "self_improve_retune_every_hours": 24.0,
+    "enable_anti_panic_mode": true,
+    "bot_time_stop_min": 30.0,
+    "bot_proof_r": 0.5,
+    "min_reward_risk": 1.0,
+    "max_spread_pct": 1.0,
+    "max_spread_atr_mult": 0.75,
+    "max_bar_age_minutes": 10.0,
+    "rejection_cooldown_minutes": 15.0,
+    "gemini_exit_veto_max": 5,
+    "gemini_exit_veto_max_minutes": 20.0,
+    "data_feed": "iex",
+    "iex_volume_fraction": 0.5
   },
   "strategies": {
     "bb_squeeze": {
@@ -245,5 +257,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "a2c82ecd1f1208f0"
+  "content_hash": "cc2315d3dae185e2"
 }

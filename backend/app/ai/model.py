@@ -222,6 +222,17 @@ class SignalModel:
 
     # ---- training ----
 
+    def rollback(self) -> bool:
+        """Restore previous model retained by the promotion gate."""
+        import shutil
+        ok = False
+        for _f in (MODEL_FILE, META_FILE):
+            _prev = self.models_dir / (_f + ".prev")
+            if _prev.exists():
+                shutil.copyfile(_prev, self.models_dir / _f); ok = True
+        if ok:
+            self._model = None; self.meta = {}; self._load()
+        return ok
     def train(
         self,
         frames: dict[str, pd.DataFrame],
@@ -299,6 +310,30 @@ class SignalModel:
         acc = float(accuracy_score(y_val, preds))
 
         import joblib
+        # Promotion gate (manual train included): OOS AUC floor + Brier
+        # no worse than base-rate. Below floor: refuse, keep incumbent.
+        from app.ai.retrain import brier_score as _brier
+        _classes = list(model.classes_)
+        _p_pos = proba[:, _classes.index(1)] if 1 in _classes else proba[:, -1]
+        _y_bin = [1 if int(v) == 1 else 0 for v in y_val]
+        _base = float(np.mean(_y_bin)) if _y_bin else 0.0
+        _brier_val = _brier(_y_bin, [float(x) for x in _p_pos])
+        _brier_base = _brier(_y_bin, [_base] * len(_y_bin))
+        if not (auc == auc and auc >= 0.55 and _brier_val <= _brier_base + 0.01):
+            applog.warning("ai.model",
+                           f"Manual train promotion REFUSED: AUC {auc:.3f} (floor 0.55), "
+                           f"Brier {_brier_val:.3f} vs base {_brier_base:.3f}; incumbent kept")
+            return {**self.info(), "promoted": False,
+                    "promotion_refused": f"AUC {auc:.3f} / Brier {_brier_val:.3f} below gate",
+                    "validation_auc": round(auc, 4) if auc == auc else None,
+                    "validation_brier": round(_brier_val, 4),
+                    "samples": int(len(X))}
+        # Retain incumbent for one-step rollback.
+        import shutil
+        for _f in (MODEL_FILE, META_FILE):
+            _src = self.models_dir / _f
+            if _src.exists():
+                shutil.copyfile(_src, self.models_dir / (_f + ".prev"))
 
         joblib.dump(model, self.models_dir / MODEL_FILE)
         self.meta = {
@@ -332,4 +367,4 @@ class SignalModel:
             f"Model trained: {len(X)} samples, AUC {self.meta['validation_auc']}, "
             f"acc {acc:.3f} (base rate {self.meta['base_rate']:.3f})",
         )
-        return self.info()
+        return {**self.info(), "promoted": True, "validation_brier": round(_brier_val, 4)}

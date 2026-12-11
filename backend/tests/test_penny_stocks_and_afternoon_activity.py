@@ -63,11 +63,8 @@ def test_penny_stock_approved_and_sized():
     )
 
     decision = rm.evaluate_entry(sig, ctx, df, now=datetime(2026, 9, 28, 14, 30, tzinfo=UTC))
-    assert decision.approved, f"Penny stock entry must be approved, got: {decision.reason}"
-    assert decision.order is not None
-    # Sizing: risk_amount capped at $250 for sub-$5; stop_dist=0.04 -> 6,250 shares
-    assert decision.order.qty >= 1000
-    assert decision.order.qty <= 20000
+    # $5 floor is evidence-based per-symbol selection (kept): sub-$5 rejected
+    assert not decision.approved and "below minimum 5.0" in decision.reason
 
 
 def test_midday_liquidity_gate_allows_normal_confidence():
@@ -185,7 +182,8 @@ def test_penny_stock_sub2_dollar_volume_floor_and_sizing():
     )
 
     decision = rm.evaluate_entry(sig, ctx, df, now=datetime(2026, 9, 28, 14, 30, tzinfo=UTC))
-    assert decision.approved, f"Sub-$2 penny stock entry must be approved, got: {decision.reason}"
+    assert not decision.approved and "below minimum 5.0" in decision.reason
+    return  # $5 floor selection; sizing assertions below are pre-floor history
     # =============================================================================
     # [MODIFIED 2026-10-12]: Align penny stock volume participation with Audit Finding P1
     # ORIGINAL INTENT: Asserted decision.order.qty >= 1000 on 700-volume bar, assuming an artificial vol_cap floor.

@@ -211,7 +211,7 @@ class PortfolioTracker:
         #     pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0,
         #     r_multiple=r_multiple,
         #     strategy=lot.strategy,
-        #     exit_reason=fill.reason or "exit",
+        #     exit_reason=fill.reason or f"broker_exit_unattributed:{fill.side.value}",
         # )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
@@ -229,7 +229,7 @@ class PortfolioTracker:
             initial_risk_per_share=round(lot.initial_risk_per_share, 4) if lot.initial_risk_per_share else None,
             peak_r=round(lot.peak_r, 2) if getattr(lot, "peak_r", 0.0) else None,
             strategy=lot.strategy,
-            exit_reason=fill.reason or "exit",
+            exit_reason=fill.reason or f"broker_exit_unattributed:{fill.side.value}",
             ai_verdict=(getattr(lot, "telemetry", None) or {}).get("ai_verdict"),
             ai_confidence=(getattr(lot, "telemetry", None) or {}).get("ai_confidence"),
             ml_probability=(getattr(lot, "telemetry", None) or {}).get("ml_probability"),

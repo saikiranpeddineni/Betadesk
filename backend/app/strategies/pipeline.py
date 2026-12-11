@@ -5,7 +5,7 @@ Sits between raw strategy signals and the risk manager:
 1. scores every entry with the ML model (p(favorable move) for the action)
 2. weights by the current market regime -- each strategy declares its own
    regime_weights in its class definition, read from the REGISTRY
-3. drops entries below the ML confidence threshold or composite score floor
+3. derisks entries below ML/composite thresholds (floored, never drops)
 4. resolves conflicts -- one signal per symbol, best composite score wins
 
 Exit signals always pass: the pipeline never blocks risk reduction.
@@ -76,10 +76,10 @@ class SignalPipeline:
         self.shadow_book = shadow_book
 
     def regime_weight(self, strategy: str, regime: Regime) -> float:
-        weights = REGISTRY.get(strategy)
-        if weights is not None:
-            return weights.regime_weights.get(regime, 1.0)
-        return 1.0
+        # Floored >0: counter-regime setups trade smaller, never zeroed.
+        cls = REGISTRY.get(strategy)
+        w = cls.regime_weights.get(regime, 1.0) if cls is not None else 1.0
+        return max(0.30, float(w)) if math.isfinite(float(w)) else 0.30
 
     def _effective_threshold(self, strategy: str) -> float:
         """Global floor, raised by any stricter per-strategy override."""
@@ -90,6 +90,12 @@ class SignalPipeline:
         per_strategy = float(per_strategy) if math.isfinite(float(per_strategy)) else 0.0
         return max(self.ml_threshold, per_strategy)
 
+    @staticmethod
+    def _volatile_derisk(strategy: str, regime: Regime) -> float:
+        cls = REGISTRY.get(strategy)
+        if regime == Regime.VOLATILE and cls is not None and cls.default_params.get("skip_volatile_regime"):
+            return 0.60  # was a hard skip; now a derisk
+        return 1.0
     def process(
         self,
         symbol: str,
@@ -141,26 +147,14 @@ class SignalPipeline:
             #     entries.append(sig)
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            weight = self.regime_weight(sig.strategy, regime)
-            if not math.isfinite(weight) or weight <= 0.0:
-                rejected.append(
-                    (sig, f"regime {regime.value if regime else 'UNKNOWN'} incompatible with strategy '{sig.strategy}' (weight 0.0)")
-                )
-                continue
-            ml = self.model.score_action(features, sig.action)
+            weight = self.regime_weight(sig.strategy, regime)  # floored >0
+            try:
+                ml = self.model.score_action(features, sig.action)
+            except Exception:
+                ml = 0.0
             if not math.isfinite(ml):
-                # NaN comparisons are all False: a NaN score used to pass
-                # both the ML threshold and the composite floor.
-                rejected.append((sig, "ML score non-finite; fail-closed"))
-                continue
+                ml = 0.0  # missing/non-finite features: floor derisk, not zero-all
             ml = max(0.0, min(1.0, ml))
-            # Master parity warmup guard: features None => ML is an
-            # uncalibrated 0.5 prior, so require higher signal confidence.
-            if features is None and sig.confidence < 0.65:
-                rejected.append(
-                    (sig, f"warmup uncalibrated ML (features None); confidence {sig.confidence:.2f} below warmup floor 0.65")
-                )
-                continue
             sig.ml_probability = round(ml, 4)
             setup = sig.confidence * weight * ml
             # Volume/VWAP setup quality from the frame tail.
@@ -188,15 +182,19 @@ class SignalPipeline:
             # expectancy multiplier cannot inflate a weak setup past it.
             sig.score = round(exp_mult * setup, 4)
             threshold = self._effective_threshold(sig.strategy)
+            # ML + composite fold into a floored dynamic size multiplier
+            # instead of rejecting (both directions, missing features too).
+            derisk = self._volatile_derisk(sig.strategy, regime)
+            if features is None and sig.confidence < 0.65:
+                derisk = min(derisk, 0.50)  # warmup uncalibrated ML
             if threshold > 0.0 and ml < threshold:
-                rejected.append((sig, f"ML confidence {ml:.2f} below threshold {threshold:.2f}"))
-            elif MIN_COMPOSITE_SCORE > 0.0 and setup < MIN_COMPOSITE_SCORE:
-                rejected.append(
-                    (sig, f"composite score {setup:.2f} below floor {MIN_COMPOSITE_SCORE:.2f} "
-                          f"(regime weight {weight:.2f})")
-                )
-            else:
-                entries.append(sig)
+                derisk = min(derisk, 0.30 + 0.70 * (ml / threshold))
+            if MIN_COMPOSITE_SCORE > 0.0 and setup < MIN_COMPOSITE_SCORE:
+                derisk = min(derisk, 0.30 + 0.70 * max(0.0, setup) / MIN_COMPOSITE_SCORE)
+            derisk = max(0.30, min(1.0, derisk))
+            sig.dynamic_size_multiplier = max(
+                0.30, min(float(sig.dynamic_size_multiplier or 1.0), derisk))
+            entries.append(sig)
             # =============================================================================
 
         # One entry per symbol: highest composite score wins

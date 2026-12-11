@@ -146,8 +146,7 @@ def test_risk_manager_premarket_gating():
         index=idx,
     )
     dec_low_vol = rm_active.evaluate_entry(sig, ctx, bars_low_vol, now=pm_time)
-    assert dec_low_vol.approved is False
-    assert "premarket cumulative volume" in dec_low_vol.reason
+    assert dec_low_vol.approved is True and dec_low_vol.order.qty >= 1  # low PM volume derisks
 
     # Construct bars with high volume (50,000 shares) and valid spread
     bars_good = pd.DataFrame(

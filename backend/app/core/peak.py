@@ -106,7 +106,8 @@ def harvest_action(cur_r: float, peak_r: float, decay: float,
                    age_minutes: float = 0.0, *,
                    giveback_peak_r: float = 0.5, giveback_frac: float = 0.5,
                    decay_harvest: float = 0.75, decay_exit: float = 0.75,
-                   scratch_minutes: float = 15.0, scratch_peak_r: float = 0.25) -> str | None:
+                   scratch_minutes: float = 15.0, scratch_peak_r: float = 0.25,
+                   scratch_exit_r: float = -0.10) -> str | None:
     """Decide peak-harvest action from R excursion + momentum decay.
 
     DB evidence: median capture ratio 0.42; 101 trades peaked >=0.5R and
@@ -131,7 +132,7 @@ def harvest_action(cur_r: float, peak_r: float, decay: float,
     if cur_r <= -0.3 and decay >= decay_exit:
         return "exit"
     # Scratch: aged, never showed promise, decaying -- small loss beats fade.
-    if age_minutes >= scratch_minutes and peak_r < scratch_peak_r and cur_r < 0 and decay >= 0.5:
+    if age_minutes >= scratch_minutes and peak_r < scratch_peak_r and cur_r <= scratch_exit_r and decay >= 0.5:
         return "scratch"
     return None
 

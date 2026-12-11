@@ -404,6 +404,8 @@ class RiskManager:
                 {"key": [k[0], k[1], k[2], k[3]], "legs": legs}
                 for k, legs in self._episode_partials.items()
             ],
+            "entries_today_by_symbol": dict(self.entries_today_by_symbol),
+            "symbol_fast_failures": dict(self.symbol_fast_failures),
             "participation": self.participation.to_state(),
             "self_improve": self.self_improve.to_state(),
         }
@@ -582,6 +584,12 @@ class RiskManager:
             if isinstance(data.get("symbol_daily_loss_count"), dict):
                 self.symbol_daily_loss_count.update(
                     {str(k).upper(): int(v) for k, v in data["symbol_daily_loss_count"].items()})
+            if isinstance(data.get("entries_today_by_symbol"), dict):
+                self.entries_today_by_symbol.update(
+                    {str(k).upper(): int(v) for k, v in data["entries_today_by_symbol"].items()})
+            if isinstance(data.get("symbol_fast_failures"), dict):
+                self.symbol_fast_failures.update(
+                    {str(k).upper(): int(v) for k, v in data["symbol_fast_failures"].items()})
         else:
             self.consecutive_losses = 0
             self.strategy_consecutive_losses.clear()
@@ -811,7 +819,8 @@ class RiskManager:
                     f"Strategy '{strategy}' has {current_losses} consecutive losses -- "
                     f"derisking it for {self.config.strategy_cooldown_minutes} minutes; other strategies carry on",
                 )
-        else:
+        elif episode_complete and trade.pnl > 0 and not is_scratch:
+            # Only episode-level win fully resets; scratch/partial decrements.
             # =============================================================================
             # [MODIFIED 2026-11-03]: Clear Active Cooldown Timestamps on Confirmed Win
             # ORIGINAL INTENT: Only reset consecutive_losses counters to 0, but left
@@ -875,6 +884,14 @@ class RiskManager:
             }
             # =============================================================================
 
+        else:
+            # Scratch or partial scale-out win: partial reset only.
+            self.consecutive_losses = max(0, self.consecutive_losses - 1)
+            self.strategy_consecutive_losses[strategy] = max(
+                0, self.strategy_consecutive_losses.get(strategy, 0) - 1)
+            if symbol in self.symbol_loss_streaks:
+                self.symbol_loss_streaks[symbol] = max(
+                    0, self.symbol_loss_streaks[symbol] - 1)
         return is_loss
 
     def roll_session(self, session_date) -> None:  # noqa: ANN001
@@ -1489,7 +1506,7 @@ class RiskManager:
 
 
     @staticmethod
-    def quality_multiplier(signal, bars, now_et_time, weekday=None) -> float:
+    def static_quality_prior(signal, bars, now_et_time, weekday=None) -> float:
         """Expectancy/quality score scaling risk 0.4x-1.6x (2026-12-11).
 
         Log priors: shorts +$1,188 (62% WR) vs longs -$3,490 (51%); morning
@@ -1615,6 +1632,13 @@ class RiskManager:
             factor *= 0.6
         return factor
 
+    def rollback_submitted(self, strategy: str, symbol: str) -> None:
+        """Undo participation counter on broker rejection.
+
+        entries_today_by_symbol is rolled back by record_broker_rejection;
+        decrementing here too would double-count.
+        """
+        self.participation.note_submission_rolled_back(strategy)
     def evaluate_entry(
         self,
         signal: Signal,
@@ -1637,7 +1661,9 @@ class RiskManager:
         _top_quality = True
 
         if getattr(ctx, "pending_unknown", False):
-            return RiskDecision(False, "open-orders state unknown (broker query failed) -- entries fail closed")
+            # No-halt: unknown open-orders state derisks on last-known
+            # pending state instead of rejecting every entry indefinitely.
+            _overflow.append(("open-orders state unknown (last-known pending)", 0.50))
         # 2. Dedup: block if an entry order for this symbol is already in-flight
         if symbol in [s.upper() for s in ctx.pending_entry_symbols]:
             return RiskDecision(False, f"order already pending for {symbol}")
@@ -1676,7 +1702,7 @@ class RiskManager:
             from app.data.sec_edgar import SecEdgarShield
             is_sec_hazard, sec_msg = SecEdgarShield.check_dilution_sync(symbol)
             if is_sec_hazard:
-                return RiskDecision(False, f"sec edgar dilution guard: {sec_msg}")
+                _overflow.append((f"sec edgar dilution hazard ({sec_msg})", 0.30))
         except Exception:
             pass
         # =============================================================================
@@ -1781,10 +1807,7 @@ class RiskManager:
         if signal.strategy == "orb":
             excluded_orb = [s.upper() for s in (getattr(cfg, "orb_excluded_symbols", []) or [])]
             if symbol.upper() in excluded_orb:
-                return RiskDecision(
-                    False,
-                    f"strategy specialization gate: {symbol} is excluded from opening range breakouts (ORB) due to options pinning (trend pullback & momentum remain active)",
-                )
+                _overflow.append((f"ORB options-pinned symbol {symbol}", 0.50))
         # =============================================================================
 
         # 4. Market data quality & instrument liquidity
@@ -1833,9 +1856,9 @@ class RiskManager:
                 # Wide in % AND wide vs volatility = illiquid trap. A wide-%
                 # spread that is small vs ATR is normal for a fast mover.
                 if _atr_mult <= 0 or not _atr_val or _spread > _atr_mult * _atr_val:
-                    return RiskDecision(
-                        False, f"spread gate: quoted spread {_spread_pct:.2f}% "
-                               f"(${_spread:.4f}) exceeds max {_max_spread_pct:.2f}% for {symbol}")
+                    _overflow.append((
+                        f"wide spread {_spread_pct:.2f}% > {_max_spread_pct:.2f}% for {symbol}",
+                        max(0.30, min(1.0, _max_spread_pct / _spread_pct)) if _spread_pct > 0 else 0.50))
         # =============================================================================
         # [MODIFIED 2026-10-06]: Anti-Opening-Noise Protection for 09:30-09:45 ET Catalysts
         # ORIGINAL INTENT: Unconditionally block all trades during 09:30-09:45 ET.
@@ -1914,10 +1937,9 @@ class RiskManager:
                     if open_today > 0 and (vwap_val == 0.0 or price >= vwap_val):
                         intraday_gain_pct = (price - open_today) / open_today * 100.0
                         if intraday_gain_pct >= 2.0:
-                            return RiskDecision(
-                                False,
-                                f"anti-squeeze guard: cannot short {symbol} printing +{intraday_gain_pct:.1f}% intraday rally above VWAP",
-                            )
+                            _overflow.append((
+                                f"anti-squeeze: short into +{intraday_gain_pct:.1f}% rally above VWAP",
+                                max(0.30, 1.0 - intraday_gain_pct / 20.0)))
             except Exception:
                 pass
         # =============================================================================
@@ -1941,14 +1963,16 @@ class RiskManager:
                     et_times = bars.index.tz_convert(ET).time
                     pm_vol = float(bars[et_times < time(9, 30)]["volume"].sum())
                     if pm_vol < min_pm_vol:
-                        return RiskDecision(False, f"premarket cumulative volume {pm_vol:,.0f} below floor {min_pm_vol:,.0f}")
+                        _overflow.append((f"premarket volume {pm_vol:,.0f} below {min_pm_vol:,.0f}",
+                                          max(0.30, pm_vol / min_pm_vol) if min_pm_vol > 0 else 0.50))
                 except Exception:
                     pass
                 max_spread = float(getattr(cfg, "premarket_max_spread_pct", 0.75) or 0.75)
                 last_b = bars.iloc[-1]
                 bar_rng = (float(last_b["high"]) - float(last_b["low"])) / price * 100.0 if price > 0 else 0.0
                 if bar_rng > max_spread:
-                    return RiskDecision(False, f"premarket spread/range {bar_rng:.2f}% exceeds max {max_spread:.2f}%")
+                    _overflow.append((f"premarket range {bar_rng:.2f}% > {max_spread:.2f}%",
+                                      max(0.30, max_spread / bar_rng) if bar_rng > 0 else 0.50))
         # =============================================================================
 
         # Live movers & active volume-surging stocks have a relaxed price floor ($0.05) and dollar volume floor ($5,000/min)
@@ -1959,7 +1983,9 @@ class RiskManager:
             if float(last_bar.get("vol_z", 0.0) or 0.0) >= 1.2:
                 is_mover = True
 
-        price_floor = cfg.min_price  # movers get no price-floor exemption (2026-12-11)
+        # $5 evidence floor wins over a stale DB min_price (pinned symbols
+        # included); movers get no exemption.
+        price_floor = max(float(cfg.min_price or 0.0), 5.0)
         if price < price_floor:
             return RiskDecision(False, f"price {price:.2f} below minimum {price_floor}")
 
@@ -1973,10 +1999,16 @@ class RiskManager:
         # [NEW CODE]:
         max_price_ceiling = getattr(cfg, "max_price", 0.0)
         if max_price_ceiling > 0.0 and price > max_price_ceiling:
-            return RiskDecision(False, f"price {price:.2f} exceeds max stock price ceiling {max_price_ceiling:.2f}")
+            _overflow.append((f"price {price:.2f} above {max_price_ceiling:.2f} ceiling", 0.50))
         # =============================================================================
 
         dvol_floor = cfg.min_avg_dollar_volume  # movers get no liquidity exemption
+        # Feed-aware scaling: IEX bars carry only IEX-exchange volume, so a
+        # consolidated-tape dollar-volume floor would silently over-tighten
+        # on the free plan. Scale by the conservative IEX fraction.
+        if str(getattr(cfg, "data_feed", "iex") or "iex").lower() == "iex":
+            _iex_frac = float(getattr(cfg, "iex_volume_fraction", 0.25) or 0.25)
+            dvol_floor = dvol_floor * max(0.05, min(1.0, _iex_frac))
         # =============================================================================
         # [MODIFIED 2026-10-06]: Allow active penny stocks (OLOX, JAGX, APUS) by calibrating dollar volume floor
         # ORIGINAL INTENT: Enforced min(2_000.0, dvol_floor) for sub-$2 stocks.
@@ -2062,10 +2094,8 @@ class RiskManager:
         if min_atr_pct > 0 and atr is not None and atr > 0:
             atr_pct = (atr / price) * 100.0
             if atr_pct < min_atr_pct:
-                return RiskDecision(
-                    False,
-                    f"insufficient volatility: ATR {atr:.2f} ({atr_pct:.2f}%) below minimum {min_atr_pct:.2f}%",
-                )
+                _overflow.append((f"low volatility ATR {atr_pct:.2f}% < {min_atr_pct:.2f}%",
+                                  max(0.30, atr_pct / min_atr_pct) if min_atr_pct > 0 else 0.50))
 
         stop_loss = self.compute_effective_stop(signal, price, bars)
         if stop_loss is None:
@@ -2169,30 +2199,26 @@ class RiskManager:
         # 2026-08-25: ARCT 6x, PRME 9x, IMTX 5x ATR stops all resolved -1R).
         if cfg.max_stop_atr_mult > 0 and atr is not None and atr > 0:
             if stop_distance > cfg.max_stop_atr_mult * atr:
-                return RiskDecision(
-                    False,
-                    f"stop wider than {cfg.max_stop_atr_mult:g}x ATR "
-                    f"({stop_distance / atr:.1f}x) -- no nearby invalidation",
-                )
+                _overflow.append((
+                    f"stop {stop_distance / atr:.1f}x ATR > {cfg.max_stop_atr_mult:g}x",
+                    max(0.30, cfg.max_stop_atr_mult * atr / stop_distance)))
 
         # 8b. All-strategies allocation: geometry floor + anti-crowding.
         # Weak strategies must clear higher min R:R instead of being disabled.
         _target = signal.take_profit or signal.scale_out_target
         _ok, _rr, _req = geometry_ok(signal.strategy, price, stop_loss, _target)
-        # Merge carve-out: master runner strategies may submit an explicit
-        # sub-1R chop scalp (tight native bracket target). It trades at
-        # half risk (below) instead of being geometry-rejected outright;
-        # every other sub-floor geometry still rejects.
-        _is_chop_scalp = (
-            signal.strategy in ("momentum", "news_breakout", "orb", "gap_and_go",
-                                "trend_pullback", "relative_strength", "bb_squeeze")
-            and signal.take_profit is not None
-            and 0 < abs(signal.take_profit - price) < 0.99 * stop_distance
-        )
-        if not _ok and not _is_chop_scalp:
-            self.participation.note_gate_rejection(signal.strategy, "geometry")
-            return RiskDecision(False, f"geometry: {signal.strategy} reward:risk {_rr:.2f} "
-                                       f"below min {_req:.2f} (fix geometry, not disable)")
+        # No-halt geometry: worse R:R = smaller size, never bypass-or-block.
+        # Chop scalps and no-target runners use the same continuous derisk.
+        _is_chop_scalp = (signal.take_profit is not None
+                          and 0 < abs(signal.take_profit - price) < 0.99 * stop_distance)
+        _geometry_factor = 1.0
+        if _target is None:
+            _geometry_factor = 0.85
+            _overflow.append(("no fixed target (runner geometry)", _geometry_factor))
+        elif not _ok:
+            _geometry_factor = max(0.30, min(1.0, _rr / _req)) if _req > 0 else 0.30
+            _overflow.append((f"geometry R:R {_rr:.2f} below min {_req:.2f}"
+                              + (" (chop scalp)" if _is_chop_scalp else ""), _geometry_factor))
         _strat = (signal.strategy or "").lower()
         _submitted = self.participation.submitted_today.get(_strat, 0)
         _soft_cap = max(PROBE_SLOTS_PER_STRATEGY + 4,
@@ -2242,17 +2268,12 @@ class RiskManager:
         _overflow_factor = max(float(getattr(cfg, "risk_appetite_floor", 0.30) or 0.30),
                                _overflow_factor)
         _dyn = float(getattr(signal, "dynamic_size_multiplier", 1.0) or 1.0)
-        _dyn = max(0.05, min(1.0, _dyn))
+        _dyn = max(0.30, min(1.0, _dyn))
         _top_quality = (
             float(getattr(signal, "confidence", 0.0) or 0.0)
             >= float(getattr(cfg, "soft_capacity_min_confidence", 0.65) or 0.65)
             or _quality_mult >= 1.0)
-        if _overflow and not _top_quality:
-            return RiskDecision(
-                False,
-                "soft capacity: " + "; ".join(n for n, _ in _overflow)
-                + " -- overflow reserved for top-expectancy setups "
-                  "(dynamic selection; bot keeps evaluating other setups)")
+        # Soft-capacity overflow NEVER rejects: weak/probe setups enter floored.
         if _appetite < 0.999 or _overflow or _dyn < 0.999:
             applog.info(
                 "risk",
@@ -2324,10 +2345,9 @@ class RiskManager:
         if max_dollar_risk > 0:
             # Cap scales with appetite too, else it masks the derisk.
             slippage_buffered_risk = (max_dollar_risk * 0.85 * strat_edge_mult
-                                      * conviction_mult * _size_factor)
+                                      * conviction_mult)  # cap is a ceiling, not a second derisk
             risk_amount = min(risk_amount, slippage_buffered_risk)
-        if _is_chop_scalp:
-            risk_amount *= 0.5  # sub-1R geometry: half risk, tight target
+        # Chop-scalp derisk via _geometry_factor overflow.
         # =============================================================================
         # =============================================================================
 
@@ -2522,10 +2542,10 @@ class RiskManager:
         # =============================================================================
         # =============================================================================
         # =============================================================================
-            risk_amount = risk_amount * float(ai_mult)
+            risk_amount = risk_amount * max(0.30, float(ai_mult))
         qty = int(risk_amount / stop_distance)
         # =============================================================================
-        max_notional = ctx.equity * cfg.max_position_pct / 100.0 * _size_factor
+        max_notional = ctx.equity * cfg.max_position_pct / 100.0 * _overflow_factor  # capacity derisk only
         # =============================================================================
         # [MODIFIED 2026-10-13]: Respect max_position_pct for Sub-$5 when Unconstrained
         # ORIGINAL INTENT: Capped sub-$5 stocks to max 10% of equity.
@@ -2664,7 +2684,11 @@ class RiskManager:
             return RiskDecision(
                 False, "insufficient buying power: none available after pending entries")
         if qty < 1:
-            return RiskDecision(False, "computed size below 1 share (risk budget, cash, or buying power too small)")
+            # End-to-end floor: valid setup/stop gets >=1 share if BP affords it.
+            if avail_bp * bp_cushion >= price:
+                qty = 1
+            else:
+                return RiskDecision(False, "insufficient buying power for 1 share")
         # =============================================================================
 
         # =============================================================================
@@ -2732,11 +2756,13 @@ class RiskManager:
         _dir_cap = getattr(cfg, "max_same_direction_heat_pct", 0.0) or 0.0
         if (_heat_cap > 0 or _dir_cap > 0) and ctx.equity > 0:
             def _open_risk(pos) -> float:
+                # Heat = initial entry-to-stop risk (market-to-stop shrinks
+                # underwater and understates true heat).
+                if pos.initial_risk:
+                    return abs(pos.qty) * float(pos.initial_risk)
                 if not pos.stop_loss:
-                    # Restored/unhedged position: assume full initial risk.
-                    return abs(pos.qty) * (pos.initial_risk or 0.0)
-                dist = (pos.market_price - pos.stop_loss) if pos.qty > 0 else (pos.stop_loss - pos.market_price)
-                return abs(pos.qty) * max(0.0, dist)
+                    return 0.0
+                return abs(pos.qty) * abs(float(pos.avg_entry_price) - float(pos.stop_loss))
             _pend_total, _pend_long, _pend_short = pending_entry_risk(
                 getattr(ctx, "pending_orders", []) or [], ctx.positions)
             _total_heat = sum(_open_risk(p) for p in ctx.positions) + _pend_total
@@ -2757,15 +2783,10 @@ class RiskManager:
                 _remaining = _cap_dollars - _heat
                 if _remaining >= stop_distance:
                     qty = max(1, int(_remaining / stop_distance))
-                elif _top_quality:
+                else:
+                    # Heat overflow derisks to floor for every setup; never rejects.
                     qty = max(1, int(qty * float(
                         getattr(cfg, "risk_appetite_floor", 0.30) or 0.30)))
-                else:
-                    return RiskDecision(
-                        False,
-                        f"soft {_label} heat cap: open stop risk ${_heat:,.0f} at "
-                        f"{_cap_pct:g}% of equity -- overflow reserved for "
-                        "top-expectancy setups (dynamic selection)")
                 actual_dollar_risk = round(qty * stop_distance, 2)
                 applog.info(
                     "risk",
@@ -2799,18 +2820,20 @@ class RiskManager:
                 )
         elif take_profit is not None:
             # Validate direction
-            if side == OrderSide.BUY and take_profit <= price:
-                return RiskDecision(False, f"long take-profit must be above entry ({take_profit:.4f} <= {price:.4f})")
-            if side == OrderSide.SELL and take_profit >= price:
-                return RiskDecision(False, f"short take-profit must be below entry ({take_profit:.4f} >= {price:.4f})")
+            if (side == OrderSide.BUY and take_profit <= price) or (
+                    side == OrderSide.SELL and take_profit >= price):
+                # Wrong-side target is invalid geometry for the TARGET only:
+                # drop it (runner/peak exits govern), do not block the entry.
+                applog.warning("risk", f"{symbol}: dropping wrong-side take-profit {take_profit:.2f}")
+                take_profit = None
             # Min reward:risk geometry: a hard target closer than the stop
             # (VWAP-reversion class: target=VWAP, stop=max(1 ATR, 0.45%))
             # needs >50% win rate just to break even before costs.
             min_rr = getattr(cfg, "min_reward_risk", 0.0) or 0.0
-            if min_rr > 0 and stop_distance > 0 and not _is_chop_scalp:
+            if take_profit is not None and min_rr > 0 and stop_distance > 0:
                 reward = abs(take_profit - price)
                 if reward < min_rr * stop_distance:
-                    return RiskDecision(False, f"reward:risk {reward / stop_distance:.2f} below minimum {min_rr:g} (target {take_profit:.2f} vs stop distance {stop_distance:.2f})")
+                    qty = max(1, int(qty * max(0.30, reward / (min_rr * stop_distance))))
             # =============================================================================
             # [MODIFIED 2026-11-25]: Omit Hard Broker Take-Profit on Runner Strategies
             # ORIGINAL INTENT: Only omitted auto-synthesis when signal.take_profit was None.
@@ -2825,7 +2848,7 @@ class RiskManager:
             if (
                 signal.strategy in _runner_strats
                 and not getattr(cfg, "enable_native_bracket_targets", False)
-                and abs(take_profit - price) >= (stop_distance * 0.99)
+                and take_profit is not None and abs(take_profit - price) >= (stop_distance * 0.99)
             ):
                 take_profit = None
             # =============================================================================
@@ -2843,10 +2866,10 @@ class RiskManager:
                 applog.info("risk", f"[PeakEstimate] {symbol} {'long' if side == OrderSide.BUY else 'short'} "
                                     f"entry={price:.2f} predicted_peak={scale_out_target:.2f} atr={atr:.2f}")
         if scale_out_target is not None:
-            if side == OrderSide.BUY and scale_out_target <= price:
-                return RiskDecision(False, f"long scale-out target must be above entry ({scale_out_target:.4f} <= {price:.4f})")
-            if side == OrderSide.SELL and scale_out_target >= price:
-                return RiskDecision(False, f"short scale-out target must be below entry ({scale_out_target:.4f} >= {price:.4f})")
+            if (side == OrderSide.BUY and scale_out_target <= price) or (
+                    side == OrderSide.SELL and scale_out_target >= price):
+                applog.warning("risk", f"{symbol}: dropping wrong-side scale-out target {scale_out_target:.2f}")
+                scale_out_target = None
 
         # 11. Broker stop-price sanity + directional rounding. Cent-rounding
         # a sub-$1 stop (or rounding toward price) can erase the risk
@@ -2872,12 +2895,11 @@ class RiskManager:
         # R:R recheck AFTER stop widening + rounding (widening silently
         # degraded 2R plans below 1R before this check existed).
         _min_rr = float(getattr(cfg, "min_reward_risk", 0.0) or 0.0)
-        if _min_rr > 0 and take_profit is not None and not _is_chop_scalp:
+        if _min_rr > 0 and take_profit is not None:
             _reward = abs(take_profit - price)
             if _reward < _min_rr * _exec_risk:
-                return RiskDecision(
-                    False, f"reward:risk {_reward / _exec_risk:.2f} below minimum "
-                           f"{_min_rr:g} after stop widening/rounding for {symbol}")
+                # Recheck vs widened effective stop: derisk, never reject.
+                qty = max(1, int(qty * max(0.30, _reward / (_min_rr * _exec_risk))))
 
         # =============================================================================
         # [MODIFIED 2026-10-07]: Premarket Order Type & Slippage Discipline

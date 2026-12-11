@@ -33,7 +33,7 @@ class Rsi2Reversion(Strategy):
     from app.core.domain import Regime
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.00,
-        Regime.TREND_DOWN: 0.10,  # Do not dip-buy falling knives on trend-down days
+        Regime.TREND_DOWN: 0.30,  # floored derisk, not impossible composite
         Regime.RANGE: 1.30,       # Primary sweet spot for mean reversion
         Regime.VOLATILE: 0.40,
     }
@@ -285,11 +285,8 @@ class Rsi2Reversion(Strategy):
         #     return Signal(...)
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if p.get("skip_volatile_regime", True) and ctx.regime == Regime.VOLATILE:
-            return None
-        # Counter-regime guard: never dip-buy into a confirmed downtrend.
-        if ctx.regime == Regime.TREND_DOWN:
-            return None
+        # Volatile regime derisks in the pipeline (was a hard skip).
+        # Counter-regime dip-buys derisk via floored regime weight.
         from datetime import time as _time
         _now_t = now_et.time()
         if _now_t < _time.fromisoformat(str(p.get("start_time", "10:00"))):

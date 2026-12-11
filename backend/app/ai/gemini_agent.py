@@ -38,6 +38,27 @@ class GeminiDecision:
     recommended_size_multiplier: float  # 1.0 = full size, 0.5 = half size, 0.0 = reject
     key_observation: str = ""
 
+DERISK_FLOOR = 0.30
+MECHANICAL_INVALID = "mechanical_invalid"
+
+
+def derisk_floor(dec: GeminiDecision, cap: float = DERISK_FLOOR) -> GeminiDecision:
+    """Convert a council REJECTED to a floored DERISK (Sai no-halt directive).
+
+    Only mechanically invalid inputs (empty/no history, NaN telemetry,
+    wrong-side stop, non-entry action) keep REJECTED; every quality/trap
+    judgment becomes dynamic selection at >=0.30x size.
+    """
+    if dec.verdict != "REJECTED" or dec.key_observation.startswith(MECHANICAL_INVALID):
+        if dec.verdict == "DERISK":
+            dec.recommended_size_multiplier = max(
+                DERISK_FLOOR, min(1.0, dec.recommended_size_multiplier or DERISK_FLOOR))
+        return dec
+    dec.verdict = "DERISK"
+    dec.recommended_size_multiplier = max(DERISK_FLOOR, min(cap, DERISK_FLOOR))
+    dec.reason = f"[derisked at {DERISK_FLOOR:.2f}x floor] {dec.reason}"
+    return dec
+
 
 @dataclass
 class GeminiExitDecision:
@@ -414,14 +435,17 @@ class GeminiAgentCouncil:
         # =============================================================================
 
         # If no Gemini API key configured, use deterministic local quant council directly
+        # Deterministic-first: mechanically invalid inputs reject before
+        # any LLM call; everything else is derisk/selection (see derisk_floor).
+        _det_first = self._deterministic_evaluate_entry(
+            signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss)
+        if _det_first.verdict == "REJECTED":
+            return _det_first
         if not self.api_key:
-            dec = self._deterministic_evaluate_entry(
-                signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
-            )
-            # [MODIFIED 2026-11-19]: Do not lock out symbol for 15m; evaluate dynamically on latest bar structure
-            # if dec.verdict == "REJECTED":
-            #     self._symbol_rejection_cooldown[sym_upper] = now_ts + 900.0
-            return dec
+            # No key = degraded derisk cap, never a full approve.
+            return self._deterministic_evaluate_entry(
+                signal, symbol, df, account_equity, spy_regime, spy_vwap_bias,
+                prior_ticker_loss, degraded=True, degraded_label="No Gemini API key")
 
         try:
             # Extract technical telemetry from dataframe
@@ -463,10 +487,9 @@ class GeminiAgentCouncil:
             raw_text = parts[0].get("text", "{}") if isinstance(parts[0], dict) else "{}"
             result = json.loads(raw_text)
             if not isinstance(result, dict):
-                return GeminiDecision(
+                return derisk_floor(GeminiDecision(
                     "REJECTED", 0.0, "HIGH",
-                    "Gemini reply was not a JSON object; fail-closed", 0.0,
-                )
+                    "Gemini reply was not a JSON object", 0.0))
 
             # Fail closed: missing/invalid verdict must never approve (logs show
             # frequent Gemini latency/circuit-breaker fallback approvals).
@@ -484,9 +507,10 @@ class GeminiAgentCouncil:
             # DERISK with mult=1 both executed at full size, and REJECTED
             # with mult>0 was one refactor away from doing the same.
             if verdict == "REJECTED":
-                mult = 0.0
+                verdict = "DERISK"  # council veto = floored derisk, not a block
+                mult = DERISK_FLOOR
             elif verdict == "DERISK":
-                mult = 0.5 if mult is None else max(0.1, min(0.5, mult))
+                mult = 0.5 if mult is None else max(DERISK_FLOOR, min(0.5, mult))
             else:  # APPROVED
                 if mult is None or mult <= 0.0 or trap == "HIGH" or conf < 0.40:
                     verdict = "DERISK"
@@ -524,19 +548,20 @@ class GeminiAgentCouncil:
                 key_observation=str(result.get("key_observation", "")),
             )
             if verdict in ("APPROVED", "DERISK"):
-                # Master invariant (LLM approval) extended to DERISK: a
-                # sized-down entry into a deterministic trap is still an
-                # entry into a trap, and fix-branch downgrades land here.
-                det_decision = self._deterministic_evaluate_entry(
-                    signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
-                )
-                if det_decision.verdict == "REJECTED":
+                det_decision = _det_first
+                if det_decision.verdict == "DERISK" and (
+                        det_decision.recommended_size_multiplier
+                        < llm_decision.recommended_size_multiplier):
                     applog.warning(
                         "gemini_agent",
-                        f"{symbol}: Deterministic quantitative safety invariant overrode LLM {verdict} -> REJECTED: {det_decision.reason}",
-                    )
-                    return det_decision
-            return llm_decision
+                        f"{symbol}: deterministic derisk capped LLM {verdict} "
+                        f"{llm_decision.recommended_size_multiplier:.2f}x -> "
+                        f"{det_decision.recommended_size_multiplier:.2f}x: {det_decision.reason}")
+                    llm_decision.verdict = "DERISK"
+                    llm_decision.recommended_size_multiplier = max(
+                        DERISK_FLOOR, det_decision.recommended_size_multiplier)
+                    llm_decision.reason = f"{llm_decision.reason} | {det_decision.reason}"
+            return derisk_floor(llm_decision)
             # =============================================================================
 
         # =============================================================================
@@ -774,19 +799,13 @@ class GeminiAgentCouncil:
         prefix = f"[{degraded_label} fallback] " if degraded else ""
         if dec.verdict == "REJECTED":
             dec.reason = prefix + dec.reason
-            return dec
+            return derisk_floor(dec)  # mechanical stays REJECTED, else floored DERISK
         t = self._extract_entry_telemetry(
             signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
         )
         quality = self._entry_quality_score(signal, t, df)
         if degraded:
-            if quality < self._DEGRADED_MIN:
-                return GeminiDecision(
-                    "REJECTED", 0.80, "HIGH",
-                    f"{prefix}setup quality {quality:.1f}/10 below degraded-mode "
-                    f"bar {self._DEGRADED_MIN:.1f}; fail-closed while Gemini is unavailable",
-                    0.0, key_observation="Weak setup in degraded mode",
-                )
+            # Degraded mode derisks by quality; it does not raise the bar.
             cap = 0.5 if quality >= self._DEGRADED_DERISK_HALF else 0.35
             return GeminiDecision(
                 "DERISK", min(dec.confidence, 0.75),
@@ -801,11 +820,10 @@ class GeminiAgentCouncil:
         if dec.key_observation == "Technical validation passed":
             if quality < self._QUALITY_DERISK:
                 return GeminiDecision(
-                    "REJECTED", 0.80, "HIGH",
+                    "DERISK", 0.80, "HIGH",
                     f"Weak setup: quality {quality:.1f}/10 below "
-                    f"{self._QUALITY_DERISK:.1f} bar; fail-closed",
-                    0.0, key_observation="Weak setup quality",
-                )
+                    f"{self._QUALITY_DERISK:.1f}; derisked to floor",
+                    DERISK_FLOOR, key_observation="Weak setup quality")
             if quality < self._QUALITY_APPROVE:
                 return GeminiDecision(
                     "DERISK", 0.70, "MEDIUM",
@@ -814,7 +832,7 @@ class GeminiAgentCouncil:
                 )
             dec.confidence = min(0.92, 0.62 + 0.03 * quality)
             dec.reason = f"{dec.reason} (quality {quality:.1f}/10)"
-        return dec
+        return derisk_floor(dec)
 
     def _deterministic_entry_rules(
         self,
@@ -836,20 +854,20 @@ class GeminiAgentCouncil:
         # df): no bars / non-entry action / non-finite essential telemetry
         # is a rejection, never an approval.
         if df is None or df.empty:
-            return GeminiDecision("REJECTED", 0.0, "HIGH", "No bar history to evaluate; fail-closed", 0.0)
+            return GeminiDecision("REJECTED", 0.0, "HIGH", "No bar history to evaluate", 0.0, key_observation=MECHANICAL_INVALID + ": no history")
         if signal.action not in (SignalAction.ENTER_LONG, SignalAction.ENTER_SHORT):
             return GeminiDecision(
                 "REJECTED", 0.0, "HIGH",
-                f"Entry council received non-entry action {signal.action}; fail-closed", 0.0,
-            )
+                f"Entry council received non-entry action {signal.action}", 0.0,
+                key_observation=MECHANICAL_INVALID + ": non-entry action")
         last = df.iloc[-1]
         for col in ("close", "vwap", "atr14"):
             val = _finite_float(last.get(col), None) if col in df.columns else None
             if val is None or val <= 0:
                 return GeminiDecision(
                     "REJECTED", 0.0, "HIGH",
-                    f"Missing/non-finite {col} telemetry; fail-closed", 0.0,
-                )
+                    f"Missing/non-finite {col} telemetry", 0.0,
+                    key_observation=MECHANICAL_INVALID + ": non-finite telemetry")
         close_px = float(last["close"])
         stop_px = _finite_float(getattr(signal, "stop_loss", None), None)
         if stop_px is not None and (
@@ -858,8 +876,8 @@ class GeminiAgentCouncil:
         ):  # stop == close is degenerate, rejected by the micro-stop guard below
             return GeminiDecision(
                 "REJECTED", 0.0, "HIGH",
-                f"Stop ${stop_px:.2f} on wrong side of entry ${close_px:.2f}; fail-closed", 0.0,
-            )
+                f"Stop ${stop_px:.2f} on wrong side of entry ${close_px:.2f}", 0.0,
+                key_observation=MECHANICAL_INVALID + ": wrong-side stop")
 
         t = self._extract_entry_telemetry(
             signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss

@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 # The exact 10 registered strategies (backend/app/strategies/*).
-# `pullback_rearm` in the DB forensic is a legacy trade label, not a strategy.
+# pullback_rearm is a registered strategy module but is not one of the
+# preset's 10 enabled strategies tracked here.
 STRATEGY_NAMES: tuple[str, ...] = (
     "orb", "news_breakout", "momentum", "vwap_reversion", "gap_and_go",
     "bear_momentum", "bb_squeeze", "rsi2_reversion", "trend_pullback",
@@ -198,6 +199,13 @@ class ParticipationTracker:
     def note_filled(self, strategy: str) -> None:
         self._c(strategy).filled += 1
 
+    def note_submission_rolled_back(self, strategy: str) -> None:
+        """Broker rejected the order: it never counted as a submission."""
+        c = self._c(strategy)
+        c.submitted = max(0, c.submitted - 1)
+        k = (strategy or "").lower()
+        if self.submitted_today.get(k, 0) > 0:
+            self.submitted_today[k] -= 1
     def note_closed(self, strategy: str, pnl: float, r_multiple: float | None) -> None:
         c = self._c(strategy)
         c.closed += 1
@@ -361,6 +369,7 @@ class ShadowBook:
         self.suppressed_log: deque[dict] = deque(maxlen=1000)
         self.max_open = max_open
         self.on_resolve = on_resolve      # callable(strategy, is_long, r)
+        self.last_prices: dict[str, float] = {}
 
     def record(self, signal, winner_strategy: str, reason: str,
                now: datetime | None = None) -> dict:
@@ -389,6 +398,8 @@ class ShadowBook:
 
     def update(self, symbol: str, price: float) -> list[dict]:
         """Resolve shadows for `symbol` at `price`; returns resolved rows."""
+        if price:
+            self.last_prices[symbol.upper()] = float(price)
         out, keep = [], []
         for sh in self.open:
             if sh.symbol != symbol.upper() or not price:
@@ -421,6 +432,52 @@ class ShadowBook:
         self.open = keep
         return out
 
+    def expire_eod(self) -> list[dict]:
+        """Resolve all open shadows at last known price (EOD/session roll)."""
+        out = []
+        for sh in list(self.open):
+            price = self.last_prices.get(sh.symbol)
+            risk = abs(sh.entry - (sh.stop or sh.entry))
+            if price and risk > 0:
+                r = ((price - sh.entry) if sh.is_long else (sh.entry - price)) / risk
+                r = max(-1.0, r)
+                if sh.target:
+                    r = min(r, abs(sh.target - sh.entry) / risk)
+            else:
+                r = 0.0
+            sh.resolved_r = round(r, 3)
+            row = {"strategy": sh.strategy, "symbol": sh.symbol,
+                   "winner": sh.winner, "shadow_r": sh.resolved_r, "expired_eod": True}
+            self.resolved.append(row); out.append(row)
+            if self.on_resolve:
+                self.on_resolve(sh.strategy, sh.is_long, sh.resolved_r)
+        self.open = []
+        return out
+
+    def to_state(self) -> dict:
+        return {"open": [vars(s) | {"opened_at": s.opened_at.isoformat() if s.opened_at else None}
+                         for s in self.open],
+                "resolved": list(self.resolved),
+                "suppressed_log": list(self.suppressed_log),
+                "last_prices": dict(self.last_prices)}
+
+    def load_state(self, data) -> None:
+        if not isinstance(data, dict):
+            return
+        self.open = []
+        for raw in data.get("open") or []:
+            if not isinstance(raw, dict):
+                continue
+            raw = dict(raw)
+            ts = raw.get("opened_at")
+            raw["opened_at"] = datetime.fromisoformat(ts) if isinstance(ts, str) else None
+            try:
+                self.open.append(_Shadow(**{k: raw.get(k) for k in _Shadow.__dataclass_fields__}))
+            except Exception:
+                continue
+        self.resolved = deque(data.get("resolved") or [], maxlen=1000)
+        self.suppressed_log = deque(data.get("suppressed_log") or [], maxlen=1000)
+        self.last_prices = {str(k).upper(): float(v) for k, v in (data.get("last_prices") or {}).items()}
     def summary(self) -> dict:
         by: dict[str, list[float]] = {}
         for row in self.resolved:

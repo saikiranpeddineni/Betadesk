@@ -81,6 +81,10 @@ class RiskConfig(BaseModel):
     max_bar_age_minutes: float = Field(10.0, ge=0.0, description="Reject entries on intraday bars older than this vs evaluation time; 0=disabled")
     symbol_max_daily_loss_dollars: float = Field(0.0, ge=0.0, description="Symbol derisk reference: net daily P&L at/below -this scales that symbol size down (no lockout); 0=derive 2x max_dollar_risk if set")
     rejection_cooldown_minutes: float = Field(15.0, ge=0.0, description="Base decaying cooldown after non-shortable / insufficient-buying-power broker rejection (doubles per repeat, capped 4h)")
+    data_feed: str = Field("iex", description="Market data feed (iex|sip); IEX volume floors scale by iex_volume_fraction")
+    iex_volume_fraction: float = Field(0.50, ge=0.05, le=1.0, description="Conservative IEX share of consolidated volume for dollar-volume floor scaling")
+    bot_time_stop_min: float = Field(30.0, ge=0.0, le=390.0, description="Time-stop minutes (preset-pinned, not launcher-env dependent); 0 disables")
+    bot_proof_r: float = Field(0.5, ge=0.0, le=5.0, description="Proof R required within bot_time_stop_min")
     # =============================================================================
     # [ADDED 2026-11-18]: Sector Correlation Guard Capacity Limit (Trader-Risk)
     # ORIGINAL INTENT: No sector capacity ceiling existed; allowed unlimited concurrent trades in same sector.
@@ -865,7 +869,7 @@ class Settings(BaseSettings):
     bot_be_arm_r: float = Field(1.35, validation_alias="BOT_BE_ARM_R")
     # =============================================================================
     # =============================================================================
-    bot_time_stop_min: float = Field(0.0, validation_alias="BOT_TIME_STOP_MIN")
+    bot_time_stop_min: float = Field(30.0, validation_alias="BOT_TIME_STOP_MIN")
     bot_proof_r: float = Field(0.75, validation_alias="BOT_PROOF_R")
     bot_trail_after_proof: bool = Field(True, validation_alias="BOT_TRAIL_AFTER_PROOF")
     bot_incubation_minutes: float = Field(15.0, validation_alias="BOT_INCUBATION_MINUTES")
@@ -1208,6 +1212,9 @@ class Settings(BaseSettings):
             max_price=getattr(self, "max_price", 600.0),
             min_avg_dollar_volume=self.min_avg_dollar_volume,
             bot_incubation_minutes=self.bot_incubation_minutes,
+            data_feed=getattr(self, "alpaca_data_feed", "iex"),
+            bot_time_stop_min=getattr(self, "bot_time_stop_min", 30.0) or 30.0,
+            bot_proof_r=getattr(self, "bot_proof_r", 0.5),
             enable_native_bracket_targets=self.enable_native_bracket_targets,
             enable_anti_panic_mode=self.enable_anti_panic_mode,
             max_correlated_sector_positions=getattr(self, "max_correlated_sector_positions", 4),

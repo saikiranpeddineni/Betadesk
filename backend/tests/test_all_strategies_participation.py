@@ -131,15 +131,16 @@ def test_weak_strategy_geometry_gate():
     assert ok and rr is None
 
 
-def test_geometry_gate_rejects_in_risk_manager(risk_config, open_clock):
+def test_geometry_gate_derisks_in_risk_manager(risk_config, open_clock):
     rm = RiskManager(risk_config, open_clock)
     bars = enrich(make_bars(120, price=100.0))
     price = float(bars["close"].iloc[-1])
     bad = _sig("trend_pullback", price, price - 2, price + 2)   # 1.0R < 1.8
     d = rm.evaluate_entry(bad, _ctx(), bars, now=MID_SESSION)
-    assert not d.approved and "geometry" in d.reason
+    assert d.approved and d.order.qty >= 1  # sub-1.8R geometry derisks, not blocks
     good = _sig("trend_pullback", price, price - 2, price + 5, symbol="MSFT")
-    assert rm.evaluate_entry(good, _ctx(), bars, now=MID_SESSION).approved
+    good_d = rm.evaluate_entry(good, _ctx(), bars, now=MID_SESSION)
+    assert good_d.approved and good_d.order.qty > d.order.qty
 
 
 # ---- conflict resolution + shadow ----

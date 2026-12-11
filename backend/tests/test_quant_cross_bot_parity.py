@@ -74,11 +74,11 @@ def test_rsi2_reversion_enabled_by_default():
     assert getattr(Rsi2Reversion, "enabled_by_default", True) is True
 
 
-def test_vwap_reversion_regime_weights_zero_on_trends():
-    """Verify VwapReversion strictly zeroes weights in TREND_UP and TREND_DOWN to prevent trend-fading."""
+def test_vwap_reversion_regime_weights_floored_on_trends():
+    """Trend weights floor at 0.30 (derisk), never zero-out."""
     weights = VwapReversion.regime_weights
-    assert weights[Regime.TREND_UP] == 0.0
-    assert weights[Regime.TREND_DOWN] == 0.0
+    assert weights[Regime.TREND_UP] == 0.30
+    assert weights[Regime.TREND_DOWN] == 0.30
     assert weights[Regime.RANGE] >= 1.30
 
 
@@ -161,7 +161,7 @@ async def test_gemini_dynamic_bar_evaluation_restores_peak_runners():
 
     # 1. First evaluation: Deterministic council rejects for micro-stop fragility
     dec1 = await council.evaluate_entry(sig, "TRAP", df)
-    assert dec1.verdict == "REJECTED"
+    assert dec1.verdict == "DERISK" and dec1.recommended_size_multiplier == 0.30
     assert "Micro-stop fragility" in dec1.reason or "too narrow" in dec1.reason
 
     # 2. Immediate re-evaluation with repaired, sound stop: Must be dynamically approved (not locked out for 15m)

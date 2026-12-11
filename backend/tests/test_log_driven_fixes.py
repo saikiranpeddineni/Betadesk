@@ -150,7 +150,7 @@ async def test_replay_history_clamped_to_replay_time():
     assert out.index.max() <= idx[4]
 
 
-def test_quality_multiplier_rewards_proven_edge():
+def test_static_quality_prior_rewards_proven_edge():
     from datetime import time as _time
     from app.core.domain import Regime
     bars = enrich(make_bars(120, price=100.0))
@@ -160,8 +160,8 @@ def test_quality_multiplier_rewards_proven_edge():
     long = _signal()
     long.confidence = 0.9
     long.regime = Regime.TREND_DOWN
-    morning_short = RiskManager.quality_multiplier(short, bars, _time(10, 30))
-    midday_long = RiskManager.quality_multiplier(long, bars, _time(12, 30))
+    morning_short = RiskManager.static_quality_prior(short, bars, _time(10, 30))
+    midday_long = RiskManager.static_quality_prior(long, bars, _time(12, 30))
     assert morning_short > 1.0
     assert midday_long < 0.7
     assert morning_short > 2 * midday_long
@@ -178,16 +178,16 @@ def test_estimate_peak_and_decay():
     assert 0.0 <= momentum_decay_score(bars, True) <= 1.0
 
 
-def test_quality_multiplier_db_forensic_priors():
+def test_static_quality_prior_db_forensic_priors():
     from datetime import time as _time
     bars = enrich(make_bars(120, price=100.0))
     orb_long = _signal(); orb_long.strategy = "orb"; orb_long.confidence = 0.9
     news_long = _signal(); news_long.strategy = "news_breakout"; news_long.confidence = 0.9
-    assert RiskManager.quality_multiplier(orb_long, bars, _time(10, 30)) < \
-        0.6 * RiskManager.quality_multiplier(news_long, bars, _time(10, 30))
-    monday = RiskManager.quality_multiplier(news_long, bars, _time(10, 30), weekday=0)
-    friday = RiskManager.quality_multiplier(news_long, bars, _time(10, 30), weekday=4)
+    assert RiskManager.static_quality_prior(orb_long, bars, _time(10, 30)) < \
+        0.6 * RiskManager.static_quality_prior(news_long, bars, _time(10, 30))
+    monday = RiskManager.static_quality_prior(news_long, bars, _time(10, 30), weekday=0)
+    friday = RiskManager.static_quality_prior(news_long, bars, _time(10, 30), weekday=4)
     assert monday < friday
-    early = RiskManager.quality_multiplier(news_long, bars, _time(9, 45))
-    later = RiskManager.quality_multiplier(news_long, bars, _time(10, 30))
+    early = RiskManager.static_quality_prior(news_long, bars, _time(9, 45))
+    later = RiskManager.static_quality_prior(news_long, bars, _time(10, 30))
     assert early < later

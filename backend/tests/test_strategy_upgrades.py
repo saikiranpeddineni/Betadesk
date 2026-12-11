@@ -265,10 +265,11 @@ def test_rsi2_blocks_unstabilized_dip():
     assert ok is not None and ok.action == SignalAction.ENTER_LONG
 
 
-def test_rsi2_skips_volatile_regime():
+def test_rsi2_volatile_regime_derisked_not_skipped():
     strat = Rsi2Reversion()
-    assert strat.on_bar(_rsi2_ctx(regime=Regime.VOLATILE), "TEST",
-                        _rsi2_frame(last_low=100.4, prev_low=99.0)) is None
+    sig = strat.on_bar(_rsi2_ctx(regime=Regime.VOLATILE), "TEST",
+                       _rsi2_frame(last_low=100.4, prev_low=99.0))
+    assert sig is not None  # volatile derisks in pipeline, strategy still signals
 
 
 def test_relative_strength_requires_participation():
