@@ -132,8 +132,12 @@ class TrendPullback(Strategy):
         "min_er20": 0.35,         # Efficiency Ratio -- filter out sideways chop (master calibration)
         "max_vol_z": 0.80,        # max volume Z on pullback (low-volume digestion)
         "min_wick_ratio": 0.30,   # rejection wick >= 30% of candle range
-        "max_stop_atr": 1.75,     # fix-branch geometry: ema50 stop too far = no nearby invalidation
-        "reward_risk": 2.5,       # 2.5R target with dynamic trailing runner
+        "max_stop_atr": 1.75,     # reference geometry: wider stops derisk inversely, never veto
+        # Bank at 1.5R (scale-outs/runners are the profitable DB shape) and
+        # trail the runner tighter than the full initial risk.
+        "reward_risk": 1.5,
+        "trail_risk_frac": 0.75,  # trail distance as a fraction of initial risk (< 1R)
+        "trail_atr_cap": 0.9,     # ... and at most this many ATR
         "stop_atr_buffer": 0.75,  # ATR buffer below swing pivot
         "start_time": "10:15",    # active after morning ORB expansion window
         "end_time": "14:30",
@@ -149,6 +153,22 @@ class TrendPullback(Strategy):
     def reset(self) -> None:
         self._traded.clear()
         self._vwap_fade_count.clear()
+
+    # -- quality scoring helpers (derisks, never vetoes) -------------------
+    @staticmethod
+    def _slope_atr(df: pd.DataFrame, col: str, atr: float, bars: int = 5) -> float:
+        """EMA slope over `bars` bars in ATR units; 0 when unavailable."""
+        if col not in df.columns or atr <= 0 or len(df) < 2:
+            return 0.0
+        series = df[col].dropna()
+        if len(series) < 2:
+            return 0.0
+        look = min(bars, len(series) - 1)
+        return float(series.iloc[-1] - series.iloc[-1 - look]) / atr
+
+    @staticmethod
+    def _clamp(value: float, lo: float, hi: float) -> float:
+        return max(lo, min(hi, value))
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty:
@@ -301,9 +321,12 @@ class TrendPullback(Strategy):
 
         candle_range = max(high_px - low_px, 1e-6)
 
-        # Trend strength gate
+        # Trend strength: weak efficiency derisks proportionally instead
+        # of vetoing (participation at reduced size).
+        er_mult = 1.0
         if er20 < p["min_er20"]:
-            return None
+            er_mult = self._clamp(0.45 + 0.55 * max(0.0, er20) / max(float(p["min_er20"]), 1e-9),
+                                  0.45, 1.0)
 
         vwap = float(last_row["vwap"]) if "vwap" in last_row and pd.notna(last_row["vwap"]) else None
 
@@ -417,112 +440,233 @@ class TrendPullback(Strategy):
         #     is_downtrend = False # Structural check: don't short if price is above VWAP
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        is_uptrend = (ema20 > ema50) and ((ema20 - ema50) / ema50 >= 0.0015)
-        if vwap is not None and close_px < vwap:
-            is_uptrend = False # Structural check: don't buy if price is below VWAP
+        # Direction is setup identity (EMA20 vs EMA50); everything that
+        # used to falsify it -- VWAP side, mover bias, leveraged-ETF macro,
+        # EMA9 falling-knife -- now derisks instead of vetoing.
+        spread_frac = abs(ema20 - ema50) / ema50 if ema50 > 0 else 0.0
+        is_uptrend = ema20 > ema50
+        is_downtrend = ema20 < ema50
+        # Thin EMA separation = weak trend definition: scale down.
+        spread_mult = self._clamp(0.6 + 0.4 * spread_frac / 0.0015, 0.6, 1.0)
 
-        is_downtrend = (ema20 < ema50) and ((ema50 - ema20) / ema50 >= 0.0015)
-        if vwap is not None and close_px > vwap:
-            is_downtrend = False # Structural check: don't short if price is above VWAP
+        def _direction_mult(is_long: bool) -> tuple[float, list[str]]:
+            mult = er_mult * spread_mult
+            notes: list[str] = []
+            if er_mult < 1.0:
+                notes.append("weak-er")
+            if spread_mult < 1.0:
+                notes.append("thin-spread")
+            if vwap is not None and ((is_long and close_px < vwap)
+                                     or (not is_long and close_px > vwap)):
+                mult *= 0.65
+                notes.append("counter-vwap")
+            # Leveraged-ETF macro shield -> derisk.
+            _BULL_LEVERED = {"TQQQ", "SPXL", "SOXL", "UPRO", "TECL", "FAS", "QQQ", "SPY"}
+            _BEAR_LEVERED = {"SQQQ", "SPXS", "SOXS", "SPXU", "TECS", "FAZ", "QID", "SDS"}
+            spy_bias = getattr(ctx, "spy_vwap_bias", None)
+            levered_adverse = (
+                (spy_bias == "above" and ((not is_long and symbol in _BULL_LEVERED)
+                                          or (is_long and symbol in _BEAR_LEVERED)))
+                or (spy_bias == "below" and ((is_long and symbol in _BULL_LEVERED)
+                                             or (not is_long and symbol in _BEAR_LEVERED))))
+            if levered_adverse:
+                mult *= 0.45
+                notes.append("levered-macro")
+            # Mover direction -> derisk (strong runner short / dump long).
+            mover_pct = float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)
+            if not is_long and (getattr(ctx, "mover_bias", None) == "gainer"
+                                or mover_pct >= 1.5
+                                or (vwap is not None and close_px > vwap * 1.01)):
+                mult *= 0.55
+                notes.append("counter-mover")
+            if is_long and (getattr(ctx, "mover_bias", None) == "loser"
+                            or mover_pct <= -1.5
+                            or (vwap is not None and close_px < vwap * 0.99)):
+                mult *= 0.55
+                notes.append("counter-mover")
+            # EMA9 slope feature (replaces the dead falling-knife gate,
+            # which required close<ema9<ema20 while the trigger required
+            # close>=ema20, so it could never fire): adverse short-term
+            # slope derisks, aligned slope restores full size.
+            ema9_slope = self._slope_atr(df, "ema9", atr14, bars=5)
+            signed_slope = ema9_slope if is_long else -ema9_slope
+            ema9_mult = self._clamp(0.85 + 0.30 * signed_slope, 0.55, 1.0)
+            ema9 = float(last_row["ema9"]) if "ema9" in last_row and pd.notna(last_row["ema9"]) else close_px
+            if (is_long and close_px < ema9) or (not is_long and close_px > ema9):
+                ema9_mult *= 0.85
+            mult *= ema9_mult
+            if ema9_mult < 0.99:
+                notes.append(f"ema9-slope{ema9_mult:.2f}")
+            # HTF proxy alignment: EMA50 slope + SPY VWAP side + price vs
+            # daily SMA20, averaged into a multiplier (all adverse ~0.6,
+            # neutral ~0.8, all aligned 1.0).
+            htf_votes: list[float] = []
+            ema50_slope = self._slope_atr(df, "ema50", atr14, bars=10)
+            if ema50_slope != 0.0:
+                htf_votes.append(self._clamp(
+                    (ema50_slope if is_long else -ema50_slope) / 0.25, -1.0, 1.0))
+            if spy_bias in ("above", "below"):
+                aligned = (spy_bias == "above") == is_long
+                htf_votes.append(1.0 if aligned else -1.0)
+            daily_sma20 = getattr(ctx, "daily_sma20", None)
+            if daily_sma20:
+                aligned = (close_px >= float(daily_sma20)) == is_long
+                htf_votes.append(1.0 if aligned else -1.0)
+            if htf_votes:
+                htf_mult = self._clamp(0.8 + 0.2 * (sum(htf_votes) / len(htf_votes)), 0.6, 1.0)
+                mult *= htf_mult
+                notes.append(f"htf{htf_mult:.2f}")
+            return mult, notes
 
-        # 1. Macro Leveraged ETF Shield:
-        _BULL_LEVERED = {"TQQQ", "SPXL", "SOXL", "UPRO", "TECL", "FAS", "QQQ", "SPY"}
-        _BEAR_LEVERED = {"SQQQ", "SPXS", "SOXS", "SPXU", "TECS", "FAZ", "QID", "SDS"}
-        if getattr(ctx, "spy_vwap_bias", None) == "above":
-            if symbol in _BULL_LEVERED:
-                is_downtrend = False # Never short bull index ETFs when market is bullish
-            if symbol in _BEAR_LEVERED:
-                is_uptrend = False   # Never buy bear index ETFs when market is bullish
-        elif getattr(ctx, "spy_vwap_bias", None) == "below":
-            if symbol in _BULL_LEVERED:
-                is_uptrend = False   # Never buy bull index ETFs when market is bearish
-            if symbol in _BEAR_LEVERED:
-                is_downtrend = False # Never short bear index ETFs when market is bearish
+        # Volume expansion on the trigger is welcome (it confirms the
+        # rejection); only extreme climax volume derisks, and less when
+        # the trigger candle itself is strong.
+        vol_mult = 1.0
+        if vol_z > float(p["max_vol_z"]):
+            excess = vol_z - float(p["max_vol_z"])
+            vol_mult = self._clamp(1.0 / (1.0 + 0.30 * excess), 0.45, 1.0)
 
-        # 2. Intraday Mover Direction Gate:
-        # Never short strong daily runners (> +1.5% or designated gainers)
-        if getattr(ctx, "mover_bias", None) == "gainer" or getattr(ctx, "mover_change_pct", 0.0) >= 1.5 or (vwap is not None and close_px > vwap * 1.01):
-            is_downtrend = False
-        # Never buy strong daily dumps (< -1.5% or designated losers)
-        if getattr(ctx, "mover_bias", None) == "loser" or getattr(ctx, "mover_change_pct", 0.0) <= -1.5 or (vwap is not None and close_px < vwap * 0.99):
-            is_uptrend = False
+        reward_risk = float(p.get("reward_risk", 1.5))
 
-        # 3. Short-Term EMA9 Momentum Alignment:
-        ema9 = float(last_row["ema9"]) if "ema9" in last_row and pd.notna(last_row["ema9"]) else close_px
-        if is_uptrend and (close_px < ema9 and ema9 < ema20):
-            is_uptrend = False # Falling knife: short-term momentum has broken down
-        if is_downtrend and (close_px > ema9 and ema9 > ema20):
-            is_downtrend = False # Short squeeze: short-term momentum has broken up
-        # =============================================================================
+        def _quality(is_long: bool, wick_ratio: float) -> tuple[float, float, list[str]]:
+            """Pullback + trigger quality -> (size mult, confidence delta, notes)."""
+            notes: list[str] = []
+            # Depth: how far into/below the EMA20 zone the pullback dug.
+            if is_long:
+                depth_atr = (ema20 - min(low_px, prev_low)) / atr14 if atr14 > 0 else 0.0
+            else:
+                depth_atr = (max(high_px, prev_high) - ema20) / atr14 if atr14 > 0 else 0.0
+            if depth_atr <= 0.5:
+                depth_mult = 1.0
+            elif depth_atr <= 1.0:
+                depth_mult = 0.85
+            else:
+                depth_mult = self._clamp(1.0 / depth_atr, 0.5, 0.85)
+            # Duration: bars spent on the wrong side of EMA20 recently.
+            # A 2-6 bar digestion is healthy; a 1-bar tag or a >8 bar
+            # slide is not.
+            duration = 0
+            if "ema20" in df.columns:
+                recent = df.tail(12)
+                wrong = (recent["close"] < recent["ema20"]) if is_long \
+                    else (recent["close"] > recent["ema20"])
+                duration = int(wrong.sum())
+            if 2 <= duration <= 6:
+                duration_mult = 1.0
+            elif duration <= 1:
+                duration_mult = 0.85
+            else:
+                duration_mult = self._clamp(1.0 - 0.05 * (duration - 6), 0.6, 0.95)
+            # Volume contraction during the pullback vs the prior stretch.
+            contraction_mult = 1.0
+            if "volume" in df.columns and len(df) >= 20:
+                recent_vol = float(df["volume"].tail(5).mean())
+                prior_vol = float(df["volume"].iloc[-20:-5].mean())
+                if prior_vol > 0:
+                    ratio = recent_vol / prior_vol
+                    if ratio <= 0.8:
+                        contraction_mult = 1.0
+                    elif ratio <= 1.2:
+                        contraction_mult = 0.9
+                    else:
+                        contraction_mult = self._clamp(1.2 / ratio, 0.55, 0.9)
+            pullback_mult = depth_mult * duration_mult * contraction_mult
+            if pullback_mult < 0.99:
+                notes.append(f"pullback{pullback_mult:.2f}")
+            # Trigger quality scored into confidence: candle range in ATR
+            # and where the close sits inside the range.
+            range_atr = candle_range / atr14 if atr14 > 0 else 0.0
+            close_loc = ((close_px - low_px) / candle_range) if is_long \
+                else ((high_px - close_px) / candle_range)
+            trigger_score = (0.5 * self._clamp(range_atr / 0.8, 0.0, 1.0)
+                             + 0.5 * self._clamp(close_loc, 0.0, 1.0))
+            conf_delta = 0.12 * (trigger_score - 0.5)
+            # Strong trigger softens the climax-volume derisk.
+            eff_vol_mult = vol_mult
+            if vol_mult < 1.0 and trigger_score >= 0.7:
+                eff_vol_mult = self._clamp(vol_mult + 0.5 * (1.0 - vol_mult), 0.45, 1.0)
+            if eff_vol_mult < 0.99:
+                notes.append(f"vol{eff_vol_mult:.2f}")
+            return pullback_mult * eff_vol_mult, conf_delta, notes
 
-        # High volume invalidates the "low volume dip" thesis
-        if vol_z > p["max_vol_z"]:
-            return None
+        def _emit(is_long: bool, wick_ratio: float) -> Signal | None:
+            mult, notes = _direction_mult(is_long)
+            q_mult, conf_delta, q_notes = _quality(is_long, wick_ratio)
+            mult *= q_mult
+            notes.extend(q_notes)
+            # RSI outside the cooled band derisks by distance.
+            lo_rsi, hi_rsi = (38.0, 65.0) if is_long else (35.0, 62.0)
+            if rsi14 < lo_rsi or rsi14 > hi_rsi:
+                dist = (lo_rsi - rsi14) if rsi14 < lo_rsi else (rsi14 - hi_rsi)
+                mult *= self._clamp(1.0 - 0.02 * dist, 0.5, 0.95)
+                notes.append("rsi-band")
+            # Wick short of the rejection minimum derisks proportionally.
+            min_wick = float(p["min_wick_ratio"])
+            if wick_ratio < min_wick:
+                mult *= self._clamp(0.55 + 0.45 * wick_ratio / max(min_wick, 1e-9), 0.55, 1.0)
+                notes.append("weak-wick")
+            # Pullback that dug through support/resistance derisks.
+            buf = float(p.get("stop_atr_buffer", 0.75)) * atr14
+            if is_long and low_px < ema50 - buf:
+                mult *= 0.6
+                notes.append("support-breach")
+            if not is_long and high_px > ema50 + buf:
+                mult *= 0.6
+                notes.append("resistance-breach")
+            # Entry-location stretch derisks; unverifiable VWAP fails closed.
+            if vwap is None:
+                return None
+            is_sound, _ = _entry_location_assessment(
+                symbol, close_px, vwap, atr14,
+                OrderSide.BUY if is_long else OrderSide.SELL, max_stretch_atr=3.5)
+            if not is_sound:
+                mult *= 0.4
+                notes.append("stretch")
+            stop = (ema50 - buf) if is_long else (ema50 + buf)
+            risk = abs(close_px - stop)
+            if risk <= 0:
+                return None
+            # Wide stop: inverse derisk (risk-normalized heat) not rejection.
+            max_stop = float(p.get("max_stop_atr", 1.75)) * atr14
+            if risk > max_stop:
+                mult *= self._clamp(max_stop / risk, 0.3, 1.0)
+                notes.append("wide-stop")
+            mult = self._clamp(mult, 0.15, 1.0)
+            confidence = self._clamp(
+                0.55 + 0.15 * min(2.0, er20) + 0.10 * min(1.0, wick_ratio) + conf_delta,
+                0.35, 0.90)
+            # Trail tighter than full R so the runner locks progress sooner.
+            trail = min(float(p.get("trail_risk_frac", 0.75)) * risk,
+                        float(p.get("trail_atr_cap", 0.9)) * atr14)
+            target = close_px + reward_risk * risk if is_long else close_px - reward_risk * risk
+            return Signal(
+                symbol=symbol,
+                action=SignalAction.ENTER_LONG if is_long else SignalAction.ENTER_SHORT,
+                confidence=round(confidence, 4),
+                strategy=self.name,
+                reason=(f"Trend pullback {'long' if is_long else 'short'} "
+                        f"(er20 {er20:.2f}, wick {wick_ratio:.2f}, size x{mult:.2f}"
+                        + (f", {','.join(notes)}" if notes else "") + ")"),
+                price=close_px,
+                stop_loss=round(stop, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(trail, 4),
+                dynamic_size_multiplier=round(mult, 4),
+            )
 
-        reward_risk = p["reward_risk"]
-
-        # Long Setup (uptrend pullback)
+        # Long Setup (uptrend pullback): touch + bullish rejection trigger
+        # is the setup identity; quality gates derisk inside _emit.
         if is_uptrend:
-            # Price dipped into value zone on current or previous bar
             touched_ema = (low_px <= ema20 * 1.001) or (prev_low <= ema20 * 1.001)
-            held_support = low_px >= (ema50 - float(p.get("stop_atr_buffer", 0.75)) * atr14)
-            if touched_ema and held_support:
-                # RSI cooled down in healthy range
-                if 38.0 <= rsi14 <= 65.0:
-                    lower_wick = min(open_px, close_px) - low_px
-                    wick_ratio = lower_wick / candle_range
-                    # Trigger: bullish rejection candle closing back above or at EMA20
-                    if close_px > open_px and close_px >= ema20 and wick_ratio >= p["min_wick_ratio"]:
-                        is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr14, OrderSide.BUY, max_stretch_atr=3.5)
-                        if not is_sound:
-                            return None
-                        confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
-                        stop = ema50 - float(p.get("stop_atr_buffer", 0.75)) * atr14
-                        if close_px - stop > float(p.get("max_stop_atr", 1.75)) * atr14:
-                            return None  # geometry: stop too wide for sane R:R/heat
-                        return Signal(
-                            symbol=symbol,
-                            action=SignalAction.ENTER_LONG,
-                            confidence=round(confidence, 4),
-                            strategy=self.name,
-                            reason=f"Trend pullback long (er20 {er20:.2f}, wick {wick_ratio:.2f})",
-                            price=close_px,
-                            stop_loss=round(stop, 4),
-                            scale_out_target=round(close_px + (close_px - stop) * reward_risk, 4),
-                            trail_stop_dist=round(close_px - stop, 4),
-                        )
+            if touched_ema and close_px > open_px and close_px >= ema20:
+                lower_wick = min(open_px, close_px) - low_px
+                return _emit(True, lower_wick / candle_range)
 
         # Short Setup (downtrend pullback)
         elif is_downtrend:
-            # Price popped into value zone on current or previous bar
             touched_ema = (high_px >= ema20 * 0.999) or (prev_high >= ema20 * 0.999)
-            held_resistance = high_px <= (ema50 + float(p.get("stop_atr_buffer", 0.75)) * atr14)
-            if touched_ema and held_resistance:
-                # RSI cooled down in healthy short range
-                if 35.0 <= rsi14 <= 62.0:
-                    upper_wick = high_px - max(open_px, close_px)
-                    wick_ratio = upper_wick / candle_range
-                    # Trigger: bearish rejection candle closing back below or at EMA20
-                    if close_px < open_px and close_px <= ema20 and wick_ratio >= p["min_wick_ratio"]:
-                        is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr14, OrderSide.SELL, max_stretch_atr=3.5)
-                        if not is_sound:
-                            return None
-                        confidence = min(0.90, 0.55 + (0.15 * min(2.0, er20)) + (0.10 * min(1.0, wick_ratio)))
-                        stop = ema50 + float(p.get("stop_atr_buffer", 0.75)) * atr14
-                        if stop - close_px > float(p.get("max_stop_atr", 1.75)) * atr14:
-                            return None  # geometry: stop too wide for sane R:R/heat
-                        return Signal(
-                            symbol=symbol,
-                            action=SignalAction.ENTER_SHORT,
-                            confidence=round(confidence, 4),
-                            strategy=self.name,
-                            reason=f"Trend pullback short (er20 {er20:.2f}, wick {wick_ratio:.2f})",
-                            price=close_px,
-                            stop_loss=round(stop, 4),
-                            scale_out_target=round(close_px - (stop - close_px) * reward_risk, 4),
-                            trail_stop_dist=round(stop - close_px, 4),
-                        )
+            if touched_ema and close_px < open_px and close_px <= ema20:
+                upper_wick = high_px - max(open_px, close_px)
+                return _emit(False, upper_wick / candle_range)
 
         return None
-        # =============================================================================
-        # =============================================================================

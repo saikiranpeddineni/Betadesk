@@ -304,36 +304,34 @@ def test_news_breakout_pmh_guard_and_expansion():
     from app.strategies.news_breakout import NewsBreakout
     from app.strategies.events import EventType
 
+    # Research spec: catalyst floors mirror the SHOCK classifier
+    # (|gap| > 3.0 and vol_z > 3.0), so the old 2.0/1.5 defaults are gone.
+    assert NewsBreakout.default_params["min_gap_pct"] == 3.0
+    assert NewsBreakout.default_params["min_vol_z"] == 3.0
+
     strat = NewsBreakout({"reward_risk": 2.0, "start_time": "09:30"})
     idx = pd.date_range("2026-10-07 09:30", periods=20, freq="1min", tz=ET).tz_convert(UTC)
     df = pd.DataFrame(
         {
             "open": [100.0] * 20,
-            "high": [108.0] * 20,
+            "high": [106.0] * 20,
             "low": [99.5] * 20,
-            "close": [107.5] * 20,
-            # =============================================================================
-            # [MODIFIED 2026-10-14]: Align Mock VWAP with P1-16 3.5 ATR Uniform Stretch Cap
-            # ORIGINAL INTENT: vwap was [102.0], creating 5.5 ATR stretch from 107.5 close.
-            # REASON FOR CHANGE: P1-16 sets uniform 3.5 ATR stretch cap. Siting VWAP at PMH (105.0)
-            # gives 2.5 ATR stretch (<3.5 ATR), testing PMH breakout expansion properly.
-            # SAFE ROLLBACK: Previous line preserved below as comment.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # "vwap": [102.0] * 20,
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
-            "vwap": [105.0] * 20,
-            # =============================================================================
+            # Prior closes sit below PMH (105.0); only the last bar clears
+            # it, by 0.5 ATR -- a recent, proximate clear, which is the
+            # only kind that still earns the PMH boost. (The old fixture
+            # sat 2.5 ATR above PMH on every bar: a stale, far clear.)
+            "close": [104.8] * 19 + [105.5],
+            # VWAP 2.5 ATR below the close: inside the 3.5 ATR stretch cap.
+            "vwap": [103.0] * 20,
             "atr14": [1.0] * 20,
         },
         index=idx,
     )
 
     facts = MagicMock()
-    facts.volume_z = 2.5
-    facts.distance_from_open_pct = 7.5
-    facts.gap_pct = 5.0
+    facts.volume_z = 3.5  # above the new 3.0 SHOCK-mirroring floor
+    facts.distance_from_open_pct = 5.5
+    facts.gap_pct = 5.0  # above the new 3.0 gap floor
     facts.is_accepted = True
 
     sctx = StrategyContext(
@@ -341,7 +339,7 @@ def test_news_breakout_pmh_guard_and_expansion():
         equity=100000.0,
         regime=MagicMock(),
         now=idx[-1].to_pydatetime(),
-        pm_high=105.0,  # close is 107.5 > PMH 105.0
+        pm_high=105.0,  # close 105.5 freshly cleared PMH 105.0
         pm_low=98.0,
         pm_volume=80000.0,
         event_type=EventType.SHOCK,
@@ -352,9 +350,26 @@ def test_news_breakout_pmh_guard_and_expansion():
     assert sig is not None
     assert sig.action == SignalAction.ENTER_LONG
     assert "cleared PMH" in sig.reason
+    assert sig.confidence == pytest.approx(0.90)
     # Target should be expanded to 3.25R
     expected_risk = 1.25 * 1.0  # atr_stop_mult is 1.25
-    assert sig.scale_out_target == pytest.approx(107.5 + 3.25 * expected_risk, 0.01)
+    assert sig.scale_out_target == pytest.approx(105.5 + 3.25 * expected_risk, 0.01)
+
+    # Stale clear: price was already above PMH on every prior bar, so
+    # there is no fresh breakout fuel -- the trade still fires, but at
+    # the base 2.0R / 0.85 confidence with no PMH tag or expansion.
+    df_stale = df.copy()
+    df_stale["close"] = [105.5] * 20
+    sig_stale = strat.on_bar(sctx, "MDB", df_stale)
+    assert sig_stale is not None
+    assert sig_stale.action == SignalAction.ENTER_LONG
+    assert "cleared PMH" not in sig_stale.reason
+    assert sig_stale.confidence == pytest.approx(0.85)
+    assert sig_stale.scale_out_target == pytest.approx(105.5 + 2.0 * expected_risk, 0.01)
+
+    # Sub-SHOCK volume no longer qualifies as a catalyst at all.
+    facts.volume_z = 2.5
+    assert strat.on_bar(sctx, "MDB", df) is None
 
 
 def test_risk_manager_ai_size_multiplier():

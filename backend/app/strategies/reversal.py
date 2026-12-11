@@ -14,8 +14,11 @@ import pandas as pd
 
 from app.core.domain import OrderSide, Regime, Signal, SignalAction
 from app.strategies.base import Strategy, StrategyContext, register
-from app.strategies.entry_intelligence import _entry_location_assessment
-from app.strategies.events import EventType
+from app.strategies.entry_intelligence import (
+    _entry_location_assessment,
+    _fade_stretch_multiplier,
+)
+from app.strategies.events import EventType, rth_session_bars
 
 ET = ZoneInfo("America/New_York")
 
@@ -219,10 +222,15 @@ class VwapReversion(Strategy):
             if (symbol, today) not in self._scaled_out:
                 hit_vwap = (ctx.position.qty > 0 and close >= vwap) or (ctx.position.qty < 0 and close <= vwap)
                 if hit_vwap:
-                    atr = float(last.get("atr14", close * 0.01))
-                    risk = abs(ctx.position.avg_entry_price - ctx.position.stop_loss) if ctx.position.stop_loss else atr
+                    # VWAP is the thesis target: bank half on contact.
+                    # The old max(0.8R, 1.0 ATR) gain gate meant most
+                    # reversions (entry ~1.5-2 ATR out, stop ~1 ATR)
+                    # never banked at VWAP and gave the move back
+                    # waiting for a gain the geometry rarely offered.
+                    # Only require the scale-out to actually be in
+                    # profit (entry could sit past VWAP after slippage).
                     cur_gain = (close - ctx.position.avg_entry_price) if ctx.position.qty > 0 else (ctx.position.avg_entry_price - close)
-                    if cur_gain >= max(0.8 * risk, 1.0 * atr):
+                    if cur_gain > 0:
                         self._scaled_out.add((symbol, today))
                         return Signal(
                             symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
@@ -281,8 +289,21 @@ class VwapReversion(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if ctx.regime != Regime.RANGE:
-            return None
+        # No regime ban: RANGE is the sweet spot (full size); trend /
+        # volatile fades still participate at a floored derisk via
+        # dynamic_size_multiplier (regime_weights already haircut the
+        # pipeline composite score on top of this). DB: longs +$1,358
+        # (PF 2.13) vs shorts -$691 -- direction derisk applied below.
+        if ctx.regime == Regime.RANGE:
+            regime_mult = 1.0
+        elif ctx.regime == Regime.VOLATILE:
+            # skip_volatile_regime=True now means "derisk hardest in
+            # volatile tape", not "skip": 0.35x vs 0.50x when disabled.
+            regime_mult = 0.35 if self.params.get("skip_volatile_regime", True) else 0.50
+        elif ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+            regime_mult = 0.40
+        else:  # unknown/future regime: participate, half size
+            regime_mult = 0.50
         # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-16]: Enforce start_time (minimum 09:50 ET floor) in VwapReversion
@@ -353,30 +374,42 @@ class VwapReversion(Strategy):
         # [NEW CODE]:
         if abs(close - vwap) < self.params.get("min_target_atr", 1.5) * atr:
             return None
-        # Dead params rewired: skip_volatile_regime / max_entry_vol_z were
-        # defined but never enforced (the checks were commented out).
-        # Volatile regime derisks in the pipeline (was a hard skip).
+        # Context quality derisks (no vetoes): volume climax, a stacked
+        # EMA trend against the fade, and a steeply sliding VWAP each
+        # shrink size multiplicatively instead of banning the trade --
+        # in a trend regime these are exactly the conditions present,
+        # so hard-blocking on them would re-create the old RANGE-only
+        # ban through the back door.
+        quality_mult = 1.0
         _vol_z = float(last.get("vol_z", 0.0) or 0.0)
         _max_vol_z = self.params.get("max_entry_vol_z")
-        if _max_vol_z is not None and _vol_z > float(_max_vol_z):
-            return None
-        # Stacked EMA Trend Filter (AlphaBot Parity): Avoid buying into bearish stacks or shorting into bullish stacks
-        ema9 = float(last.get("ema9", 0.0))
-        ema20 = float(last.get("ema20", 0.0))
-        ema50 = float(last.get("ema50", 0.0))
+        if _max_vol_z is not None and math.isfinite(_vol_z) and _vol_z > float(_max_vol_z):
+            quality_mult *= 0.50  # volume climax = falling blade: half size
+        # Stacked EMA trend against the fade (AlphaBot parity, derisked).
+        ema9 = float(last.get("ema9", 0.0) or 0.0)
+        ema20 = float(last.get("ema20", 0.0) or 0.0)
+        ema50 = float(last.get("ema50", 0.0) or 0.0)
         if ema9 > 0 and ema20 > 0 and ema50 > 0:
             if dist_vwap < 0 and ema9 < ema20 < ema50:
-                return None  # Bearish stack: do not catch falling knife
+                quality_mult *= 0.60  # bearish stack: knife-catch, smaller
             if dist_vwap > 0 and ema9 > ema20 > ema50:
-                return None  # Bullish stack: do not short runaway train
+                quality_mult *= 0.60  # bullish stack: runaway train, smaller
 
-        # VWAP 30-bar Slope Drift Filter (AlphaBot Parity): Avoid fading when VWAP itself is rapidly sliding
-        if len(df) >= 30 and vwap > 0:
-            vwap_change_pct = (vwap - float(df["vwap"].iloc[-30])) / vwap * 100.0
-            if dist_vwap < 0 and vwap_change_pct < -0.15:
-                return None  # VWAP sloping steeply downward: trend distribution
-            if dist_vwap > 0 and vwap_change_pct > 0.15:
-                return None  # VWAP sloping steeply upward: trend accumulation
+        # VWAP slope drift, session-scoped to today's RTH bars only.
+        # VWAP resets each session, so the old df.iloc[-30] lookback
+        # compared today's VWAP against yesterday's / premarket VWAP
+        # early in the session and manufactured a fake "steep slope".
+        if vwap > 0 and "vwap" in df.columns:
+            _today_rth, _ = rth_session_bars(df)
+            if len(_today_rth) >= 10:
+                _lookback = min(30, len(_today_rth) - 1)
+                _vwap_then = float(_today_rth["vwap"].iloc[-1 - _lookback])
+                if math.isfinite(_vwap_then) and _vwap_then > 0:
+                    vwap_change_pct = (vwap - _vwap_then) / vwap * 100.0
+                    if dist_vwap < 0 and vwap_change_pct < -0.15:
+                        quality_mult *= 0.60  # VWAP sliding down: distribution
+                    if dist_vwap > 0 and vwap_change_pct > 0.15:
+                        quality_mult *= 0.60  # VWAP sliding up: accumulation
         # =============================================================================
 
         # =============================================================================
@@ -394,7 +427,62 @@ class VwapReversion(Strategy):
         #     ...
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        confidence = 0.80
+        # Graded confidence (was flat 0.80 for every fade): stretch in
+        # the 1.5-3 ATR reversion zone raises it, stretch beyond 3 ATR
+        # (possible dislocation, not reversion) lowers it, RANGE raises
+        # it, trend/volatile lower it, shorts score below longs (DB:
+        # long +$1,358 PF 2.13 vs short -$691), and the vwap_std
+        # z-distance refines it when the band is available -- a 2-sigma
+        # displacement is a stronger reversion candidate than the same
+        # ATR stretch inside a wide, noisy VWAP band.
+        stretch_atr = abs(close - vwap) / atr
+        _conf = 0.62
+        _conf += 0.08 * min(max(stretch_atr - 1.5, 0.0), 1.5)
+        if stretch_atr > 3.0:
+            _conf -= 0.04 * min(stretch_atr - 3.0, 2.5)
+        if ctx.regime == Regime.RANGE:
+            _conf += 0.08
+        elif ctx.regime == Regime.VOLATILE:
+            _conf -= 0.10
+        elif ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+            _conf -= 0.08
+        vwap_z = None
+        _vwap_std = last.get("vwap_std") if hasattr(last, "get") else None
+        try:
+            _vwap_std = float(_vwap_std) if _vwap_std is not None else None
+        except (TypeError, ValueError):
+            _vwap_std = None
+        if _vwap_std is not None and math.isfinite(_vwap_std) and _vwap_std > 0:
+            vwap_z = abs(close - vwap) / _vwap_std
+            _conf += max(-0.04, min(0.06, 0.02 * (vwap_z - 1.0)))
+        _z_txt = f", vwap_z {vwap_z:.1f}" if vwap_z is not None else ""
+
+        def _fade_signal(action, side, direction_mult, conf_adj, reason, stop):
+            # Fade-aware location: stretch on the fade side derisks
+            # beyond ~3 ATR instead of the old breakout check, which
+            # measured extension in the trade direction and therefore
+            # never fired for a fade at any stretch.
+            is_sound, _ = _entry_location_assessment(
+                symbol, close, vwap, atr, side, max_stretch_atr=3.5, fade=True)
+            if not is_sound:
+                return None  # only missing/non-finite inputs fail closed
+            fade_mult = _fade_stretch_multiplier(close, vwap, atr, side)
+            size_mult = max(0.30, min(1.0, regime_mult * quality_mult
+                                      * fade_mult * direction_mult))
+            return Signal(
+                symbol=symbol,
+                action=action,
+                confidence=round(max(0.45, min(0.88, _conf + conf_adj)), 4),
+                strategy=self.name,
+                reason=(f"{reason}{_z_txt}, stretch {stretch_atr:.1f} ATR, "
+                        f"regime {ctx.regime.value if hasattr(ctx.regime, 'value') else ctx.regime}, "
+                        f"size x{size_mult:.2f}"),
+                price=close,
+                stop_loss=round(stop, 4),
+                take_profit=round(vwap, 4),
+                dynamic_size_multiplier=round(size_mult, 4),
+            )
+
         is_green = close > open_px
         is_red = close < open_px
         lower_wick = min(open_px, close) - low_px
@@ -407,9 +495,6 @@ class VwapReversion(Strategy):
 
         # Long Entry: Downside displacement + exhaustion + reclaiming local level + lower wick rejection
         if dist_vwap < 0 and is_green and lower_wick_ratio >= 0.15 and stabilized_long:
-            is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
-            if not is_sound:
-                return None
             # =============================================================================
             # [MODIFIED 2026-10-15]: Enforce Minimum 0.45% Stop Cushion in VWAP Reversal Long
             # ORIGINAL INTENT: Used close - atr_stop_mult * atr, producing 0.13%-0.24% stops on 1m bars.
@@ -428,23 +513,14 @@ class VwapReversion(Strategy):
                 return None
             stop_51c = close - stop_dist_long
             # =============================================================================
-            return Signal(
-                symbol=symbol,
-                action=SignalAction.ENTER_LONG,
-                confidence=confidence,
-                strategy=self.name,
-                reason=f"Abnormal Downside Reversal Event ({dist_vwap:.1f}% below VWAP, wick {lower_wick_ratio:.2f})",
-                price=close,
-                stop_loss=round(stop_51c, 4),
-                take_profit=round(vwap, 4),
-            )
+            return _fade_signal(
+                SignalAction.ENTER_LONG, OrderSide.BUY, 1.0, 0.0,
+                f"Abnormal Downside Reversal Event ({dist_vwap:.1f}% below VWAP, wick {lower_wick_ratio:.2f})",
+                stop_51c)
 
         # Short Entry: Upside displacement + exhaustion + losing local level + upper wick rejection
         if (dist_vwap > 0 and is_red and upper_wick_ratio >= 0.15 and stabilized_short
                 and abs(close - vwap) >= self.params.get("short_min_target_atr", 2.0) * atr):
-            is_sound, _ = _entry_location_assessment(symbol, close, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
-            if not is_sound:
-                return None
             # =============================================================================
             # [MODIFIED 2026-10-15]: Enforce Minimum 0.45% Stop Cushion in VWAP Reversal Short
             # ORIGINAL INTENT: Used close + atr_stop_mult * atr, producing 0.13%-0.24% stops on 1m bars.
@@ -461,16 +537,12 @@ class VwapReversion(Strategy):
                 return None
             stop_short_51c = close + stop_dist_short
             # =============================================================================
-            return Signal(
-                symbol=symbol,
-                action=SignalAction.ENTER_SHORT,
-                confidence=confidence,
-                strategy=self.name,
-                reason=f"Abnormal Upside Reversal Event ({dist_vwap:.1f}% above VWAP, wick {upper_wick_ratio:.2f})",
-                price=close,
-                stop_loss=round(stop_short_51c, 4),
-                take_profit=round(vwap, 4),
-            )
+            # Short base derisk 0.60x (DB shorts -$691 vs longs +$1,358)
+            # on top of regime/quality/fade derisks, floored at 0.30.
+            return _fade_signal(
+                SignalAction.ENTER_SHORT, OrderSide.SELL, 0.60, -0.06,
+                f"Abnormal Upside Reversal Event ({dist_vwap:.1f}% above VWAP, wick {upper_wick_ratio:.2f})",
+                stop_short_51c)
         # =============================================================================
 
 

@@ -139,8 +139,15 @@ def _news_frame():
 
 def test_news_breakout_session_levels_from_rth():
     strat = NewsBreakout()
+    # Research spec: catalyst volume floor is vol_z >= 3.0 (was 2.0).
+    assert NewsBreakout.default_params["min_vol_z"] == 3.0
+    assert strat.on_bar(ctx(regime=Regime.TREND_UP, event_type=EventType.SHOCK,
+                            facts=facts(volume_z=2.0),
+                            now=datetime(2026, 1, 6, 10, 0, tzinfo=ET)),
+                        "TEST", _news_frame()) is None
     sig = strat.on_bar(ctx(regime=Regime.TREND_UP, event_type=EventType.SHOCK,
-                           facts=facts(), now=datetime(2026, 1, 6, 10, 0, tzinfo=ET)),
+                           facts=facts(volume_z=3.0),
+                           now=datetime(2026, 1, 6, 10, 0, tzinfo=ET)),
                        "TEST", _news_frame())
     # Premarket open 120 / high 130 would block close>=open and the breakout
     # test; RTH open 102.5 / high 103.2 allow it.
@@ -246,20 +253,30 @@ def test_bb_traded_defined_and_marked_on_approval():
 
 
 def test_bb_confirmation_peeked_not_consumed_by_rejecting_gate():
-    # use_trend_filter=False: volatile skip must still apply (was nested),
-    # and it must not burn the confirmation for the next bar.
-    strat = BollingerBandSqueeze(params={"width_percentile_threshold": 0.95,
-                                         "use_trend_filter": False})
+    # use_trend_filter=False: VOLATILE no longer vetoes (derisk spec) -- it
+    # emits at 0.5x the calm size, and the confirmation is consumed on
+    # signal return so it cannot re-emit on later bars.
+    params = {"width_percentile_threshold": 0.95, "use_trend_filter": False}
     df = _squeeze_seq(extra=1)
     breakout, confirm, nxt = df.iloc[:128], df.iloc[:129], df.iloc[:130]
     def now(d):
         return d.index[-1].to_pydatetime()
+    # Calm replay of the same sequence for the underisked baseline.
+    calm = BollingerBandSqueeze(params=params)
+    assert calm.on_bar(ctx(now=now(breakout)), "TEST", breakout) is None
+    sig_calm = calm.on_bar(ctx(now=now(confirm)), "TEST", confirm)
+    assert sig_calm is not None and sig_calm.action == SignalAction.ENTER_LONG
+
+    strat = BollingerBandSqueeze(params=params)
     assert strat.on_bar(ctx(now=now(breakout)), "TEST", breakout) is None
-    assert strat.on_bar(ctx(regime=Regime.VOLATILE, now=now(confirm)), "TEST", confirm) is None
-    sig = strat.on_bar(ctx(now=now(nxt)), "TEST", nxt)
+    sig = strat.on_bar(ctx(regime=Regime.VOLATILE, now=now(confirm)), "TEST", confirm)
     assert sig is not None and sig.action == SignalAction.ENTER_LONG
-    # consumed on signal return: same bar again does not re-emit
+    assert sig.dynamic_size_multiplier == pytest.approx(
+        0.5 * sig_calm.dynamic_size_multiplier)
+    # consumed on signal return: neither the next bar nor a replay re-emits
     assert strat.on_bar(ctx(now=now(nxt)), "TEST", nxt) is None
+    assert strat.on_bar(ctx(regime=Regime.VOLATILE, now=now(confirm)),
+                        "TEST", confirm) is None
 
 
 # ---------------------------------------------------------------------------
@@ -517,8 +534,10 @@ def _rsi_frame(ema50_rising=True, close=100.0, rsi2=3.0, atr=0.05):
 def test_rsi_ema_slope_and_min_stop_pct_wired():
     sig = Rsi2Reversion().on_bar(ctx(), "TEST", _rsi_frame())
     assert sig is not None and sig.action == SignalAction.ENTER_LONG
-    # min_stop_pct floor: 0.6% of 100 = 0.60 > atr_stop_mult*atr = 0.20
-    assert sig.stop_loss == pytest.approx(100.0 - 0.60)
+    # min_stop_pct floor (research spec 0.35%): 0.35% of 100 = 0.35 >
+    # atr_stop_mult*atr = 1.25*0.05 = 0.0625, so the floor binds.
+    assert Rsi2Reversion.default_params["min_stop_pct"] == 0.0035
+    assert sig.stop_loss == pytest.approx(100.0 - 0.35)
     # falling EMA50 over ema_slope_lookback: no dip-buy
     assert Rsi2Reversion().on_bar(ctx(), "TEST", _rsi_frame(ema50_rising=False)) is None
 
@@ -528,13 +547,20 @@ def test_rsi_profit_gate_measured_vs_actual_stop():
     pos = Position(symbol="TEST", qty=10, avg_entry_price=100.0, market_price=103.0,
                    strategy="rsi2_reversion", stop_loss=99.9, initial_risk=2.0,
                    opened_at=datetime(2026, 1, 6, 10, 0, tzinfo=ET))
-    # +3.0 profit = 1.5R of the 2.0 initial risk < rsi2_profit_r 1.75: hold.
-    # (Old gate used 1.75*atr; ratcheted stop distance 0.1 would also pass.)
-    df = _rsi_frame(close=103.0, rsi2=90.0, atr=1.0)
+    # Profit gate is rsi2_profit_r 0.5R of the 2.0 initial risk (= +1.0),
+    # measured vs initial risk -- not the ratcheted 0.1 stop distance and
+    # not atr. +0.9 = 0.45R: hold.
+    assert Rsi2Reversion.default_params["rsi2_profit_r"] == 0.5
+    df = _rsi_frame(close=100.9, rsi2=90.0, atr=1.0)
     assert strat.on_bar(ctx(position=pos), "TEST", df) is None
-    df2 = _rsi_frame(close=103.6, rsi2=90.0, atr=1.0)
+    # +3.0 = 1.5R clears 0.5R: scale out half (default on), then the next
+    # trigger full-exits rather than micro-slicing again.
+    df2 = _rsi_frame(close=103.0, rsi2=90.0, atr=1.0)
     sig = strat.on_bar(ctx(position=pos), "TEST", df2)
-    assert sig is not None and sig.action == SignalAction.EXIT
+    assert sig is not None and sig.action == SignalAction.SCALE_OUT_HALF
+    df3 = _rsi_frame(close=103.6, rsi2=90.0, atr=1.0)
+    sig2 = strat.on_bar(ctx(position=pos), "TEST", df3)
+    assert sig2 is not None and sig2.action == SignalAction.EXIT
 
 
 def test_orb_hidden_params_promoted_and_max_ext_zero_unnested():
@@ -642,9 +668,16 @@ def test_momentum_entry_delay_separate_from_incubation():
     sig = MomentumCross(params={"incubation_minutes": 15.0,
                                 "entry_delay_minutes": 0.0}).on_bar(c(), "TEST", _momentum_frame())
     assert sig is not None and sig.action == SignalAction.ENTER_LONG
-    # unset entry delay inherits incubation (preset behaviour preserved)
+    # Entry delay has its own explicit default (15m) and never inherits
+    # incubation: zeroing the post-entry shield does not open entries at
+    # 09:35 (5m after the open).
+    assert MomentumCross.default_params["entry_delay_minutes"] == 15.0
     assert MomentumCross(params={"incubation_minutes": 15.0}).on_bar(
         c(), "TEST", _momentum_frame()) is None
-    # incubation 0 no longer becomes 15 via `or 15`
-    sig2 = MomentumCross(params={"incubation_minutes": 0.0}).on_bar(c(), "TEST", _momentum_frame())
-    assert sig2 is not None
+    assert MomentumCross(params={"incubation_minutes": 0.0}).on_bar(
+        c(), "TEST", _momentum_frame()) is None
+    # Both explicitly zero: entry allowed at 09:35.
+    sig2 = MomentumCross(params={"incubation_minutes": 0.0,
+                                 "entry_delay_minutes": 0.0}).on_bar(
+        c(), "TEST", _momentum_frame())
+    assert sig2 is not None and sig2.action == SignalAction.ENTER_LONG

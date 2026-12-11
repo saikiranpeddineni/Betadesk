@@ -151,12 +151,15 @@ def test_momentum_runner_ignores_routine_ema_crosses():
     vwap = 100.0
     atr = 1.0
 
-    # Non-runner: Exits on EMA cross down
+    # Non-runner, symmetric fade: an EMA cross down while VWAP support is
+    # intact (close 101.0 >= VWAP - 0.25 ATR) is a routine consolidation
+    # for winner and loser alike -- the old guard cut the winner in this
+    # exact state while riding the loser (disposition asymmetry).
     pos_non_runner = Position(
         symbol="NVDA",
         qty=100,
         initial_qty=100,
-        avg_entry_price=100.5,
+        avg_entry_price=100.5,  # winning
         market_price=101.0,
         strategy="momentum",
     )
@@ -169,9 +172,30 @@ def test_momentum_runner_ignores_routine_ema_crosses():
     df_cross.loc[df_cross.index[-1], "ema9"] = 100.8
     df_cross.loc[df_cross.index[-1], "ema20"] = 101.0
 
-    sig_non_runner = strat.on_bar(ctx_non_runner, "NVDA", df_cross)
+    assert strat.on_bar(ctx_non_runner, "NVDA", df_cross) is None, \
+        "Winning non-runner above VWAP must not be truncated on a routine EMA cross"
+    pos_underwater = Position(
+        symbol="NVDA",
+        qty=100,
+        initial_qty=100,
+        avg_entry_price=101.5,  # underwater, identical VWAP state
+        market_price=101.0,
+        strategy="momentum",
+    )
+    ctx_underwater = StrategyContext(position=pos_underwater, equity=100_000.0, regime=None, now=NOW)
+    assert strat.on_bar(ctx_underwater, "NVDA", df_cross) is None, \
+        "Fade exit must depend on VWAP state only, never on P&L sign"
+
+    # Non-runner: EMA cross down AND VWAP lost by > 0.25 ATR
+    # (close 99.5 < 100.0 - 0.25) -> momentum has actually faded -> EXIT.
+    df_lost_vwap = _make_bars(n=80, closes=[101.0] * 79 + [99.5], vwap_val=vwap, atr_val=atr)
+    df_lost_vwap.loc[df_lost_vwap.index[-2], "ema9"] = 101.5
+    df_lost_vwap.loc[df_lost_vwap.index[-2], "ema20"] = 101.2
+    df_lost_vwap.loc[df_lost_vwap.index[-1], "ema9"] = 100.8
+    df_lost_vwap.loc[df_lost_vwap.index[-1], "ema20"] = 101.0
+    sig_non_runner = strat.on_bar(ctx_non_runner, "NVDA", df_lost_vwap)
     assert sig_non_runner is not None and sig_non_runner.action == SignalAction.EXIT
-    assert "EMA9 crossed back below EMA20" in sig_non_runner.reason
+    assert "EMA9 crossed back below EMA20 and lost VWAP" in sig_non_runner.reason
 
     # Runner: Must IGNORE EMA cross down while above VWAP
     pos_runner = Position(

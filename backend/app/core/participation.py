@@ -43,49 +43,84 @@ STARVATION_SESSIONS = 3           # enabled + no trades for N sessions = warn
 MIN_REWARD_RISK: dict[str, float] = {
     "orb": 1.5, "news_breakout": 1.5, "momentum": 1.5,
     "vwap_reversion": 1.4, "gap_and_go": 1.5, "bear_momentum": 1.5,
-    "bb_squeeze": 1.8, "rsi2_reversion": 1.8, "trend_pullback": 1.8,
-    "relative_strength": 1.8,
+    # Mean-reversion / scale-out-first designs (docs/STRATEGY-RESEARCH.md):
+    # nominal R:R is lower by design; expectancy after costs is the bar,
+    # so the geometry floor must not force fabricated far targets.
+    "bb_squeeze": 1.4, "rsi2_reversion": 1.4, "trend_pullback": 1.4,
+    "relative_strength": 1.5,
 }
 
 # Per-strategy tunable parameter registry for the self-tuning loop:
 # {strategy: {param: (min, max, step)}}. Bounds are deliberately sane --
 # tuning may move a strategy within its profitable neighbourhood, not
 # into degenerate geometry (e.g. reward_risk below the geometry floor).
+# Every key below must exist in that strategy's default_params, otherwise
+# base._apply_param_overrides silently drops it and shadow tuning is a
+# no-op (verified by test_tunable_params_exist_in_default_params).
 _COMMON = {
-    "reward_risk": (1.8, 4.0, 0.25),
+    "reward_risk": (1.0, 4.0, 0.25),
     "atr_stop_mult": (0.75, 2.5, 0.25),
     "vol_z_min": (0.0, 3.0, 0.25),
 }
 TUNABLE_PARAMS: dict[str, dict[str, tuple[float, float, float]]] = {
-    "orb": {**_COMMON, "min_vol_z": (0.5, 3.0, 0.25),
+    "orb": {"reward_risk": (1.0, 4.0, 0.25),
+            "atr_stop_mult": (0.75, 2.5, 0.25),
+            "min_vol_z": (0.5, 3.0, 0.25),
+            "short_volume_z_min": (0.0, 2.0, 0.25),
+            "long_base_size_multiplier": (0.3, 1.0, 0.05),
             "long_min_rs_score": (0.3, 0.8, 0.05),
             "institutional_vol_z": (1.0, 4.0, 0.5),
-            "max_ext_vwap_atr_long": (1.0, 3.5, 0.25)},
-    "news_breakout": {**_COMMON, "max_stretch_atr": (1.0, 4.0, 0.25)},
+            "max_ext_vwap_atr_long": (1.0, 3.5, 0.25),
+            "chop_reward_risk": (0.5, 1.5, 0.25)},
+    "news_breakout": {"reward_risk": (1.0, 4.0, 0.25),
+                      "atr_stop_mult": (0.75, 2.5, 0.25),
+                      "min_gap_pct": (2.0, 6.0, 0.5),
+                      "min_vol_z": (1.5, 5.0, 0.5),
+                      "short_size_multiplier": (0.3, 1.0, 0.1),
+                      "short_scale_out_rr": (0.75, 2.5, 0.25),
+                      "max_stretch_atr": (1.0, 4.0, 0.25)},
     "momentum": {**_COMMON, "rsi_min": (40.0, 65.0, 2.5),
-                 "rsi_max": (65.0, 90.0, 2.5)},
+                 "rsi_max": (65.0, 90.0, 2.5),
+                 "short_rsi_floor": (25.0, 45.0, 2.5),
+                 "entry_delay_minutes": (5.0, 30.0, 5.0)},
     "vwap_reversion": {"atr_stop_mult": (0.5, 1.5, 0.25),
                        "min_target_atr": (1.0, 3.0, 0.25),
                        "short_min_target_atr": (1.25, 3.5, 0.25),
                        "max_entry_vol_z": (2.0, 8.0, 0.5)},
-    "gap_and_go": {**_COMMON, "min_gap_pct": (1.0, 6.0, 0.5),
+    "gap_and_go": {"reward_risk": (1.0, 4.0, 0.25),
+                   "stop_atr_mult": (0.75, 2.5, 0.25),
+                   "vol_z_min": (0.0, 3.0, 0.25),
+                   "min_gap_pct": (1.0, 6.0, 0.5),
+                   "large_gap_derisk_pct": (4.0, 10.0, 1.0),
+                   "time_decay_floor": (0.2, 0.6, 0.1),
                    "max_ext_vwap_atr": (1.0, 4.0, 0.25)},
     "bear_momentum": {**_COMMON, "rsi_min": (35.0, 60.0, 2.5),
                       "rsi_max": (60.0, 85.0, 2.5)},
     "bb_squeeze": {**_COMMON, "width_percentile_threshold": (0.05, 0.4, 0.05),
                    "short_vol_z_min": (0.5, 3.0, 0.25),
+                   "short_base_derisk": (0.25, 0.8, 0.05),
+                   "short_reward_risk": (0.75, 2.0, 0.25),
+                   "min_profit_pct": (0.0, 0.02, 0.005),
                    "max_ext_vwap_atr": (1.0, 3.5, 0.25)},
-    "rsi2_reversion": {**_COMMON, "rsi2_entry": (2.0, 15.0, 1.0),
+    "rsi2_reversion": {"reward_risk": (0.75, 2.5, 0.25),
+                       "atr_stop_mult": (0.75, 2.0, 0.25),
+                       "rsi2_entry": (2.0, 15.0, 1.0),
                        "rsi2_exit": (60.0, 95.0, 5.0),
-                       "rsi2_profit_r": (1.0, 3.0, 0.25)},
-    "trend_pullback": {"reward_risk": (1.8, 4.0, 0.25),
+                       "rsi2_profit_r": (0.0, 1.5, 0.25),
+                       "min_stop_pct": (0.002, 0.008, 0.001),
+                       "short_size_multiplier": (0.25, 0.8, 0.05)},
+    "trend_pullback": {"reward_risk": (1.0, 3.0, 0.25),
                        "min_er20": (0.15, 0.6, 0.05),
                        "max_vol_z": (0.5, 3.0, 0.25),
                        "min_wick_ratio": (0.05, 0.5, 0.05),
                        "max_stop_atr": (1.0, 3.0, 0.25)},
     "relative_strength": {**_COMMON, "long_rs_min": (0.6, 0.95, 0.05),
                           "short_rs_max": (0.05, 0.4, 0.05),
-                          "long_vol_z_min": (0.5, 3.0, 0.25)},
+                          "long_vol_z_min": (0.5, 3.0, 0.25),
+                          "short_vol_z_min": (0.5, 3.0, 0.25),
+                          "long_atr_stop_mult": (0.75, 2.0, 0.25),
+                          "short_atr_stop_mult": (0.75, 2.5, 0.25),
+                          "long_vwap_tolerance_atr": (0.0, 1.0, 0.25)},
 }
 
 

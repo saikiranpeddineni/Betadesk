@@ -378,7 +378,12 @@ def test_risk_manager_allows_exploration_size_below_min_risk(open_clock):
 
 
 def test_rsi2_reversion_anti_micro_slicing():
-    """Verify that rsi2_reversion does not emit repetitive SCALE_OUT_HALF and defaults to full exit."""
+    """Verify rsi2_reversion scales out once by default, then full-exits.
+
+    Research spec: scale_out_half defaults on with a 0.5R profit gate, but
+    the scale-out must never repeat (anti-micro-slicing): the next trigger
+    is a full EXIT. Opting out of scale_out_half restores the full exit.
+    """
     from app.core.domain import Position, SignalAction
     from app.strategies.base import StrategyContext
     from app.strategies.rsi_reversion import Rsi2Reversion
@@ -387,15 +392,14 @@ def test_rsi2_reversion_anti_micro_slicing():
 
     strat = Rsi2Reversion()
     bars = make_bars(120, price=100.0)
-    bars["rsi2"] = 85.0  # Above 80 exit
+    bars["rsi2"] = 85.0  # Above 70 exit
     bars["atr14"] = 1.0
     bars["ema50"] = 98.0
-    bars.loc[bars.index[-1], "close"] = 100.0  # 2R profit vs 94 stop: clears 1.75R gate
+    bars.loc[bars.index[-1], "close"] = 100.0  # 2R profit vs 94 stop: clears 0.5R gate
 
     from datetime import UTC, datetime
     from app.core.domain import Regime
 
-    # Default scale_out_half is False: must emit full EXIT
     pos = Position(symbol="AAPL", qty=66, avg_entry_price=96.0, market_price=100.0, stop_loss=94.0, strategy="rsi2_reversion")
     sctx = StrategyContext(
         position=pos,
@@ -403,9 +407,22 @@ def test_rsi2_reversion_anti_micro_slicing():
         regime=Regime.TREND_UP,
         now=datetime(2026, 1, 6, 15, 30, tzinfo=UTC),
     )
+    # Default scale_out_half is now True (profit gate 0.5R): first trigger
+    # banks half, the next consecutive trigger full-exits instead of
+    # micro-slicing again.
+    assert Rsi2Reversion.default_params["scale_out_half"] is True
+    assert Rsi2Reversion.default_params["rsi2_profit_r"] == 0.5
     sig = strat.on_bar(sctx, "AAPL", bars)
     assert sig is not None
-    assert sig.action == SignalAction.EXIT
+    assert sig.action == SignalAction.SCALE_OUT_HALF
+    sig_repeat = strat.on_bar(sctx, "AAPL", bars)
+    assert sig_repeat is not None
+    assert sig_repeat.action == SignalAction.EXIT
+
+    # Explicit opt-out still emits the full EXIT on the first trigger.
+    sig_opt_out = Rsi2Reversion({"scale_out_half": False}).on_bar(sctx, "AAPL", bars)
+    assert sig_opt_out is not None
+    assert sig_opt_out.action == SignalAction.EXIT
 
     # If scale_out_half is enabled and qty >= 20, first bar scales out half
     strat_scale = Rsi2Reversion({"scale_out_half": True, "rsi2_profit_r": 1.5})

@@ -93,8 +93,16 @@ class BollingerBandSqueeze(Strategy):
         "vol_z_min": 1.0,                    # AlphaBot standard: institutional volume expansion
         "short_vol_z_min": 1.5,  # bb shorts -$1,826 vs longs +$1,094 (fix-branch asymmetry)
         "atr_stop_mult": 2.0,
-        "reward_risk": 2.5,                  # AlphaBot standard: 2.5R target expansion
-        "min_profit_pct": 0.035,             # AlphaBot standard: 3.5% minimum profit target floor
+        # Scale-outs/runners are the profitable exit shape in the DB, so bank
+        # at 1.5R (long) / earlier for shorts and let the runner trail,
+        # instead of holding the whole position for a 2.5R target.
+        "reward_risk": 1.5,
+        "short_reward_risk": 1.0,  # bb shorts -$1,826: bank sooner
+        # No % profit floor: 3.5% on top of a 2-ATR stop demanded targets
+        # incoherent with the stop geometry and starved scale-outs.
+        "min_profit_pct": 0.0,
+        "volatile_derisk": 0.5,    # VOLATILE regime scales size, never vetoes
+        "short_base_derisk": 0.45,  # shorts start derisked, alignment raises it
         "breakout_buffer_atr": 0.2,          # AlphaBot standard: 0.2 ATR buffer against wick fakeouts
         "min_target_atr": 0.5,               # AlphaBot standard: economic gate (target >= 0.5 ATR)
         "min_price": 5.0,                    # AlphaBot standard: reject microcaps/penny stocks
@@ -193,7 +201,23 @@ class BollingerBandSqueeze(Strategy):
             close_px = float(last["close"])
             atr_val = float(last["atr14"]) if pd.notna(last.get("atr14")) else close_px * 0.01
             profit_dist = (close_px - entry_px) if ctx.position.qty > 0 else (entry_px - close_px)
-            has_runner = (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99) or (profit_dist >= 1.20 * atr_val)
+            # Peak-based runner recognition: trail_high is the favorable
+            # watermark (low for shorts), so a runner that already banked /
+            # expanded stays a runner even after retracing toward entry.
+            peak_px = getattr(ctx.position, "trail_high", None)
+            peak_dist = profit_dist
+            if peak_px is not None:
+                peak_dist = max(peak_dist, (float(peak_px) - entry_px)
+                                if ctx.position.qty > 0 else (entry_px - float(peak_px)))
+            has_runner = (
+                (initial is not None and abs(ctx.position.qty) < abs(initial) * 0.99)
+                or bool(getattr(ctx.position, "partial_exit_hit", False))
+                or (peak_dist >= 1.20 * atr_val)
+            )
+            if has_runner:
+                # Fade evidence from before the runner phase must not carry
+                # over and kill the runner on a later dip.
+                self._vwap_fade_count[symbol] = 0
 
             # Once expanded into a runner or scaled out, do NOT kill on 1-min VWAP dips --
             # let the engine's dynamic profit ladder and trailing stop manage the multi-R runner!
@@ -246,10 +270,9 @@ class BollingerBandSqueeze(Strategy):
             return None
         # =============================================================================
 
-        # Block midday dead-volume chop (11:45 to 12:45 ET) if block_lunch is explicitly enabled
+        # Midday chop (11:45-12:45 ET) derisks in _candidate when
+        # block_lunch is enabled; it no longer vetoes.
         minute_of_day = now_et.hour * 60 + now_et.minute
-        if p.get("block_lunch", False) and (11 * 60 + 45) <= minute_of_day < (12 * 60 + 45):
-            return None
 
         lb = int(p["width_percentile_lookback"])
         if len(df) < 25:
@@ -320,198 +343,189 @@ class BollingerBandSqueeze(Strategy):
         if close < float(p.get("min_price", 5.0)):
             return None
 
-        vwap_px = float(last.get("vwap", 0.0))
+        vwap_px = float(last.get("vwap", 0.0) or 0.0)
         # Session open = first bar of *today* (ET); df.iloc[0] can be a prior
         # session in the engine's rolling window.
         session_open = None
         if "open" in df.columns and len(df) > 0:
             try:
-                from zoneinfo import ZoneInfo as _ZI
                 from app.strategies.events import rth_session_bars as _rth
                 _today_rth, _ = _rth(df)
                 session_open = float(_today_rth["open"].iloc[0]) if not _today_rth.empty else None
             except Exception:
                 session_open = float(df["open"].iloc[0])
-        # mover_bias is the only populated source; ctx has no is_gainer /
-        # is_loser attributes (dead fallbacks removed).
         is_gainer = getattr(ctx, "mover_bias", None) == "gainer"
         is_loser = getattr(ctx, "mover_bias", None) == "loser"
-
-        if confirmed_long:
-            if vwap_px > 0 and close < vwap_px:
-                return None
-            if session_open is not None and close < session_open:
-                return None
-            if is_loser:
-                return None
-
-        if confirmed_short:
-            if vwap_px > 0 and close > vwap_px:
-                return None
-            if session_open is not None and close > session_open:
-                return None
-            if is_gainer:
-                return None
-        # =============================================================================
-
-        # Institutional Macro Alignment: Never confirm long squeeze breakout when SPY is in confirmed downtrend below VWAP
-        if confirmed_long and getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
-            return None
-        # Never confirm short squeeze breakdown when SPY is in confirmed uptrend above VWAP (short squeeze danger)
-        if confirmed_short and getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
-            return None
-
-        # Ensure breakout hasn't reversed back inside the band
-        if confirmed_long and close < last["bb_mid"]:
-            return None
-        if confirmed_short and close > last["bb_mid"]:
-            return None
-
-        # Breakout Quality & Bull/Bear Trap Filter:
-        # Never confirm a breakout on below-average volume (vol_z < 0) or counter-trend candle body
+        spy_bias = getattr(ctx, "spy_vwap_bias", None)
+        spy_regime = getattr(ctx, "spy_regime", None)
         open_px = float(last.get("open", close))
-        if confirmed_long and (vol_z < 0.0 or close < open_px):
-            return None
-        if confirmed_short and (vol_z < 0.0 or close > open_px):
-            return None
+        ema20 = float(last.get("ema20", 0.0) or 0.0)
 
-        # Anti-chase Overextension Filter:
-        # Reject breakouts already extended more than k * ATR from VWAP (climax blowoffs)
-        vwap_val = float(last.get("vwap", 0.0))
-        max_ext = float(p.get("max_ext_vwap_atr", 2.5) or 2.5)
-        if max_ext > 0 and atr > 0 and vwap_val > 0:
-            if confirmed_long and (close - vwap_val) / atr > max_ext:
+        # No-halt policy: mover / SPY / session-open / VWAP / structural /
+        # acceptance disagreements derisk via dynamic_size_multiplier
+        # instead of vetoing. Both confirmed sides are evaluated and the
+        # better-scoring valid candidate wins (a failed long no longer
+        # burns a valid short, and vice versa).
+        def _candidate(side: str) -> tuple[float, Signal] | None:
+            is_long = side == "long"
+            mult = 1.0
+            notes: list[str] = []
+
+            if ctx.regime == Regime.VOLATILE:
+                mult *= float(p.get("volatile_derisk", 0.5))
+                notes.append("volatile")
+            if p.get("block_lunch", False) and (11 * 60 + 45) <= minute_of_day < (12 * 60 + 45):
+                mult *= 0.6
+                notes.append("lunch")
+
+            # Acceptance: holding beyond the band = full size; retraced
+            # back inside the band = 0.4x; through the mid = weaker still.
+            if is_long:
+                if close >= float(last["bb_upper"]):
+                    acceptance = 1.0
+                elif close >= float(last["bb_mid"]):
+                    acceptance = 0.4
+                else:
+                    acceptance = 0.3
+            else:
+                if close <= float(last["bb_lower"]):
+                    acceptance = 1.0
+                elif close <= float(last["bb_mid"]):
+                    acceptance = 0.4
+                else:
+                    acceptance = 0.3
+            mult *= acceptance
+            if acceptance < 1.0:
+                notes.append(f"acceptance{acceptance:.1f}")
+
+            # VWAP / session-open side (formerly hard returns).
+            if vwap_px > 0 and ((is_long and close < vwap_px) or (not is_long and close > vwap_px)):
+                mult *= 0.6
+                notes.append("counter-vwap")
+            if session_open is not None and (
+                    (is_long and close < session_open) or (not is_long and close > session_open)):
+                mult *= 0.65
+                notes.append("counter-open")
+            # Mover bias against the trade.
+            if (is_long and is_loser) or (not is_long and is_gainer):
+                mult *= 0.6
+                notes.append("counter-mover")
+            # SPY macro against the trade.
+            if is_long and spy_bias == "below" and spy_regime == Regime.TREND_DOWN:
+                mult *= 0.55
+                notes.append("spy-down")
+            if not is_long and spy_bias == "above" and spy_regime == Regime.TREND_UP:
+                mult *= 0.55
+                notes.append("spy-up")
+            # Structural EMA20 vs VWAP (30-min morning grace kept).
+            if p.get("use_trend_filter", True) and ema20 > 0 and vwap_px > 0 \
+                    and mins_since_open > 30 \
+                    and ((is_long and ema20 < vwap_px) or (not is_long and ema20 > vwap_px)):
+                mult *= 0.7
+                notes.append("counter-structure")
+            # Confirmation-bar quality: dead volume / counter candle.
+            if vol_z < 0.0:
+                mult *= max(0.4, 0.7 + 0.15 * vol_z)
+                notes.append("low-vol")
+            if (is_long and close < open_px) or (not is_long and close > open_px):
+                mult *= 0.7
+                notes.append("counter-candle")
+            # Shorts need institutional volume; shortfall derisks in
+            # proportion instead of vetoing.
+            if not is_long:
+                short_min = float(p.get("short_vol_z_min", 1.5))
+                if vol_z < short_min:
+                    mult *= max(0.4, 0.55 + 0.45 * max(0.0, vol_z) / max(short_min, 1e-9))
+                    notes.append("short-vol")
+            # Anti-chase overextension: inverse derisk beyond the cap.
+            max_ext = float(p.get("max_ext_vwap_atr", 2.5) or 2.5)
+            if max_ext > 0 and atr > 0 and vwap_px > 0:
+                ext = ((close - vwap_px) if is_long else (vwap_px - close)) / atr
+                if ext > max_ext:
+                    mult *= max(0.35, max_ext / ext)
+                    notes.append("extended")
+            # Entry-location stretch: derisk, except unverifiable data
+            # (missing/non-finite VWAP) which stays fail-closed.
+            if vwap_px <= 0:
                 return None
-            if confirmed_short and (vwap_val - close) / atr > max_ext:
+            is_sound, _ = _entry_location_assessment(
+                symbol, close, vwap_px, atr,
+                OrderSide.BUY if is_long else OrderSide.SELL, max_stretch_atr=3.5)
+            if not is_sound:
+                mult *= 0.4
+                notes.append("stretch")
+
+            if is_long:
+                stop = close - float(p["atr_stop_mult"]) * atr
+                risk = close - stop
+                rr = float(p.get("reward_risk", 1.5))
+                target = max(close + rr * risk,
+                             close * (1.0 + float(p.get("min_profit_pct", 0.0))))
+            else:
+                stop = close + float(p["atr_stop_mult"]) * atr
+                risk = stop - close
+                rr = float(p.get("short_reward_risk", 1.0))
+                target = min(close - rr * risk,
+                             close * (1.0 - float(p.get("min_profit_pct", 0.0))))
+            if risk <= 0:
+                return None
+            min_t_atr = float(p.get("min_target_atr", 0.5))
+            if min_t_atr > 0 and abs(target - close) < min_t_atr * atr:
                 return None
 
-        # Structural VWAP vs EMA20 Trend Filter (with 30 min morning gap grace period)
-        # Volatile-regime skip is independent of the trend filter (it was
-        # nested inside it, so use_trend_filter=False silently disabled it).
-        if ctx.regime == Regime.VOLATILE:
-            return None
+            if not is_long:
+                # DB asymmetry (shorts -$1,826 vs longs +$1,094): start at
+                # ~0.45x and earn size back only with macro alignment.
+                aligned = float(p.get("short_base_derisk", 0.45))
+                if spy_bias == "below":
+                    aligned += 0.15
+                if spy_regime == Regime.TREND_DOWN:
+                    aligned += 0.10
+                if is_loser:
+                    aligned += 0.10
+                if vol_z >= float(p.get("short_vol_z_min", 1.5)):
+                    aligned += 0.10
+                mult *= min(0.90, aligned)
+                notes.append(f"short-base{aligned:.2f}")
 
-        if p.get("use_trend_filter", True):
-            ema20 = float(last.get("ema20", 0.0))
-            vwap = float(last.get("vwap", 0.0))
-            if ema20 > 0 and vwap > 0:
-                if mins_since_open > 30:
-                    structural_uptrend = ema20 > vwap
-                    structural_downtrend = ema20 < vwap
+            # Late-day taper: less time for a squeeze to expand before the
+            # EOD flatten, so size decays after 14:30 ET toward 0.4x.
+            if minute_of_day > 14 * 60 + 30:
+                frac = min(1.0, (minute_of_day - (14 * 60 + 30)) / 85.0)
+                mult *= 1.0 - 0.6 * frac
+                notes.append("late-day")
 
-                    if confirmed_long and structural_downtrend:
-                        return None
-                    if confirmed_short and structural_uptrend:
-                        return None
+            mult = max(0.15, min(1.0, mult))
+            confidence = min(0.85, 0.55 + 0.08 * max(0.0, vol_z))
+            if acceptance < 1.0:
+                confidence *= 0.85
+            sig = Signal(
+                symbol=symbol,
+                action=SignalAction.ENTER_LONG if is_long else SignalAction.ENTER_SHORT,
+                confidence=round(confidence, 4),
+                strategy=self.name,
+                reason=(f"BB Squeeze breakout {'up' if is_long else 'down'} confirmed "
+                        f"(vol z {vol_z:.1f}, size x{mult:.2f}"
+                        + (f", {','.join(notes)}" if notes else "") + ")"),
+                price=close,
+                stop_loss=round(stop, 4),
+                scale_out_target=round(target, 4),
+                trail_stop_dist=round(risk, 4),
+                dynamic_size_multiplier=round(mult, 4),
+            )
+            return confidence * mult, sig
 
-            # Skip volatile regime (high false-positive rate for breakouts)
-
-        # VWAP confirmation: breakout must hold the right side of VWAP;
-        # shorts additionally need institutional volume (forensic asymmetry).
-        if vwap_val > 0:
-            if confirmed_long and close < vwap_val:
-                return None
-            if confirmed_short and (close > vwap_val or vol_z < float(p.get("short_vol_z_min", 1.5))):
-                return None
-
-        confidence = min(0.85, 0.55 + 0.08 * max(0.0, vol_z))
-
-        # =============================================================================
-        # [MODIFIED 2026-11-19]: High-Margin Profit Floor (>= 3.5%) & Economic Gate (AlphaBot Parity)
-        # ORIGINAL INTENT: scale_out_target was strictly 2.0R/2.5R without percentage floor or economic gate.
-        # REASON FOR CHANGE: AlphaBot enforces a minimum profit margin floor (min_profit_pct: 0.035) so targets
-        # yield >= 3.5% gain, plus min_target_atr: 0.5 to prevent uneconomic churn on sub-ATR spreads.
-        # SAFE ROLLBACK: Original signal emission preserved below as comments.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # if confirmed_long:
-        #     is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.BUY, max_stretch_atr=3.5)
-        #     if not is_sound:
-        #         return None
-        #     stop = close - p["atr_stop_mult"] * atr
-        #     return Signal(
-        #         symbol=symbol,
-        #         action=SignalAction.ENTER_LONG,
-        #         confidence=confidence,
-        #         strategy=self.name,
-        #         reason=f"BB Squeeze breakout up confirmed (vol z {vol_z:.1f})",
-        #         price=close,
-        #         stop_loss=round(stop, 4),
-        #         scale_out_target=round(close + p["reward_risk"] * (close - stop), 4),
-        #         trail_stop_dist=round(close - stop, 4),
-        #     )
-        #
-        # if confirmed_short:
-        #     is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.SELL, max_stretch_atr=3.5)
-        #     if not is_sound:
-        #         return None
-        #     stop = close + p["atr_stop_mult"] * atr
-        #     return Signal(
-        #         symbol=symbol,
-        #         action=SignalAction.ENTER_SHORT,
-        #         confidence=confidence,
-        #         strategy=self.name,
-        #         reason=f"BB Squeeze breakout down confirmed (vol z {vol_z:.1f})",
-        #         price=close,
-        #         stop_loss=round(stop, 4),
-        #         scale_out_target=round(close - p["reward_risk"] * (stop - close), 4),
-        #         trail_stop_dist=round(stop - close, 4),
-        #     )
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
+        candidates = []
         if confirmed_long:
-            is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.BUY, max_stretch_atr=3.5)
-            if not is_sound:
-                return None
-            stop = close - p["atr_stop_mult"] * atr
-            rr = float(p.get("reward_risk", 2.5))
-            min_profit_pct = float(p.get("min_profit_pct", 0.035))
-            calc_target = close + rr * (close - stop)
-            target = max(calc_target, close * (1.0 + min_profit_pct))
-
-            min_t_atr = float(p.get("min_target_atr", 0.5))
-            if min_t_atr > 0 and (target - close) < min_t_atr * atr:
-                return None
-
-            self._consume_event(symbol, "long")
-            return Signal(
-                symbol=symbol,
-                action=SignalAction.ENTER_LONG,
-                confidence=confidence,
-                strategy=self.name,
-                reason=f"BB Squeeze breakout up confirmed (vol z {vol_z:.1f})",
-                price=close,
-                stop_loss=round(stop, 4),
-                scale_out_target=round(target, 4),
-                trail_stop_dist=round(close - stop, 4),
-            )
-
+            cand = _candidate("long")
+            if cand is not None:
+                candidates.append(("long", cand))
         if confirmed_short:
-            is_sound, _ = _entry_location_assessment(symbol, close, vwap_val, atr, OrderSide.SELL, max_stretch_atr=3.5)
-            if not is_sound:
-                return None
-            stop = close + p["atr_stop_mult"] * atr
-            rr = float(p.get("reward_risk", 2.5))
-            min_profit_pct = float(p.get("min_profit_pct", 0.035))
-            calc_target = close - rr * (stop - close)
-            target = min(calc_target, close * (1.0 - min_profit_pct))
-
-            min_t_atr = float(p.get("min_target_atr", 0.5))
-            if min_t_atr > 0 and (close - target) < min_t_atr * atr:
-                return None
-
-            self._consume_event(symbol, "short")
-            return Signal(
-                symbol=symbol,
-                action=SignalAction.ENTER_SHORT,
-                confidence=confidence,
-                strategy=self.name,
-                reason=f"BB Squeeze breakout down confirmed (vol z {vol_z:.1f})",
-                price=close,
-                stop_loss=round(stop, 4),
-                scale_out_target=round(target, 4),
-                trail_stop_dist=round(stop - close, 4),
-            )
-        # =============================================================================
-
-        return None
+            cand = _candidate("short")
+            if cand is not None:
+                candidates.append(("short", cand))
+        if not candidates:
+            return None
+        side, (_, sig) = max(candidates, key=lambda item: item[1][0])
+        self._consume_event(symbol, side)
+        return sig

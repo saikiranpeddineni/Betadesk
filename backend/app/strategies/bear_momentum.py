@@ -7,6 +7,8 @@ protective bracket). Shorts mirror the setup below VWAP.
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 
 # =============================================================================
@@ -74,7 +76,14 @@ class BearMomentum(Strategy):
         # "entry_cutoff_time": "15:58",
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        "entry_cutoff_time": "14:30",
+        # 2026-12-11 research fix: 14:30 is no longer a hard entry cutoff.
+        # Afternoon entries derisk on a ramp from afternoon_derisk_start
+        # to the floor at afternoon_derisk_floor_time; entry_cutoff_time
+        # remains only as the hard session end for new entries.
+        "entry_cutoff_time": "15:30",
+        "afternoon_derisk_start": "14:30",
+        "afternoon_derisk_floor_time": "15:30",
+        "derisk_floor": 0.30,
         # =============================================================================
     }
 
@@ -183,14 +192,27 @@ class BearMomentum(Strategy):
                     if (ctx.position.qty > 0 and close >= ctx.position.avg_entry_price + 1.5 * risk) or \
                        (ctx.position.qty < 0 and close <= ctx.position.avg_entry_price - 1.5 * risk):
                         self._breakeven.add((symbol, today))
-
-                if (symbol, today) in self._breakeven:
-                    if (ctx.position.qty > 0 and close <= ctx.position.avg_entry_price) or \
-                       (ctx.position.qty < 0 and close >= ctx.position.avg_entry_price):
-                        return Signal(
-                            symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                            strategy=self.name, reason="Breakeven Stop (Hit entry after +1.5R)", price=close
-                        )
+                        # Partial scale + breakeven runner (2026-12-11)
+                        # instead of the old full EXIT when price later
+                        # returned to entry: bank half at +1.5R now; the
+                        # engine's SCALE_OUT_HALF handling then locks the
+                        # runner stop at breakeven (_apply_runner_protection
+                        # / _arm_runner), so a return to entry scratches the
+                        # runner instead of dumping the whole position.
+                        # If the target scale-out already fired, the runner
+                        # is already breakeven-protected -- do nothing.
+                        if (symbol, today) not in self._scaled_out and \
+                                (symbol.upper(), today) not in self._scaled_out:
+                            self._scaled_out.add((symbol, today))
+                            return Signal(
+                                symbol=symbol, action=SignalAction.SCALE_OUT_HALF,
+                                confidence=1.0, strategy=self.name,
+                                reason="Breakeven scale-out at +1.5R: bank half, runner stop to breakeven",
+                                price=close,
+                            )
+                # Armed and price back at entry: no full exit -- the
+                # breakeven runner stop owns this level now. Fall through
+                # to the thesis checks below.
 
             # =============================================================================
             # [MODIFIED 2026-10-12]: Runner Immunity & Comprehensive Invalidation Guard for Bear Momentum
@@ -311,6 +333,23 @@ class BearMomentum(Strategy):
         if now_time > cutoff_t:
             return None
 
+        # Afternoon derisk ramp: full size until afternoon_derisk_start
+        # (14:30), then linearly down to derisk_floor at
+        # afternoon_derisk_floor_time (15:30), floored thereafter.
+        # Late breakdown shorts face MOC imbalance / squeeze risk, but
+        # they still participate -- smaller, not banned.
+        _floor = float(p.get("derisk_floor", 0.30) or 0.30)
+        _ramp_start = time.fromisoformat(p.get("afternoon_derisk_start", "14:30"))
+        _ramp_end = time.fromisoformat(p.get("afternoon_derisk_floor_time", "15:30"))
+        def _mins(t):
+            return t.hour * 60 + t.minute + t.second / 60.0
+        if now_time <= _ramp_start or _mins(_ramp_end) <= _mins(_ramp_start):
+            afternoon_factor = 1.0
+        else:
+            _frac = min(1.0, (_mins(now_time) - _mins(_ramp_start))
+                        / (_mins(_ramp_end) - _mins(_ramp_start)))
+            afternoon_factor = 1.0 - _frac * (1.0 - _floor)
+
         # Afternoon Trend Filter: Allow clean continuation moves without requiring extreme volume
         if now_time >= time(12, 30):
             er20 = float(last.get("er20", 0.0))
@@ -429,8 +468,17 @@ class BearMomentum(Strategy):
         # ):
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        # Low-volume oversold is exhausted; high-volume surge (vol_z >= 2.5) is institutional cascade
-        is_exhausted_short = (rsi < 35.0 and vol_z < 2.5) or ((vwap_now - close) > 3.0 * effective_atr)
+        # Low-volume oversold is exhausted; high-volume surge (vol_z >= 2.5)
+        # is an institutional cascade -- but only as a DERISKED PROBE
+        # (2026-12-11), not the old full-size exception. VWAP stretch
+        # beyond 3 ATR no longer vetoes a capitulation probe either; it
+        # derisks it further.
+        is_capitulation = rsi < 35.0 and vol_z >= 2.5
+        capitulation_factor = (0.30 if rsi < 22.0 else 0.40) if is_capitulation else 1.0
+        stretch_factor = 0.70 if (is_capitulation
+                                  and (vwap_now - close) > 3.0 * effective_atr) else 1.0
+        is_exhausted_short = (rsi < 35.0 and vol_z < 2.5) or (
+            (vwap_now - close) > 3.0 * effective_atr and not is_capitulation)
         rsi_floor = 15.0 if vol_z >= 2.5 else (100.0 - p["rsi_max"])
         if (
             short_trigger
@@ -477,24 +525,43 @@ class BearMomentum(Strategy):
             # [NEW CODE]:
             rs = getattr(ctx, "rs_score", None)
             is_idiosyncratic_weakness = (rs is not None and rs <= 0.35)
-            if spy_bullish and not is_idiosyncratic_weakness:
-                return None
+            # SPY-bull is a derisk, not a veto (2026-12-11, no-halt
+            # policy): counter-trend shorts participate at half size;
+            # confirmed idiosyncratic weakness (rs <= 0.35) keeps full size.
+            spy_factor = 0.50 if (spy_bullish and not is_idiosyncratic_weakness) else 1.0
             # =============================================================================
 
             stop = close + p["atr_stop_mult"] * effective_atr
-            self._set_target(
-                symbol, close - float(p.get("reward_risk", 1.8)) * (stop - close),
-                risk=stop - close)
+            risk = stop - close
+            target_px = close - float(p.get("reward_risk", 1.8)) * risk
+            self._set_target(symbol, target_px, risk=risk)
+
+            size_mult = afternoon_factor * spy_factor * capitulation_factor * stretch_factor
+            if not math.isfinite(size_mult):
+                size_mult = _floor
+            size_mult = max(_floor, min(1.0, size_mult))
 
             trigger_reason = "EMA9<EMA20 cross" if crossed_down else "EMA9 rejection continuation"
+            reason = f"{trigger_reason} below VWAP, MACD falling, RSI {rsi:.0f}"
+            if size_mult < 0.999:
+                reason += f" [derisk x{size_mult:.2f}]"
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
                 confidence=confidence,
                 strategy=self.name,
-                reason=f"{trigger_reason} below VWAP, MACD falling, RSI {rsi:.0f}",
+                reason=reason,
                 price=close,
-                stop_loss=stop,
+                stop_loss=round(stop, 4),
+                # Carry the scale-out target + trail distance on the signal
+                # like the other strategies (2026-12-11); previously they
+                # lived only in strategy state, so the engine/risk layer
+                # could not see the intended partial-exit geometry.
+                # omit_take_profit stays: the target is a partial scale-out,
+                # not a hard full-exit TP.
+                scale_out_target=round(target_px, 4),
+                trail_stop_dist=round(effective_atr, 4),
                 omit_take_profit=True,
+                dynamic_size_multiplier=size_mult,
             )
         return None

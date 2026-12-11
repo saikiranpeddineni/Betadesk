@@ -45,12 +45,26 @@ def test_all_10_strategies_registered_and_enabled_in_preset():
                          / "active_settings.json").read_text())
     assert set(preset["strategies"]) == set(STRATEGY_NAMES)
     assert all(c["enabled"] for c in preset["strategies"].values())
-    # Weak strategies carry fixed params, not a disable flag.
+    # Weak strategies carry fixed params, not a disable flag. Mean-reversion
+    # geometry is 1.5R by design (scale-out-first; the old >=2.5R target
+    # forced winners to round-trip), with RSI2 banking half at RSI 70/+0.5R.
     assert preset["strategies"]["vwap_reversion"]["params"]["min_target_atr"] >= 1.5
-    assert preset["strategies"]["rsi2_reversion"]["params"]["reward_risk"] >= 2.5
-    assert preset["strategies"]["bb_squeeze"]["params"]["short_vol_z_min"] >= 1.5
-    # Defaults also enable all 10 (no preset -> nobody starved).
-    assert all(s.enabled for s in create_strategies() if s.name in STRATEGY_NAMES)
+    rsi2 = preset["strategies"]["rsi2_reversion"]["params"]
+    assert rsi2["reward_risk"] == 1.5
+    assert rsi2["rsi2_exit"] == 70.0 and rsi2["rsi2_profit_r"] == 0.5
+    assert rsi2["scale_out_half"] is True
+    assert rsi2["atr_stop_mult"] == 1.25 and rsi2["min_stop_pct"] == 0.0035
+    bb = preset["strategies"]["bb_squeeze"]["params"]
+    assert bb["short_vol_z_min"] >= 1.5
+    assert bb["reward_risk"] == 1.5 and bb["min_profit_pct"] == 0.0
+    news = preset["strategies"]["news_breakout"]["params"]
+    assert news["min_gap_pct"] == 3.0 and news["min_vol_z"] == 3.0
+    # Defaults also enable all 10 (no preset -> nobody starved), and
+    # momentum's entry delay is its own explicit 15m default, not inherited
+    # from the post-entry incubation shield.
+    defaults = {s.name: s for s in create_strategies()}
+    assert all(defaults[n].enabled for n in STRATEGY_NAMES)
+    assert defaults["momentum"].params["entry_delay_minutes"] == 15.0
 
 
 def test_tunable_param_registry_covers_all_10():
@@ -121,10 +135,16 @@ def test_orb_crowding_yields_to_active_peers_but_not_idle(risk_config, open_cloc
 # ---- geometry gates ----
 
 def test_weak_strategy_geometry_gate():
+    # Mean-reversion floor is 1.4R (not the old 1.8R): sub-floor geometry
+    # still fails the gate (and derisks in the risk manager, below), while
+    # the intended 1.5R scale-out geometry passes without a fabricated
+    # far target.
     ok, rr, req = geometry_ok("rsi2_reversion", 100.0, 98.0, 102.0)  # 1.0R
-    assert not ok and rr == 1.0 and req >= 1.8
-    ok, rr, _ = geometry_ok("rsi2_reversion", 100.0, 98.0, 105.0)     # 2.5R
-    assert ok
+    assert not ok and rr == 1.0 and req == 1.4
+    ok, rr, _ = geometry_ok("rsi2_reversion", 100.0, 98.0, 102.78)   # 1.39R
+    assert not ok and abs(rr - 1.39) < 1e-9
+    ok, rr, _ = geometry_ok("rsi2_reversion", 100.0, 98.0, 103.0)    # 1.5R
+    assert ok and rr == 1.5
     ok, _, _ = geometry_ok("vwap_reversion", 100.0, 99.0, 100.5)      # 0.5R
     assert not ok
     ok, rr, _ = geometry_ok("bear_momentum", 100.0, 102.0, None)      # runner
@@ -135,9 +155,9 @@ def test_geometry_gate_derisks_in_risk_manager(risk_config, open_clock):
     rm = RiskManager(risk_config, open_clock)
     bars = enrich(make_bars(120, price=100.0))
     price = float(bars["close"].iloc[-1])
-    bad = _sig("trend_pullback", price, price - 2, price + 2)   # 1.0R < 1.8
+    bad = _sig("trend_pullback", price, price - 2, price + 2)   # 1.0R < 1.4 floor
     d = rm.evaluate_entry(bad, _ctx(), bars, now=MID_SESSION)
-    assert d.approved and d.order.qty >= 1  # sub-1.8R geometry derisks, not blocks
+    assert d.approved and d.order.qty >= 1  # sub-floor geometry derisks, not blocks
     good = _sig("trend_pullback", price, price - 2, price + 5, symbol="MSFT")
     good_d = rm.evaluate_entry(good, _ctx(), bars, now=MID_SESSION)
     assert good_d.approved and good_d.order.qty > d.order.qty

@@ -340,7 +340,7 @@ async def test_engine_cross_strategy_failed_ticker_derisked_if_overextended():
 
 
 def test_gap_and_go_respects_macro_spy_downtrend():
-    """Verify GapAndGo suppresses long entries when SPY is in a confirmed downtrend below VWAP."""
+    """Verify GapAndGo derisks (not vetoes) longs when SPY is in a confirmed downtrend below VWAP."""
     strat = GapAndGo(params={"max_ext_vwap_atr": 2.0, "min_gap_pct": 2.0, "vol_z_min": 1.0, "start_time": "09:35", "end_time": "14:30"})
     start = datetime(2026, 9, 28, 9, 30, tzinfo=ET)
     times = [start + timedelta(minutes=i) for i in range(40)]
@@ -365,12 +365,17 @@ def test_gap_and_go_respects_macro_spy_downtrend():
     assert sig_ok is not None
     assert sig_ok.action == SignalAction.ENTER_LONG
 
-    # 2. SPY confirmed downtrend below VWAP: signal MUST be suppressed
+    # 2. SPY confirmed downtrend below VWAP: both discordances derisk to
+    # 0.4x the aligned size instead of vetoing the entry.
     ctx_bear = _make_strategy_ctx(mover_change_pct=5.0, daily_sma20=10.0)
     ctx_bear.spy_regime = Regime.TREND_DOWN
     ctx_bear.spy_vwap_bias = "below"
-    sig_blocked = strat.on_bar(ctx_bear, "XYZ", df)
-    assert sig_blocked is None
+    sig_derisked = strat.on_bar(ctx_bear, "XYZ", df)
+    assert sig_derisked is not None
+    assert sig_derisked.action == SignalAction.ENTER_LONG
+    assert sig_derisked.dynamic_size_multiplier == pytest.approx(
+        0.4 * sig_ok.dynamic_size_multiplier)
+    assert sig_derisked.dynamic_size_multiplier < sig_ok.dynamic_size_multiplier
 
 
 @pytest.mark.asyncio

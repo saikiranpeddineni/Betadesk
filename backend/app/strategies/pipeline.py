@@ -82,6 +82,30 @@ class SignalPipeline:
         return max(self.ml_threshold, per_strategy)
 
     @staticmethod
+    def _vwap_alignment_factor(strategy: str, action: SignalAction,
+                               px: float, vwap: float) -> float:
+        """VWAP-alignment setup factor, strategy-aware.
+
+        Most strategies are trend/breakout entries: aligned with VWAP
+        earns 1.1, misaligned is derisked to 0.8. Two strategies define
+        themselves by VWAP dislocation, so the generic penalty
+        double-counts their edge (they already grade confidence/size
+        for it in-strategy):
+        - vwap_reversion trades extension away from VWAP: neutral 1.0.
+        - relative_strength trades lag vs VWAP (long below/near VWAP
+          reclaiming, short above/near losing it): misalignment is
+          the setup, so neutral 1.0; a completed reclaim/loss
+          (aligned) earns a modest 1.05 confirmation bonus instead
+          of the full breakout 1.1.
+        """
+        if strategy == "vwap_reversion":
+            return 1.0
+        aligned = px > vwap if action == SignalAction.ENTER_LONG else px < vwap
+        if strategy == "relative_strength":
+            return 1.05 if aligned else 1.0
+        return 1.1 if aligned else 0.8
+
+    @staticmethod
     def _volatile_derisk(strategy: str, regime: Regime,
                          params: dict | None = None) -> float:
         """Volatile-regime derisk from the strategy INSTANCE params.
@@ -182,9 +206,9 @@ class SignalPipeline:
                 setup *= 1.15 if vol_z >= 1.5 else 1.05 if vol_z >= 0.5 else 0.9 if vol_z < -0.5 else 1.0
                 vwap = float(last.get("vwap", 0.0) or 0.0)
                 px = float(last.get("close", 0.0) or 0.0)
-                if vwap > 0 and px > 0 and sig.strategy != "vwap_reversion":
-                    aligned = px > vwap if sig.action == SignalAction.ENTER_LONG else px < vwap
-                    setup *= 1.1 if aligned else 0.8
+                if vwap > 0 and px > 0:
+                    setup *= self._vwap_alignment_factor(
+                        sig.strategy, sig.action, px, vwap)
             except Exception:
                 pass
             exp_mult = 1.0

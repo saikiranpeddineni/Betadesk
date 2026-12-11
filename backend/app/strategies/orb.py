@@ -174,6 +174,10 @@ class OpeningRangeBreakout(Strategy):
         "long_min_rs_score": 0.45,
         "institutional_vol_z": 2.0,
         "early_confirmation_until": "10:00",   # both sides pre-10:00 (09:30 bucket toxic)
+        # ORB longs are the DB loss driver (-$15,332, PF 0.58) vs shorts
+        # +$269: longs start derisked and earn full size only with
+        # acceptance + institutional volume (dynamic, never a ban).
+        "long_base_size_multiplier": 0.55,
     }
     # =============================================================================
 
@@ -252,9 +256,48 @@ class OpeningRangeBreakout(Strategy):
         self._target_state.clear()
         self._entry_risk.clear()
 
+    @staticmethod
+    def _graded_confidence(vol_z: float, accepted: bool,
+                             rs_score: float | None, is_long: bool) -> float:
+        """Confidence graded by participation/acceptance/RS, not a constant.
+
+        A marginal vol_z~1 first-break prints ~0.62; an accepted,
+        institutionally-backed (vol_z>=2.5) leader prints ~0.90+.
+        """
+        conf = 0.55
+        conf += 0.20 * min(max(float(vol_z or 0.0), 0.0), 3.0) / 3.0
+        conf += 0.10 if accepted else 0.02
+        if rs_score is not None:
+            rs_edge = (float(rs_score) - 0.5) if is_long else (0.5 - float(rs_score))
+            conf += max(-0.05, min(0.05, rs_edge * 0.10))
+        return round(max(0.50, min(0.95, conf)), 4)
+
+    def _long_size_multiplier(self, vol_z: float, accepted: bool,
+                                rs_score: float | None) -> float:
+        """Dynamic long derisk: base ~0.55, -> ~1.0 on acceptance+volume.
+
+        DB: ORB longs -$15,332 (PF 0.58) vs shorts +$269, so longs pay a
+        size toll that high-quality setups (prior RTH close already above
+        the OR high AND vol_z >= institutional floor) fully earn back.
+        """
+        base = float(self.params.get("long_base_size_multiplier", 0.55) or 0.55)
+        base = max(0.10, min(1.0, base))
+        mult = base
+        if accepted:
+            mult += 0.20
+        # Full volume credit at vol_z >= 2 (institutional floor default).
+        mult += 0.25 * min(max((float(vol_z or 0.0) - 1.0) / 1.0, 0.0), 1.0)
+        if rs_score is not None:
+            mult += max(-0.05, min(0.05, (float(rs_score) - 0.5) * 0.10))
+        return round(max(0.30, min(1.0, mult)), 4)
+
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
-        if df.empty or ctx.event_type is None or ctx.facts is None:
+        # Position management (scale-out / VWAP fade / EOD flatten) must
+        # run even when the event classifier produced nothing this bar;
+        # only NEW entries require event_type/facts (checked below).
+        if df.empty:
             return None
+        sym = symbol.upper()
 
         et_dates = df.index.tz_convert(ET).date
         today = et_dates[-1]
@@ -450,7 +493,7 @@ class OpeningRangeBreakout(Strategy):
             #         scale_reason = "Scaled out 50% at 0.75R (Chop Defense)"
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            target = self._targets.get(symbol.upper()) or self._targets.get(symbol)
+            target = self._targets.get(sym) or self._targets.get(symbol)
             # =============================================================================
             # [MODIFIED 2026-11-06]: Restore Benchmark 0.75R Chop Defense Target
             # ORIGINAL INTENT: Used 1.0R chop target and er_val < 0.22.
@@ -482,7 +525,7 @@ class OpeningRangeBreakout(Strategy):
             # chop_target = (entry_px + 0.75 * risk_val) if ctx.position.qty > 0 else (entry_px - 0.75 * risk_val)
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            is_chop = (ctx.regime == Regime.RANGE)  # VOLATILE is expansion, not chop: no 0.75R cap
             risk_val = abs(entry_px - ctx.position.stop_loss) if getattr(ctx.position, "stop_loss", None) else atr_val
             _chop_rr = float(self.params.get("chop_reward_risk", 0.75))
             chop_target = (entry_px + _chop_rr * risk_val) if ctx.position.qty > 0 else (entry_px - _chop_rr * risk_val)
@@ -517,7 +560,7 @@ class OpeningRangeBreakout(Strategy):
             #         scale_reason = "Scaled out 50% at 1.0R (Chop Defense)"
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if (symbol, today) not in self._scaled_out:
+            if (sym, today) not in self._scaled_out and (symbol, today) not in self._scaled_out:
                 if target and ((ctx.position.qty > 0 and close >= target) or (ctx.position.qty < 0 and close <= target)):
                     should_scale_out = True
                     scale_reason = "Scaled out 50% at 0.75R (Chop Defense)" if is_chop else "Scaled out 50% at 2R"
@@ -527,7 +570,7 @@ class OpeningRangeBreakout(Strategy):
             # =============================================================================
 
             if should_scale_out:
-                self._scaled_out.add((symbol, today))
+                self._scaled_out.add((sym, today))
                 return Signal(
                     symbol=symbol, action=SignalAction.SCALE_OUT_HALF, confidence=1.0,
                     strategy=self.name, reason=scale_reason, price=close
@@ -802,14 +845,14 @@ class OpeningRangeBreakout(Strategy):
                 _fade_mult = self.params.get("vwap_fade_atr_mult", 0.5)
             _buf = float(_fade_mult or 0.0) * _atr
             if ctx.position.qty > 0 and close < vwap - _buf:
-                self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
             elif ctx.position.qty < 0 and close > vwap + _buf:
-                self._vwap_fade_count[symbol] = self._vwap_fade_count.get(symbol, 0) + 1
+                self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
             else:
-                self._vwap_fade_count[symbol] = 0
+                self._vwap_fade_count[sym] = 0
 
             fade_bars = int(self.params.get("vwap_fade_bars", 2))
-            if self._vwap_fade_count.get(symbol, 0) >= fade_bars:
+            if self._vwap_fade_count.get(sym, 0) >= fade_bars:
                 reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
@@ -893,6 +936,8 @@ class OpeningRangeBreakout(Strategy):
             self._clear_flat_state(symbol)
             return None
         self._clear_flat_state(symbol)
+        if ctx.event_type is None or ctx.facts is None:
+            return None  # entries need the event classifier; exits did not
         if not self._entry_allowed(ctx, symbol, today):
             return None
 
@@ -1153,7 +1198,20 @@ class OpeningRangeBreakout(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if vol_z < min_vol_z:
+        # Direction-specific floor: the global min_vol_z (1.0) used to bind
+        # first and make short_volume_z_min (0.5) dead code, starving the
+        # profitable short side. Shorts use their own floor (idiosyncratic
+        # breakdowns keep their existing bypass below).
+        if dist_orb is not None and dist_orb < 0:
+            _vol_floor = float(self.params.get("short_volume_z_min", 0.5) or 0.0)
+            _idio_short = (
+                getattr(ctx, "mover_rvol", 1.0) >= 2.0
+                or float(getattr(ctx, "pm_volume", 0.0) or 0.0) >= 25000.0
+                or abs(float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)) >= 3.0
+            )
+            if vol_z < _vol_floor and not _idio_short:
+                return None
+        elif vol_z < min_vol_z:
             return None
         # =============================================================================
 
@@ -1268,10 +1326,14 @@ class OpeningRangeBreakout(Strategy):
             # [NEW CODE]:
             if self.params.get("require_vwap_alignment", True) and vwap is not None and close < vwap:
                 return None
+            # Acceptance = prior RTH close already above the OR high.
+            # Read it from the RTH frame, not today_df: premarket bars in
+            # today_df can contaminate the "previous close" anchor.
+            _prev_rth_close = float(rth_df["close"].iloc[-2]) if len(rth_df) >= 2 else close
+            _long_accepted = _prev_rth_close > or_high
             if self.params.get("long_confirmation", False):
                 _inst = float(self.params.get("institutional_vol_z", 2.0) or 2.0)
-                _prev_close = float(today_df["close"].iloc[-2]) if len(today_df) >= 2 else close
-                _accepted = _prev_close > or_high  # retest-hold above range
+                _accepted = _long_accepted  # retest-hold above range
                 if not _accepted and vol_z < _inst:
                     return None  # first-break chase: wait for acceptance
                 _rs = getattr(ctx, "rs_score", None)
@@ -1566,7 +1628,7 @@ class OpeningRangeBreakout(Strategy):
             # self._targets[symbol] = close + macro_target_dist
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            is_chop = (ctx.regime == Regime.RANGE)  # VOLATILE is expansion, not chop: no 0.75R cap
             is_trending = (ctx.regime == Regime.TREND_UP)
             if is_chop:
                 rr_mult = float(self.params.get("chop_reward_risk", 0.75))
@@ -1625,15 +1687,20 @@ class OpeningRangeBreakout(Strategy):
             # )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            _rs_long = getattr(ctx, "rs_score", None)
+            _long_mult = self._long_size_multiplier(vol_z, _long_accepted, _rs_long)
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_LONG,
-                confidence=0.8,
+                confidence=self._graded_confidence(vol_z, _long_accepted, _rs_long, True),
                 strategy=self.name,
-                reason=f"Accepted Expansion Event: Broke above 15m OR (vol_z {ctx.facts.volume_z:.1f})",
+                reason=(f"Accepted Expansion Event: Broke above 15m OR "
+                        f"(vol_z {ctx.facts.volume_z:.1f}, accepted={_long_accepted}, "
+                        f"size {_long_mult:.2f}x)"),
                 price=close,
                 stop_loss=round(stop, 4),
                 omit_take_profit=True,
+                dynamic_size_multiplier=_long_mult,
             )
             # =============================================================================
             # =============================================================================
@@ -1653,7 +1720,7 @@ class OpeningRangeBreakout(Strategy):
             _early_until = self.params.get("early_confirmation_until")
             if _early_until and now_time < time.fromisoformat(str(_early_until)):
                 _inst = float(self.params.get("institutional_vol_z", 2.0) or 2.0)
-                _prev_close = float(today_df["close"].iloc[-2]) if len(today_df) >= 2 else close
+                _prev_close = float(rth_df["close"].iloc[-2]) if len(rth_df) >= 2 else close
                 if _prev_close >= or_low and vol_z < _inst:
                     return None  # 09:30 bucket: wait for acceptance below range
             leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ"}
@@ -2035,7 +2102,7 @@ class OpeningRangeBreakout(Strategy):
             # self._targets[symbol] = close - macro_target_dist
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            is_chop = (ctx.regime in (Regime.RANGE, Regime.VOLATILE))
+            is_chop = (ctx.regime == Regime.RANGE)  # VOLATILE is expansion, not chop: no 0.75R cap
             is_trending = (ctx.regime == Regime.TREND_DOWN)
             if is_chop:
                 rr_mult = float(self.params.get("chop_reward_risk", 0.75))
@@ -2093,15 +2160,21 @@ class OpeningRangeBreakout(Strategy):
             # )
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            _short_accepted = (
+                float(rth_df["close"].iloc[-2]) < or_low if len(rth_df) >= 2 else False
+            )
             return Signal(
                 symbol=symbol,
                 action=SignalAction.ENTER_SHORT,
-                confidence=0.8,
+                confidence=self._graded_confidence(
+                    vol_z, _short_accepted, getattr(ctx, "rs_score", None), False),
                 strategy=self.name,
                 reason=f"Accepted Expansion Event: Broke below 15m OR (vol_z {ctx.facts.volume_z:.1f})",
                 price=close,
                 stop_loss=round(stop, 4),
                 omit_take_profit=True,
+                # Shorts are the profitable side (+$269 DB): no base derisk.
+                dynamic_size_multiplier=1.0,
             )
             # =============================================================================
             # =============================================================================

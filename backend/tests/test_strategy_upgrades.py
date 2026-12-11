@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from app.core.domain import Regime, SignalAction
 from app.indicators.ta import enrich
@@ -300,9 +301,16 @@ def test_relative_strength_requires_participation():
         return Ctx(position=None, equity=100_000.0, regime=regime, now=NOW,
                    event_type=EventType.RELATIVE_LAG, facts=f2, rs_score=0.9)
 
-    assert strat.on_bar(ctx(0.2), "TEST", df) is None, "no participation -> no trade"
+    # Participation is graded, not a cliff: low vol_z derisks instead of
+    # vetoing. Long target is 1.5, so vol_z 0.2 -> 0.30 + 0.70*(0.2/1.5).
+    low = strat.on_bar(ctx(0.2), "TEST", df)
+    assert low is not None and low.action == SignalAction.ENTER_LONG
+    assert low.dynamic_size_multiplier == pytest.approx(0.30 + 0.70 * (0.2 / 1.5), abs=1e-3)
     sig = strat.on_bar(ctx(2.0), "TEST", df)
     assert sig is not None and sig.action == SignalAction.ENTER_LONG
+    assert sig.dynamic_size_multiplier == pytest.approx(1.0)
+    assert low.dynamic_size_multiplier < sig.dynamic_size_multiplier
+    assert low.confidence < sig.confidence
 
 
 def test_news_breakout_respects_start_time():

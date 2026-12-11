@@ -43,12 +43,20 @@ def _make_bars(n=80, base=100.0, rsi2_val=85.0, atr_val=1.0):
 
 
 def test_rsi_reversion_does_not_panic_exit_on_early_noise():
-    """Verify that RSI(2) normalization does NOT exit at +1.0R, preserving winners for >= 1.75R."""
+    """RSI(2) normalization banks half at RSI 70 once +0.5R is reached.
+
+    Research spec (was exit 80 / +1.75R gate / full exit, which held
+    winners for a normalization that rarely paid that much): below the
+    +0.5R profit gate, or below RSI 70, there is no exit at all; at the
+    gate it scales out half so the runner still rides, never a panic
+    full exit.
+    """
     strat = Rsi2Reversion()
     atr = 2.0
     entry_px = 100.0
 
-    # Long position with entry 100.0
+    # Long position with entry 100.0, stop 98.0 -> risk unit 2.0,
+    # so the +0.5R profit gate is a profit_dist of exactly 1.0 (101.0).
     pos = Position(
         symbol="CRM",
         qty=100,
@@ -64,19 +72,26 @@ def test_rsi_reversion_does_not_panic_exit_on_early_noise():
         now=NOW,
     )
 
-    # 1. Price is at 102.20 (profit_dist = 2.20 = 1.1 ATR < 1.75 ATR target)
-    # Even though RSI(2) is at 90 (overbought), trade must NOT panic exit!
-    df_early = _make_bars(n=80, base=102.20, rsi2_val=90.0, atr_val=atr)
+    # 1. Below the profit gate: 100.80 = +0.4R with RSI(2) at 90.
+    # Even overbought, normalization must NOT exit (or scale out) yet.
+    df_early = _make_bars(n=80, base=100.80, rsi2_val=90.0, atr_val=atr)
     sig_early = strat.on_bar(ctx, "CRM", df_early)
-    assert sig_early is None, "Early RSI normalization below 1.75R must be ignored to let runners develop"
+    assert sig_early is None, "RSI normalization below +0.5R must be ignored"
 
-    # 2. Price reaches 103.60 (profit_dist = 3.60 = 1.8 ATR >= 1.75 ATR target)
-    # Now RSI(2) normalization triggers legitimate harvest
-    df_target = _make_bars(n=80, base=103.60, rsi2_val=90.0, atr_val=atr)
+    # 2. Above the profit gate but below the exit threshold:
+    # 102.20 = +1.1R with RSI(2) at 65 (< 70) -> still no harvest.
+    df_below_exit = _make_bars(n=80, base=102.20, rsi2_val=65.0, atr_val=atr)
+    assert strat.on_bar(ctx, "CRM", df_below_exit) is None, \
+        "RSI(2) below the 70 exit threshold must not trigger normalization"
+
+    # 3. At the gate: 101.0 = exactly +0.5R with RSI(2) at exactly 70
+    # -> bank half (scale-out), not a full panic exit; runner rides.
+    df_target = _make_bars(n=80, base=101.0, rsi2_val=70.0, atr_val=atr)
     sig_target = strat.on_bar(ctx, "CRM", df_target)
     assert sig_target is not None
-    assert sig_target.action == SignalAction.EXIT
+    assert sig_target.action == SignalAction.SCALE_OUT_HALF
     assert "RSI(2) profit normalization" in sig_target.reason
+    assert "scale out half" in sig_target.reason
 
 
 def test_universal_win_cooldown_prevents_immediate_ticker_churn():

@@ -237,11 +237,16 @@ def test_sub_floor_stop_rejected_with_exact_reason():
 
 
 def test_rsi2_reversion_breathing_room_and_vwap_alignment():
-    """Verify that RSI2 reversion enforces 2.0x ATR / 0.60% stop and strict VWAP alignment."""
+    """Verify RSI2 reversion's 1.25x ATR / 0.35% stop, 1.5R geometry, VWAP alignment.
+
+    Research spec (was 2.0x ATR / 0.60% / 2.5R): the dip thesis is wrong
+    quickly or not at all, so the stop tightened and the target is the
+    1.5R move normalization actually delivers.
+    """
     strat = Rsi2Reversion()
     ctx = StrategyContext(position=None, equity=100_000.0, regime=None, now=NOW)
 
-    # Case 1: Oversold dip in Uptrend (Above VWAP) -> Generates Long with >= 2.0 ATR stop
+    # Case 1: Oversold dip in Uptrend (Above VWAP) -> Generates Long
     # Close = 101.0, Open = 100.8 (Green bar), VWAP = 100.0, ATR = 1.0
     bars_bull = _make_bars(n=80, base_px=101.0, atr=1.0, vwap=100.0)
     bars_bull.loc[bars_bull.index[-1], "open"] = 100.8
@@ -253,8 +258,25 @@ def test_rsi2_reversion_breathing_room_and_vwap_alignment():
     sig_bull = strat.on_bar(ctx, "CRWD", bars_bull)
     assert sig_bull is not None
     assert sig_bull.action == SignalAction.ENTER_LONG
-    # Stop distance must be at least 2.0 * ATR = 2.0 -> stop <= 99.00
-    assert sig_bull.stop_loss <= 99.00
+    # Stop is exactly 1.25 * ATR below entry (the 0.35% floor, 0.3535,
+    # does not bind here): 101.0 - 1.25 = 99.75, and the target is
+    # exactly 1.5R above entry: 101.0 + 1.5 * 1.25 = 102.875.
+    assert sig_bull.stop_loss == pytest.approx(99.75)
+    assert sig_bull.take_profit == pytest.approx(102.875)
+
+    # Case 1b: Tiny ATR -> the 0.35% minimum-stop floor binds instead.
+    # Close = 100.10, ATR = 0.10 (effective ATR capped at 1.5x = 0.15,
+    # so 1.25x ATR = 0.1875 < 0.35% of 100.10 = 0.35035).
+    bars_floor = _make_bars(n=80, base_px=100.10, atr=0.10, vwap=100.0)
+    bars_floor.loc[bars_floor.index[-1], "open"] = 100.0
+    bars_floor.loc[bars_floor.index[-1], "close"] = 100.10
+    bars_floor.loc[bars_floor.index[-1], "rsi2"] = 3.0
+    bars_floor.loc[bars_floor.index[-2], "rsi2"] = 4.0
+    bars_floor["ema50"] = [95.0 + i * 0.05 for i in range(len(bars_floor))]
+    sig_floor = strat.on_bar(ctx, "PANW", bars_floor)
+    assert sig_floor is not None
+    assert sig_floor.action == SignalAction.ENTER_LONG
+    assert sig_floor.stop_loss == pytest.approx(100.10 - 100.10 * 0.0035)
 
     # Case 2: Falling knife below VWAP (Close = 99.0 < VWAP 100.0) -> Must NOT generate Long!
     bars_bear = _make_bars(n=80, base_px=99.0, atr=1.0, vwap=100.0)

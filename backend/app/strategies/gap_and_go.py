@@ -4,8 +4,12 @@ Exploits pre-market gap stocks with strong volume. Uses VWAP + EMA
 confirmation and requires a bullish/bearish candle close in the
 direction of the gap. Only trades during the morning drive window.
 
-Requires `ctx.mover_change_pct` to be populated by the engine/scanner;
-signals are suppressed gracefully if it is not available.
+The overnight gap is computed from today's RTH open vs the prior RTH
+close and takes priority; `ctx.mover_change_pct` is the scanner's
+INTRADAY % (vs today's open), used only as a separate continuation
+feature -- never as the gap itself when a true gap is computable.
+Adverse context (SPY discordance, late morning, oversized gap) derisks
+via Signal.dynamic_size_multiplier instead of vetoing the trade.
 """
 
 from __future__ import annotations
@@ -123,6 +127,11 @@ class GapAndGo(Strategy):
         "end_time": "10:45",    # morning momentum drive only; prevents midday gap-fade churn
         # =============================================================================
         "reward_risk": 2.5,
+        "stop_atr_mult": 1.5,   # ATR distance for the safety stop (was hardcoded)
+        # Dynamic derisk floors (no vetoes): late-morning decay and the
+        # oversized-gap inverted-U.
+        "time_decay_floor": 0.30,
+        "large_gap_derisk_pct": 6.0,  # |gap| beyond this is exhaustion-prone
         "use_daily_drift_filter": True, # don't short stocks in strong daily uptrends
     }
 
@@ -132,6 +141,48 @@ class GapAndGo(Strategy):
 
     def reset(self) -> None:
         self._traded.clear()
+
+    @staticmethod
+    def _time_decay_multiplier(now_time: time, floor: float = 0.30) -> float:
+        """Full size through the morning drive (10:45), decaying linearly
+        to `floor` by 12:30 -- midday gap continuations fade, so they
+        trade smaller instead of relying on a hard end_time cutoff."""
+        start = time(10, 45).hour * 60 + time(10, 45).minute
+        end = time(12, 30).hour * 60 + time(12, 30).minute
+        now_m = now_time.hour * 60 + now_time.minute
+        if now_m <= start:
+            return 1.0
+        if now_m >= end:
+            return floor
+        frac = (now_m - start) / (end - start)
+        return round(1.0 - frac * (1.0 - floor), 4)
+
+    @staticmethod
+    def _gap_size_multiplier(gap_pct: float, min_gap: float,
+                             large_gap_pct: float = 6.0) -> float:
+        """Inverted-U: marginal gaps and very large (>6%) gaps derisk;
+        the 3-6% sweet spot trades full size. Oversized gaps are
+        exhaustion/fade-prone, not stronger continuation signals."""
+        a = abs(float(gap_pct))
+        if a > large_gap_pct:
+            return round(max(0.35, 1.0 - 0.08 * (a - large_gap_pct)), 4)
+        if a < 3.0:
+            span = max(3.0 - float(min_gap), 0.01)
+            return round(0.85 + 0.15 * min(max((a - float(min_gap)) / span, 0.0), 1.0), 4)
+        return 1.0
+
+    @staticmethod
+    def _guard_stop(close_px: float, stop: float, atr: float,
+                    is_long: bool) -> tuple[float, float]:
+        """Wrong-side stop guard: clamp to the correct side with a minimum
+        distance and derisk (0.5x) -- an EMA-anchored stop can land beyond
+        price when EMAs are stretched, which would invert risk geometry."""
+        min_dist = max(0.25 * atr, close_px * 0.001, 0.01)
+        if is_long and stop > close_px - min_dist:
+            return round(close_px - min_dist, 4), 0.5
+        if not is_long and stop < close_px + min_dist:
+            return round(close_px + min_dist, 4), 0.5
+        return stop, 1.0
 
     def on_bar(self, ctx: StrategyContext, symbol: str, df: pd.DataFrame) -> Signal | None:
         if df.empty:
@@ -187,18 +238,34 @@ class GapAndGo(Strategy):
         if not (start_t <= now_time <= end_t):
             return None
 
-        # Gap context: prioritize scanner mover % if available, otherwise compute from today's open vs yesterday's close
-        gap_pct = ctx.mover_change_pct
-        if not gap_pct:
-            # Fallback gap from the RTH open vs prior RTH close; premarket
-            # bars in the frame must not anchor the day open.
-            today_rth, prev_rth = rth_session_bars(df)
-            if not today_rth.empty and not prev_rth.empty:
-                prev_close = float(prev_rth["close"].iloc[-1])
-                day_open = float(today_rth["open"].iloc[0])
-                if prev_close > 0:
-                    gap_pct = round((day_open - prev_close) / prev_close * 100.0, 2)
-
+        # True overnight gap FIRST: today's RTH open vs prior RTH close
+        # (premarket bars must not anchor the day open). mover_change_pct
+        # is the scanner's intraday % vs today's open -- a separate
+        # continuation feature, NOT the gap. Using it as the gap let a
+        # stock that merely drifted up intraday (no overnight gap) trade
+        # as a "gap & go", and masked real gaps that had faded intraday.
+        intraday_pct = float(getattr(ctx, "mover_change_pct", 0.0) or 0.0)
+        gap_pct = None
+        gap_verified = False
+        today_rth, prev_rth = rth_session_bars(df)
+        if not today_rth.empty and not prev_rth.empty:
+            prev_close = float(prev_rth["close"].iloc[-1])
+            day_open = float(today_rth["open"].iloc[0])
+            if prev_close > 0:
+                gap_pct = round((day_open - prev_close) / prev_close * 100.0, 2)
+                gap_verified = True
+        if gap_pct is None:
+            facts_gap = getattr(getattr(ctx, "facts", None), "gap_pct", None)
+            try:
+                if facts_gap:
+                    gap_pct = float(facts_gap)
+                    gap_verified = True
+            except (TypeError, ValueError):
+                pass
+        if gap_pct is None:
+            # No prior session in frame: mover % is the only proxy left.
+            # Trade it smaller (unverified) rather than not at all.
+            gap_pct = intraday_pct
         if not gap_pct:
             return None
 
@@ -251,12 +318,20 @@ class GapAndGo(Strategy):
         #     return None
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        # Institutional Macro Alignment: Never buy long gap continuations when SPY is below VWAP
-        if is_gap_up and (getattr(ctx, "spy_vwap_bias", None) == "below" or getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN):
-            return None
-        # Never short gap-downs when SPY is above VWAP (short squeeze danger)
-        if is_gap_down and (getattr(ctx, "spy_vwap_bias", None) == "above" or getattr(ctx, "spy_regime", None) == Regime.TREND_UP):
-            return None
+        # SPY concordance is a sizing input, not a veto (no-halt policy):
+        # one adverse macro signal derisks to 0.6x, both to 0.4x. A genuine
+        # catalyst gap can still run against the tape -- at reduced size.
+        spy_mult = 1.0
+        if is_gap_up:
+            adverse = int(getattr(ctx, "spy_vwap_bias", None) == "below") + int(
+                getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN)
+        else:
+            adverse = int(getattr(ctx, "spy_vwap_bias", None) == "above") + int(
+                getattr(ctx, "spy_regime", None) == Regime.TREND_UP)
+        if adverse == 1:
+            spy_mult = 0.6
+        elif adverse >= 2:
+            spy_mult = 0.4
         # =============================================================================
 
         # Bidirectional Anti-chase: skip gap-DOWN shorts stretched far below VWAP
@@ -418,6 +493,25 @@ class GapAndGo(Strategy):
         ema_spread_pct = abs(ema9 - ema20) / ema20 * 100.0 if ema20 != 0 else 0.0
         confidence = min(0.95, 0.55 + (0.05 * max(0.0, vol_z)) + (0.05 * min(2.0, ema_spread_pct)) + pm_bonus)
 
+        # Dynamic size: SPY discordance x time decay x gap-size inverted-U
+        # x unverified-gap / intraday-fade features. Floored so the
+        # strategy always participates; never a veto.
+        size_mult = spy_mult
+        size_mult *= self._time_decay_multiplier(
+            now_time, floor=float(p.get("time_decay_floor", 0.30) or 0.30))
+        size_mult *= self._gap_size_multiplier(
+            gap_pct, min_gap,
+            large_gap_pct=float(p.get("large_gap_derisk_pct", 6.0) or 6.0))
+        if not gap_verified:
+            size_mult *= 0.7
+        # Intraday % as its own feature: price drifting AGAINST the gap
+        # direction since the open is a fade in progress -> derisk.
+        if intraday_pct and ((is_gap_up and intraday_pct <= -1.0)
+                             or (is_gap_down and intraday_pct >= 1.0)):
+            size_mult *= 0.7
+        size_mult = round(max(0.10, min(1.0, size_mult)), 4)
+        stop_atr_mult = float(p.get("stop_atr_mult", 1.5) or 1.5)
+
         # =============================================================================
         # [MODIFIED 2026-10-07]: Bound Stop Geometry for Penny Stocks in GapAndGo
         # ORIGINAL INTENT: stop computed from EMA20/ATR without lower bound check.
@@ -458,9 +552,11 @@ class GapAndGo(Strategy):
             is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.BUY, max_stretch_atr=3.5)
             if not is_sound:
                 return None
-            stop = max(ema20 - 0.5 * atr, close_px - 1.5 * atr)
+            stop = max(ema20 - 0.5 * atr, close_px - stop_atr_mult * atr)
             if close_px < 5.0 and stop <= 0:
                 stop = max(0.01, round(close_px * 0.85, 4))
+            stop, _guard_mult = self._guard_stop(close_px, stop, atr, True)
+            long_mult = round(max(0.10, min(1.0, size_mult * _guard_mult)), 4)
             # =============================================================================
             # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
             # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
@@ -478,20 +574,24 @@ class GapAndGo(Strategy):
                 action=SignalAction.ENTER_LONG,
                 confidence=round(confidence, 4),
                 strategy=self.name,
-                reason=f"Gap up continuation breakout{pm_long_tag} (vol z {vol_z:.1f})",
+                reason=(f"Gap up continuation breakout{pm_long_tag} "
+                        f"(gap {gap_pct:+.1f}%, vol z {vol_z:.1f}, size {long_mult:.2f}x)"),
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(close_px + (close_px - stop) * effective_rr_long, 4),
                 trail_stop_dist=round(close_px - stop, 4),
+                dynamic_size_multiplier=long_mult,
             )
 
         if is_gap_down and close_px < vwap and ema9 < ema20 and close_px < open_px:
             is_sound, _ = _entry_location_assessment(symbol, close_px, vwap, atr, OrderSide.SELL, max_stretch_atr=3.5)
             if not is_sound:
                 return None
-            stop = min(ema20 + 0.5 * atr, close_px + 1.5 * atr)
+            stop = min(ema20 + 0.5 * atr, close_px + stop_atr_mult * atr)
             if close_px < 5.0 and (stop - close_px) > close_px * 0.25:
                 stop = round(close_px * 1.20, 4)
+            stop, _guard_mult = self._guard_stop(close_px, stop, atr, False)
+            short_mult = round(max(0.10, min(1.0, size_mult * _guard_mult)), 4)
             # =============================================================================
             # [MODIFIED 2026-10-14]: Defer Day Gate to note_entry_result / mark_traded (P1-17)
             # ORIGINAL INTENT: Added to _traded immediately upon signal generation.
@@ -509,11 +609,13 @@ class GapAndGo(Strategy):
                 action=SignalAction.ENTER_SHORT,
                 confidence=round(confidence, 4),
                 strategy=self.name,
-                reason=f"Gap down continuation breakdown{pm_short_tag} (vol z {vol_z:.1f})",
+                reason=(f"Gap down continuation breakdown{pm_short_tag} "
+                        f"(gap {gap_pct:+.1f}%, vol z {vol_z:.1f}, size {short_mult:.2f}x)"),
                 price=close_px,
                 stop_loss=round(stop, 4),
                 scale_out_target=round(close_px - (stop - close_px) * effective_rr_short, 4),
                 trail_stop_dist=round(stop - close_px, 4),
+                dynamic_size_multiplier=short_mult,
             )
         # =============================================================================
 

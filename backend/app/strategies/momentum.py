@@ -7,6 +7,8 @@ protective bracket). Shorts mirror the setup below VWAP.
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 
 from app.core.domain import OrderSide, Regime, Signal, SignalAction
@@ -25,8 +27,13 @@ class MomentumCross(Strategy):
         "atr_stop_mult": 2.0,
         "reward_risk": 2.5,
         "incubation_minutes": 15.0,      # post-entry shield before fade exits
-        "entry_delay_minutes": None,     # minutes after open before entries; None = inherit incubation_minutes
+        # Entry delay is its OWN explicit default (2026-12-11 research fix):
+        # it no longer inherits incubation_minutes, so tuning the post-entry
+        # shield cannot silently move the first-entry time (or vice versa).
+        "entry_delay_minutes": 15.0,     # minutes after open before entries
         "entry_cutoff_time": "15:58",
+        "short_rsi_floor": 30.0,         # no climax shorts below this RSI
+        "derisk_floor": 0.30,            # dynamic_size_multiplier floor (never a veto)
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -168,62 +175,38 @@ class MomentumCross(Strategy):
                     price=close,
                 )
 
-            # =============================================================================
-            # [MODIFIED 2026-10-06]: Anti-Panic Exit Guard for Secondary EMA Reversals
-            # ORIGINAL INTENT: Exited on the very first 1-min EMA9 cross below EMA20 post-incubation.
-            # REASON FOR CHANGE: On 2026-10-06, HIMS (11:21 ET) panic-exited on a 1-min EMA cross at 29.54
-            # for a -$55.35 loss while holding safely above its stop loss and VWAP, right before surging to 29.73.
-            # When a trade is in mild drawdown (close < entry_px), a 1-min EMA cross while price is holding
-            # above VWAP is a routine consolidation/flag, NOT an institutional breakdown.
-            # Require that price has also broken below VWAP support before cutting.
-            # SAFE ROLLBACK: Original code preserved below.
-            # -----------------------------------------------------------------------------
-            # [PREVIOUS CODE - PRESERVED]:
-            # if ctx.position.qty > 0 and crossed_down:
-            #     return Signal(
-            #         symbol=symbol,
-            #         action=SignalAction.EXIT,
-            #         confidence=0.9,
-            #         strategy=self.name,
-            #         reason="EMA9 crossed back below EMA20 -- momentum faded",
-            #         price=close,
-            #     )
-            # if ctx.position.qty < 0 and crossed_up:
-            #     return Signal(
-            #         symbol=symbol,
-            #         action=SignalAction.EXIT,
-            #         confidence=0.9,
-            #         strategy=self.name,
-            #         reason="EMA9 crossed back above EMA20 -- momentum faded",
-            #         price=close,
-            #     )
-            # -----------------------------------------------------------------------------
-            # [NEW CODE]:
+            # Symmetric VWAP-state invalidation (2026-12-11 research fix).
+            # The old guard was disposition-asymmetric: an underwater trade
+            # holding above VWAP was held, but a WINNING trade in the exact
+            # same VWAP state was cut on the EMA cross -- systematically
+            # truncating winners while riding losers (momentum-fade exits
+            # were ~-$17k in the DB). The exit now depends only on VWAP
+            # state, never on entry price / P&L sign: an EMA cross against
+            # the position exits only if price has also lost VWAP by
+            # 0.25 ATR (long) / reclaimed it by 0.25 ATR (short); otherwise
+            # winner and loser alike are held through the consolidation.
             if ctx.position.qty > 0 and crossed_down:
-                # If trade is below entry, do NOT panic exit while price remains supported above VWAP
-                if close < entry_px and close >= (vwap_val - 0.25 * effective_atr):
-                    return None  # Normal healthy pullback to VWAP support; let trade breathe!
+                if close >= (vwap_val - 0.25 * effective_atr):
+                    return None  # VWAP support intact, whatever the P&L sign
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=0.9,
                     strategy=self.name,
-                    reason="EMA9 crossed back below EMA20 -- momentum faded",
+                    reason="EMA9 crossed back below EMA20 and lost VWAP -- momentum faded",
                     price=close,
                 )
             if ctx.position.qty < 0 and crossed_up:
-                # Symmetrical short guard: do not panic exit if price remains capped below VWAP
-                if close > entry_px and close <= (vwap_val + 0.25 * effective_atr):
-                    return None  # Normal healthy short pullback to VWAP resistance; let trade breathe!
+                if close <= (vwap_val + 0.25 * effective_atr):
+                    return None  # VWAP resistance intact, whatever the P&L sign
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=0.9,
                     strategy=self.name,
-                    reason="EMA9 crossed back above EMA20 -- momentum faded",
+                    reason="EMA9 crossed back above EMA20 and reclaimed VWAP -- momentum faded",
                     price=close,
                 )
-            # =============================================================================
 
             return None
 
@@ -274,11 +257,10 @@ class MomentumCross(Strategy):
         # # No incubation check was enforced here
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        # Entry delay is separate from the post-entry incubation shield;
-        # explicit 0 means "enter from the open", not 15 (old `or 15` bug).
-        _delay = p.get("entry_delay_minutes")
-        if _delay is None:
-            _delay = p.get("incubation_minutes", 15.0)
+        # Entry delay is separate from the post-entry incubation shield and
+        # has its own explicit default (15m); explicit 0 means "enter from
+        # the open". It never inherits incubation_minutes.
+        _delay = p.get("entry_delay_minutes", 15.0)
         incubation_min = 15.0 if _delay is None else float(_delay)
         if minutes_from_open < incubation_min:
             return None
@@ -365,12 +347,29 @@ class MomentumCross(Strategy):
         short_trigger = crossed_down and (close <= open_px)
         # =============================================================================
 
-        # Institutional Macro Alignment: Never buy long momentum when SPY is in confirmed downtrend below VWAP
-        if getattr(ctx, "spy_vwap_bias", None) == "below" and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN:
-            long_trigger = False
-        # Never short momentum when SPY is in confirmed uptrend above VWAP (short squeeze danger)
-        if getattr(ctx, "spy_vwap_bias", None) == "above" and getattr(ctx, "spy_regime", None) == Regime.TREND_UP:
-            short_trigger = False
+        # Macro alignment as DERISK, not veto (2026-12-11, no-halt policy):
+        # counter-SPY momentum still participates at reduced size.
+        spy_adverse_long = (getattr(ctx, "spy_vwap_bias", None) == "below"
+                            and getattr(ctx, "spy_regime", None) == Regime.TREND_DOWN)
+        spy_adverse_short = (getattr(ctx, "spy_vwap_bias", None) == "above"
+                             and getattr(ctx, "spy_regime", None) == Regime.TREND_UP)
+
+        _floor = float(p.get("derisk_floor", 0.30) or 0.30)
+
+        def _size_mult(*factors: float) -> float:
+            mult = 1.0
+            for f in factors:
+                if f is not None and math.isfinite(f):
+                    mult *= f
+            return max(_floor, min(1.0, mult))
+
+        def _stretch_factor(sound: bool, max_stretch: float) -> float:
+            if sound:
+                return 1.0
+            stretch = abs(close - vwap_now) / effective_atr if effective_atr > 0 else 0.0
+            if stretch <= 0:
+                return 0.6
+            return max(0.35, min(0.6, max_stretch / stretch))
 
         eff_rsi_max = 88.0 if ctx.mover_bias == "gainer" else p["rsi_max"]
         # =============================================================================
@@ -392,14 +391,24 @@ class MomentumCross(Strategy):
             and close > vwap_now
             and float(last["macd_hist"]) > float(prev["macd_hist"])
             and p["rsi_min"] <= rsi <= eff_rsi_max
-            and not structural_downtrend  # Don't buy if EMA20 is still below VWAP (bearish regime)
-            and is_long_structurally_sound
         ):
-            stop = close - p["atr_stop_mult"] * effective_atr
-            normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
+            # Structural-downtrend / VWAP-stretch / adverse-SPY are derisks
+            # with a floor, not vetoes: the setup still participates.
+            size_mult = _size_mult(
+                0.50 if spy_adverse_long else 1.0,
+                0.60 if structural_downtrend else 1.0,
+                _stretch_factor(is_long_structurally_sound, max_long_stretch),
+            )
+            # Target geometry uses the SAME effective risk as the stop
+            # (atr_stop_mult * effective_atr). The old target used plain
+            # ATR while the stop used max(ATR, bar range), so on wide bars
+            # the "2.5R" scale-out was really far fewer R than labelled.
+            risk = p["atr_stop_mult"] * effective_atr
+            stop = close - risk
             reason = f"EMA9>EMA20 cross above VWAP, MACD rising, RSI {rsi:.0f}"
-
-            target_px = round(close + p["reward_risk"] * normal_risk, 4)
+            if size_mult < 0.999:
+                reason += f" [derisk x{size_mult:.2f}]"
+            target_px = round(close + p["reward_risk"] * risk, 4)
             self._set_target(symbol, target_px, risk=close - stop)
             return Signal(
                 symbol=symbol,
@@ -411,26 +420,40 @@ class MomentumCross(Strategy):
                 stop_loss=round(stop, 4),
                 scale_out_target=target_px,
                 trail_stop_dist=round(effective_atr, 4),
+                dynamic_size_multiplier=size_mult,
             )
+        # Short RSI floor raised (2026-12-11): the old mirrored floor
+        # (100 - rsi_max = 15) allowed climax shorts at RSI 20 into
+        # exhaustion. No shorts below short_rsi_floor (30); between the
+        # floor and 35 size ramps up from half (derisk, not a ban above it).
+        _short_rsi_floor = float(p.get("short_rsi_floor", 30.0) or 30.0)
         if (
             short_trigger
             and close < vwap_now
             and float(last["macd_hist"]) < float(prev["macd_hist"])
-            and (100.0 - p["rsi_max"]) <= rsi <= (100.0 - p["rsi_min"])
-            and not structural_uptrend    # Don't short if EMA20 is still above VWAP (VWAP Trap in a bullish regime)
-            and is_short_structurally_sound
-            and not is_bnf_panic
+            and _short_rsi_floor <= rsi <= (100.0 - p["rsi_min"])
         ):
         # =============================================================================
-            stop = close + p["atr_stop_mult"] * effective_atr
-            normal_risk = p["atr_stop_mult"] * atr  # target uses normal ATR so TP stays reachable
+            _rsi_factor = (1.0 if rsi >= 35.0 else
+                           0.5 + 0.5 * max(0.0, (rsi - _short_rsi_floor)
+                                           / max(1e-9, 35.0 - _short_rsi_floor)))
+            size_mult = _size_mult(
+                0.50 if spy_adverse_short else 1.0,
+                0.60 if structural_uptrend else 1.0,
+                _stretch_factor(is_short_structurally_sound, 2.5),
+                0.40 if is_bnf_panic else 1.0,
+                _rsi_factor,
+            )
+            risk = p["atr_stop_mult"] * effective_atr  # same risk as stop
+            stop = close + risk
             reason = (
                 f"EMA9<EMA20 cross below VWAP, MACD falling, RSI {rsi:.0f}"
                 if crossed_down
                 else f"EMA9 trend continuation pullback below VWAP, RSI {rsi:.0f}"
             )
-
-            target_px = round(close - p["reward_risk"] * normal_risk, 4)
+            if size_mult < 0.999:
+                reason += f" [derisk x{size_mult:.2f}]"
+            target_px = round(close - p["reward_risk"] * risk, 4)
             self._set_target(symbol, target_px, risk=stop - close)
             return Signal(
                 symbol=symbol,
@@ -440,8 +463,9 @@ class MomentumCross(Strategy):
                 reason=reason,
                 price=close,
                 stop_loss=round(stop, 4),
-                scale_out_target=round(close - p["reward_risk"] * normal_risk, 4),
+                scale_out_target=target_px,
                 trail_stop_dist=round(effective_atr, 4),
+                dynamic_size_multiplier=size_mult,
             )
         return None
 

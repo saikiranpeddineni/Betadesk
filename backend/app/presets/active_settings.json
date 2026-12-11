@@ -1,5 +1,5 @@
 {
-  "_comment": "Version-controlled preset. ALL 10 strategies enabled. NO-HALT dynamic mode (2026-12-11): loss/drawdown/streak/cooldown/capacity limits derisk sizing toward the appetite floor, never stop trading. Sync/reset DB settings from this preset.",
+  "_comment": "Version-controlled preset. ALL 10 strategies enabled. NO-HALT dynamic mode (2026-12-11) + strategy-research upgrades (docs/STRATEGY-RESEARCH.md): loss/drawdown/streak/cooldown/capacity limits and weak setups derisk sizing toward floors, never stop trading. Sync/reset DB settings from this preset.",
   "version": "2.0",
   "updated_at": "2026-12-11T06:54:34.618893+00:00",
   "mode": "paper",
@@ -99,7 +99,7 @@
         "width_percentile_threshold": 0.2,
         "vol_z_min": 1.0,
         "atr_stop_mult": 2.0,
-        "reward_risk": 2.5,
+        "reward_risk": 1.5,
         "use_trend_filter": true,
         "min_minutes_since_open": 30,
         "block_lunch": false,
@@ -108,7 +108,7 @@
         "short_vol_z_min": 1.5,
         "breakout_buffer_atr": 0.2,
         "min_price": 5.0,
-        "min_profit_pct": 0.035,
+        "min_profit_pct": 0.0,
         "min_target_atr": 0.5
       }
     },
@@ -117,13 +117,14 @@
       "params": {
         "min_gap_pct": 2.0,
         "vol_z_min": 1.5,
-        "max_ext_vwap_atr": 4.5,
+        "max_ext_vwap_atr": 3.5,
         "max_dist_high_atr": 1.25,
         "use_premarket_levels": true,
         "start_time": "09:30",
         "end_time": "13:30",
         "reward_risk": 2.5,
-        "use_daily_drift_filter": true
+        "use_daily_drift_filter": true,
+        "stop_atr_mult": 1.5
       }
     },
     "orb": {
@@ -163,8 +164,10 @@
         "atr_stop_mult": 1.25,
         "reward_risk": 2.5,
         "entry_cutoff_time": "15:55",
-        "start_time": "09:30",
-        "max_stretch_atr": 2.0
+        "start_time": "09:45",
+        "max_stretch_atr": 2.0,
+        "min_gap_pct": 3.0,
+        "min_vol_z": 3.0
       }
     },
     "momentum": {
@@ -176,7 +179,8 @@
         "atr_stop_mult": 1.5,
         "reward_risk": 2.5,
         "incubation_minutes": 10.0,
-        "entry_cutoff_time": "15:55"
+        "entry_cutoff_time": "15:30",
+        "entry_delay_minutes": 10.0
       }
     },
     "trend_pullback": {
@@ -185,7 +189,7 @@
         "min_er20": 0.3,
         "max_vol_z": 0.8,
         "min_wick_ratio": 0.2,
-        "reward_risk": 2.5,
+        "reward_risk": 1.5,
         "stop_atr_buffer": 0.75,
         "start_time": "10:15",
         "end_time": "14:30",
@@ -197,16 +201,16 @@
       "enabled": true,
       "params": {
         "rsi2_entry": 5.0,
-        "rsi2_exit": 80.0,
-        "rsi2_profit_r": 2.0,
-        "scale_out_half": false,
+        "rsi2_exit": 70.0,
+        "rsi2_profit_r": 0.5,
+        "scale_out_half": true,
         "ema_slope_lookback": 15,
-        "atr_stop_mult": 2.0,
-        "min_stop_pct": 0.006,
-        "reward_risk": 2.5,
+        "atr_stop_mult": 1.25,
+        "min_stop_pct": 0.0035,
+        "reward_risk": 1.5,
         "skip_volatile_regime": true,
         "require_stabilization": true,
-        "enable_short": false,
+        "enable_short": true,
         "start_time": "10:00",
         "end_time": "14:30"
       }
@@ -236,7 +240,10 @@
         "short_rs_max": 0.2,
         "long_vol_z_min": 1.5,
         "long_vwap_tolerance_atr": 0.5,
-        "start_time": "10:00"
+        "start_time": "10:00",
+        "atr_stop_mult": 1.5,
+        "long_atr_stop_mult": 1.25,
+        "short_atr_stop_mult": 1.5
       }
     },
     "bear_momentum": {
@@ -259,5 +266,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "5e2672d72782fcdd"
+  "content_hash": "ae49eb54b63154cb"
 }
