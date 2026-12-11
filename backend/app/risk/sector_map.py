@@ -100,7 +100,8 @@ TICKER_SECTOR_ETF: dict[str, str] = {
 
     # Crypto Miners / Crypto Proxies → XLF / COIN
     "MARA": "XLF", "RIOT": "XLF", "CLSK": "XLF", "IREN": "XLF",
-    "MSTR": "XLF", "CIFR": "XLF",
+    "MSTR": "XLF", "CIFR": "XLF", "CORZ": "XLF", "HUT": "XLF",
+    "WULF": "XLF", "BITF": "XLF", "BTBT": "XLF", "CLSK": "XLF",
 
     # Healthcare & Biotech → XLV
     "JNJ": "XLV", "UNH": "XLV", "PFE": "XLV", "LLY": "XLV",

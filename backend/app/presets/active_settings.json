@@ -37,7 +37,7 @@
     "min_avg_dollar_volume": 25000.0,
     "min_stop_pct": 0.3,
     "reject_sub_floor_stops": false,
-    "max_stop_pct": 0.0,
+    "max_stop_pct": 2.5,
     "min_stop_range_pct": 25.0,
     "max_stop_atr_mult": 0.0,
     "max_order_shares": 20000,
@@ -54,7 +54,7 @@
     "enable_ai_agent_gate": true,
     "enable_ai_size_multiplier": true,
     "allow_short_trades": true,
-    "bot_incubation_minutes": 5.0,
+    "bot_incubation_minutes": 15.0,
     "enable_premarket_analysis": true,
     "enable_premarket_trading": false,
     "premarket_min_volume": 25000.0,
@@ -271,5 +271,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "52785b3b6c8c6733"
+  "content_hash": "79e43e18236bdcd4"
 }

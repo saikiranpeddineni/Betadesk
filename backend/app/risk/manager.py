@@ -2659,7 +2659,9 @@ class RiskManager:
         # (below) bound aggregate risk. No halt: weak setups trade
         # small-but-viable, or are selected out by the economics gate.
         _combined = _quality_mult * min(_appetite, _overflow_factor, _dyn)
-        _combined = max(0.20, min(1.60, _combined))
+        _floor = 0.30 if (_fin(getattr(self, "_last_expectancy_mult", 1.0), 1.0) >= 0.7
+                          and _eff_quality >= 0.48 and _appetite >= 0.5) else 0.20
+        _combined = max(_floor, min(1.60, _combined))
         signal.quality_multiplier = round(_combined, 3)
         signal.eff_quality = round(_eff_quality, 3)
         risk_amount *= _combined
@@ -3217,10 +3219,18 @@ class RiskManager:
         _econ_eligible = _is_probe or (
             _eff_quality >= _econ_bar and _exp_mult >= 0.7
             and not _vwap_inverted)
+        # Appetite scales the floor itself: deep day-loss must shrink
+        # even floor-sized trades, not size them back up to $100.
+        if _appetite < 0.5:
+            _econ_floor *= max(0.30, _appetite / 0.5)
         if _econ_floor > 0 and actual_dollar_risk < _econ_floor:
             if _econ_eligible:
                 _target_qty = int(math.ceil(_econ_floor / stop_distance))
-                _cap_qty = min(_qty_caps) if _qty_caps else _target_qty
+                # Heat caps already shrank qty once; letting them also
+                # veto the $100 floor produced qty 1-8 churn legs live
+                # (MU 1+5 sh, SNOW 5, NET 6) whose wins cannot pay.
+                # Notional/BP/volume caps (first caps) still bind.
+                _cap_qty = min(_qty_caps[:4])  # notional/shares/vol/BP; heat excluded if _qty_caps else _target_qty
                 if max_dollar_risk > 0:
                     _cap_qty = min(_cap_qty, int(max_dollar_risk * 0.85 / stop_distance))
                 if _cap_qty > qty:

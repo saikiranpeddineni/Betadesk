@@ -31,7 +31,7 @@ ET = ZoneInfo("America/New_York")
 # Prior mean R per trade by (strategy, is_long), from DB forensic PF /
 # expectancy. PF 0.58 (ORB long) ~ -0.30R; PF 2.13 (vwap long) ~ +0.30R.
 STRATEGY_PRIOR_R: dict[tuple[str, bool], float] = {
-    ("orb", True): -0.30, ("orb", False): 0.02,
+    ("orb", True): -0.20, ("orb", False): 0.05,  # acceptance-gated; Run3/4 PF 1.05/1.45
     ("news_breakout", True): 0.15, ("news_breakout", False): 0.10,
     ("momentum", True): 0.05, ("momentum", False): 0.10,
     ("vwap_reversion", True): 0.30, ("vwap_reversion", False): -0.15,

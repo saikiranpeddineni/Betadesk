@@ -76,6 +76,16 @@ def _env_float(name: str, default: float) -> float:
     return val if val == val and abs(val) != float("inf") else float(default)
 
 
+def burst_derisk(unhedged_same_dir: int, nominal: int) -> float:
+    """Graduated correlated-burst pricing (no halt): 1.0 within the
+    nominal same-direction entries per 10m window, then 0.75x per
+    additional entry floored at 0.30. Flat 0.60x let an 8-name
+    cluster in near-full size (2026-12-11 10:16 ET)."""
+    if unhedged_same_dir < nominal:
+        return 1.0
+    return max(0.30, 0.75 ** (unhedged_same_dir - nominal + 1))
+
+
 MAX_CONSECUTIVE_TICK_ERRORS = 30
 EQUITY_PERSIST_EVERY_TICKS = 12
 METRICS_BROADCAST_EVERY_TICKS = 6
@@ -1943,9 +1953,13 @@ class TradingEngine:
                 self._gemini_circuit_cooldown()
             applog.warning("engine", f"Gemini {label} timed out/failed ({exc}) -- mechanical path")
             if label == "exit":
+                # Timeout is missing evidence, not an exit signal:
+                # hold under the protective stop. Strategy structural
+                # exits still proceed via the bounded veto budget in
+                # the caller; thesis-review cuts simply do not fire.
                 from app.ai.gemini_agent import GeminiExitDecision
-                return GeminiExitDecision(True, "SCRATCH_EARLY", 0.0,
-                                          "Gemini timeout -- honoring strategy exit")
+                return GeminiExitDecision(False, "HOLD", 0.0,
+                                          "Gemini timeout -- holding under protective stop")
             return None
     async def _tick(self, now: datetime | None = None) -> None:
         assert self.data and self.broker and self.risk and self.portfolio and self.pipeline
@@ -4087,7 +4101,7 @@ class TradingEngine:
             #     max_correlated = max(max_correlated, 4)
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            cutoff_5m = now - timedelta(minutes=5)
+            cutoff_5m = now - timedelta(minutes=10)
             self._recent_entries = [e for e in getattr(self, "_recent_entries", []) if e[0] >= cutoff_5m]
             direction_str = "long" if sig.action == SignalAction.ENTER_LONG else "short"
             same_dir_entries = [e for e in self._recent_entries if e[2] == direction_str]
@@ -4107,8 +4121,9 @@ class TradingEngine:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             sig_vol_z = float(df["vol_z"].iloc[-1]) if (df is not None and not df.empty and "vol_z" in df.columns and pd.notna(df["vol_z"].iloc[-1])) else 0.0
-            if (direction_str == "long" and regime == Regime.TREND_UP) or (direction_str == "short" and regime == Regime.TREND_DOWN) or sig_vol_z >= 0.80:
-                max_correlated = max(max_correlated, 4)
+            # No regime/vol raise: aligned-regime bursts are exactly
+            # the correlated cluster that stops out together
+            # (2026-12-11 10:16 ET: ~8 trend shorts, all cut 10:22).
             # =============================================================================
             # =============================================================================
 
@@ -4124,11 +4139,15 @@ class TradingEngine:
                     unhedged_same_dir.append(e)
 
             if len(unhedged_same_dir) >= max_correlated:
-                # No-halt: correlated burst derisks instead of holding fire.
-                sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, 0.60)
+                # No-halt graduated burst pricing: each additional
+                # same-direction entry inside 10m is smaller; the
+                # flat 0.60x let an 8-name cluster in at near-full
+                # size because dyn min-stacks with other derisks.
+                _burst = burst_derisk(len(unhedged_same_dir), max_correlated)
+                sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, _burst)
                 applog.info(
                     "engine",
-                    f"{sym_key}: correlated-entry derisk 0.60x ({len(unhedged_same_dir)} unhedged {direction_str} entries in last 5m, nominal {max_correlated})")
+                    f"{sym_key}: correlated-entry burst derisk {_burst:.2f}x ({len(unhedged_same_dir)} unhedged {direction_str} entries in last 10m, nominal {max_correlated})")
             # =============================================================================
 
             ctx = await self._build_entry_ctx(now=now)
@@ -6770,7 +6789,17 @@ class TradingEngine:
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
                 gemini_council = getattr(self, "gemini_council", None)
-                bars_df = new_closed.get(sym) if new_closed else None
+                # new_closed frames are RAW fresh bars (no indicator
+                # columns): passing them to the exit arbiter made VWAP
+                # permanently "unknown" live. Use the enriched frame.
+                bars_df = None
+                if getattr(self, "data", None) is not None:
+                    try:
+                        bars_df = enrich(self.data.frame(sym, "1Min", limit=400))
+                    except Exception:
+                        bars_df = None
+                if bars_df is None or bars_df.empty:
+                    bars_df = new_closed.get(sym) if new_closed else None
 
                 # 1. Institutional Dead-Money check:
                 is_dead_money = False
@@ -6882,10 +6911,16 @@ class TradingEngine:
                 incubation_min = float(_inc) if _inc is not None else 15.0
 
                 if gemini_council and gemini_council.enabled:
-                    if age_min < incubation_min:
+                    # Thesis review floor 15m regardless of preset:
+                    # DB 1-5m holds -$13,209 vs 2-4h +$3,041; a 5m
+                    # incubation cut trades before follow-through can
+                    # exist. No-follow-through alone is not a cut --
+                    # require actually underwater (structural).
+                    if age_min < max(incubation_min, 15.0) or cur_r > -0.35:
                         continue
 
-                    bars_df = new_closed.get(sym) if new_closed else None
+                    # bars_df already enriched above (raw poll frames
+                    # have no VWAP/ATR columns).
                     # =============================================================================
                     # [MODIFIED 2026-10-07]: Advisory Exit Review Debounce (3-minute interval)
                     # ORIGINAL INTENT: Queried Gemini every 60 seconds on every stalled position,

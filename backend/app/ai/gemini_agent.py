@@ -2150,11 +2150,16 @@ class GeminiAgentCouncil:
         if df is None or df.empty:
             # No bars must not veto a strategy exit forever; without a
             # strategy exit proposal, hold (the protective stop governs).
+            # Missing telemetry must never manufacture an exit: the
+            # protective stop governs until real bars prove a break.
+            # (2026-12-11 live: raw poll frames without indicator
+            # columns made VWAP "unknown" on nearly every position and
+            # this path confirmed dozens of 5-6m cuts.)
             return GeminiExitDecision(
-                should_exit=bool(strategy_reason),
-                urgency="EXIT_CONFIRMED" if strategy_reason else "HOLD",
+                should_exit=False,
+                urgency="HOLD",
                 confidence=0.5,
-                reason="No bar data; confirming strategy exit" if strategy_reason else "No bar data",
+                reason="No bar data; holding under protective stop",
             )
 
         t = self._extract_exit_telemetry(position, df, age_minutes, cur_r, peak_r, strategy_reason)
@@ -2179,13 +2184,18 @@ class GeminiAgentCouncil:
             stop_intact = not struct["stop_breached"]
             adverse_dist = struct["adverse_dist"]
             if vwap is None:
+                if struct["stop_breached"]:
+                    return GeminiExitDecision(
+                        should_exit=True, urgency="EXIT_CONFIRMED",
+                        confidence=0.90,
+                        reason="Structural stop breached (VWAP telemetry unknown)")
                 return GeminiExitDecision(
-                    should_exit=True,
-                    urgency="EXIT_CONFIRMED",
-                    confidence=0.70,
+                    should_exit=False,
+                    urgency="HOLD",
+                    confidence=0.60,
                     reason=(
-                        "VWAP telemetry unknown; cannot verify runner structure "
-                        f"-- confirming strategy exit ({strategy_reason})"),
+                        "VWAP telemetry unknown; holding under protective "
+                        f"stop, not confirming exit ({strategy_reason})"),
                 )
             if stop_intact and adverse_dist is not None and adverse_dist < 1.0 * atr_val:
                 side_word = "above" if direction == "LONG" else "below"
@@ -2220,7 +2230,7 @@ class GeminiAgentCouncil:
                 confidence=0.90,
                 reason="Structural stop breached; exiting regardless of routine monitor",
             )
-        if age_minutes >= 8.0 and peak_r < 0.20:
+        if age_minutes >= 15.0 and peak_r < 0.20 and cur_r <= -0.35:
             lost_vwap = vwap is not None and (
                 (direction == "LONG" and close < vwap)
                 or (direction == "SHORT" and close > vwap))

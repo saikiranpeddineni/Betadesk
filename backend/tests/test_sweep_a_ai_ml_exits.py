@@ -218,7 +218,7 @@ async def test_deterministic_exit_no_bars_confirms_strategy_exit():
     council = GeminiAgentCouncil(api_key="", enabled=True)
     pos = Position(symbol="XYZ", qty=100, avg_entry_price=100.0, market_price=99.0, stop_loss=98.0)
     dec = await council.evaluate_exit(pos, pd.DataFrame(), 10.0, -0.4, 0.1, strategy_reason="fade")
-    assert dec.should_exit is True  # empty frame must not veto forever
+    assert dec.should_exit is False  # missing telemetry never manufactures a cut; stop governs
     dec = await council.evaluate_exit(pos, pd.DataFrame(), 10.0, -0.4, 0.1)
     assert dec.should_exit is False  # no proposal: stop governs
 

@@ -309,7 +309,7 @@ async def test_deterministic_quant_exit_on_stalled_lost_vwap(sample_df):
     stalled_df["vol_z"] = -1.2  # Volume collapsed
 
     pos = Position(symbol="XYZ", qty=100, avg_entry_price=100.2, market_price=99.8, stop_loss=98.0)
-    exit_dec = await council.evaluate_exit(pos, stalled_df, age_minutes=12.0, cur_r=-0.15, peak_r=0.08)
+    exit_dec = await council.evaluate_exit(pos, stalled_df, age_minutes=16.0, cur_r=-0.40, peak_r=0.08)
 
     assert exit_dec.should_exit is True
     assert exit_dec.urgency == "SCRATCH_EARLY"
