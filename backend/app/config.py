@@ -47,10 +47,25 @@ class RiskConfig(BaseModel):
         0, ge=0, le=390,
         description="Minutes from 09:30 New York for fresh regular-session entries. Zero disables the cutoff.",
     )
+    # =============================================================================
+    # [MODIFIED 2026-12-14]: Disable ml_hard_floor by default (0.0)
+    # ORIGINAL INTENT: Defaulted ml_hard_floor=0.40 to block low-probability ML entries.
+    # REASON FOR CHANGE: Dec 14 trade audit proved 0.40 would have blocked today's top runners
+    # QCOM (ml=0.39, +$303.41) and SQQQ (ml=0.33, +$205.55) due to 0.51 OOS AUC coin-flip model.
+    # SAFE ROLLBACK: Restore default=0.40 below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # ml_hard_floor: float = Field(
+    #     0.40, ge=0.0, le=1.0,
+    #     description="Hard-block entries when ML probability is below this floor (0 disables).",
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     ml_hard_floor: float = Field(
-        0.40, ge=0.0, le=1.0,
+        0.0, ge=0.0, le=1.0,
         description="Hard-block entries when ML probability is below this floor (0 disables).",
     )
+    # =============================================================================
     enable_gemini_advisory_cut: bool = False
     # =============================================================================
     daily_profit_reserve_pct: float = Field(

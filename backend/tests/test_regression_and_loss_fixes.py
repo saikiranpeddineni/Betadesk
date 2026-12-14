@@ -147,26 +147,31 @@ async def test_decay_respects_incubation_and_no_micro_bank():
 
 
 def test_ml_low_prob_blocked_and_gemini_cut_gated():
-    """G4: ml_probability < ml_hard_floor is hard-rejected; Gemini Advisory Cut defaults False."""
+    """G4: ml_hard_floor defaults to 0.0 (unrestricted) and enforces when configured; Gemini Advisory Cut defaults False."""
+    assert RiskConfig().ml_hard_floor == 0.0
+    assert RiskConfig().enable_gemini_advisory_cut is False
+
     frame = bars().copy()
     frame["atr14"] = 1.0
     price = float(frame["close"].iloc[-1])
     sig = Signal(
-        symbol="MSTZ",
-        strategy="momentum",
+        symbol="QCOM",
+        strategy="bear_momentum",
         confidence=0.80,
         price=price,
-        action=SignalAction.ENTER_LONG,
-        stop_loss=round(price - 1.5, 2),
-        scale_out_target=round(price + 3.0, 2),
-        ml_probability=0.13,
+        action=SignalAction.ENTER_SHORT,
+        stop_loss=round(price + 1.5, 2),
+        scale_out_target=round(price - 3.0, 2),
+        ml_probability=0.39,
     )
-    rm = make_rm(ml_hard_floor=0.40)
-    dec = rm.evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
-    assert not dec.approved
-    assert "hard floor" in dec.reason
+    # Default config does NOT block ml=0.39 runners
+    dec_default = make_rm().evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
+    assert dec_default.approved, dec_default.reason
 
-    assert RiskConfig().enable_gemini_advisory_cut is False
+    # Explicit ml_hard_floor=0.40 blocks when opted in
+    dec_strict = make_rm(ml_hard_floor=0.40).evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
+    assert not dec_strict.approved
+    assert "hard floor" in dec_strict.reason
 
 
 def test_no_orb_only_starvation_and_no_duplicate_challenger():

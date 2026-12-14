@@ -2610,7 +2610,7 @@ class RiskManager:
 
         _ok, _rr, _req = geometry_ok(signal.strategy, price, stop_loss, _target)
         _is_orb_chop = (_strat == "orb" and signal.take_profit is not None and 0.70 <= _rr < 1.0)
-        if (_target is not None and _strat != "vwap_reversion"
+        if (_target is not None and _strat not in ("vwap_reversion", "rsi2_reversion")
                 and not _is_orb_chop and stop_distance > 0 and _rr < 1.0):
             return RiskDecision(False, f"inverted R:R ({_rr:.2f} < 1.00)")
         # =============================================================================

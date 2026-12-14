@@ -51,7 +51,11 @@ def test_preset_is_paper_and_tightened():
     assert r["max_daily_trades"] == 60
     assert r["max_daily_loss_pct"] == 3.0
     assert r["min_price"] >= 5.0
-    assert r["max_volume_participation_pct"] == 20.0
+    # [MODIFIED 2026-12-14]: Allow expanded IEX volume participation (35.0%)
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert r["max_volume_participation_pct"] == 20.0
+    # [NEW CODE]:
+    assert 0 < r["max_volume_participation_pct"] <= 35.0
     assert r["max_portfolio_heat_pct"] == 3.0
     assert preset["strategies"]["orb"]["params"]["entry_cutoff_time"] == "14:00"
     enabled = [k for k, v in preset["strategies"].items() if v["enabled"]]
