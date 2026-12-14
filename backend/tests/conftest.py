@@ -78,3 +78,16 @@ def pytest_collection_modifyitems(items):
     for item in items:
         if item.path.name == "test_backtest.py":
             item.add_marker(pytest.mark.slow)
+
+
+@pytest.fixture
+def regular_broker_session(monkeypatch):
+    """Exercise mocked regular-session submissions regardless of host time."""
+    class RegularSession(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return MID_SESSION.replace(tzinfo=None)
+            return MID_SESSION.astimezone(tz)
+
+    monkeypatch.setattr("app.brokers.alpaca.datetime", RegularSession)

@@ -375,7 +375,7 @@ def test_orbgap_orb_vwap_fade_without_facts():
     df = _orbgap_pos_frame(close=98.0, vwap=100.0)
     ctx = _orbgap_ctx(position=_orbgap_orb_pos(98.0))
     assert strat.on_bar(ctx, "TEST", df) is None       # fade bar 1 of 2
-    sig = strat.on_bar(ctx, "TEST", df)
+    sig = strat.on_bar(ctx, "TEST", df.shift(1, freq="min"))
     assert sig is not None and sig.action == SignalAction.EXIT
     assert "Momentum faded" in sig.reason
 
@@ -462,7 +462,7 @@ def test_orbgap_orb_state_keys_case_normalized():
     fade = _orbgap_pos_frame(close=98.0, vwap=100.0)
     ctx2 = _orbgap_ctx(position=_orbgap_orb_pos(98.0))
     assert strat2.on_bar(ctx2, "test", fade) is None
-    sig2 = strat2.on_bar(ctx2, "TEST", fade)  # fade count accumulates across case
+    sig2 = strat2.on_bar(ctx2, "TEST", fade.shift(1, freq="min"))  # fade count accumulates across case
     assert sig2 is not None and sig2.action == SignalAction.EXIT
     assert set(strat2._vwap_fade_count) == {"TEST"}
 

@@ -577,7 +577,7 @@ def test_orb_sofi_shakeout_prevention():
     sig_b1 = strat.on_bar(ctx2, "SOFI", df_breakdown)
     assert sig_b1 is None
     # Bar 2: confirms
-    sig_b2 = strat.on_bar(ctx2, "SOFI", df_breakdown)
+    sig_b2 = strat.on_bar(ctx2, "SOFI", df_breakdown.shift(1, freq="min"))
     assert sig_b2 is not None and sig_b2.action == SignalAction.EXIT
     assert "Momentum faded" in sig_b2.reason
 

@@ -187,6 +187,7 @@ class Strategy(ABC):
         self._pending_targets: dict[str, float] = {}
         self._target_state: dict[str, str] = {}
         self._entry_risk: dict[str, float] = {}
+        self._fade_bars: dict[str, tuple[pd.Timestamp, bool, int]] = {}
         self._clamp_params()
 
     def _apply_param_overrides(self, overrides: dict) -> None:
@@ -435,6 +436,20 @@ class Strategy(ABC):
         if risk is not None and math.isfinite(risk) and risk > 0:
             self._entry_risk[sym] = float(risk)
 
+    def _record_fade(self, sym: str, stamp: pd.Timestamp, long: bool, faded: bool) -> int:
+        """One vote per minute. A revised bar replaces its previous vote."""
+        counts = self._vwap_fade_count
+        minute = stamp.tz_convert("UTC").floor("min")
+        previous = self._fade_bars.get(sym)
+        prior = 0
+        if previous is not None and previous[1] == long:
+            if minute < previous[0]:
+                return 0
+            prior = previous[2] if minute == previous[0] else counts.get(sym, 0)
+        self._fade_bars[sym] = (minute, long, prior)
+        counts[sym] = prior + 1 if faded else 0
+        return counts[sym]
+
     def _clear_flat_state(self, symbol: str) -> None:
         """Clear per-trade state when flat (or another strategy holds it).
 
@@ -454,6 +469,7 @@ class Strategy(ABC):
                 state.difference_update(
                     k for k in list(state)
                     if isinstance(k, tuple) and k and str(k[0]).upper() == sym)
+        self._fade_bars.pop(sym, None)
         fade = getattr(self, "_vwap_fade_count", None)
         if isinstance(fade, dict):
             fade.pop(sym, None)

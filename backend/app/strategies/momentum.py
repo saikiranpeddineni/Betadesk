@@ -69,6 +69,7 @@ class MomentumCross(Strategy):
         self._targets.clear()
         self._scaled_out.clear()
         self._vwap_fade_count.clear()
+        self._fade_bars.clear()
         self._pending_targets.clear()
         self._target_state.clear()
         self._entry_risk.clear()
@@ -236,7 +237,7 @@ class MomentumCross(Strategy):
             has_runner = already_reduced or is_ratcheted
             vwap_val = _fin("vwap")
             if vwap_val is None or vwap_val <= 0:
-                vwap_val = close
+                return None
 
             # Active runner: let it run with the engine's dynamic profit ratchet!
             # The runner ignores routine 1-min EMA crosses; only exits if structural thesis breaks across VWAP - 0.5 ATR
@@ -266,20 +267,16 @@ class MomentumCross(Strategy):
 
             # Post-incubation thesis invalidation: require confirmed breakdown beyond VWAP - 0.75 ATR
             fade_dist = 0.75 * effective_atr
-            if ctx.position.qty > 0 and close < (vwap_val - fade_dist):
-                self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
-            elif ctx.position.qty < 0 and close > (vwap_val + fade_dist):
-                self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
-            else:
-                self._vwap_fade_count[sym] = 0
-
-            if self._vwap_fade_count.get(sym, 0) >= 2:
+            long = ctx.position.qty > 0
+            faded = close < vwap_val - fade_dist if long else close > vwap_val + fade_dist
+            if self._record_fade(sym, df.index[-1], long, faded) >= 2:
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=1.0,
                     strategy=self.name,
-                    reason="Momentum thesis broken (confirmed bars beyond VWAP - 0.75 ATR)",
+                    reason=("Momentum thesis broken (confirmed bars below VWAP - 0.75 ATR)"
+                            if long else "Momentum thesis broken (confirmed bars above VWAP + 0.75 ATR)"),
                     price=close,
                 )
 
@@ -357,6 +354,8 @@ class MomentumCross(Strategy):
         # relative to the VWAP reset, so we ignore structural checks before 10:00 AM ET.
         ema20_now = _fin("ema20") or 0.0
         vwap_now = _fin("vwap") or 0.0
+        if vwap_now <= 0:
+            return None
 
         minutes_from_open = (now_time.hour - 9) * 60 + now_time.minute - 30
 

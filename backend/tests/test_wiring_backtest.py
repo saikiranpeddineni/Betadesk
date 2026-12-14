@@ -294,3 +294,15 @@ async def test_run_backtest_warnings_and_progress(tmp_path):
     assert progress and progress[-1] == 1.0
     assert all(0.0 <= p <= 1.0 for p in progress)
     assert progress == sorted(progress)
+
+
+def test_unpinned_scan_requires_enabled_scanner():
+    from app.api.routes import BacktestBody
+    body = BacktestBody(symbols=[], disable_scanner=False)
+    params = BacktestParams(symbols=body.symbols, disable_scanner=body.disable_scanner,
+                            start=START, end=END)
+    assert not params.symbols and not params.core_watchlist
+    with pytest.raises(ValueError):
+        BacktestBody(symbols=[])
+    with pytest.raises(ValueError):
+        BacktestParams(symbols=[" "], disable_scanner=False, start=START, end=END)

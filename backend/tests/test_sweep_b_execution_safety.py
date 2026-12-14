@@ -63,6 +63,44 @@ def long_sig(**kw) -> Signal:
 
 # ---- 1. rejection classification / decaying cooldown / entry rollback ----
 
+@pytest.mark.parametrize("is_long", [True, False])
+def test_directional_entry_waits_for_completed_bar(is_long):
+    manager = make_rm()
+    frame = bars()
+    frame.index = pd.date_range(end=MID_SESSION, periods=len(frame), freq="min")
+    price = float(frame.iloc[-1]["close"])
+    signal = Signal(symbol="AAPL", strategy="momentum", confidence=0.8, price=price,
+                    action=SignalAction.ENTER_LONG if is_long else SignalAction.ENTER_SHORT,
+                    stop_loss=price - 2 if is_long else price + 2)
+    boundary = frame.iloc[-3]["high" if is_long else "low"]
+    frame.loc[frame.index[-2], "close"] = boundary
+    frame.loc[frame.index[-1], "close"] = boundary + (1 if is_long else -1)
+    decision = manager.evaluate_entry(signal, ctx(), frame, now=MID_SESSION)
+    assert decision.approved, decision.reason
+    reduced_qty = decision.order.qty
+    frame.loc[frame.index[-2], "close"] = boundary + (0.01 if is_long else -0.01)
+    decision = make_rm().evaluate_entry(signal, ctx(), frame, now=MID_SESSION)
+    assert decision.approved, decision.reason
+    assert reduced_qty == int(decision.order.qty * 0.70)
+
+
+def test_profit_reserve_counts_runner_giveback_and_remembers_peak():
+    manager = make_rm(daily_profit_reserve_pct=1)
+    runner = Position(symbol="MSFT", qty=-100, avg_entry_price=105,
+                      market_price=100, stop_loss=102)
+    account = ctx(day_pnl=1150, equity=101150, positions=[runner])
+    decision = manager.evaluate_entry(long_sig(), account, bars(), now=MID_SESSION)
+    assert not decision.approved and "profit reserve" in decision.reason
+    account.positions = []
+    account.day_pnl = 900
+    account.session_peak_equity = 101150
+    decision = manager.evaluate_entry(long_sig(), account, bars(), now=MID_SESSION)
+    assert not decision.approved and "profit reserve" in decision.reason
+    account.day_pnl = 1050
+    decision = manager.evaluate_entry(long_sig(), account, bars(), now=MID_SESSION)
+    assert decision.approved and 0 < decision.order.qty <= 25
+
+
 def test_classify_rejection():
     assert classify_rejection("asset is not shortable") == "non_shortable"
     assert classify_rejection("insufficient buying power") == "insufficient_buying_power"
@@ -413,3 +451,45 @@ async def test_engine_flatten_escalates_when_never_flat():
     eng.publish = MagicMock()
     assert await eng._flatten_with_retry("halt", max_attempts=2) is False
     eng.publish.assert_called()  # escalation insight
+
+
+@pytest.mark.parametrize("strategy,flag", [
+    ("momentum", "confirm_momentum_break"),
+    ("gap_and_go", "confirm_gap_long_break"),
+    ("vwap_reversion", "vwap_long_reclaim"),
+    ("vwap_reversion", "vwap_short_break"),
+])
+def test_optional_range_confirmation(strategy, flag):
+    frame = bars()
+    frame.index = pd.date_range(end=MID_SESSION, periods=len(frame), freq="min")
+    price = float(frame.iloc[-1]["close"])
+    long = flag != "vwap_short_break"
+    direction = 1 if long else -1
+    signal = Signal(symbol="AAPL", strategy=strategy, confidence=0.8, price=price,
+                    action=SignalAction.ENTER_LONG if long else SignalAction.ENTER_SHORT,
+                    stop_loss=price - 2 * direction, take_profit=price + 4 * direction)
+    boundary = frame.iloc[-3]["high" if long else "low"]
+    frame.loc[frame.index[-2], "close"] = boundary
+    frame.loc[frame.index[-1], "close"] = boundary + direction
+    decision = make_rm(**{flag: True}).evaluate_entry(signal, ctx(), frame, now=MID_SESSION)
+    assert not decision.approved and "no confirmed break" in decision.reason
+    if strategy == "vwap_reversion":
+        opposite = make_rm(vwap_long_reclaim=not long, vwap_short_break=long)
+        decision = opposite.evaluate_entry(signal, ctx(), frame, now=MID_SESSION)
+        assert decision.approved, decision.reason
+    frame.loc[frame.index[-2], "close"] = boundary + direction * 0.01
+    decision = make_rm(**{flag: True}).evaluate_entry(signal, ctx(), frame, now=MID_SESSION)
+    assert decision.approved, decision.reason
+
+
+@pytest.mark.parametrize("reward,approved", [(2, False), (4, True)])
+def test_rsi2_net_reward_floor(reward, approved):
+    frame = bars()
+    price = float(frame.iloc[-1]["close"])
+    signal = Signal(symbol="AAPL", strategy="rsi2_reversion", confidence=0.8, price=price,
+                    action=SignalAction.ENTER_LONG, stop_loss=price - 2, take_profit=price + reward)
+    manager = make_rm(rsi2_min_net_reward_risk=1)
+    decision = manager.evaluate_entry(signal, ctx(), frame, now=MID_SESSION)
+    assert decision.approved == approved, decision.reason
+    if not approved:
+        assert "insufficient net reward" in decision.reason

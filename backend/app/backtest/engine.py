@@ -85,8 +85,8 @@ class BacktestParams(BaseModel):
     @classmethod
     def _validate_symbols(cls, value: list[str]) -> list[str]:
         cleaned = [str(v).strip().upper() for v in value]
-        if not cleaned or any(not v for v in cleaned):
-            raise ValueError("symbols must be a non-empty list of non-blank tickers")
+        if any(not v for v in cleaned):
+            raise ValueError("symbols must contain only non-blank tickers")
         if len(set(cleaned)) != len(cleaned):
             raise ValueError("symbols must be unique (after upper-casing)")
         return cleaned
@@ -102,6 +102,8 @@ class BacktestParams(BaseModel):
 
     @model_validator(mode="after")
     def _validate_range(self) -> BacktestParams:
+        if self.disable_scanner and not self.symbols:
+            raise ValueError("symbols must be non-empty when the scanner is disabled")
         for name in ("start", "end"):
             dt = getattr(self, name)
             if dt.tzinfo is None or dt.utcoffset() is None:
@@ -551,7 +553,9 @@ async def _run_backtest_replay(
         flush=True,
     )
 
-    if not frames or not (set(params.symbols) & set(frames)):
+    # An unpinned scanner replay needs candidate data, not a dummy ticker.
+    requested = set(params.symbols) or (set(core_symbols) | set(CANDIDATE_POOL))
+    if not requested.intersection(frames):
         raise ValueError("No usable data for any requested symbol/date range")
 
     replay_data = ReplayDataManager(frames, data)

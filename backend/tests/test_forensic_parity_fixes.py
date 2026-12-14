@@ -35,6 +35,7 @@ UTC = timezone.utc
 class TestAlpacaStrategyProvenance(unittest.TestCase):
     """Test AlpacaBroker preserves strategy attribution on fills and positions."""
 
+    @pytest.mark.usefixtures("regular_broker_session")
     def test_bracket_child_strategy_provenance(self):
         # Create broker instance with mocked client
         broker = object.__new__(AlpacaBroker)

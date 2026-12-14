@@ -2900,6 +2900,16 @@ class TradingEngine:
         except Exception:  # noqa: BLE001 - telemetry must never break trading
             pass
         sma20 = self._daily_sma20.get(symbol.upper())
+        # Only flat symbols are eligible for the opening-window filter.
+        # Keep updating regime and overnight observations throughout the day.
+        window = getattr(getattr(self, "risk_config", None), "regular_entry_minutes", 0)
+        orb_only = False
+        if position is None and window:
+            local = now.astimezone(ET)
+            minutes_since_open = local.hour * 60 + local.minute - (9 * 60 + 30)
+            orb_only = window <= minutes_since_open < 390
+            if orb_only and minutes_since_open >= 270:
+                return
         mover = self._mover_meta.get(symbol.upper(), {})
         change_pct = mover.get("change_pct", 0.0)
 
@@ -3054,7 +3064,7 @@ class TradingEngine:
 
         signals: list[Signal] = []
         for strat in self.strategies:
-            if not strat.enabled:
+            if not strat.enabled or (orb_only and strat.name != "orb"):
                 continue
             try:
                 sig = strat.on_bar(sctx, symbol, df)
@@ -3068,6 +3078,10 @@ class TradingEngine:
             return
 
         exits = [s for s in signals if s.action in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF)]
+        runner_cfg = getattr(self, "risk_config", None)
+        if isinstance(runner_cfg, RiskConfig) and runner_cfg.defer_runner_partials:
+            exits = [s for s in exits if s.action != SignalAction.SCALE_OUT_HALF
+                     or not runner_cfg.defer_partials(s.strategy)]
         entries = [s for s in signals if s.action not in (SignalAction.EXIT, SignalAction.SCALE_OUT_HALF)]
         # Hard per-strategy entry windows (preset/DB params cannot widen):
         # toxic 09:30 bucket and post-15:30 entries into the EOD flatten.
@@ -4003,6 +4017,15 @@ class TradingEngine:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             loss_info = self._session_ticker_losses.get(sym_key)
+            if loss_info and getattr(getattr(self, "risk_config", None), "avoid_failed_reentry", False):
+                last = loss_info.get("last_loss_at")
+                failed_price = loss_info.get("failed_entry_price")
+                side = "long" if sig.action == SignalAction.ENTER_LONG else "short"
+                if (last and failed_price and sig.price and loss_info.get("failed_side") == side
+                        and 0 <= (now - last).total_seconds() < 1800
+                        and abs(sig.price / failed_price - 1) < 0.0035):
+                    self.risk.participation.note_gate_rejection(sig.strategy, "recent failed level")
+                    continue
             if not self.silent:
                 if loss_info is not None:
                     loss_count = loss_info.get("loss_count", 0)
@@ -5426,6 +5449,16 @@ class TradingEngine:
                     self.portfolio.update_peak_r(sym, peak_r)
                 if hasattr(self.portfolio, "update_excursion"):
                     self.portfolio.update_excursion(sym, cur_r)
+                runner_cfg = getattr(self, "risk_config", None)
+                defer = (isinstance(runner_cfg, RiskConfig) and lot is not None
+                         and runner_cfg.defer_partials(lot.strategy))
+                # An intrabar high is not executable. Use the current mark and
+                # let the broker determine the actual fill and realized R.
+                if defer and cur_r >= 5.0:
+                    closed = await self._close_position_and_record(sym, reason="Runner at 5R")
+                    if closed is not None and closed.status not in (OrderStatus.REJECTED, OrderStatus.CANCELED):
+                        await self._drain_fills(now or utcnow())
+                        continue
 
                 # =============================================================================
                 # [MODIFIED 2026-10-06]: Dynamic breakeven arm threshold
@@ -5578,7 +5611,14 @@ class TradingEngine:
                     _strat_name = (lot.strategy if lot else "") or ""
                     _action = harvest_action(
                         cur_r, peak_r, _decay, _age,
-                        min_harvest_peak_r=0.75 if _strat_name == "trend_pullback" else 0.0,
+                        # [MODIFIED 2026-12-14]: Stop 0.30R Micro-Banking Across All Strategies
+                        # ORIGINAL INTENT: Only trend_pullback had min_harvest_peak_r=0.75; others used 0.0.
+                        # REASON FOR CHANGE: Banking 33-50% at +0.30R crippled payoff ratio (+$5-$11 wins).
+                        # SAFE ROLLBACK: Restore 0.75 if _strat_name == "trend_pullback" else 0.0 below.
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # min_harvest_peak_r=0.75 if _strat_name == "trend_pullback" else 0.0,
+                        # [NEW CODE]:
+                        min_harvest_peak_r=0.75,
                         giveback_peak_r=_champion.harvest_giveback_peak_r if _champion else 0.5,
                         giveback_frac=_champion.harvest_giveback_frac if _champion else 0.5,
                         decay_harvest=_champion.harvest_decay_harvest if _champion else 0.75,
@@ -5605,7 +5645,10 @@ class TradingEngine:
                     _harvested = getattr(self, "_decay_harvested", None)
                     if _harvested is None:
                         _harvested = self._decay_harvested = set()
-                    if _action == "harvest_tranche" and sym not in _harvested and abs(pos.qty) >= 2:
+                    if (_action == "scratch" and _strat_name == "orb" and pos.qty < 0
+                            and pos.stop_loss and getattr(runner_cfg, "hold_orb_short_scratch", False)):
+                        _action = None
+                    if not defer and _action == "harvest_tranche" and sym not in _harvested and abs(pos.qty) >= 2:
                         _qty = float(int(abs(pos.qty) // 3)) if abs(pos.qty) >= 3 else float(int(abs(pos.qty) // 2))
                         applog.info("engine", f"{sym}: decay harvest tranche {_qty:g} sh at {cur_r:+.2f}R (peak {peak_r:.2f}R, decay {_decay:.2f}) -- runner rides")
                         try:
@@ -5628,7 +5671,15 @@ class TradingEngine:
                                 _harvested.add(sym)
                                 await self._drain_fills(now or utcnow())
                                 continue
-                    if _action in ("exit", "scratch"):
+                    # [MODIFIED 2026-12-14]: Guard Decay Exits Behind Incubation Window
+                    # ORIGINAL INTENT: harvest_action exit/scratch fired even at 1-5m trade age.
+                    # REASON FOR CHANGE: Dec 14 logs showed premature decay cuts at -0.29R to -0.59R.
+                    # SAFE ROLLBACK: Remove incubation check below.
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if _action in ("exit", "scratch"):
+                    # [NEW CODE]:
+                    _inc_min = float(getattr(runner_cfg, "bot_incubation_minutes", 15.0) or 15.0)
+                    if _action in ("exit", "scratch") and _age >= _inc_min:
                         applog.info("engine", f"{sym}: {_action} at {cur_r:+.2f}R (peak {peak_r:.2f}R, decay {_decay:.2f}, age {_age:.0f}m)")
                         await self._close_position_and_record(
                             sym, reason=f"Decay {_action} (peak {peak_r:.2f}R, decay {_decay:.2f})")
@@ -5641,7 +5692,8 @@ class TradingEngine:
                 # Leg 1: Dynamic Gemini Profit Arbiter & Milestone Harvesting
                 target_r = self._bank_target_r.get(sym, 1.0)
                 last_eval_r = self._last_harvest_eval_r.get(sym, 0.0)
-                is_new_milestone = (peak_r >= target_r) and (peak_r - last_eval_r >= 0.20)
+                ladder_submitted = False
+                is_new_milestone = (cur_r >= target_r) and (cur_r - last_eval_r >= 0.20)
 
                 # =============================================================================
                 # [MODIFIED 2026-10-14]: Mechanical +1R Bank & Multi-Tier Milestone Harvest (Audit Findings P0-2, 4.1)
@@ -5710,7 +5762,7 @@ class TradingEngine:
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
                 _first_rung_eval = _env_float("BOT_SCALE_OUT_TARGET_R", getattr(settings, "bot_scale_out_target_r", 1.0) if settings else 1.0)
-                has_unhit_rung = any(peak_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (_first_rung_eval, 5.0))
+                has_unhit_rung = any(cur_r >= r and r not in rungs_hit_eval.get(sym, set()) for r in (_first_rung_eval, 5.0))
                 # =============================================================================
                 # =============================================================================
                 # [MODIFIED 2026-11-05]: Guard lot.strategy against NoneType
@@ -5722,11 +5774,11 @@ class TradingEngine:
                 # if (is_new_milestone or has_unhit_rung) and lot.strategy and lot.strategy != "manual":
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                if (is_new_milestone or has_unhit_rung) and (lot and lot.strategy and lot.strategy != "manual"):
+                if not defer and (is_new_milestone or has_unhit_rung) and (lot and lot.strategy and lot.strategy != "manual"):
                 # =============================================================================
                 # =============================================================================
                 # =============================================================================
-                    self._last_harvest_eval_r[sym] = peak_r
+                    self._last_harvest_eval_r[sym] = cur_r
                     bars_df = ind_bars if ind_bars is not None and not ind_bars.empty else pd.DataFrame()
 
                     harvest_dec = None
@@ -5808,7 +5860,7 @@ class TradingEngine:
                         first_rung_r = _env_float("BOT_SCALE_OUT_TARGET_R", getattr(settings, "bot_scale_out_target_r", 1.0) if settings else 1.0)
                         for r_val in (first_rung_r,):  # 5R rung stays live
                         # =============================================================================
-                            if peak_r >= r_val:
+                            if cur_r >= r_val:
                                 sym_rungs.add(r_val)
                         # =============================================================================
                         applog.info(
@@ -5873,17 +5925,17 @@ class TradingEngine:
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
                     # Protect early runner development below +2.0R, but honor full harvest at >= 2.0R
-                    if harvest_dec and harvest_dec.action == "HARVEST_ALL" and peak_r < 2.0:
+                    if harvest_dec and harvest_dec.action == "HARVEST_ALL" and cur_r < 2.0:
                         applog.info(
                             "engine",
-                            f"{sym}: Downgrading Gemini HARVEST_ALL at +{peak_r:.1f}R to BANK_50 to protect runner upside (Rule: No full liquidation below +2.0R)",
+                            f"{sym}: Downgrading Gemini HARVEST_ALL at +{cur_r:.1f}R to BANK_50 to protect runner upside (Rule: No full liquidation below +2.0R)",
                         )
                         harvest_dec.action = "BANK_50"
 
                     if harvest_dec and harvest_dec.action == "HARVEST_ALL":
                         applog.info(
                             "engine",
-                            f"{sym}: GEMINI HARVEST ALL at +{peak_r:.1f}R -- {harvest_dec.reason}",
+                            f"{sym}: GEMINI HARVEST ALL at +{cur_r:.1f}R -- {harvest_dec.reason}",
                         )
                         # =============================================================================
                         # [MODIFIED 2026-10-11]: Route Gemini Peak Harvest through _close_position_and_record
@@ -5910,10 +5962,10 @@ class TradingEngine:
                         all_or_nothing = (all_or_nothing_env == "1") if all_or_nothing_env is not None else getattr(settings, "bot_all_or_nothing_exit", False)
 
                         if all_or_nothing:
-                            if peak_r >= 2.0:
+                            if cur_r >= 2.0:
                                 applog.info(
                                     "engine",
-                                    f"{sym}: ALL-OR-NOTHING EXIT: Full 100% position exit ({pos_qty:g} sh) at +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})",
+                                    f"{sym}: ALL-OR-NOTHING EXIT: Full 100% position exit ({pos_qty:g} sh) at +{cur_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant Bank'})",
                                 )
                                 # =============================================================================
                                 # [MODIFIED 2026-10-11]: Route All-or-Nothing Peak Harvest through _close_position_and_record
@@ -5925,7 +5977,7 @@ class TradingEngine:
                                 # await self.broker.close_position(sym, reason=f"Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
                                 # -----------------------------------------------------------------------------
                                 # [NEW CODE]:
-                                _closed = await self._close_position_and_record(sym, reason=f"Peak Full Harvest: +{peak_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
+                                _closed = await self._close_position_and_record(sym, reason=f"Peak Full Harvest: +{cur_r:.1f}R ({harvest_dec.reason if harvest_dec else 'Quant'})")
                                 # =============================================================================
                                 if _closed is not None:
                                     self._banked_1r.add(sym)
@@ -5934,7 +5986,7 @@ class TradingEngine:
                                 applog.warning("engine", f"{sym}: all-or-nothing close returned no order -- not marked banked")
                             else:
                                 # Below +2.0R in All-or-Nothing mode, keep 100% shares riding without taking 50% crumbs
-                                applog.info("engine", f"{sym}: All-or-Nothing mode active -- skipping 50% partial scale at +{peak_r:.1f}R to let full position ride")
+                                applog.info("engine", f"{sym}: All-or-Nothing mode active -- skipping 50% partial scale at +{cur_r:.1f}R to let full position ride")
                                 continue
                     # =============================================================================
 
@@ -6039,7 +6091,7 @@ class TradingEngine:
                         first_rung_r = _env_float("BOT_SCALE_OUT_TARGET_R", getattr(settings, "bot_scale_out_target_r", 1.0) if settings else 1.0)
                         for r_val in (first_rung_r, 5.0):
                         # =============================================================================
-                            if peak_r >= r_val and r_val not in sym_rungs:
+                            if cur_r >= r_val and r_val not in sym_rungs:
                                 target_rung = r_val
                                 break
 
@@ -6097,20 +6149,18 @@ class TradingEngine:
                                     )
                                     order = await self._submit_reduction(req, pos_qty)
                                     if order is None:
-                                        applog.warning("engine", f"{sym}: ladder bank at +{peak_r:.1f}R rejected/failed -- rung {target_rung:.1f}R remains active, protection resized back")
+                                        applog.warning("engine", f"{sym}: ladder bank at +{cur_r:.1f}R rejected/failed -- rung {target_rung:.1f}R remains active, protection resized back")
                                     else:
                                         sym_rungs.add(target_rung)
                                         self._banked_1r.add(sym)
                                         self._scaled_out_symbols.add(sym)
-                                        applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
-                                        sym_rungs.add(target_rung)
-                                        self._banked_1r.add(sym)
-                                        applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{peak_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                                        applog.info("engine", f"{sym}: ladder banked {bank_qty:.0f} sh at +{cur_r:.1f}R on rung {target_rung:.1f}R (Gemini: {harvest_dec.reason if harvest_dec else 'Quant'})")
+                                        ladder_submitted = True
                                     # =============================================================================
                         # =============================================================================
 
                 # Leg 2: Statistical Exhaustion Harvest (Selling directly into Parabolic Blow-offs)
-                if peak_r >= 1.75 and sym not in harvested and last_bar is not None:
+                if not defer and not ladder_submitted and cur_r >= 1.75 and sym not in harvested and last_bar is not None:
                     rsi2 = float(last_ind.get("rsi2", 50.0))
                     vwap = float(last_ind.get("vwap", pos.market_price))
                     atr = float(last_ind.get("atr14", pos.market_price * 0.01))
@@ -6937,7 +6987,21 @@ class TradingEngine:
                 _inc = getattr(getattr(self, "risk_config", None), "bot_incubation_minutes", None)
                 incubation_min = float(_inc) if _inc is not None else 15.0
 
-                if gemini_council and gemini_council.enabled:
+                # =============================================================================
+                # [MODIFIED 2026-12-14]: Gate Gemini Advisory Cut Behind RiskConfig Flag
+                # ORIGINAL INTENT: Always ran Gemini Advisory Cut when gemini_council.enabled.
+                # REASON FOR CHANGE: Gemini Advisory Cut had 21.8% WR (-$1,550.38 across 55 trades
+                # in alphadesk.db). Defaulting enable_gemini_advisory_cut=False disables premature
+                # AI cuts while preserving Gemini entry evaluation and explicit opt-in.
+                # SAFE ROLLBACK: Remove enable_gemini_advisory_cut check below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if gemini_council and gemini_council.enabled:
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                _adv_cut_on = bool(getattr(getattr(self, "risk_config", None), "enable_gemini_advisory_cut", False))
+                if gemini_council and gemini_council.enabled and _adv_cut_on:
+                # =============================================================================
                     # Thesis review floor 15m regardless of preset:
                     # DB 1-5m holds -$13,209 vs 2-4h +$3,041; a 5m
                     # incubation cut trades before follow-through can

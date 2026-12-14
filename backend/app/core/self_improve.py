@@ -1067,21 +1067,55 @@ class SelfImprovementEngine:
         if result is not None:
             self.last_optimization = result.to_dict()
             outcome["optimization"] = self.last_optimization
+            # =============================================================================
+            # [MODIFIED 2026-12-14]: Deduplicate Active Challenger Creation
+            # ORIGINAL INTENT: Spawn a shadow challenger whenever optimize() finds OOS edge >= margin.
+            # REASON FOR CHANGE: Drift-triggered retunes recreated the exact same challenger every
+            # 5-20 minutes in live logs, resetting shadow scoring and spamming challenger_created.
+            # SAFE ROLLBACK: Original unconditional _add_shadow call preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if (
+            #     result.best.fingerprint() != self.champion.fingerprint()
+            #     and result.oos_edge_r >= self.config.promotion_margin_r
+            #     and result.n_oos >= self.config.min_oos_trades
+            #     and not self._blacklisted(result.best, now)
+            # ):
+            #     shadow = self._add_shadow(
+            #         "challenger", result.best, "challenger", oos_edge_r=result.oos_edge_r, now=now
+            #     )
+            #     outcome["challenger"] = shadow.summary()
+            #     self._event(
+            #         "challenger_created",
+            #         f"OOS edge {result.oos_edge_r:+.3f}R over {result.n_oos} trades; "
+            #         f"diff {result.best.diff(self.champion)} -- shadow scoring started",
+            #     )
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            _best_fp = result.best.fingerprint()
+            _existing_shadow = next(
+                (s for s in self.shadows.values() if s.params.fingerprint() == _best_fp),
+                None,
+            )
             if (
-                result.best.fingerprint() != self.champion.fingerprint()
+                _best_fp != self.champion.fingerprint()
                 and result.oos_edge_r >= self.config.promotion_margin_r
                 and result.n_oos >= self.config.min_oos_trades
                 and not self._blacklisted(result.best, now)
             ):
-                shadow = self._add_shadow(
-                    "challenger", result.best, "challenger", oos_edge_r=result.oos_edge_r, now=now
-                )
-                outcome["challenger"] = shadow.summary()
-                self._event(
-                    "challenger_created",
-                    f"OOS edge {result.oos_edge_r:+.3f}R over {result.n_oos} trades; "
-                    f"diff {result.best.diff(self.champion)} -- shadow scoring started",
-                )
+                if _existing_shadow is not None:
+                    outcome["challenger"] = _existing_shadow.summary()
+                else:
+                    shadow = self._add_shadow(
+                        "challenger", result.best, "challenger", oos_edge_r=result.oos_edge_r, now=now
+                    )
+                    outcome["challenger"] = shadow.summary()
+                    self._event(
+                        "challenger_created",
+                        f"OOS edge {result.oos_edge_r:+.3f}R over {result.n_oos} trades; "
+                        f"diff {result.best.diff(self.champion)} -- shadow scoring started",
+                    )
+            # =============================================================================
             else:
                 outcome["challenger"] = None
                 self._event(

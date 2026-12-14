@@ -569,8 +569,9 @@ export function BacktestModal(props: { onClose: () => void }) {
                         </td>
                         <td
                           style={{ width: historyColWidths[1], overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                          title={symbolsStr}
+                          title={h.name ? `${h.name} — ${symbolsStr}` : symbolsStr}
                         >
+                          {h.name && <div style={{ fontWeight: 600, whiteSpace: "normal" }}>{h.name}</div>}
                           {symbolsStr || "—"}
                         </td>
                         <td style={{ width: historyColWidths[2], textAlign: "center" }}>

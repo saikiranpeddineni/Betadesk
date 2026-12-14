@@ -433,6 +433,7 @@ export interface StrategyInfo {
 }
 
 export interface BacktestSummary {
+  name?: string;
   id: string;
   created_at: string;
   symbols: string[];

@@ -247,7 +247,9 @@ def test_orb_runner_not_killed_by_vwap_dip():
 
     # First bar below VWAP buffers/incubates
     strat.on_bar(_pos_ctx(10, None, event_type=event, facts=facts), "TEST", df)
-    # Second bar confirms thesis invalidation
+    # Only a distinct minute confirms thesis invalidation.
+    df = df.copy()
+    df.index += timedelta(minutes=1)
     full_sig = strat.on_bar(_pos_ctx(10, None, event_type=event, facts=facts), "TEST", df)
     assert full_sig is not None and full_sig.action == SignalAction.EXIT
 
@@ -510,9 +512,16 @@ async def test_gemini_dynamic_profit_harvest_banks_50():
         "vwap": [100.1, 100.4],
     })
 
+    # A historical wick through the rung cannot fund a market sale after
+    # the price retraces. It remains eligible when the mark recovers.
+    pos.market_price = 100.4
+    await eng._protect_open_winners([pos], {"WINNER": df})
+    b.submit.assert_not_called()
+    eng.gemini_council.evaluate_profit_harvest.assert_not_awaited()
+    pos.market_price = 101.2
     await eng._protect_open_winners([pos], {"WINNER": df})
 
-    # Assert that 50% was banked (ladder rung or gemini bank marker)
+    # The rung is paid at the current mark, leaving the remaining shares open.
     assert "WINNER" in eng._banked_1r or eng._harvest_rungs_hit.get("WINNER")
     b.submit.assert_called_once()
     order_req = b.submit.call_args[0][0]

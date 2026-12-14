@@ -114,6 +114,8 @@ class Signal(BaseModel):
 class OrderRequest(BaseModel):
     """A risk-approved instruction handed to a broker."""
 
+    # A capped entry is approved only at this limit with its original stop.
+    fixed_stop_budget: bool = False
     symbol: str
     side: OrderSide
     qty: float = Field(gt=0)

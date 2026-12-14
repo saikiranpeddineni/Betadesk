@@ -1,0 +1,203 @@
+"""Tests for Dec 14 regression audit and root-cause loss fixes (G1-G5)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+
+from app.brokers.alpaca import AlpacaBroker
+from app.brokers.paper import PaperBroker
+from app.config import RiskConfig
+from app.core.domain import (
+    Order,
+    OrderRequest,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Position,
+    Signal,
+    SignalAction,
+)
+from app.core.self_improve import ParamSet, SelfImproveConfig, SelfImprovementEngine
+from tests.test_runner_management import NOW, _bar, _mk_engine
+from tests.test_sweep_b_execution_safety import MID_SESSION, bars, ctx, make_rm
+
+ET = ZoneInfo("America/New_York")
+
+
+@pytest.mark.asyncio
+async def test_oco_uses_take_profit_request():
+    """G1: OCO protective order must pass TakeProfitRequest, not limit_price."""
+    from alpaca.trading.enums import OrderClass, OrderSide as AlpacaSide
+    from alpaca.trading.requests import LimitOrderRequest, TakeProfitRequest
+
+    broker = object.__new__(AlpacaBroker)
+    broker._client = MagicMock()
+    broker._symbol_strategies = {"WULF": "trend_pullback"}
+    broker._register_leg = MagicMock()
+    broker._register_children = MagicMock()
+
+    submitted = []
+
+    def _fake_submit(req):
+        submitted.append(req)
+        m = MagicMock()
+        m.id = "oco-123"
+        m.legs = []
+        return m
+
+    broker._client.submit_order.side_effect = _fake_submit
+
+    ok, stop, msg = await broker._place_protective(
+        "WULF", 100, AlpacaSide.SELL, 9.50, take_price=10.50
+    )
+    assert ok is True
+    assert msg == "oco placed"
+    assert len(submitted) == 1
+    req = submitted[0]
+    assert isinstance(req, LimitOrderRequest)
+    assert req.order_class == OrderClass.OCO
+    assert isinstance(req.take_profit, TakeProfitRequest)
+    assert req.take_profit.limit_price == 10.50
+    assert req.limit_price is None
+
+
+def test_stop_widening_preserves_rr_or_rejects():
+    """G2: Widening a tight stop must rescale target to preserve R:R; inverted R:R must reject."""
+    frame = bars().copy()
+    frame["atr14"] = 2.0
+    price = float(frame["close"].iloc[-1])
+
+    # Case A: tight 1.2R signal where RiskManager widens stop to >= 0.60 * ATR (1.20)
+    sig_tight = Signal(
+        symbol="ANET",
+        strategy="trend_pullback",
+        confidence=0.80,
+        price=price,
+        action=SignalAction.ENTER_LONG,
+        stop_loss=round(price - 0.50, 2),
+        scale_out_target=round(price + 0.60, 2),  # 1.2R on raw 0.50 stop
+    )
+    rm = make_rm(min_reward_risk=1.0, max_initial_position_usd=0, max_initial_portfolio_usd=0)
+    dec = rm.evaluate_entry(sig_tight, ctx(), frame, now=MID_SESSION)
+    assert dec.approved, dec.reason
+    assert dec.order is not None
+    actual_risk = abs(price - dec.order.stop_loss)
+    actual_reward = abs(dec.order.scale_out_target - price)
+    assert actual_risk >= 1.15  # widened to >= 0.60 * ATR
+    assert actual_reward / actual_risk >= 1.15  # R:R preserved, not 0.50/1.20 = 0.42!
+
+    # Case B: inherently inverted signal (0.25R) with no widening -> hard rejected
+    sig_inverted = Signal(
+        symbol="ANET",
+        strategy="trend_pullback",
+        confidence=0.80,
+        price=price,
+        action=SignalAction.ENTER_LONG,
+        stop_loss=round(price - 2.00, 2),
+        scale_out_target=round(price + 0.50, 2),
+    )
+    dec_bad = rm.evaluate_entry(sig_inverted, ctx(), frame, now=MID_SESSION)
+    assert not dec_bad.approved
+    assert "inverted R:R" in dec_bad.reason
+
+
+@pytest.mark.asyncio
+async def test_decay_respects_incubation_and_no_micro_bank():
+    """G3: Decay exit/scratch is suppressed during incubation; no +0.35R micro-banking."""
+    broker = PaperBroker(starting_cash=100000, slippage_bps=0, fill_market_on="immediate")
+    engine = _mk_engine(broker)
+    engine.risk_config = RiskConfig(bot_incubation_minutes=15.0)
+
+    broker.update_price("CRWV", 100.0, NOW)
+    order = await broker.submit(OrderRequest(
+        symbol="CRWV", strategy="trend_pullback", qty=100,
+        side=OrderSide.BUY, stop_loss=98.0,
+    ))
+    engine.recent_orders.appendleft(order)
+    await engine._drain_fills(NOW)
+
+    # Build 12 bars with declining highs/volume (high decay) at +4m age and -0.40R (price 99.20)
+    rows = []
+    for i in range(12):
+        ts = NOW + timedelta(minutes=i)
+        px = 100.5 - i * 0.11 if i < 6 else 99.8 - (i - 6) * 0.10
+        rows.append({
+            "open": px + 0.05, "high": px + 0.10, "low": px - 0.10,
+            "close": px, "volume": 5000 if i < 8 else 500,
+            "atr14": 1.0, "rsi14": 45.0, "vwap": 100.0,
+        })
+    df_pullback = pd.DataFrame(rows, index=[NOW + timedelta(minutes=i) for i in range(12)])
+    t_4m = NOW + timedelta(minutes=4)
+    broker.update_price("CRWV", 99.20, t_4m)
+    await engine._protect_open_winners(await broker.positions(), {"CRWV": df_pullback}, now=t_4m)
+    pos_list = await broker.positions()
+    assert len(pos_list) == 1 and abs(pos_list[0].qty) == 100  # NOT killed by decay during incubation
+
+    # Now test +0.35R (price 100.70) with high decay -> NOT micro-banked
+    t_20m = NOW + timedelta(minutes=20)
+    broker.update_price("CRWV", 100.70, t_20m)
+    engine._peak_r["CRWV"] = 0.35
+    await engine._protect_open_winners(await broker.positions(), {"CRWV": df_pullback}, now=t_20m)
+    pos_list = await broker.positions()
+    assert len(pos_list) == 1 and abs(pos_list[0].qty) == 100  # NOT micro-banked at 0.35R
+
+
+def test_ml_low_prob_blocked_and_gemini_cut_gated():
+    """G4: ml_probability < ml_hard_floor is hard-rejected; Gemini Advisory Cut defaults False."""
+    frame = bars().copy()
+    frame["atr14"] = 1.0
+    price = float(frame["close"].iloc[-1])
+    sig = Signal(
+        symbol="MSTZ",
+        strategy="momentum",
+        confidence=0.80,
+        price=price,
+        action=SignalAction.ENTER_LONG,
+        stop_loss=round(price - 1.5, 2),
+        scale_out_target=round(price + 3.0, 2),
+        ml_probability=0.13,
+    )
+    rm = make_rm(ml_hard_floor=0.40)
+    dec = rm.evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
+    assert not dec.approved
+    assert "hard floor" in dec.reason
+
+    assert RiskConfig().enable_gemini_advisory_cut is False
+
+
+def test_no_orb_only_starvation_and_no_duplicate_challenger():
+    """G5: regular_entry_minutes defaults to 0; self_improve deduplicates active challengers."""
+    assert RiskConfig().regular_entry_minutes == 0
+
+    cfg = SelfImproveConfig(
+        enabled=True, min_train_trades=20, min_oos_trades=10,
+        promotion_margin_r=0.01, retune_every_trades=5,
+    )
+    loop = SelfImprovementEngine(config=cfg)
+    # Seed synthetic trades so optimize() finds a better challenger
+    t0 = datetime(2026, 12, 1, 15, 0, tzinfo=ET)
+    for i in range(40):
+        # High quality trades win, low quality trades lose -> optimizer raises quality_threshold
+        q = 0.75 if i % 2 == 0 else 0.30
+        r = 1.5 if i % 2 == 0 else -1.0
+        loop.buffer.append({
+            "strategy": "trend_pullback", "symbol": "AAPL", "is_long": True,
+            "r": r, "quality": q, "vol_z": 1.2,
+            "ext_vwap_atr": 0.5, "peak_r": max(0.0, r), "decay": 0.3,
+            "age_minutes": 20.0, "ts": (t0 + timedelta(minutes=i)).isoformat(),
+        })
+
+    out1 = loop.maybe_retune(now=t0 + timedelta(hours=1), force=True)
+    assert out1 is not None
+    n_shadows_1 = len(loop.shadows)
+    events_1 = [e["kind"] for e in loop.events].count("challenger_created")
+
+    out2 = loop.maybe_retune(now=t0 + timedelta(hours=2), force=True)
+    assert out2 is not None
+    assert len(loop.shadows) == n_shadows_1
+    events_2 = [e["kind"] for e in loop.events].count("challenger_created")
+    assert events_2 == events_1  # no duplicate challenger_created event

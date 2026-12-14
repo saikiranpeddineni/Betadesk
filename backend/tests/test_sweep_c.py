@@ -129,7 +129,7 @@ def test_preset_params_cannot_widen_hard_window_or_invert_rr():
     assert news.params["start_time"] == "09:30"
     assert news.params["entry_cutoff_time"] == "15:55"
     assert news.params["reward_risk"] >= 1.2
-    assert strats["orb"].params["entry_cutoff_time"] == "13:30"
+    assert strats["orb"].params["entry_cutoff_time"] == "14:00"
     assert strats["news_breakout"].entry_window_ok(time(15, 45))
     assert strats["news_breakout"].entry_window_ok(time(9, 32))
     assert not strats["orb"].entry_window_ok(time(15, 45))

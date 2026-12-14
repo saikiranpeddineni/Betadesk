@@ -168,6 +168,23 @@ def _raw(oid="o1", symbol="AAPL", side="buy", qty="10", typ="limit", legs=None, 
     return SimpleNamespace(**d)
 
 
+def test_nested_stop_is_delivered_once_and_recovered_in_session_history():
+    broker = _broker()
+    child = _raw("stop", side="sell", typ="stop", status="filled", filled_qty="10",
+                 filled_avg_price="95", filled_at=NOW + timedelta(minutes=4))
+    parent = _raw("entry", status="filled", filled_qty="10", filled_avg_price="100",
+                  filled_at=NOW, legs=[child])
+    broker._client.get_orders.return_value = [parent]
+    run(broker.poll_fills())
+    entry, stop = broker.drain_fills()
+    assert (entry.order_id, stop.order_id, stop.order_snapshot.parent_id) == ("entry", "stop", "entry")
+    broker._client.get_orders.return_value = [parent, child]
+    run(broker.poll_fills())
+    assert broker.drain_fills() == []
+    history = run(broker.get_session_closed_orders(NOW.date()))
+    assert [order.id for order in history] == ["entry", "stop"]
+
+
 def test_alpaca_leg_threading_and_working_entries():
     b = _broker()
     b._client.get_account = MagicMock(return_value=SimpleNamespace(buying_power="1000000"))
@@ -362,7 +379,7 @@ def test_synthetic_resample_limit_cache_quote():
 
 
 def test_sec_fail_open_short_ttl_and_anchored_path(monkeypatch):
-    assert sec_edgar._CIK_CACHE_FILE.endswith("data/sec_cik_map.json")
+    assert sec_edgar._CIK_CACHE_FILE.replace("\\", "/").endswith("data/sec_cik_map.json")
     assert "/backend/app/data/" not in sec_edgar._CIK_CACHE_FILE.replace("\\", "/") or \
         sec_edgar._CIK_CACHE_FILE.startswith("/")
     calls = {"n": 0}

@@ -1,7 +1,7 @@
 {
   "_comment": "Version-controlled preset. ALL 10 strategies enabled. NO-HALT dynamic mode (2026-12-11) + strategy-research upgrades (docs/STRATEGY-RESEARCH.md): loss/drawdown/streak/cooldown/capacity limits and weak setups derisk sizing toward floors, never stop trading. Sync/reset DB settings from this preset.",
   "version": "2.0",
-  "updated_at": "2026-12-11T06:54:34.618893+00:00",
+  "updated_at": "2026-12-14T13:36:21.227266+00:00",
   "mode": "paper",
   "risk_config": {
     "entry_order_type": "market",
@@ -94,7 +94,9 @@
     "economics_commission_per_share": 0.0035,
     "min_stop_cost_multiple": 6.0,
     "min_economic_risk_pct": 0.1,
-    "economic_quality_bar": 0.6
+    "economic_quality_bar": 0.6,
+    "max_initial_position_usd": 250.0,
+    "max_initial_portfolio_usd": 1800.0
   },
   "strategies": {
     "bb_squeeze": {
@@ -135,7 +137,7 @@
     "orb": {
       "enabled": true,
       "params": {
-        "entry_cutoff_time": "12:30",
+        "entry_cutoff_time": "14:00",
         "atr_stop_mult": 1.5,
         "reward_risk": 2.5,
         "min_risk_atr": 0.0,
@@ -271,5 +273,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "79e43e18236bdcd4"
+  "content_hash": "ca4b2325db9b2fde"
 }

@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.backtest.engine import BacktestParams, BacktestResult, run_backtest
 from app.core.domain import OrderRequest, OrderSide, OrderType, utcnow
@@ -722,7 +722,13 @@ async def train_model(body: TrainBody, request: Request) -> dict:
 # -----------------------------------------------------------------------------
 # [NEW CODE]:
 class BacktestBody(_StrictBody):
-    symbols: list[str] = Field(min_length=1, max_length=500)
+    symbols: list[str] = Field(max_length=500)
+
+    @model_validator(mode="after")
+    def _check_unpinned_scan(self):
+        if not self.symbols and self.disable_scanner:
+            raise ValueError("Enable the scanner to run without pinned symbols")
+        return self
     days: int | None = Field(default=None, ge=1, le=90)
     start_date: str | None = None
     end_date: str | None = None
@@ -747,7 +753,7 @@ async def post_backtest(body: BacktestBody, request: Request) -> dict:
     lock = request.app.state.backtest_lock
     # --- validate everything cheap before taking the lock / loading data ---
     symbols = sorted({x.strip().upper() for x in body.symbols if x.strip()})
-    if not symbols:
+    if not symbols and (body.symbols or body.disable_scanner):
         raise HTTPException(status_code=400, detail="symbols must be non-empty")
     core_watchlist = None
     if body.core_watchlist is not None:

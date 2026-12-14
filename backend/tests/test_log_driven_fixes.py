@@ -53,7 +53,7 @@ def test_preset_is_paper_and_tightened():
     assert r["min_price"] >= 5.0
     assert r["max_volume_participation_pct"] == 20.0
     assert r["max_portfolio_heat_pct"] == 3.0
-    assert preset["strategies"]["orb"]["params"]["entry_cutoff_time"] == "12:30"
+    assert preset["strategies"]["orb"]["params"]["entry_cutoff_time"] == "14:00"
     enabled = [k for k, v in preset["strategies"].items() if v["enabled"]]
     assert {"orb", "bear_momentum", "gap_and_go"} <= set(enabled)
 

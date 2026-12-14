@@ -150,6 +150,8 @@ async def test_circuit_breaker_concurrency_guard():
     council = GeminiAgentCouncil(api_key="k", enabled=True)
     council._max_concurrent_calls = 1
     council.timeout_sec = 0.2
+    # Build the client before the short semaphore test deadline starts.
+    await council._get_client()
     started = asyncio.Event()
 
     async def slow(*a, **k):
@@ -161,7 +163,7 @@ async def test_circuit_breaker_concurrency_guard():
 
     with patch("httpx.AsyncClient.post", side_effect=slow):
         first = asyncio.create_task(council._call_gemini({}, label="a"))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=2)
         second = await council._call_gemini({}, label="b")
         assert second is None  # saturated -> deterministic fallback
         assert (await first).status_code == 200

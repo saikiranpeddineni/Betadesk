@@ -23,7 +23,7 @@ ET = ZoneInfo("America/New_York")
 class OpeningRangeBreakout(Strategy):
     name = "orb"
     hard_entry_start = time(9,45)
-    hard_entry_end = time(13,30)
+    hard_entry_end = time(14, 0)
     description = "Trades accepted EXPANSION events out of the opening range."
     # =============================================================================
     # [MODIFIED 2026-10-15]: Restore Baseline ORB Execution Parameters
@@ -80,7 +80,7 @@ class OpeningRangeBreakout(Strategy):
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     default_params = {
-        "entry_cutoff_time": "13:30",          # Morning expansion window: 9:30 AM - 1:30 PM ET
+        "entry_cutoff_time": "14:00",
         "atr_stop_mult": 1.5,                  # Calibrated stop multiplier
         "reward_risk": 2.5,                    # Take profit / scale-out target (2.5R)
         "min_risk_atr": 0.0,                   # 0 = disabled (allows tight setups)
@@ -256,6 +256,7 @@ class OpeningRangeBreakout(Strategy):
         self._targets.clear()
         self._scaled_out.clear()
         self._vwap_fade_count.clear()
+        self._fade_bars.clear()
         self._scale_out_emitted.clear()
         self._pending_targets.clear()
         self._target_state.clear()
@@ -918,15 +919,10 @@ class OpeningRangeBreakout(Strategy):
             if _fade_mult is None:
                 _fade_mult = self.params.get("vwap_fade_atr_mult", 0.5)
             _buf = max(0.0, self._finite(_fade_mult, 0.5)) * atr_val
-            if ctx.position.qty > 0 and close < vwap - _buf:
-                self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
-            elif ctx.position.qty < 0 and close > vwap + _buf:
-                self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
-            else:
-                self._vwap_fade_count[sym] = 0
-
+            long = ctx.position.qty > 0
+            faded = close < vwap - _buf if long else close > vwap + _buf
             fade_bars = int(self.params.get("vwap_fade_bars", 2))
-            if self._vwap_fade_count.get(sym, 0) >= fade_bars:
+            if self._record_fade(sym, df.index[-1], long, faded) >= fade_bars:
                 reason = "Momentum faded (Close < VWAP)" if ctx.position.qty > 0 else "Momentum faded (Close > VWAP)"
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
@@ -1119,9 +1115,9 @@ class OpeningRangeBreakout(Strategy):
                 return None
         # Cutoff honoured as configured (no max(14:45, ...) override).
         # Past it, only master's regime-adaptive / idiosyncratic-noon
-        # continuation may trade, and never past the hard 13:30 end.
-        cutoff_str = self.params.get("entry_cutoff_time", "11:30")
-        effective_cutoff = time.fromisoformat(cutoff_str) if cutoff_str else time(11, 30)
+        # continuation may trade, and never past the hard 14:00 end.
+        cutoff_str = self.params.get("entry_cutoff_time")
+        effective_cutoff = time.fromisoformat(cutoff_str) if cutoff_str else self.hard_entry_end
         effective_cutoff = min(effective_cutoff, self.hard_entry_end)
         if now_time > effective_cutoff:
             allow_continuation = False

@@ -205,7 +205,7 @@ def test_param_validation_unknown_and_invalid():
         "bogus_param": 1, "entry_cutoff_time": None, "start_time": "junk",
         "min_vol_z": "not-a-number", "long_confirmation": "yes"})
     assert "bogus_param" not in strat.params
-    assert strat.params["entry_cutoff_time"] == "13:30"   # default, not crash/None
+    assert strat.params["entry_cutoff_time"] == "14:00"   # default, not crash/None
     assert strat.params["start_time"] == "09:45"          # default 09:30 clamped to hard start
     assert strat.params["min_vol_z"] == 1.0
     assert strat.params["long_confirmation"] is True

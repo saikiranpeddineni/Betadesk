@@ -186,6 +186,15 @@ class AlpacaBroker(Broker):
                 self._register_leg(other, self._order_parent_ids.get(str(getattr(raw, "id", ""))),
                                    strat, reason, leg)
 
+    @staticmethod
+    def _execution_orders(parents):
+        """Include bracket legs hidden by Alpaca's nested order response."""
+        orders = {str(order.id): order for order in parents}
+        for order in parents:
+            for leg in getattr(order, "legs", None) or ():
+                orders.setdefault(str(leg.id), leg)
+        return orders.values()
+
     async def _fetch_orders_paginated(self, make_req, page_limit: int = 500, max_pages: int = 20) -> list:  # noqa: ANN001
         """Fetch all pages; raise if pagination cannot be proven complete."""
         out: list = []
@@ -309,6 +318,7 @@ class AlpacaBroker(Broker):
         out = []
         for o in raw:
             self._register_children(o, self._meta.get(str(o.id), ("alpaca", ""))[0])
+        for o in self._execution_orders(raw):
             if o.filled_at and float(o.filled_qty or 0) > 0:
                 if o.filled_at.astimezone(et).date() == session_date:
                     out.append(o)
@@ -724,6 +734,9 @@ class AlpacaBroker(Broker):
                 "extended-hours/overnight market orders are not supported; "
                 "submit a limit order (extended_hours) or wait for regular session")
         is_extended_limit = is_extended and req.limit_price is not None
+        if req.fixed_stop_budget and (is_extended_limit or req.order_type != OrderType.LIMIT
+                                      or not req.stop_loss):
+            return _reject("capped entry requires a broker-protected limit order")
 
         # =============================================================================
         # [MODIFIED 2026-11-11]: Embed Strategy Provenance into client_order_id
@@ -802,7 +815,8 @@ class AlpacaBroker(Broker):
 
             # Self-healing handler for Alpaca HTTP 422 base_price stop-loss geometry rejections
             # e.g.: {"base_price":"30.03","code":42210000,"message":"stop_loss.stop_price must be >= base_price + 0.01"}
-            if "stop_loss.stop_price must be" in err_text.lower() and req.stop_loss is not None:
+            if (not req.fixed_stop_budget and req.stop_loss is not None
+                    and "stop_loss.stop_price must be" in err_text.lower()):
                 base_price = None
                 retry_error = ""
                 match = re.search(r"\{.*\}", err_text)
@@ -1048,7 +1062,7 @@ class AlpacaBroker(Broker):
         # entries, keeping ownership until terminal status. Preserve closed
         # order polling and ignore unrelated open orders.
         # for o in sorted(raw, key=lambda order: order.filled_at or datetime.max.replace(tzinfo=UTC)):
-        for o in sorted(raw, key=lambda order: order.filled_at or getattr(order, "updated_at", None) or datetime.max.replace(tzinfo=UTC)):
+        for o in sorted(self._execution_orders(raw), key=lambda order: order.filled_at or getattr(order, "updated_at", None) or datetime.max.replace(tzinfo=UTC)):
             oid = str(o.id)
             status = str(o.status).split(".")[-1].lower()
             terminal = status in {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day", "calculated"}
@@ -1389,14 +1403,36 @@ class AlpacaBroker(Broker):
             dec = 4 if stop < 1.0 else 2
             if take_price is not None and take_price > 0:
                 try:
+                    # =============================================================================
+                    # [MODIFIED 2026-12-14]: Fix OCO TakeProfitRequest schema
+                    # ORIGINAL INTENT: Submit an OCO protective order with both take-profit and stop-loss.
+                    # REASON FOR CHANGE: alpaca-py LimitOrderRequest with OrderClass.OCO requires
+                    # take_profit=TakeProfitRequest(limit_price=...) rather than limit_price=...,
+                    # which raised ValidationError on 100% of OCO attempts and fell back to stop-only.
+                    # SAFE ROLLBACK: Original OCO LimitOrderRequest preserved below as comments.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # from alpaca.trading.enums import OrderClass
+                    # from alpaca.trading.requests import LimitOrderRequest
+                    # oco_req = LimitOrderRequest(
+                    #     symbol=symbol.upper(), qty=qty, side=exit_side,
+                    #     time_in_force=TimeInForce.DAY, order_class=OrderClass.OCO,
+                    #     limit_price=round(float(take_price), 4 if take_price < 1.0 else 2),
+                    #     stop_loss=StopLossRequest(stop_price=round(stop, dec)),
+                    # )
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     from alpaca.trading.enums import OrderClass
-                    from alpaca.trading.requests import LimitOrderRequest
+                    from alpaca.trading.requests import LimitOrderRequest, TakeProfitRequest
                     oco_req = LimitOrderRequest(
                         symbol=symbol.upper(), qty=qty, side=exit_side,
                         time_in_force=TimeInForce.DAY, order_class=OrderClass.OCO,
-                        limit_price=round(float(take_price), 4 if take_price < 1.0 else 2),
+                        take_profit=TakeProfitRequest(
+                            limit_price=round(float(take_price), 4 if take_price < 1.0 else 2)
+                        ),
                         stop_loss=StopLossRequest(stop_price=round(stop, dec)),
                     )
+                    # =============================================================================
                     new_order = await asyncio.to_thread(self._client.submit_order, oco_req)
                     _strat = self._symbol_strategies.get(symbol.upper(), "alpaca") if hasattr(self, "_symbol_strategies") else "alpaca"
                     self._register_leg(new_order.id, None, _strat, "take_profit", "target")

@@ -250,6 +250,7 @@ async def test_check_synthetic_stops_picks_tightest_stop():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("second_base", [None, 30.10])
+@pytest.mark.usefixtures("regular_broker_session")
 async def test_alpaca_submit_auto_heals_base_price_rejection(second_base):
     """Ensure AlpacaBroker.submit auto-adjusts stop loss on HTTP 422 base_price geometry rejections."""
     from app.core.domain import OrderRequest, OrderSide, OrderType
@@ -294,6 +295,7 @@ async def test_alpaca_submit_auto_heals_base_price_rejection(second_base):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("regular_broker_session")
 async def test_alpaca_submit_reports_non_shortable_asset_without_stop_retry(monkeypatch):
     from app.brokers import alpaca
     from app.core.domain import OrderRequest, OrderSide, OrderStatus, OrderType

@@ -149,7 +149,7 @@ def test_orb_fade_count_survives_nan_vwap_bar():
     df = _frame(close=98.0).drop(columns=["vwap"])
     assert strat.on_bar(ctx, "TEST", df) is None
     assert strat._vwap_fade_count["TEST"] == 1
-    sig = strat.on_bar(ctx, "TEST", _frame(close=98.0, vwap=100.0))
+    sig = strat.on_bar(ctx, "TEST", _frame(start="10:01", close=98.0, vwap=100.0))
     assert sig is not None and sig.action == SignalAction.EXIT
 
 

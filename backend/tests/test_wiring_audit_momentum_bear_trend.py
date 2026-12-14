@@ -243,7 +243,7 @@ def test_bogus_fresh_opened_at_age_accrues_from_first_seen():
         pos = Position(symbol="TEST", qty=10, initial_qty=10,
                        avg_entry_price=100.0, market_price=98.0,
                        strategy="trend_pullback", opened_at=now)
-        sig = strat.on_bar(ctx(position=pos, now=now), "TEST", df)
+        sig = strat.on_bar(ctx(position=pos, now=now), "TEST", df.shift(i, freq="min"))
     assert sig is not None and sig.action == SignalAction.EXIT
     assert "Close < VWAP" in sig.reason
 
@@ -256,8 +256,8 @@ def test_trend_short_fade_reason_is_directional():
                    strategy="trend_pullback",
                    opened_at=datetime(2026, 1, 6, 10, 0, tzinfo=ET))
     sig = None
-    for _ in range(3):
-        sig = strat.on_bar(ctx(position=pos), "TEST", df)
+    for i in range(3):
+        sig = strat.on_bar(ctx(position=pos), "TEST", df.shift(i, freq="min"))
     assert sig is not None and "Close > VWAP + 0.85 ATR" in sig.reason
 
 

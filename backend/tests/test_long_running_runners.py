@@ -97,12 +97,12 @@ def test_trend_pullback_runner_protection_from_1min_noise():
     closes_b = [101.0] * 79 + [99.0]
     df_b = _make_bars(n=80, closes=closes_b, vwap_val=vwap, atr_val=atr)
     assert strat.on_bar(ctx_full, "AAPL", df_b) is None
-    assert strat.on_bar(ctx_full, "AAPL", df_b) is None
+    assert strat.on_bar(ctx_full, "AAPL", df_b.shift(1, freq="min")) is None
 
     # Case C: 3rd consecutive bar below VWAP - 0.85 ATR -> EXITS
     closes_c = [101.0] * 79 + [99.0]
     df_c = _make_bars(n=80, closes=closes_c, vwap_val=vwap, atr_val=atr)
-    sig_full = strat.on_bar(ctx_full, "AAPL", df_c)
+    sig_full = strat.on_bar(ctx_full, "AAPL", df_c.shift(2, freq="min"))
     assert sig_full is not None and sig_full.action == SignalAction.EXIT
     assert "Thesis invalidation" in sig_full.reason
     # =============================================================================

@@ -168,6 +168,7 @@ class TrendPullback(Strategy):
     def reset(self) -> None:
         self._traded.clear()
         self._vwap_fade_count.clear()
+        self._fade_bars.clear()
         self._last_emit.clear()
         # Base target lifecycle state (was not cleared here, unlike
         # momentum/bear): stale pending target/risk survived a reset.
@@ -338,17 +339,13 @@ class TrendPullback(Strategy):
 
                 # 8-minute incubation period before checking VWAP fade + 3-bar confirmation with 0.85 ATR buffer
                 if trade_age_mins >= 8.0:
-                    _vw = _fin("vwap")
-                    vwap = _vw if (_vw is not None and _vw > 0) else close_px
-
-                    if ctx.position.qty > 0 and close_px < (vwap - 0.85 * atr_val):
-                        self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
-                    elif ctx.position.qty < 0 and close_px > (vwap + 0.85 * atr_val):
-                        self._vwap_fade_count[sym] = self._vwap_fade_count.get(sym, 0) + 1
-                    else:
-                        self._vwap_fade_count[sym] = 0
-
-                    if self._vwap_fade_count.get(sym, 0) >= 3:
+                    vwap = _fin("vwap")
+                    if vwap is None or vwap <= 0:
+                        return None
+                    long = ctx.position.qty > 0
+                    faded = (close_px < vwap - 0.85 * atr_val if long
+                             else close_px > vwap + 0.85 * atr_val)
+                    if self._record_fade(sym, df.index[-1], long, faded) >= 3:
                         return Signal(
                             symbol=symbol,
                             action=SignalAction.EXIT,

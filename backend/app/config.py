@@ -25,7 +25,58 @@ VALID_BROKERS = ("paper_sim", "alpaca")
 
 
 class RiskConfig(BaseModel):
-    """Runtime-tunable risk parameters. All settings are fully user-configurable without hardcoded clamping."""
+    """Runtime-tunable risk parameters."""
+
+    # =============================================================================
+    # [MODIFIED 2026-12-14]: Disable regular_entry_minutes cutoff by default & gate toxic paths
+    # ORIGINAL INTENT: regular_entry_minutes=90 restricted non-ORB strategies after 11:00 ET
+    # and halted all entries after 14:00 ET.
+    # REASON FOR CHANGE: ORB had PF 0.52 (-$3,683) in Dec 7-14 while gap_and_go (PF 4.04) and
+    # rsi2_reversion (PF 1.49) were profitable; defaulting to 0 avoids starving non-ORB strategies.
+    # Also adds ml_hard_floor (0.40) and enable_gemini_advisory_cut (False, 21.8% WR -$1,550).
+    # SAFE ROLLBACK: Restore regular_entry_minutes=90 and remove new flags below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # regular_entry_minutes: int = Field(
+    #     90, ge=0, le=390,
+    #     description="Minutes from 09:30 New York for fresh regular-session entries. Zero disables the cutoff.",
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    regular_entry_minutes: int = Field(
+        0, ge=0, le=390,
+        description="Minutes from 09:30 New York for fresh regular-session entries. Zero disables the cutoff.",
+    )
+    ml_hard_floor: float = Field(
+        0.40, ge=0.0, le=1.0,
+        description="Hard-block entries when ML probability is below this floor (0 disables).",
+    )
+    enable_gemini_advisory_cut: bool = False
+    # =============================================================================
+    daily_profit_reserve_pct: float = Field(
+        0.0, ge=0, le=100,
+        description="After reaching this session return, fund new risk only from surplus above it. Zero disables.",
+    )
+    strict_account_limits: bool = False
+    confirm_momentum_break: bool = False
+    confirm_gap_long_break: bool = False
+    max_initial_position_usd: float = Field(0, ge=0, allow_inf_nan=False)
+    max_initial_portfolio_usd: float = Field(0, ge=0, allow_inf_nan=False)
+    include_stop_costs_in_budget: bool = False
+    defer_runner_partials: bool = False
+    keep_trend_partials: bool = False
+    hold_orb_short_scratch: bool = False
+    confirm_trend_long: bool = False
+    avoid_failed_reentry: bool = False
+
+    def defer_partials(self, strategy: str) -> bool:
+        return self.defer_runner_partials and (
+            strategy in {"orb", "gap_and_go"}
+            or (strategy == "trend_pullback" and not self.keep_trend_partials)
+        )
+    vwap_long_reclaim: bool = False
+    vwap_short_break: bool = False
+    rsi2_min_net_reward_risk: float = Field(0.0, ge=0, le=10)
 
     # --- Order Execution ---
     # =============================================================================

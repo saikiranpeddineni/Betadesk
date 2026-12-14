@@ -132,6 +132,48 @@ def pending_entry_risk(orders: list[Order], positions: list[Position]) -> tuple[
     return total, long_risk, short_risk
 
 
+def budgeted_stop_distance(distance: float, stop: float, config) -> float:
+    """Limit entries already use the worst fill. Allow for stop slip and both commissions."""
+    if not config.include_stop_costs_in_budget:
+        return distance
+    return (distance + stop * max(0.0, config.economics_slippage_bps) / 10_000
+            + 2 * max(0.0, config.economics_commission_per_share))
+
+
+def initial_risk_room(ctx, config) -> float:
+    """Uncommitted stop risk including working entries. Never recycle trail gains."""
+    room = config.max_initial_position_usd or math.inf
+    if not config.max_initial_portfolio_usd:
+        return room
+    if ctx.pending_unknown:
+        return 0.0
+    available = config.max_initial_portfolio_usd
+    for pos in ctx.positions:
+        if not pos.qty:
+            continue
+        if _fin(pos.initial_risk) <= 0 or _fin(pos.stop_loss) <= 0:
+            return 0.0
+        direction = 1 if pos.qty > 0 else -1
+        distance = (pos.avg_entry_price - pos.stop_loss) * direction
+        stop_basis = max(pos.stop_loss, pos.avg_entry_price - direction * pos.initial_risk)
+        available -= abs(pos.qty) * budgeted_stop_distance(
+            max(pos.initial_risk, distance), stop_basis, config)
+    reserved = set()
+    for order in ctx.pending_orders:
+        if not is_entry_order(order, ctx.positions):
+            continue
+        if (_fin(order.limit_price) <= 0 or _fin(order.stop_loss) <= 0
+                or order.order_type != OrderType.LIMIT or _fin(order.qty) <= 0):
+            return 0.0
+        reserved.add(order.symbol.upper())
+        remaining = max(0, order.qty - (order.filled_qty or 0))
+        available -= remaining * budgeted_stop_distance(
+            abs(order.limit_price - order.stop_loss), order.stop_loss, config)
+    if any(symbol.upper() not in reserved for symbol in ctx.pending_entry_symbols):
+        return 0.0
+    return max(0.0, min(room, available))
+
+
 def pending_entry_notional(orders: list[Order], positions: list[Position]) -> float:
     total = 0.0
     for o in orders or []:
@@ -179,6 +221,67 @@ class RiskDecision:
     approved: bool
     reason: str
     order: OrderRequest | None = None
+
+
+def strict_entry_room(ctx, cfg, symbol, side):
+    """Remaining initial and daily mark-to-stop risk. Unknown exposure blocks entry."""
+    if ctx.pending_unknown or not 0 < ctx.equity or not 0 < ctx.session_start_equity:
+        return 0.0
+    from app.risk.sector_map import get_sector_etf
+    aliases = {"SOXS":"SOXX", "NVD":"NVDA", "NBIZ":"NBIS",
+               "PLTD":"PLTR", "MSTZ":"MSTR", "SNDQ":"SNDK"}
+    def sector(s):
+        s = aliases.get(s, s)
+        return get_sector_etf(s) or s
+    group = sector(symbol)
+    total = directional = downside = 0.0
+    held = set()
+    reserved = set()
+    for p in ctx.positions:
+        if not p.qty:
+            continue
+        if min(_fin(p.initial_risk), _fin(p.stop_loss), _fin(p.market_price)) <= 0:
+            return 0.0
+        held.add(p.symbol)
+        sign = 1 if p.qty > 0 else -1
+        dist = max(p.initial_risk, sign * (p.avg_entry_price - p.stop_loss))
+        amount = abs(p.qty) * budgeted_stop_distance(dist, p.stop_loss, cfg)
+        total += amount
+        if (p.qty > 0) == (side == OrderSide.BUY):
+            directional += amount
+        downside += abs(p.qty) * budgeted_stop_distance(
+            max(0, sign * (p.market_price - p.stop_loss)), p.stop_loss, cfg)
+    for o in ctx.pending_orders:
+        if not is_entry_order(o, ctx.positions):
+            continue
+        if min(_fin(o.limit_price), _fin(o.stop_loss)) <= 0:
+            return 0.0
+        reserved.add(o.symbol)
+        amount = max(0, o.qty - (o.filled_qty or 0)) * budgeted_stop_distance(
+            abs(o.limit_price - o.stop_loss), o.stop_loss, cfg)
+        total += amount
+        downside += amount
+        if o.side == side:
+            directional += amount
+    if set(ctx.pending_entry_symbols) - reserved:
+        return 0.0
+    active = held | reserved
+    if cfg.max_open_positions and len(active) >= cfg.max_open_positions:
+        return 0.0
+    if cfg.max_correlated_sector_positions and sum(
+            sector(s) == group for s in active) >= cfg.max_correlated_sector_positions:
+        return 0.0
+    if any(aliases.get(s,s) == aliases.get(symbol,symbol) for s in active):
+        return 0.0
+    room = min(ctx.equity, ctx.session_start_equity) * cfg.risk_per_trade_pct / 100
+    if cfg.max_daily_loss_pct:
+        room = min(room, ctx.session_start_equity * cfg.max_daily_loss_pct / 100
+                   + min(ctx.day_pnl, 0) - downside)
+    if cfg.max_portfolio_heat_pct:
+        room = min(room, ctx.equity * cfg.max_portfolio_heat_pct / 100 - total)
+    if cfg.max_same_direction_heat_pct:
+        room = min(room, ctx.equity * cfg.max_same_direction_heat_pct / 100 - directional)
+    return max(0.0, room)
 
 
 class RiskManager:
@@ -2466,8 +2569,51 @@ class RiskManager:
 
         # 8b. All-strategies allocation: geometry floor + anti-crowding.
         # Weak strategies must clear higher min R:R instead of being disabled.
+        # =============================================================================
+        # [MODIFIED 2026-12-14]: Enforce ML Hard Floor & Preserve R:R When Stop Widens
+        # ORIGINAL INTENT: Widened stops in compute_effective_stop/min_noise without rescaling
+        # signal targets, and converted geometry/ML weakness into soft derisks.
+        # REASON FOR CHANGE: Live Dec 14 shadow_book/logs showed 0.24:1-0.80:1 inverted R:R
+        # entries (e.g. ANET, QBTS, AVGO) and ml=0.13-0.38 coin-flip/toxic entries bleeding.
+        # SAFE ROLLBACK: Previous target/geometry block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # _target = signal.take_profit or signal.scale_out_target
+        # _ok, _rr, _req = geometry_ok(signal.strategy, price, stop_loss, _target)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        _ml_prob = getattr(signal, "ml_probability", None)
+        _ml_floor = _fin(getattr(cfg, "ml_hard_floor", 0.40), 0.40)
+        if _ml_prob is not None and _ml_floor > 0 and _fin(_ml_prob, 1.0) < _ml_floor:
+            return RiskDecision(
+                False,
+                f"ml_probability {_fin(_ml_prob):.2f} below hard floor {_ml_floor:.2f}",
+            )
+
+        _strat = (signal.strategy or "").lower()
+        _raw_stop_dist = abs(price - signal.stop_loss) if (signal.stop_loss and _fin(signal.stop_loss) > 0) else 0.0
         _target = signal.take_profit or signal.scale_out_target
+        _rescaled_tp = signal.take_profit
+        _rescaled_so = signal.scale_out_target
+        if (_target is not None and _strat != "vwap_reversion"
+                and _raw_stop_dist > 0 and stop_distance > _raw_stop_dist * 1.01):
+            _orig_rr = abs(_target - price) / _raw_stop_dist
+            if _orig_rr >= 1.0 and abs(_target - price) / stop_distance < _orig_rr:
+                _dec_t = 4 if price < 1.0 else 2
+                _sign_t = 1.0 if signal.action == SignalAction.ENTER_LONG else -1.0
+                _new_t = round(price + _sign_t * _orig_rr * stop_distance, _dec_t)
+                if signal.take_profit is not None:
+                    _rescaled_tp = _new_t
+                if signal.scale_out_target is not None:
+                    _rescaled_so = _new_t
+                _target = _new_t
+
         _ok, _rr, _req = geometry_ok(signal.strategy, price, stop_loss, _target)
+        _is_orb_chop = (_strat == "orb" and signal.take_profit is not None and 0.70 <= _rr < 1.0)
+        if (_target is not None and _strat != "vwap_reversion"
+                and not _is_orb_chop and stop_distance > 0 and _rr < 1.0):
+            return RiskDecision(False, f"inverted R:R ({_rr:.2f} < 1.00)")
+        # =============================================================================
         # No-halt geometry: worse R:R = smaller size, never bypass-or-block.
         # Chop scalps and no-target runners use the same continuous derisk.
         _is_chop_scalp = (signal.take_profit is not None
@@ -3321,7 +3467,18 @@ class RiskManager:
                 f"{_quality_mult:.2f} -- weak setup selected out, shadow-scored")
 
         side = OrderSide.BUY if signal.action == SignalAction.ENTER_LONG else OrderSide.SELL
-        take_profit = signal.take_profit
+        # =============================================================================
+        # [MODIFIED 2026-12-14]: Use Rescaled Targets After Stop Widening
+        # ORIGINAL INTENT: Read raw signal.take_profit / signal.scale_out_target directly.
+        # REASON FOR CHANGE: Preserve R:R when stop_distance was widened above.
+        # SAFE ROLLBACK: Restore signal.take_profit / signal.scale_out_target below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # take_profit = signal.take_profit
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        take_profit = _rescaled_tp
+        # =============================================================================
         if take_profit is None and not signal.omit_take_profit and signal.scale_out_target is None:
             # (2026-10-15: restored — bear_momentum.py:426 and orb.py:398,461 DO set
             # omit_take_profit=True; bear_momentum is outside runner_strategies so the
@@ -3366,7 +3523,18 @@ class RiskManager:
                 take_profit = None
             # =============================================================================
 
-        scale_out_target = signal.scale_out_target
+        # =============================================================================
+        # [MODIFIED 2026-12-14]: Use Rescaled Scale-Out Target After Stop Widening
+        # ORIGINAL INTENT: Read raw signal.scale_out_target directly.
+        # REASON FOR CHANGE: Preserve R:R when stop_distance was widened above.
+        # SAFE ROLLBACK: Restore signal.scale_out_target below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # scale_out_target = signal.scale_out_target
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        scale_out_target = _rescaled_so
+        # =============================================================================
         if scale_out_target is None and atr is not None and atr > 0:
             # Dynamic peak/trough tranche (2026-12-11): bank half near the
             # estimated exhaustion zone, trail the runner. Predicted peak is
@@ -3461,7 +3629,8 @@ class RiskManager:
             "orb",
             "gap_and_go",
         }
-        if entry_type in {"limit", "marketable_limit"} or is_pm or is_breakout_strategy:
+        bounded = bool(cfg.strict_account_limits or cfg.max_initial_position_usd or cfg.max_initial_portfolio_usd)
+        if bounded or entry_type in {"limit", "marketable_limit"} or is_pm or is_breakout_strategy:
             order_type = OrderType.LIMIT
             max_slippage_pct = 0.0025 if is_pm else 0.0015
             step = 0.005 if price < 1.0 else 0.02
@@ -3497,12 +3666,89 @@ class RiskManager:
             effective_trail = stop_distance
         # =============================================================================
 
+        # A fixed RSI2 target must still pay for the executable stop after
+        # widening, rounding, and estimated round-trip friction.
+        if signal.strategy == "rsi2_reversion" and cfg.rsi2_min_net_reward_risk:
+            cost = price * _cost_bps_rt / 10_000
+            if take_profit is None:
+                return RiskDecision(False, "RSI2: missing fixed target")
+            reward = (round(take_profit, _dec) - price) * (1 if side == OrderSide.BUY else -1)
+            if reward - cost < cfg.rsi2_min_net_reward_risk * (_exec_risk + cost):
+                return RiskDecision(False, "RSI2: insufficient net reward for executable stop")
+
+        vwap_confirmation = signal.strategy == "vwap_reversion" and (
+            cfg.vwap_long_reclaim if side == OrderSide.BUY else cfg.vwap_short_break
+        )
+        # Trim continuation risk after sizing so the economic floor cannot
+        # undo the reduction. Ignore any bar that is still forming.
+        gap_confirmation = (signal.strategy == "gap_and_go" and side == OrderSide.BUY
+                            and cfg.confirm_gap_long_break)
+        if signal.strategy in {"momentum", "trend_pullback"} or vwap_confirmation or gap_confirmation:
+            confirmed = False
+            index = bars.index
+            if isinstance(index, pd.DatetimeIndex) and {"high", "low"} <= set(bars.columns):
+                cutoff = pd.Timestamp(_aware(now)) - pd.Timedelta(minutes=1)
+                if index.tz is None:
+                    cutoff = cutoff.tz_convert("UTC").tz_localize(None)
+                end = index.searchsorted(cutoff, side="right")
+                if (end >= 2 and cutoff - index[end - 1] < timedelta(minutes=1)
+                        and index[end - 1] - index[end - 2] == timedelta(minutes=1)):
+                    close = bars["close"].iloc[end - 1]
+                    if side == OrderSide.BUY:
+                        confirmed = close > bars["high"].iloc[end - 2]
+                    else:
+                        confirmed = close < bars["low"].iloc[end - 2]
+            if not confirmed:
+                if (gap_confirmation or vwap_confirmation
+                        or (signal.strategy == "momentum" and cfg.confirm_momentum_break)
+                        or (cfg.confirm_trend_long and signal.strategy == "trend_pullback" and side == OrderSide.BUY)):
+                    return RiskDecision(False, "entry: no confirmed break of previous minute range")
+                qty = max(1, int(qty * 0.70))
+                risk_amount = qty * _exec_risk
+
+        if bounded:
+            # Marketable limits can fill beyond the signal. Reserve the worst
+            # permitted distance, including the tick-rounded executable stop.
+            worst = abs(limit_price - executable_stop)
+            if limit_price <= 0 or not math.isfinite(worst) or worst <= 0:
+                return RiskDecision(False, "invalid bounded entry")
+            budget_distance = budgeted_stop_distance(worst, executable_stop, cfg)
+            room = initial_risk_room(ctx, cfg)
+            if cfg.strict_account_limits:
+                room = min(room, strict_entry_room(ctx, cfg, symbol, side))
+                qty = min(qty, int(max_notional / max(price, limit_price)), min(_pre_heat_caps))
+            qty = min(qty, math.floor(room / budget_distance))
+            if qty < 1:
+                return RiskDecision(False, "initial risk cap exhausted")
+            risk_amount = qty * worst
+        if cfg.defer_partials(signal.strategy):
+            scale_out_target = None
+
+        reserve = ctx.session_start_equity * cfg.daily_profit_reserve_pct / 100.0
+        peak_profit = max(self._session_peak_pnl, ctx.day_pnl,
+                          ctx.session_peak_equity - ctx.session_start_equity)
+        if reserve > 0 and peak_profit >= reserve:
+            # Equity includes unrealized gains. Reserve the move from each
+            # current mark to its stop, including on profitable runners.
+            if ctx.pending_unknown or any(not pos.stop_loss for pos in ctx.positions):
+                return RiskDecision(False, "profit reserve: unverified open risk")
+            pending, _, _ = pending_entry_risk(ctx.pending_orders or [], ctx.positions)
+            open_risk = sum(max(0.0, (pos.market_price - pos.stop_loss) * pos.qty)
+                            for pos in ctx.positions)
+            surplus = ctx.day_pnl - reserve - pending - open_risk
+            unit_risk = (worst if bounded else _exec_risk) + price * _cost_bps_rt / 10_000
+            qty = min(qty, math.floor(surplus / unit_risk))
+            if qty < 1:
+                return RiskDecision(False, "profit reserve: insufficient surplus for new risk")
+            risk_amount = qty * (worst if bounded else _exec_risk)
+
         order = OrderRequest(
             symbol=symbol,
             side=side,
             qty=qty,
             order_type=order_type,
             limit_price=limit_price,
+            fixed_stop_budget=bounded,
             stop_loss=executable_stop,
             take_profit=round(take_profit, 4 if price < 1.0 else 2) if take_profit is not None else None,
             scale_out_target=round(scale_out_target, 4 if price < 1.0 else 2) if scale_out_target is not None else None,
