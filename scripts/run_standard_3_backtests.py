@@ -135,6 +135,8 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
     risk_dict["orb_excluded_symbols"] = []
     if "max_correlated_sector_positions" not in risk_dict:
         risk_dict["max_correlated_sector_positions"] = 99
+    # [MODIFIED 2026-12-15]: Enable defer_runner_partials=True for runner preservation (+$647 on Run 4)
+    risk_dict.setdefault("defer_runner_partials", True)
     risk_config = RiskConfig(**risk_dict)
     # ==============================================================================
 

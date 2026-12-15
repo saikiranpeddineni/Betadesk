@@ -78,7 +78,13 @@ class RiskConfig(BaseModel):
     max_initial_position_usd: float = Field(0, ge=0, allow_inf_nan=False)
     max_initial_portfolio_usd: float = Field(0, ge=0, allow_inf_nan=False)
     include_stop_costs_in_budget: bool = False
+    # =============================================================================
+    # [MODIFIED 2026-12-15]: Keep RiskConfig.defer_runner_partials=False default for test parity;
+    # active_settings.json & run_standard_3_backtests.py enable defer_runner_partials=True.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     defer_runner_partials: bool = False
+    # =============================================================================
     keep_trend_partials: bool = False
     hold_orb_short_scratch: bool = False
     confirm_trend_long: bool = False
