@@ -5,8 +5,8 @@
   "mode": "paper",
   "risk_config": {
     "entry_order_type": "market",
-    "risk_per_trade_pct": 1.0,
-    "max_dollar_risk": 1000.0,
+    "risk_per_trade_pct": 1.5,
+    "max_dollar_risk": 1500.0,
     "max_position_pct": 25.0,
     "max_open_positions": 12,
     "max_correlated_sector_positions": 4,
@@ -63,7 +63,7 @@
     "max_unresolved_directional_losses": 2,
     "orb_excluded_symbols": [],
     "max_portfolio_heat_pct": 3.0,
-    "risk_appetite_floor": 0.75,
+    "risk_appetite_floor": 0.85,
     "soft_capacity_min_confidence": 0.65,
     "max_same_direction_heat_pct": 3.0,
     "self_improve_enabled": true,
@@ -274,5 +274,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "48277cbdb20fc1c2"
+  "content_hash": "1d6d5e16b1a18b0f"
 }
