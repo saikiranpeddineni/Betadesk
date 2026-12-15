@@ -1013,7 +1013,22 @@ class PaperBroker(Broker):
         if slip_side is not None:  # stops get adverse slippage; targets fill at the limit
             price = self._slip(price, slip_side)
 
-        exit_qty = abs(pos.qty) * scale_factor
+        # =============================================================================
+        # [MODIFIED 2026-12-15]: Round Partial Exit Qty to Whole Shares
+        # ORIGINAL INTENT: abs(pos.qty) * scale_factor exited 1/3 of position on scale_out.
+        # REASON FOR CHANGE: scale_factor=1/3 produced repeating float shares
+        # (e.g. 29.333333333333332 / 58.66666666666667) in backtest trade logs.
+        # SAFE ROLLBACK: Original unrounded line preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # exit_qty = abs(pos.qty) * scale_factor
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if scale_factor < 1.0 and abs(pos.qty) >= 2.0:
+            exit_qty = float(max(1, min(int(abs(pos.qty)) - 1, int(round(abs(pos.qty) * scale_factor)))))
+        else:
+            exit_qty = abs(pos.qty) * scale_factor
+        # =============================================================================
 
         order = Order(
             symbol=pos.symbol,

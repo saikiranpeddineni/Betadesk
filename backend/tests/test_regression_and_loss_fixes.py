@@ -268,3 +268,18 @@ def test_orb_blocks_inside_or_and_allows_short_beyond_half_atr():
     sig_short = strat.on_bar(ctx_short, "TEST", df_short)
     assert sig_short is not None
     assert sig_short.action == SignalAction.ENTER_SHORT
+
+
+def test_paper_broker_partial_exit_rounds_to_whole_shares():
+    """PaperBroker scale_out (1/3) must round exit_qty to whole shares, never 29.333333333333332."""
+    broker = PaperBroker(starting_cash=100000, slippage_bps=0, fill_market_on="immediate")
+    pos = Position(
+        symbol="ORCL", qty=-88.0, avg_entry_price=99.11,
+        market_price=97.69, stop_loss=101.0, scale_out_target=98.0, strategy="bear_momentum",
+    )
+    broker._positions["ORCL"] = pos
+    broker._exit_position(pos, 97.69, "scale_out", scale_factor=1.0 / 3.0)
+    orders = list(broker._orders.values())
+    assert len(orders) == 1
+    assert orders[0].qty == 29.0
+    assert broker._positions["ORCL"].qty == -59.0
