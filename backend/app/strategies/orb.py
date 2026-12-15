@@ -91,6 +91,7 @@ class OpeningRangeBreakout(Strategy):
         "min_vol_z": 1.0,                      # fix-branch quality filter: institutional participation (master was 0.0)
         "vwap_fade_atr_mult": 0.5,             # fix-branch fade ATR buffer (master param name; preset may set 0.85)
         "max_dist_orb_atr": 0.0,               # 0 = disabled (allows boundary expansions)
+        "max_dist_orb_atr_short": 0.0,         # 0 = unrestricted short breakdowns (>1.5 ATR edge)
         "max_stretch_atr": 3.5,                # fix-branch quality filter: stretch cap (master was 10.0)
         "require_vwap_alignment": True,        # Longs must be >= VWAP, Shorts must be <= VWAP (Core smart trend filter)
         "max_rejection_wick_ratio": 0.0,       # 0.0 = disabled to avoid cutting legitimate momentum bars
@@ -1362,7 +1363,12 @@ class OpeningRangeBreakout(Strategy):
         #     max_stretch_atr = min(max_stretch_atr, float(self.params.get("midday_max_stretch_atr", 3.0)))
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-12-15]: Asymmetric max_dist_orb_atr_short (0.0 = unrestricted shorts)
+        # [NEW CODE]:
         max_dist_orb = float(self.params.get("max_dist_orb_atr", 0.0) or 0.0)
+        max_dist_orb_short = float(self.params.get("max_dist_orb_atr_short", 0.0) or 0.0)
+        # =============================================================================
         max_stretch_atr = float(self.params.get("max_stretch_atr", 10.0) or 10.0)
         if time(11, 30) <= now_time <= time(13, 30):
             midday_cap = 6.0 if vol_z >= 0.8 else float(self.params.get("midday_max_stretch_atr", 3.0))
@@ -1386,6 +1392,16 @@ class OpeningRangeBreakout(Strategy):
         # Check Long Breakout
         # =============================================================================
         if dist_orb is not None and dist_orb > 0:
+            # =============================================================================
+            # [MODIFIED 2026-12-15]: Block Inside-OR Long Entries
+            # ORIGINAL INTENT: Relied solely on ctx.facts.distance_from_orb_pct > 0.
+            # REASON FOR CHANGE: 1m bar forensics (632 trades) showed 138/144 inside-OR
+            # entries (-$3,772.27, -1.31 avg R) had 1m close inside the 09:30-09:44 ET OR.
+            # SAFE ROLLBACK: Remove close <= or_high check below.
+            # [NEW CODE]:
+            if close <= or_high:
+                return None
+            # =============================================================================
             # =============================================================================
             # [MODIFIED 2026-10-20]: Smart VWAP Alignment & Candle Wick Rejection (Long)
             # ORIGINAL INTENT: Entered long breakout above OR high even if price was below VWAP or had massive upper rejection wick.
@@ -1778,6 +1794,16 @@ class OpeningRangeBreakout(Strategy):
         # Check Short Breakout
         if dist_orb is not None and dist_orb < 0:
             # =============================================================================
+            # [MODIFIED 2026-12-15]: Block Inside-OR Short Entries
+            # ORIGINAL INTENT: Relied solely on ctx.facts.distance_from_orb_pct < 0.
+            # REASON FOR CHANGE: 1m bar forensics (632 trades) showed 138/144 inside-OR
+            # entries (-$3,772.27, -1.31 avg R) had 1m close inside the 09:30-09:44 ET OR.
+            # SAFE ROLLBACK: Remove close >= or_low check below.
+            # [NEW CODE]:
+            if close >= or_low:
+                return None
+            # =============================================================================
+            # =============================================================================
             # [MODIFIED 2026-10-20]: Smart VWAP Alignment & Candle Wick Rejection (Short)
             # ORIGINAL INTENT: Entered short breakdown below OR low even if price was above VWAP or had massive lower hammer wick.
             # REASON FOR CHANGE: Entering above VWAP caused -$13,689 in immediate 'Momentum faded (Close > VWAP)' stopouts.
@@ -2000,8 +2026,21 @@ class OpeningRangeBreakout(Strategy):
             # [NEW CODE]:
             # Independent of max_ext (see long side): 0 disables only the
             # extension cap, not max_dist_orb / location checks.
-            if max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
+            # =============================================================================
+            # [MODIFIED 2026-12-15]: Use max_dist_orb_atr_short for Short Breakdowns
+            # ORIGINAL INTENT: Symmetric max_dist_orb_atr=0.5 blocked short > 1.5 ATR.
+            # REASON FOR CHANGE: 1m bar forensics showed short > 1.5 ATR has 71.9% WR
+            # (+$2,845.16), whereas 0.5 blocked 191 short breakdowns on Dec 14 alone.
+            # SAFE ROLLBACK: Restore max_dist_orb check below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if max_dist_orb > 0 and atr > 0 and (or_low - close) > max_dist_orb * atr:
+            #     return None
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if max_dist_orb_short > 0 and atr > 0 and (or_low - close) > max_dist_orb_short * atr:
                 return None
+            # =============================================================================
             # [MODIFIED 2026-10-15]: Calibrate short stretch to max_stretch_atr (6.0)
             # ORIGINAL INTENT: max_stretch_atr=3.5 blocked large-cap short momentum runners (DELL, IONQ, META).
             # SAFE ROLLBACK: Set max_stretch_atr=3.5

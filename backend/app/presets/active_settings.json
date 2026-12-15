@@ -146,10 +146,11 @@
         "max_ext_vwap_atr": 2.5,
         "max_ext_vwap_atr_long": 2.5,
         "min_vol_z": 1.0,
-        "max_dist_orb_atr": 0.5,
+        "max_dist_orb_atr": 1.5,
+        "max_dist_orb_atr_short": 0.0,
         "max_stretch_atr": 3.5,
         "require_vwap_alignment": true,
-        "max_rejection_wick_ratio": 0.35,
+        "max_rejection_wick_ratio": 0.3,
         "skip_midday_chop": false,
         "avoid_counter_trend_regime": true,
         "long_confirmation": true,
@@ -273,5 +274,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "3659a3674caf8490"
+  "content_hash": "48277cbdb20fc1c2"
 }

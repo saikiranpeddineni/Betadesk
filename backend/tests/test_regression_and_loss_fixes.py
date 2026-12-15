@@ -206,3 +206,65 @@ def test_no_orb_only_starvation_and_no_duplicate_challenger():
     assert len(loop.shadows) == n_shadows_1
     events_2 = [e["kind"] for e in loop.events].count("challenger_created")
     assert events_2 == events_1  # no duplicate challenger_created event
+
+
+def test_orb_blocks_inside_or_and_allows_short_beyond_half_atr():
+    """ORB must reject inside-OR closes and allow >0.5 ATR short breakdowns when max_dist_orb_atr_short=0."""
+    from app.strategies.events import EventType, MarketFacts
+    from app.strategies.orb import OpeningRangeBreakout
+    from app.core.domain import Regime
+    from app.strategies.base import StrategyContext
+
+    strat = OpeningRangeBreakout(params={
+        "max_dist_orb_atr": 1.5,
+        "max_dist_orb_atr_short": 0.0,
+        "min_vol_z": 0.5,
+        "short_volume_z_min": 0.5,
+        "require_vwap_alignment": False,
+        "avoid_counter_trend_regime": False,
+        "use_daily_drift_filter": False,
+    }, enabled=True)
+
+    # Build 20 1m bars starting 09:30 ET: OR = [99.0, 101.0], ATR = 1.0
+    t0 = datetime(2026, 12, 14, 9, 30, tzinfo=ET)
+    rows = []
+    for i in range(15):
+        rows.append({
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+            "volume": 10000, "atr14": 1.0, "vwap": 100.0, "vol_z": 1.5, "er20": 0.5,
+        })
+    # Bar 16 (09:45 ET): close=100.5 (INSIDE OR [99, 101]) even though facts says +0.5%
+    rows.append({
+        "open": 100.0, "high": 100.6, "low": 99.9, "close": 100.5,
+        "volume": 20000, "atr14": 1.0, "vwap": 100.0, "vol_z": 2.0, "er20": 0.5,
+    })
+    df_in = pd.DataFrame(rows, index=[t0 + timedelta(minutes=i) for i in range(16)])
+    facts_in = MarketFacts(
+        distance_from_vwap_pct=0.5, distance_from_open_pct=0.5,
+        distance_from_orb_pct=0.5, volume_z=2.0, gap_pct=0.0,
+        is_extended=False, is_rejected=False, is_accepted=True,
+    )
+    ctx_in = StrategyContext(
+        now=df_in.index[-1].to_pydatetime(), equity=100000.0, position=None,
+        regime=Regime.TREND_UP, event_type=EventType.EXPANSION, facts=facts_in,
+    )
+    assert strat.on_bar(ctx_in, "TEST", df_in) is None  # inside OR blocked!
+
+    # Bar 16b (09:45 ET): short breakdown at 97.0 (2.0 ATR below or_low=99.0) -> allowed!
+    rows[-1] = {
+        "open": 98.5, "high": 98.6, "low": 96.9, "close": 97.0,
+        "volume": 25000, "atr14": 1.0, "vwap": 99.5, "vol_z": 2.0, "er20": 0.5,
+    }
+    df_short = pd.DataFrame(rows, index=[t0 + timedelta(minutes=i) for i in range(16)])
+    facts_short = MarketFacts(
+        distance_from_vwap_pct=-2.5, distance_from_open_pct=-2.5,
+        distance_from_orb_pct=-2.0, volume_z=2.0, gap_pct=0.0,
+        is_extended=False, is_rejected=False, is_accepted=True,
+    )
+    ctx_short = StrategyContext(
+        now=df_short.index[-1].to_pydatetime(), equity=100000.0, position=None,
+        regime=Regime.TREND_DOWN, event_type=EventType.EXPANSION, facts=facts_short,
+    )
+    sig_short = strat.on_bar(ctx_short, "TEST", df_short)
+    assert sig_short is not None
+    assert sig_short.action == SignalAction.ENTER_SHORT
