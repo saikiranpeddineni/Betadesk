@@ -90,6 +90,7 @@
     "enable_conviction_sizing": false,
     "enable_native_bracket_targets": false,
     "defer_runner_partials": true,
+    "keep_trend_partials": true,
     "symbol_max_daily_loss_dollars": 600.0,
     "economics_slippage_bps": 5.0,
     "economics_commission_per_share": 0.0035,
@@ -275,5 +276,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "7e22363acd9bb600"
+  "content_hash": "6a87df96fc6d8e33"
 }
