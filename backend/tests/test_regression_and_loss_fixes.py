@@ -81,7 +81,7 @@ def test_stop_widening_preserves_rr_or_rejects():
         stop_loss=round(price - 0.50, 2),
         scale_out_target=round(price + 0.60, 2),  # 1.2R on raw 0.50 stop
     )
-    rm = make_rm(min_reward_risk=1.0, max_initial_position_usd=0, max_initial_portfolio_usd=0)
+    rm = make_rm(min_reward_risk=1.0, max_initial_position_usd=0, max_initial_portfolio_usd=0, defer_runner_partials=False)
     dec = rm.evaluate_entry(sig_tight, ctx(), frame, now=MID_SESSION)
     assert dec.approved, dec.reason
     assert dec.order is not None
@@ -283,3 +283,13 @@ def test_paper_broker_partial_exit_rounds_to_whole_shares():
     assert len(orders) == 1
     assert orders[0].qty == 29.0
     assert broker._positions["ORCL"].qty == -59.0
+
+    # Full exit closes remaining 59 cleanly to 0 (no leftovers)
+    broker._exit_position(broker._positions["ORCL"], 97.50, "stop_loss", scale_factor=1.0)
+    assert "ORCL" not in broker._positions
+
+    # 1-share position must never split into 0.3333 fractional dust
+    p1 = Position(symbol="SPY", qty=1.0, avg_entry_price=700.0, market_price=705.0, strategy="orb")
+    broker._positions["SPY"] = p1
+    broker._exit_position(p1, 705.0, "scale_out", scale_factor=1.0 / 3.0)
+    assert broker._positions["SPY"].qty == 1.0

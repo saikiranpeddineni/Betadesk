@@ -1024,10 +1024,12 @@ class PaperBroker(Broker):
         # exit_qty = abs(pos.qty) * scale_factor
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        if scale_factor < 1.0 and abs(pos.qty) >= 2.0:
+        if scale_factor < 1.0:
+            if abs(pos.qty) < 2.0:
+                return  # cannot partially exit < 2 shares without fractional dust
             exit_qty = float(max(1, min(int(abs(pos.qty)) - 1, int(round(abs(pos.qty) * scale_factor)))))
         else:
-            exit_qty = abs(pos.qty) * scale_factor
+            exit_qty = abs(pos.qty)
         # =============================================================================
 
         order = Order(
