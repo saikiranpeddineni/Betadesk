@@ -293,3 +293,21 @@ def test_paper_broker_partial_exit_rounds_to_whole_shares():
     broker._positions["SPY"] = p1
     broker._exit_position(p1, 705.0, "scale_out", scale_factor=1.0 / 3.0)
     assert broker._positions["SPY"].qty == 1.0
+
+
+@pytest.mark.asyncio
+async def test_ws_backlog_full_does_not_recurse_on_log_messages():
+    """Full WS backlog must drop 'log' messages silently without RecursionError."""
+    import asyncio
+    from app.api.ws import EventHub, MAX_PENDING_BROADCASTS
+
+    hub = EventHub()
+    hub._loop = asyncio.get_running_loop()
+    hub._clients.add(MagicMock())
+    # Fill _pending to MAX_PENDING_BROADCASTS
+    for _ in range(MAX_PENDING_BROADCASTS):
+        hub._pending.add(MagicMock())
+
+    # Must not raise RecursionError or schedule more tasks
+    hub.publish("log", {"msg": "test"})
+    assert len(hub._pending) == MAX_PENDING_BROADCASTS

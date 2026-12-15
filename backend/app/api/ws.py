@@ -66,9 +66,29 @@ class EventHub:
 
     def _schedule(self, message: dict) -> None:
         if len(self._pending) >= MAX_PENDING_BROADCASTS:
-            applog.warning(
-                "ws", f"broadcast backlog full ({MAX_PENDING_BROADCASTS}); "
-                      f"dropping {message.get('type')!r} message")
+            # =============================================================================
+            # [MODIFIED 2026-12-15]: Prevent Infinite Recursion on Log Broadcast Drops
+            # ORIGINAL INTENT: Warn via applog whenever broadcast backlog reaches 64.
+            # REASON FOR CHANGE: applog.warning emits a 'log' event back into publish(),
+            # re-entering _schedule while backlog is full and causing RecursionError /
+            # "--- Logging error ---" floods.
+            # SAFE ROLLBACK: Original unconditional applog.warning preserved below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # applog.warning(
+            #     "ws", f"broadcast backlog full ({MAX_PENDING_BROADCASTS}); "
+            #           f"dropping {message.get('type')!r} message")
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if message.get("type") != "log":
+                import time as _t
+                now_m = _t.monotonic()
+                if now_m - getattr(self, "_last_backlog_warn", 0.0) >= 30.0:
+                    self._last_backlog_warn = now_m
+                    applog.warning(
+                        "ws", f"broadcast backlog full ({MAX_PENDING_BROADCASTS}); "
+                              f"dropping {message.get('type')!r} message")
+            # =============================================================================
             return
         task = self._loop.create_task(self.broadcast(message))
         self._pending.add(task)
