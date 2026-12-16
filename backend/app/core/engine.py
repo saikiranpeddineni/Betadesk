@@ -4341,11 +4341,23 @@ class TradingEngine:
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
                 _allow_hard_reject = bool(getattr(getattr(getattr(self, "risk", None), "config", None), "allow_gemini_hard_reject", False))
+                # =============================================================================
+                # [MODIFIED 2026-12-16]: Use Structured council_rejected Field (Exec Review P1)
+                # ORIGINAL INTENT: Matched "[council_rejected]" / "[derisked at " in reason string.
+                # REASON FOR CHANGE: Eliminate fragile reason-text parsing via GeminiDecision.council_rejected.
+                # SAFE ROLLBACK: Restore reason-string check below.
+                # [PREVIOUS CODE - PRESERVED]:
+                # _is_council_rejected = (
+                #     ai_dec.verdict == "REJECTED"
+                #     or "[council_rejected]" in str(getattr(ai_dec, "reason", ""))
+                #     or str(getattr(ai_dec, "reason", "")).startswith("[derisked at ")
+                # )
+                # [NEW CODE]:
                 _is_council_rejected = (
                     ai_dec.verdict == "REJECTED"
-                    or "[council_rejected]" in str(getattr(ai_dec, "reason", ""))
-                    or str(getattr(ai_dec, "reason", "")).startswith("[derisked at ")
+                    or bool(getattr(ai_dec, "council_rejected", False))
                 )
+                # =============================================================================
                 if _is_council_rejected:
                     if str(getattr(ai_dec, "key_observation", "")).startswith("mechanical_invalid") or _allow_hard_reject:
                         if getattr(self, "risk", None) is not None:
@@ -5482,11 +5494,33 @@ class TradingEngine:
                          and runner_cfg.defer_partials(lot.strategy))
                 # An intrabar high is not executable. Use the current mark and
                 # let the broker determine the actual fill and realized R.
-                if defer and cur_r >= 5.0:
-                    closed = await self._close_position_and_record(sym, reason="Runner at 5R")
+                # =============================================================================
+                # [MODIFIED 2026-12-16]: Promote Deferred Runners at 5R to 10R Target (Exec Review P0.1)
+                # ORIGINAL INTENT: Unconditionally closed deferred runners at cur_r >= 5.0 ("Runner at 5R"),
+                # blocking positions from ever reaching the 6R (75%) / 8R+ (80%) trailing ratchet tiers.
+                # REASON FOR CHANGE: Preserve upside toward 8R-10R+ by promoting 5R+ runners into
+                # _runner_extended_symbols with _bank_target_r=10.0, closing only at >= 10.0R or via trail.
+                # SAFE ROLLBACK: Original 5R close preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if defer and cur_r >= 5.0:
+                #     closed = await self._close_position_and_record(sym, reason="Runner at 5R")
+                #     if closed is not None and closed.status not in (OrderStatus.REJECTED, OrderStatus.CANCELED):
+                #         await self._drain_fills(now or utcnow())
+                #         continue
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if defer and cur_r >= 10.0:
+                    closed = await self._close_position_and_record(sym, reason="Runner at 10R")
                     if closed is not None and closed.status not in (OrderStatus.REJECTED, OrderStatus.CANCELED):
                         await self._drain_fills(now or utcnow())
                         continue
+                if defer and cur_r >= 5.0:
+                    if hasattr(self, "_runner_extended_symbols"):
+                        self._runner_extended_symbols.add(sym)
+                    if hasattr(self, "_bank_target_r"):
+                        self._bank_target_r[sym] = max(self._bank_target_r.get(sym, 1.0), 10.0)
+                # =============================================================================
 
                 # =============================================================================
                 # [MODIFIED 2026-10-06]: Dynamic breakeven arm threshold
@@ -5655,7 +5689,20 @@ class TradingEngine:
                         # [PREVIOUS CODE - PRESERVED]:
                         # min_harvest_peak_r=0.75,
                         # [NEW CODE]:
-                        min_harvest_peak_r=2.50,
+                        # =============================================================================
+                        # [MODIFIED 2026-12-16]: Three-Category min_harvest_peak_r (Exec Review P1)
+                        # ORIGINAL INTENT: Applied min_harvest_peak_r=2.50 uniformly across all strategies.
+                        # REASON FOR CHANGE: Separate Mean Reversion (0.75R convergence), Ordinary
+                        # Continuation (1.50R progressive protection), and Exceptional Runner (2.50R).
+                        # SAFE ROLLBACK: Restore flat 2.50 below.
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # min_harvest_peak_r=2.50,
+                        # [NEW CODE]:
+                        min_harvest_peak_r=(
+                            2.50 if _strat_name in ("orb", "gap_and_go", "bear_momentum", "news_breakout")
+                            else (0.75 if _strat_name in ("vwap_reversion", "rsi2_reversion") else 1.50)
+                        ),
+                        # =============================================================================
                         # =============================================================================
                         giveback_peak_r=_champion.harvest_giveback_peak_r if _champion else 0.5,
                         giveback_frac=_champion.harvest_giveback_frac if _champion else 0.5,

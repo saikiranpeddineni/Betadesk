@@ -507,7 +507,29 @@ class AlpacaBroker(Broker):
                             lreason = "stop_loss" if "stop" in ltype else ("take_profit" if "limit" in ltype else "bracket_child")
                             p_strat = self._meta.get(str(o.id), ("", ""))[0] or self._symbol_strategies.get(str(getattr(o, "symbol", "")).upper(), "alpaca")
                             self._meta[lid] = (p_strat, lreason)
-        return [self._to_order(o) for o in raw]
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Extract leg stop_loss/take_profit on parent bracket orders (Exec Review P0.3)
+        # ORIGINAL INTENT: Called self._to_order(o) without leg stop_loss/take_profit.
+        # REASON FOR CHANGE: initial_risk_room() requires order.stop_loss > 0 on pending LIMIT
+        # entry orders; omitting leg stop_loss caused initial_risk_room() to return 0.0.
+        # SAFE ROLLBACK: Original return preserved below as comments.
+        # [PREVIOUS CODE - PRESERVED]:
+        # return [self._to_order(o) for o in raw]
+        # [NEW CODE]:
+        out_orders: list[Order] = []
+        for o in raw:
+            leg_stop = None
+            leg_tp = None
+            if hasattr(o, "legs") and o.legs:
+                for leg in o.legs:
+                    ltype = str(getattr(leg, "type", "")).lower()
+                    if "stop" in ltype and getattr(leg, "stop_price", None):
+                        leg_stop = float(leg.stop_price)
+                    elif "limit" in ltype and getattr(leg, "limit_price", None):
+                        leg_tp = float(leg.limit_price)
+            out_orders.append(self._to_order(o, stop_loss=leg_stop, take_profit=leg_tp))
+        return out_orders
+        # =============================================================================
         # =============================================================================
 
     def _to_order(self, o, stop_loss=None, take_profit=None, leg: str | None = None) -> Order:  # noqa: ANN001
@@ -842,19 +864,63 @@ class AlpacaBroker(Broker):
                     else:  # Long entry -> Stop must be <= base_price - 0.01
                         new_stop = min(round(req.stop_loss, dec), round(base_price - max(intended_risk, min_risk_step), dec))
 
-                    # R:R recheck after widening: a stop pushed far from entry
-                    # can turn a 2R plan into <1R. Abort rather than submit
-                    # negative-expectancy geometry.
-                    if new_stop > 0 and req.take_profit:
-                        _risk = abs(new_stop - base_price)
-                        _reward = abs(req.take_profit - base_price)
-                        if _risk > 0 and _reward < _risk:
-                            applog.error(
-                                "broker.alpaca",
-                                f"{req.symbol}: widened stop {new_stop:.4f} makes reward:risk "
-                                f"{_reward / _risk:.2f} < 1.0 -- aborting entry")
-                            new_stop = 0
-                    if new_stop > 0:
+                    # =============================================================================
+                    # [MODIFIED 2026-12-16]: Shared Retry Stop-Budget Guard (Layer 1 & Layer 2)
+                    # ORIGINAL INTENT: Layer 1 used max(1, int(orig_dollar_risk / new_risk)), which
+                    # exceeded orig_dollar_risk when <1 share was affordable; Layer 2 skipped rescaling.
+                    # REASON FOR CHANGE: Abort retry if <1 share fits approved risk budget, and apply
+                    # identical R:R + qty rescaling to both Layer 1 and Layer 2 retries.
+                    # SAFE ROLLBACK: Original Layer 1 & Layer 2 blocks preserved below as comments.
+                    # [NEW CODE]:
+                    orig_dollar_risk = float(req.qty) * intended_risk
+
+                    def _budget_retry_stop(cand_stop: float, cand_base: float) -> bool:
+                        if cand_stop <= 0:
+                            return False
+                        if req.take_profit:
+                            _risk_b = abs(cand_stop - cand_base)
+                            _reward_b = abs(req.take_profit - cand_base)
+                            if _risk_b > 0 and _reward_b < _risk_b:
+                                applog.error(
+                                    "broker.alpaca",
+                                    f"{req.symbol}: widened stop {cand_stop:.4f} makes reward:risk "
+                                    f"{_reward_b / _risk_b:.2f} < 1.0 -- aborting entry",
+                                )
+                                return False
+                        new_risk = abs(cand_stop - ref_price)
+                        if orig_dollar_risk > 0 and new_risk > intended_risk and new_risk > 0:
+                            rescaled_qty = int(orig_dollar_risk / new_risk)
+                            if rescaled_qty < 1:
+                                applog.error(
+                                    "broker.alpaca",
+                                    f"{req.symbol}: widened stop risk ${new_risk:.2f}/sh exceeds "
+                                    f"approved budget ${orig_dollar_risk:.2f} (0 shares affordable) -- aborting retry",
+                                )
+                                return False
+                            if rescaled_qty < int(req.qty):
+                                applog.warning(
+                                    "broker.alpaca",
+                                    f"{req.symbol}: rescaling retry qty {req.qty} -> {rescaled_qty} "
+                                    f"to preserve ${orig_dollar_risk:.2f} risk budget after stop widening",
+                                )
+                                kwargs["qty"] = rescaled_qty
+                                req.qty = rescaled_qty
+                        return True
+
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if new_stop > 0 and req.take_profit:
+                    #     _risk = abs(new_stop - base_price)
+                    #     _reward = abs(req.take_profit - base_price)
+                    #     if _risk > 0 and _reward < _risk:
+                    #         applog.error(...)
+                    #         new_stop = 0
+                    # if new_stop > 0:
+                    #     orig_dollar_risk = float(req.qty) * intended_risk
+                    #     new_risk = abs(new_stop - ref_price)
+                    #     if orig_dollar_risk > 0 and new_risk > intended_risk and new_risk > 0:
+                    #         rescaled_qty = max(1, int(orig_dollar_risk / new_risk))
+                    #         ...
+                    if _budget_retry_stop(new_stop, base_price):
                         applog.warning(
                             "broker.alpaca",
                             f"{req.symbol}: stop {req.stop_loss:.4f} clashed with live base_price {base_price:.4f}. "
@@ -920,7 +986,10 @@ class AlpacaBroker(Broker):
                                 r_base = float(r_data["base_price"])
                                 r_risk = max(intended_risk, min_risk_step)
                                 r_stop = round(r_base + r_risk, dec) if side == OrderSide.SELL else round(r_base - r_risk, dec)
-                                if r_stop > 0:
+                                # [PREVIOUS CODE - PRESERVED]:
+                                # if r_stop > 0:
+                                # [NEW CODE]:
+                                if _budget_retry_stop(r_stop, r_base):
                                     kwargs["stop_loss"] = StopLossRequest(stop_price=r_stop)
                                     effective_stop = r_stop
                                     req_l2 = LimitOrderRequest(limit_price=round(req.limit_price, dec), **kwargs) if req.order_type == OrderType.LIMIT else MarketOrderRequest(**kwargs)

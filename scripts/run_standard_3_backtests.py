@@ -101,6 +101,71 @@ def load_exact_benchmark_payload(bench_id: str, name: str = "") -> dict:
     return data.get("params", {})
 
 
+def build_reproducibility_metadata(*, res, risk_config: RiskConfig, strategies_dict: dict, model, params) -> dict:
+    """Build complete reproducibility and episode-level initial-risk metadata."""
+    import subprocess
+    try:
+        git_commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT), text=True).strip()
+        git_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=str(ROOT), text=True).strip())
+    except Exception:
+        git_commit = "unknown"
+        git_dirty = False
+
+    # Aggregate initial risk at the episode/position level so partial exits don't dilute average risk
+    episode_risks: dict[tuple, float] = {}
+    for t in getattr(res, "trades", None) or []:
+        key = (
+            str(getattr(t, "symbol", "")),
+            str(getattr(t, "entry_at", "")),
+            str(getattr(t, "strategy", "")),
+        )
+        leg_risk = float(getattr(t, "qty", 0) or 0) * float(getattr(t, "initial_risk_per_share", 0) or 0)
+        episode_risks[key] = episode_risks.get(key, 0.0) + leg_risk
+    avg_episode_risk = round(sum(episode_risks.values()) / len(episode_risks), 2) if episode_risks else 0.0
+
+    # Expand effective strategy params with registry defaults
+    effective_strategy_params = {}
+    try:
+        from app.strategies.base import REGISTRY
+        for s_name, s_cfg in (strategies_dict or {}).items():
+            if not isinstance(s_cfg, dict):
+                continue
+            cls = REGISTRY.get(s_name)
+            merged = dict(getattr(cls, "default_params", {}) or {})
+            merged.update(s_cfg.get("params", {}) or {})
+            effective_strategy_params[s_name] = {"enabled": s_cfg.get("enabled", True), "params": merged}
+    except Exception:
+        effective_strategy_params = strategies_dict
+
+    # Compare against active_settings.json
+    matches_active_preset_risk = False
+    try:
+        preset_path = ROOT / "backend" / "app" / "presets" / "active_settings.json"
+        if preset_path.exists():
+            preset_rc = RiskConfig(**(json.loads(preset_path.read_text(encoding="utf-8")).get("risk_config") or {}))
+            matches_active_preset_risk = (preset_rc.model_dump(mode="json") == risk_config.model_dump(mode="json"))
+    except Exception:
+        pass
+
+    model_ver = getattr(model, "version", None) or (
+        getattr(model, "meta", {}).get("trained_at") if isinstance(getattr(model, "meta", None), dict) else None
+    ) or "SignalModel"
+
+    return {
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "effective_risk_config": risk_config.model_dump(mode="json"),
+        "matches_active_preset_risk": matches_active_preset_risk,
+        "effective_strategy_params": effective_strategy_params,
+        "ai_decision_mode": "deterministic_replay" if risk_config.enable_ai_agent_gate else "disabled",
+        "model_version": model_ver,
+        "slippage_bps": params.slippage_bps,
+        "commission_per_share": params.commission_per_share,
+        "episode_count": len(episode_risks),
+        "actual_avg_episode_initial_risk_usd": avg_episode_risk,
+    }
+
+
 async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: SignalModel, db: Database) -> dict:
     print("\n" + "=" * 80)
     print(f"EXECUTING: {name}")
@@ -165,8 +230,30 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
     m = res.metrics
     pnl = m["final_equity"] - m["starting_equity"]
 
-    # Save to database
+    # =============================================================================
+    # [MODIFIED 2026-12-16]: Persist Reproducibility Metadata Before db.save_backtest & Episode-Level Risk (Exec Review P0/P1)
+    # ORIGINAL INTENT: Saved summary/payload to DB at line 180 before constructing reproducibility,
+    # and averaged initial risk per exit leg instead of per episode/position.
+    # REASON FOR CHANGE: Ensure DB summary & payload_dump both receive reproducibility metadata,
+    # aggregate initial risk by episode (symbol, entry_at, strategy), and record git_dirty + preset parity.
+    # SAFE ROLLBACK: Previous block preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # payload_dump = res.model_dump(mode="json")
+    # summary = { ... }
+    # db.save_backtest(res.id, res.created_at, summary, payload_dump)
+    # ... (reproducibility built after save_backtest)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    reproducibility = build_reproducibility_metadata(
+        res=res,
+        risk_config=risk_config,
+        strategies_dict=strategies_dict,
+        model=model,
+        params=params,
+    )
     payload_dump = res.model_dump(mode="json")
+    payload_dump["reproducibility"] = reproducibility
     summary = {
         "name": name,
         "symbols": params.symbols,
@@ -176,6 +263,7 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
         "total_trades": m.get("total_trades"),
         "win_rate": m.get("win_rate"),
         "profit_factor": m.get("profit_factor"),
+        "reproducibility": reproducibility,
     }
     db.save_backtest(res.id, res.created_at, summary, payload_dump)
 
@@ -201,7 +289,9 @@ async def execute_benchmark_run(name: str, info: dict, dm: DataManager, model: S
         "max_drawdown": m.get("max_drawdown_pct"),
         "benchmark": info,
         "elapsed_seconds": elapsed,
+        "reproducibility": reproducibility,
     }
+    # =============================================================================
 
 
 async def main() -> None:

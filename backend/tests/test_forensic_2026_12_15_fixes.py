@@ -101,13 +101,14 @@ def test_allow_gemini_hard_reject_default_and_preset():
     assert rc["allow_gemini_hard_reject"] is True
     assert rc["max_dollar_risk"] == 500.0
     assert rc["risk_per_trade_pct"] == 0.5
-    assert rc["keep_trend_partials"] is False
+    assert rc["keep_trend_partials"] is True
     assert rc["defer_runner_partials"] is True
     assert data["content_hash"] == preset_hash(data)
 
-    runner_cfg = RiskConfig(defer_runner_partials=True, keep_trend_partials=False)
-    for strat_name in ("bear_momentum", "momentum", "orb", "gap_and_go", "trend_pullback"):
+    runner_cfg = RiskConfig(defer_runner_partials=True, keep_trend_partials=True)
+    for strat_name in ("bear_momentum", "orb", "gap_and_go", "news_breakout"):
         assert runner_cfg.defer_partials(strat_name) is True
+    assert runner_cfg.defer_partials("trend_pullback") is False
 
 
 def test_marketable_limit_bounds_vwap_reversion_entry():

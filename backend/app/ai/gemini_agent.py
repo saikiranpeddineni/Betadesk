@@ -37,6 +37,7 @@ class GeminiDecision:
     reason: str
     recommended_size_multiplier: float  # 1.0 = full size, 0.5 = half size, 0.0 = reject
     key_observation: str = ""
+    council_rejected: bool = False
 
 DERISK_FLOOR = 0.30
 MECHANICAL_INVALID = "mechanical_invalid"
@@ -73,6 +74,7 @@ def derisk_floor(dec: GeminiDecision) -> GeminiDecision:
     mechanical = str(dec.key_observation or "").startswith(MECHANICAL_INVALID)
     if dec.verdict == "REJECTED" and mechanical:
         dec.recommended_size_multiplier = 0.0
+        dec.council_rejected = True
         return dec
     if dec.verdict == "APPROVED" and math.isfinite(mult) and mult >= 0.5:
         dec.recommended_size_multiplier = min(1.0, mult)
@@ -90,6 +92,7 @@ def derisk_floor(dec: GeminiDecision) -> GeminiDecision:
     else:
         dec.recommended_size_multiplier = DERISK_FLOOR
         if was == "REJECTED":
+            dec.council_rejected = True
             dec.reason = f"[derisked at {DERISK_FLOOR:.2f}x floor] {dec.reason}"
     return dec
 
@@ -538,11 +541,11 @@ class GeminiAgentCouncil:
             #     mult = DERISK_FLOOR
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            llm_rejected = False
             if verdict == "REJECTED":
                 verdict = "DERISK"  # council veto = floored derisk unless allow_gemini_hard_reject=True
                 mult = DERISK_FLOOR
-                if "[council_rejected]" not in reason:
-                    reason = f"[council_rejected] {reason}"
+                llm_rejected = True
             # =============================================================================
             elif verdict == "DERISK":
                 mult = 0.5 if mult is None else max(DERISK_FLOOR, min(0.5, mult))
@@ -581,6 +584,7 @@ class GeminiAgentCouncil:
                 reason=reason,
                 recommended_size_multiplier=mult,
                 key_observation=str(result.get("key_observation", "")),
+                council_rejected=llm_rejected,
             )
             if verdict in ("APPROVED", "DERISK"):
                 det_decision = _det_first

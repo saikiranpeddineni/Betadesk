@@ -559,7 +559,9 @@ class VwapReversion(Strategy):
             # [NEW CODE]:
             raw_stop_dist = abs(close - stop)
             raw_reward = abs(vwap - close)
-            if raw_stop_dist <= 0 or raw_reward < raw_stop_dist:
+            # Require net reward >= stop + ~15 bps round-trip cost/slippage buffer
+            est_cost_buffer = close * 0.0015
+            if raw_stop_dist <= 0 or raw_reward < (raw_stop_dist + est_cost_buffer):
                 return None
             # =============================================================================
             fade_mult = _fade_stretch_multiplier(close, vwap, atr, side)

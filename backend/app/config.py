@@ -118,14 +118,31 @@ class RiskConfig(BaseModel):
     #     )
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-12-16]: Three-Category Partial Deferral (Exec Review P1)
+    # ORIGINAL INTENT: Deferred partials across all 8 continuation/runner strategies uniformly.
+    # REASON FOR CHANGE: Separate exceptional runners (orb, gap_and_go, bear_momentum,
+    # news_breakout) from ordinary continuation (trend_pullback when keep_trend_partials=True,
+    # momentum, relative_strength, bb_squeeze) and mean reversion (vwap/rsi2_reversion).
+    # SAFE ROLLBACK: Previous defer_partials preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def defer_partials(self, strategy: str) -> bool:
+    #     return self.defer_runner_partials and (
+    #         strategy in {
+    #             "orb", "gap_and_go", "bear_momentum", "momentum",
+    #             "news_breakout", "relative_strength", "bb_squeeze",
+    #         }
+    #         or (strategy == "trend_pullback" and not self.keep_trend_partials)
+    #     )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def defer_partials(self, strategy: str) -> bool:
         return self.defer_runner_partials and (
-            strategy in {
-                "orb", "gap_and_go", "bear_momentum", "momentum",
-                "news_breakout", "relative_strength", "bb_squeeze",
-            }
+            strategy in {"orb", "gap_and_go", "bear_momentum", "news_breakout"}
             or (strategy == "trend_pullback" and not self.keep_trend_partials)
         )
+    # =============================================================================
     # =============================================================================
     vwap_long_reclaim: bool = False
     vwap_short_break: bool = False

@@ -90,15 +90,15 @@
     "enable_conviction_sizing": false,
     "enable_native_bracket_targets": false,
     "defer_runner_partials": true,
-    "keep_trend_partials": false,
+    "keep_trend_partials": true,
     "symbol_max_daily_loss_dollars": 600.0,
     "economics_slippage_bps": 5.0,
     "economics_commission_per_share": 0.0035,
     "min_stop_cost_multiple": 6.0,
     "min_economic_risk_pct": 0.1,
     "economic_quality_bar": 0.6,
-    "max_initial_position_usd": 0.0,
-    "max_initial_portfolio_usd": 0.0,
+    "max_initial_position_usd": 250.0,
+    "max_initial_portfolio_usd": 1800.0,
     "ml_hard_floor": 0.45,
     "allow_gemini_hard_reject": true
   },
@@ -151,7 +151,7 @@
         "max_ext_vwap_atr_long": 2.5,
         "min_vol_z": 1.0,
         "max_dist_orb_atr": 1.5,
-        "max_dist_orb_atr_short": 0.0,
+        "max_dist_orb_atr_short": 3.0,
         "max_stretch_atr": 3.5,
         "require_vwap_alignment": true,
         "max_rejection_wick_ratio": 0.3,
@@ -279,5 +279,5 @@
     "enabled": true,
     "model": "gemini-3.5-flash"
   },
-  "content_hash": "37dccdfa6e2e4fea"
+  "content_hash": "cbc5630f42965d66"
 }

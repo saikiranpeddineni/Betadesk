@@ -71,9 +71,15 @@ async def test_runner_uses_executable_mark_not_intrabar_peak(long):
                                 stop_loss=98 if long else 102))
     engine.recent_orders.appendleft(order)
     await engine._drain_fills(NOW)
-    for minute, close in enumerate([109.8, 110.2] if long else [90.2, 89.8], 1):
+    # [MODIFIED 2026-12-16]: Test executable-mark vs intrabar-peak invariant at 10R target (P0.1)
+    # [PREVIOUS CODE - PRESERVED]:
+    # for minute, close in enumerate([109.8, 110.2] if long else [90.2, 89.8], 1):
+    #     ts = NOW + timedelta(minutes=minute)
+    #     bar = _bar(close, max(close, 110.3 if long else close), min(close, 89.7 if not long else close), close)
+    # [NEW CODE]:
+    for minute, close in enumerate([119.8, 120.2] if long else [80.2, 79.8], 1):
         ts = NOW + timedelta(minutes=minute)
-        bar = _bar(close, max(close, 110.3 if long else close), min(close, 89.7 if not long else close), close)
+        bar = _bar(close, max(close, 120.3 if long else close), min(close, 79.7 if not long else close), close)
         broker.update_price("T", close, ts)
         frame = pd.DataFrame([bar], index=[ts])
         await engine._protect_open_winners(await broker.positions(), {"T":frame}, now=ts)
@@ -81,7 +87,10 @@ async def test_runner_uses_executable_mark_not_intrabar_peak(long):
             assert abs((await broker.positions())[0].qty) == 10
     assert not await broker.positions()
     assert len(engine.portfolio.trades) == 1
-    assert engine.portfolio.trades[0].r_multiple == pytest.approx(5.1)
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert engine.portfolio.trades[0].r_multiple == pytest.approx(5.1)
+    # [NEW CODE]:
+    assert engine.portfolio.trades[0].r_multiple == pytest.approx(10.1)
 
 
 @pytest.mark.asyncio
