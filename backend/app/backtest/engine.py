@@ -895,6 +895,20 @@ async def _run_backtest_replay(
         # Always release replay-owned resources, success or failure: the
         # Gemini council's HTTP client and the in-memory DB engine would
         # otherwise leak per run in the long-lived server process.
+        # =====================================================================
+        # [MODIFIED 2026-12-15]: Cancel Only Replay-Owned Background Tasks
+        # ORIGINAL INTENT: Released gemini_council and db; relied on run_backtest()
+        # cancelling asyncio.all_tasks() diff.
+        # REASON FOR CHANGE: Global all_tasks() diff cancelled unrelated /ws and
+        # HTTP tasks on the shared Uvicorn event loop. Cancelling engine._bg_tasks
+        # here cleans up all replay-spawned tasks without collateral damage.
+        # SAFE ROLLBACK: Remove engine._cancel_background() call below.
+        # ---------------------------------------------------------------------
+        # [NEW CODE]:
+        if hasattr(engine, "_cancel_background"):
+            with suppress(Exception):
+                await engine._cancel_background()
+        # =====================================================================
         council = getattr(engine, "gemini_council", None)
         if council is not None:
             with suppress(Exception):
@@ -918,14 +932,30 @@ async def run_backtest(
     task created during the replay before returning/raising.
     """
     with _isolated_sec_cache():
-        before = set(asyncio.all_tasks())
-        try:
-            return await _run_backtest_replay(data, model, params, on_progress)
-        finally:
-            stray = [t for t in asyncio.all_tasks()
-                     if t not in before and t is not asyncio.current_task()
-                     and not t.done()]
-            for task in stray:
-                task.cancel()
-            if stray:
-                await asyncio.gather(*stray, return_exceptions=True)
+        # =====================================================================
+        # [MODIFIED 2026-12-15]: Remove Process-Global asyncio.all_tasks() Cancel
+        # ORIGINAL INTENT: Cancelled any asyncio.Task created during the replay
+        # so engine._spawn() tasks would not outlive _isolated_sec_cache().
+        # REASON FOR CHANGE: In a live FastAPI/Uvicorn server, asyncio.all_tasks()
+        # includes concurrent /ws connections, EventHub broadcasts, and live
+        # engine tasks, causing CancelledError / 500 WebSocket rejections when a
+        # backtest finishes. Replay tasks are now cancelled via
+        # engine._cancel_background() inside _run_backtest_replay()'s finally block.
+        # SAFE ROLLBACK: Restore the commented-out before/stray block below.
+        # ---------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # before = set(asyncio.all_tasks())
+        # try:
+        #     return await _run_backtest_replay(data, model, params, on_progress)
+        # finally:
+        #     stray = [t for t in asyncio.all_tasks()
+        #              if t not in before and t is not asyncio.current_task()
+        #              and not t.done()]
+        #     for task in stray:
+        #         task.cancel()
+        #     if stray:
+        #         await asyncio.gather(*stray, return_exceptions=True)
+        # ---------------------------------------------------------------------
+        # [NEW CODE]:
+        return await _run_backtest_replay(data, model, params, on_progress)
+        # =====================================================================

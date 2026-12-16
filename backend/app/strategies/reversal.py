@@ -104,6 +104,7 @@ class VwapReversion(Strategy):
         "short_min_target_atr": 2.0,  # shorts -$691 vs longs +$1,358
         "end_time": "14:30",
         "entry_cutoff_time": "14:30",  # alias of end_time; in defaults so preset values validate
+        "allow_trend_regime": True,    # False in active_settings.json confines fades to Regime.RANGE
     }
     # =============================================================================
     # =============================================================================
@@ -334,16 +335,44 @@ class VwapReversion(Strategy):
         # dynamic_size_multiplier (regime_weights already haircut the
         # pipeline composite score on top of this). DB: longs +$1,358
         # (PF 2.13) vs shorts -$691 -- direction derisk applied below.
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Enforce Regime.RANGE Gate for VwapReversion (Forensic Loss Fix)
+        # ORIGINAL INTENT: Relaxed TREND_UP/TREND_DOWN/VOLATILE to 0.40x/0.35x derisk instead of
+        # blocking, so mean-reversion probes could participate in all regimes.
+        # REASON FOR CHANGE: 2026-12-15 forensic audit proved vwap_reversion lost -$861.71 (81.7% of
+        # the day's -$1,054.98 net loss) fading idiosyncratic movers on a -1.68% bear trend day
+        # (NET -$433.80, AAOI -$317.35, IREN -$192.90). Confining entries to Regime.RANGE (and
+        # blocking VOLATILE when skip_volatile_regime=True) prevents stepping in front of trend drives
+        # while keeping VwapReversion.regime_weights untouched for cross-bot parity.
+        # SAFE ROLLBACK: Original regime_mult block preserved below as comments.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if ctx.regime == Regime.RANGE:
+        #     regime_mult = 1.0
+        # elif ctx.regime == Regime.VOLATILE:
+        #     # skip_volatile_regime=True now means "derisk hardest in
+        #     # volatile tape", not "skip": 0.35x vs 0.50x when disabled.
+        #     regime_mult = 0.35 if self.params.get("skip_volatile_regime", True) else 0.50
+        # elif ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+        #     regime_mult = 0.40
+        # else:  # unknown/future regime: participate, half size
+        #     regime_mult = 0.50
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if not self.params.get("allow_trend_regime", True):
+            if ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
+                return None
+            if ctx.regime == Regime.VOLATILE and self.params.get("skip_volatile_regime", True):
+                return None
         if ctx.regime == Regime.RANGE:
             regime_mult = 1.0
         elif ctx.regime == Regime.VOLATILE:
-            # skip_volatile_regime=True now means "derisk hardest in
-            # volatile tape", not "skip": 0.35x vs 0.50x when disabled.
             regime_mult = 0.35 if self.params.get("skip_volatile_regime", True) else 0.50
         elif ctx.regime in (Regime.TREND_UP, Regime.TREND_DOWN):
             regime_mult = 0.40
-        else:  # unknown/future regime: participate, half size
+        else:
             regime_mult = 0.50
+        # =============================================================================
         # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-10-16]: Enforce start_time (minimum 09:50 ET floor) in VwapReversion
@@ -519,6 +548,20 @@ class VwapReversion(Strategy):
                 symbol, close, vwap, atr, side, max_stretch_atr=3.5, fade=True)
             if not is_sound:
                 return None  # only missing/non-finite inputs fail closed
+            # =============================================================================
+            # [MODIFIED 2026-12-16]: Enforce Raw R:R >= 1.0 in VwapReversion
+            # ORIGINAL INTENT: Emitted fade signals even when distance to VWAP target was
+            # smaller than the stop distance (e.g., AAOI 0.84 R:R -> -$317.35 on 2026-12-15).
+            # REASON FOR CHANGE: Block inverted-R:R mean-reversion signals at the strategy boundary
+            # without altering RiskManager's post-widening test contract.
+            # SAFE ROLLBACK: Remove the raw_stop_dist / raw_reward check below.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            raw_stop_dist = abs(close - stop)
+            raw_reward = abs(vwap - close)
+            if raw_stop_dist <= 0 or raw_reward < raw_stop_dist:
+                return None
+            # =============================================================================
             fade_mult = _fade_stretch_multiplier(close, vwap, atr, side)
             size_mult = max(0.30, min(1.0, regime_mult * quality_mult
                                       * fade_mult * direction_mult))

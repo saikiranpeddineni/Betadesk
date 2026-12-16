@@ -306,3 +306,45 @@ def test_unpinned_scan_requires_enabled_scanner():
         BacktestBody(symbols=[])
     with pytest.raises(ValueError):
         BacktestParams(symbols=[" "], disable_scanner=False, start=START, end=END)
+
+
+async def test_run_backtest_does_not_cancel_unrelated_tasks(tmp_path):
+    """Regression: run_backtest() must not cancel unrelated concurrent tasks
+    (e.g. Uvicorn /ws connections) on the shared event loop."""
+    import asyncio
+    from app.ai.model import SignalModel
+    from app.data.manager import DataManager
+    from app.data.synthetic import SyntheticProvider
+
+    data = DataManager(SyntheticProvider(), tmp_path / "cache.db")
+    model = SignalModel(tmp_path / "models")
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _unrelated_ws_like_task() -> str:
+        started.set()
+        await release.wait()
+        return "alive"
+
+    # Simulate a task created *during* the replay by scheduling it on a short
+    # callback right after run_backtest enters its loop.
+    unrelated: asyncio.Task | None = None
+
+    def _on_progress(_frac: float) -> None:
+        nonlocal unrelated
+        if unrelated is None:
+            unrelated = asyncio.get_running_loop().create_task(_unrelated_ws_like_task())
+
+    result = await run_backtest(
+        data, model,
+        BacktestParams(
+            symbols=["SPY"], start=datetime(2026, 1, 5, tzinfo=UTC),
+            end=datetime(2026, 1, 5, 23, 59, tzinfo=UTC)),
+        on_progress=_on_progress,
+    )
+    assert result.bars_processed > 0
+    assert unrelated is not None
+    assert not unrelated.cancelled(), "run_backtest() cancelled an unrelated task"
+    release.set()
+    assert await unrelated == "alive"

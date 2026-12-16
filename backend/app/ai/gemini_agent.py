@@ -525,9 +525,25 @@ class GeminiAgentCouncil:
             # Verdict/size must agree: downstream, APPROVED with mult=0 and
             # DERISK with mult=1 both executed at full size, and REJECTED
             # with mult>0 was one refactor away from doing the same.
+            # =============================================================================
+            # [MODIFIED 2026-12-16]: Preserve [council_rejected] tag when LLM returns REJECTED
+            # ORIGINAL INTENT: Converted REJECTED -> DERISK and overwrote verdict without a marker.
+            # REASON FOR CHANGE: Allows engine.py (when allow_gemini_hard_reject=True) to distinguish
+            # an explicit LLM REJECTED veto from a normal DERISK sizing recommendation.
+            # SAFE ROLLBACK: Original 2-line conversion preserved below as comments.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if verdict == "REJECTED":
+            #     verdict = "DERISK"  # council veto = floored derisk, not a block
+            #     mult = DERISK_FLOOR
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             if verdict == "REJECTED":
-                verdict = "DERISK"  # council veto = floored derisk, not a block
+                verdict = "DERISK"  # council veto = floored derisk unless allow_gemini_hard_reject=True
                 mult = DERISK_FLOOR
+                if "[council_rejected]" not in reason:
+                    reason = f"[council_rejected] {reason}"
+            # =============================================================================
             elif verdict == "DERISK":
                 mult = 0.5 if mult is None else max(DERISK_FLOOR, min(0.5, mult))
             else:  # APPROVED

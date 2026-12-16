@@ -86,7 +86,10 @@ def test_paramset_clamps_to_bounds_and_defaults_reproduce_live():
     assert p.orb_min_vol_z == PARAM_BOUNDS["orb_min_vol_z"][0]
     assert p.expectancy_prior_strength == 5.0
     d = ParamSet.defaults()
-    assert (d.quality_threshold, d.orb_min_vol_z, d.orb_max_ext_vwap_atr) == (0.4, 1.0, 2.5)
+    # [MODIFIED 2026-12-15]: Match relaxed ORB ParamSet defaults (0.5, 4.5)
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert (d.quality_threshold, d.orb_min_vol_z, d.orb_max_ext_vwap_atr) == (0.4, 1.0, 2.5)
+    assert (d.quality_threshold, d.orb_min_vol_z, d.orb_max_ext_vwap_atr) == (0.4, 0.5, 4.5)
     assert d.expectancy_prior_strength == 12.0
     assert ParamSet.from_dict({"quality_threshold": "junk"}).quality_threshold == 0.4
     assert ParamSet.from_dict(None).fingerprint() == d.fingerprint()

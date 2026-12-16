@@ -233,12 +233,29 @@ class OpeningRangeBreakout(Strategy):
     # }
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-12-15]: Align ORB Regime.VOLATILE Weight with Momentum Strategies
+    # ORIGINAL INTENT: Regime.VOLATILE was 0.50 while Regime.RANGE was calibrated to 0.55.
+    # REASON FOR CHANGE: In HIGH_VOLATILE sessions, 0.50 caused ORB to lose pipeline
+    # conflicts against bear_momentum (0.80) on valid opening-range breakdowns (e.g. SNDK).
+    # SAFE ROLLBACK: Restore Regime.VOLATILE: 0.50 below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # regime_weights: dict[Regime, float] = {
+    #     Regime.TREND_UP: 1.20,
+    #     Regime.TREND_DOWN: 1.20,
+    #     Regime.RANGE: 0.55,   # Calibrated weight to permit genuine expansion breakouts
+    #     Regime.VOLATILE: 0.50,
+    # }
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     regime_weights: dict[Regime, float] = {
         Regime.TREND_UP: 1.20,
         Regime.TREND_DOWN: 1.20,
         Regime.RANGE: 0.55,   # Calibrated weight to permit genuine expansion breakouts
-        Regime.VOLATILE: 0.50,
+        Regime.VOLATILE: 0.80,
     }
+    # =============================================================================
     # =============================================================================
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:

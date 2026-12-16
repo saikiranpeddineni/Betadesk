@@ -148,7 +148,10 @@ async def test_decay_respects_incubation_and_no_micro_bank():
 
 def test_ml_low_prob_blocked_and_gemini_cut_gated():
     """G4: ml_hard_floor defaults to 0.0 (unrestricted) and enforces when configured; Gemini Advisory Cut defaults False."""
-    assert RiskConfig().ml_hard_floor == 0.0
+    # [MODIFIED 2026-12-15]: Match reverted ml_hard_floor=0.40 default
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert RiskConfig().ml_hard_floor == 0.0
+    assert RiskConfig().ml_hard_floor == 0.40
     assert RiskConfig().enable_gemini_advisory_cut is False
 
     frame = bars().copy()
@@ -164,19 +167,30 @@ def test_ml_low_prob_blocked_and_gemini_cut_gated():
         scale_out_target=round(price - 3.0, 2),
         ml_probability=0.39,
     )
-    # Default config does NOT block ml=0.39 runners
+    # [MODIFIED 2026-12-15]: Test default ml_hard_floor=0.40 blocks ml=0.39 and 0.0 allows it
+    # [PREVIOUS CODE - PRESERVED]:
+    # dec_default = make_rm().evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
+    # assert dec_default.approved, dec_default.reason
+    #
+    # # Explicit ml_hard_floor=0.40 blocks when opted in
+    # dec_strict = make_rm(ml_hard_floor=0.40).evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
+    # assert not dec_strict.approved
+    # assert "hard floor" in dec_strict.reason
     dec_default = make_rm().evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
-    assert dec_default.approved, dec_default.reason
+    assert not dec_default.approved
+    assert "hard floor" in dec_default.reason
 
-    # Explicit ml_hard_floor=0.40 blocks when opted in
-    dec_strict = make_rm(ml_hard_floor=0.40).evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
-    assert not dec_strict.approved
-    assert "hard floor" in dec_strict.reason
+    # Explicit ml_hard_floor=0.0 disables the hard floor when opted out
+    dec_relaxed = make_rm(ml_hard_floor=0.0).evaluate_entry(sig, ctx(), frame, now=MID_SESSION)
+    assert dec_relaxed.approved, dec_relaxed.reason
 
 
 def test_no_orb_only_starvation_and_no_duplicate_challenger():
     """G5: regular_entry_minutes defaults to 0; self_improve deduplicates active challengers."""
-    assert RiskConfig().regular_entry_minutes == 0
+    # [MODIFIED 2026-12-15]: Match reverted regular_entry_minutes=90 default
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert RiskConfig().regular_entry_minutes == 0
+    assert RiskConfig().regular_entry_minutes == 90
 
     cfg = SelfImproveConfig(
         enabled=True, min_train_trades=20, min_oos_trades=10,

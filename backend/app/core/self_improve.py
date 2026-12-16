@@ -67,8 +67,23 @@ from app.core.logging import applog
 #: ``peak.harvest_action``, expectancy prior weight 25 pseudo-trades.
 PARAM_BOUNDS: dict[str, tuple[float, float, float]] = {
     "quality_threshold": (0.40, 1.10, 0.40),
-    "orb_min_vol_z": (0.0, 2.50, 1.00),
-    "orb_max_ext_vwap_atr": (1.00, 4.00, 2.50),
+    # =========================================================================
+    # [MODIFIED 2026-12-15]: Relax ORB Defaults in self_improve Bounded Space
+    # ORIGINAL INTENT: orb_min_vol_z=1.00 and orb_max_ext_vwap_atr=2.50 (cap 4.00)
+    # reproduced earlier tight presets.
+    # REASON FOR CHANGE: Whenever expectancy_prior_strength adjusts,
+    # _apply_self_improve_params() overwrote live ORB params with these tight
+    # defaults, starving ORB breakouts compared to Betadesk-Peak/Alpha-Bot.
+    # SAFE ROLLBACK: Restore (0.0, 2.50, 1.00) and (1.00, 4.00, 2.50).
+    # -------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # "orb_min_vol_z": (0.0, 2.50, 1.00),
+    # "orb_max_ext_vwap_atr": (1.00, 4.00, 2.50),
+    # -------------------------------------------------------------------------
+    # [NEW CODE]:
+    "orb_min_vol_z": (0.0, 2.50, 0.50),
+    "orb_max_ext_vwap_atr": (1.00, 6.00, 4.50),
+    # =========================================================================
     "harvest_giveback_peak_r": (0.30, 1.50, 0.50),
     "harvest_giveback_frac": (0.25, 0.75, 0.50),
     "harvest_decay_harvest": (0.50, 0.95, 0.75),
@@ -87,8 +102,20 @@ class ParamSet:
     """One point in the bounded space. Construction always clamps."""
 
     quality_threshold: float = 0.40
-    orb_min_vol_z: float = 1.00
-    orb_max_ext_vwap_atr: float = 2.50
+    # =========================================================================
+    # [MODIFIED 2026-12-15]: Match Relaxed ORB ParamSet Defaults
+    # ORIGINAL INTENT: orb_min_vol_z=1.00, orb_max_ext_vwap_atr=2.50.
+    # REASON FOR CHANGE: Keep ParamSet.defaults() consistent with PARAM_BOUNDS.
+    # SAFE ROLLBACK: Restore 1.00 and 2.50 below.
+    # -------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # orb_min_vol_z: float = 1.00
+    # orb_max_ext_vwap_atr: float = 2.50
+    # -------------------------------------------------------------------------
+    # [NEW CODE]:
+    orb_min_vol_z: float = 0.50
+    orb_max_ext_vwap_atr: float = 4.50
+    # =========================================================================
     harvest_giveback_peak_r: float = 0.50
     harvest_giveback_frac: float = 0.50
     harvest_decay_harvest: float = 0.75

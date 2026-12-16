@@ -43,26 +43,38 @@ class RiskConfig(BaseModel):
     # )
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-12-15]: Revert regular_entry_minutes to 90 per user directive
+    # ORIGINAL INTENT: Defaulted to 0 to disable the 11:00 ET / 14:00 ET entry cutoff.
+    # REASON FOR CHANGE: User requested reverting overnight risk-gate relaxations (2026-12-15).
+    # SAFE ROLLBACK: Restore regular_entry_minutes: int = Field(0, ...) below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # regular_entry_minutes: int = Field(
+    #     0, ge=0, le=390,
+    #     description="Minutes from 09:30 New York for fresh regular-session entries. Zero disables the cutoff.",
+    # )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     regular_entry_minutes: int = Field(
-        0, ge=0, le=390,
+        90, ge=0, le=390,
         description="Minutes from 09:30 New York for fresh regular-session entries. Zero disables the cutoff.",
     )
     # =============================================================================
-    # [MODIFIED 2026-12-14]: Disable ml_hard_floor by default (0.0)
-    # ORIGINAL INTENT: Defaulted ml_hard_floor=0.40 to block low-probability ML entries.
-    # REASON FOR CHANGE: Dec 14 trade audit proved 0.40 would have blocked today's top runners
-    # QCOM (ml=0.39, +$303.41) and SQQQ (ml=0.33, +$205.55) due to 0.51 OOS AUC coin-flip model.
-    # SAFE ROLLBACK: Restore default=0.40 below.
+    # [MODIFIED 2026-12-15]: Revert ml_hard_floor to 0.40 per user directive
+    # ORIGINAL INTENT: Defaulted to 0.0 to disable hard ML floor.
+    # REASON FOR CHANGE: User requested reverting overnight risk-gate relaxations (2026-12-15).
+    # SAFE ROLLBACK: Restore ml_hard_floor: float = Field(0.0, ...) below.
     # -----------------------------------------------------------------------------
     # [PREVIOUS CODE - PRESERVED]:
     # ml_hard_floor: float = Field(
-    #     0.40, ge=0.0, le=1.0,
+    #     0.0, ge=0.0, le=1.0,
     #     description="Hard-block entries when ML probability is below this floor (0 disables).",
     # )
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
     ml_hard_floor: float = Field(
-        0.0, ge=0.0, le=1.0,
+        0.40, ge=0.0, le=1.0,
         description="Hard-block entries when ML probability is below this floor (0 disables).",
     )
     # =============================================================================
@@ -90,11 +102,31 @@ class RiskConfig(BaseModel):
     confirm_trend_long: bool = False
     avoid_failed_reentry: bool = False
 
+    # =============================================================================
+    # [MODIFIED 2026-12-16]: Extend defer_partials to All Runner Strategies (incl. bear_momentum)
+    # ORIGINAL INTENT: Only deferred partials for orb, gap_and_go, and trend_pullback.
+    # REASON FOR CHANGE: 2026-12-15 forensic audit showed bear_momentum & momentum winners were
+    # sliced into $10-$32 crumbs at +0.75R. Deferring partials across all runner strategies lets
+    # 100% of shares ride to multi-R (+3R to +10R) expansions.
+    # SAFE ROLLBACK: Original defer_partials preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def defer_partials(self, strategy: str) -> bool:
+    #     return self.defer_runner_partials and (
+    #         strategy in {"orb", "gap_and_go"}
+    #         or (strategy == "trend_pullback" and not self.keep_trend_partials)
+    #     )
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def defer_partials(self, strategy: str) -> bool:
         return self.defer_runner_partials and (
-            strategy in {"orb", "gap_and_go"}
+            strategy in {
+                "orb", "gap_and_go", "bear_momentum", "momentum",
+                "news_breakout", "relative_strength", "bb_squeeze",
+            }
             or (strategy == "trend_pullback" and not self.keep_trend_partials)
         )
+    # =============================================================================
     vwap_long_reclaim: bool = False
     vwap_short_break: bool = False
     rsi2_min_net_reward_risk: float = Field(0.0, ge=0, le=10)
@@ -485,6 +517,17 @@ class RiskConfig(BaseModel):
     # default=False for full $300 risk parity in backtests and production.
     # -----------------------------------------------------------------------------
     enable_ai_size_multiplier: bool = Field(False, description="Enable Gemini AI size multiplier")
+    # =============================================================================
+    # [MODIFIED 2026-12-16]: Add allow_gemini_hard_reject flag to RiskConfig
+    # ORIGINAL INTENT: Gemini REJECTED verdicts were unconditionally floored to DERISK 0.30x.
+    # REASON FOR CHANGE: 2026-12-15 forensic audit showed 41 DERISK trades lost -$1,287.10
+    # (NET -$433.80, IREN -$192.90) while APPROVED+NONE netted +$232.12. Default False
+    # preserves unit-test contracts; True in active_settings.json enforces LLM veto.
+    # SAFE ROLLBACK: Set allow_gemini_hard_reject=False in preset or remove field.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    allow_gemini_hard_reject: bool = Field(False, description="Allow Gemini Council REJECTED verdicts to block entries instead of flooring to 0.30x DERISK")
+    # =============================================================================
     # =============================================================================
     # [MODIFIED 2026-11-24]: Dynamic Conviction Sizing Flag
     # ORIGINAL INTENT: Field was omitted, preventing explicit toggle.

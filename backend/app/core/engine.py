@@ -4319,16 +4319,44 @@ class TradingEngine:
                             trap_risk=ai_dec.trap_risk,
                         ).model_dump(mode="json"),
                     )
-                if ai_dec.verdict == "REJECTED":
-                    if str(getattr(ai_dec, "key_observation", "")).startswith("mechanical_invalid"):
+                # =============================================================================
+                # [MODIFIED 2026-12-16]: Enforce Gemini Hard Reject When allow_gemini_hard_reject=True
+                # ORIGINAL INTENT: Converted all non-mechanical REJECTED verdicts to 0.30x DERISK.
+                # REASON FOR CHANGE: 2026-12-15 forensic audit showed Gemini explicitly flagged NET
+                # (-$433.80) and IREN (-$192.90) as counter-trend traps, yet 0.30x floor still entered.
+                # When cfg.allow_gemini_hard_reject is True, honor LLM REJECTED ([council_rejected]).
+                # SAFE ROLLBACK: Original block preserved below as comments.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # if ai_dec.verdict == "REJECTED":
+                #     if str(getattr(ai_dec, "key_observation", "")).startswith("mechanical_invalid"):
+                #         if getattr(self, "risk", None) is not None:
+                #             self.risk.participation.note_gate_rejection(sig.strategy, f"gemini: {ai_dec.reason}")
+                #         applog.warning("engine", f"GEMINI MECHANICAL REJECT {symbol} {sig.strategy}: {ai_dec.reason}")
+                #         continue
+                #     # Council veto = floored derisk, never a blanket block.
+                #     ai_dec.verdict = "DERISK"
+                #     ai_dec.recommended_size_multiplier = 0.30
+                #     applog.warning("engine", f"GEMINI DERISK (veto) {symbol} {sig.strategy}: {ai_dec.reason}")
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                _allow_hard_reject = bool(getattr(getattr(getattr(self, "risk", None), "config", None), "allow_gemini_hard_reject", False))
+                _is_council_rejected = (
+                    ai_dec.verdict == "REJECTED"
+                    or "[council_rejected]" in str(getattr(ai_dec, "reason", ""))
+                    or str(getattr(ai_dec, "reason", "")).startswith("[derisked at ")
+                )
+                if _is_council_rejected:
+                    if str(getattr(ai_dec, "key_observation", "")).startswith("mechanical_invalid") or _allow_hard_reject:
                         if getattr(self, "risk", None) is not None:
                             self.risk.participation.note_gate_rejection(sig.strategy, f"gemini: {ai_dec.reason}")
-                        applog.warning("engine", f"GEMINI MECHANICAL REJECT {symbol} {sig.strategy}: {ai_dec.reason}")
+                        applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason}")
                         continue
                     # Council veto = floored derisk, never a blanket block.
                     ai_dec.verdict = "DERISK"
                     ai_dec.recommended_size_multiplier = 0.30
                     applog.warning("engine", f"GEMINI DERISK (veto) {symbol} {sig.strategy}: {ai_dec.reason}")
+                # =============================================================================
                 # =============================================================================
 
                 # =============================================================================
@@ -5618,7 +5646,17 @@ class TradingEngine:
                         # [PREVIOUS CODE - PRESERVED]:
                         # min_harvest_peak_r=0.75 if _strat_name == "trend_pullback" else 0.0,
                         # [NEW CODE]:
-                        min_harvest_peak_r=0.75,
+                        # =============================================================================
+                        # [MODIFIED 2026-12-16]: Raise min_harvest_peak_r to 2.50R to Stop Micro-Harvests
+                        # ORIGINAL INTENT: min_harvest_peak_r=0.75 fired 33-50% tranches at +0.75R.
+                        # REASON FOR CHANGE: Produced 9 tiny $4-$32 exits on 2026-12-15 (7/9 later hit >= +1R).
+                        # Raising to 2.50R stops premature slicing while still harvesting true 2.5R+ stalls.
+                        # SAFE ROLLBACK: Restore min_harvest_peak_r=0.75 below.
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # min_harvest_peak_r=0.75,
+                        # [NEW CODE]:
+                        min_harvest_peak_r=2.50,
+                        # =============================================================================
                         giveback_peak_r=_champion.harvest_giveback_peak_r if _champion else 0.5,
                         giveback_frac=_champion.harvest_giveback_frac if _champion else 0.5,
                         decay_harvest=_champion.harvest_decay_harvest if _champion else 0.75,
@@ -6478,9 +6516,21 @@ class TradingEngine:
                 )
                 _lot_obj = self.portfolio._lots.get(sym) if hasattr(self, "portfolio") and hasattr(self.portfolio, "_lots") else None
                 _lot_strat = getattr(_lot_obj, "strategy", "") if _lot_obj is not None else ""
+                # =============================================================================
+                # [MODIFIED 2026-12-16]: Include bear_momentum in Universal Runner Breathing Room
+                # ORIGINAL INTENT: Omitted bear_momentum from runner_strategies tuple.
+                # REASON FOR CHANGE: 28/58 trades on 2026-12-15 were bear_momentum; omitting it forced
+                # shorts into tight chop ratchets instead of 1.5R / 1.5x ATR runner breathing room.
+                # SAFE ROLLBACK: Remove "bear_momentum" from tuple below.
+                # [PREVIOUS CODE - PRESERVED]:
+                # if _anti_panic and _lot_strat in (
+                #     "momentum", "news_breakout", "orb", "gap_and_go", "trend_pullback", "relative_strength", "bb_squeeze"
+                # ):
+                # [NEW CODE]:
                 if _anti_panic and _lot_strat in (
-                    "momentum", "news_breakout", "orb", "gap_and_go", "trend_pullback", "relative_strength", "bb_squeeze"
+                    "momentum", "bear_momentum", "news_breakout", "orb", "gap_and_go", "trend_pullback", "relative_strength", "bb_squeeze"
                 ):
+                # =============================================================================
                     is_extended_runner = True
                 ladder_arm_threshold = min(arm_r, 1.5) if is_extended_runner else arm_r
                 # =============================================================================
@@ -6519,9 +6569,23 @@ class TradingEngine:
                                 runner_buf_r = max(runner_buf_r, 1.5 * atr_r)
 
                         locked_r = max(min_runner_floor_r, peak_r - runner_buf_r)
-                        # At massive expansion (>= 4.0R), protect at least 65% of peak
-                        if peak_r >= 4.0:
+                        # =============================================================================
+                        # [MODIFIED 2026-12-16]: 10R Runner Ratchet Tiers (6.0R -> 75%, 8.0R+ -> 80%)
+                        # ORIGINAL INTENT: Only protected 65% of peak at >= 4.0R.
+                        # REASON FOR CHANGE: Lock 75%-80% of massive 6R-10R+ expansions while keeping
+                        # 1.5R / 1.5x ATR breathing room below 4.0R.
+                        # SAFE ROLLBACK: Restore single >= 4.0 check below.
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # if peak_r >= 4.0:
+                        #     locked_r = max(locked_r, peak_r * 0.65)
+                        # [NEW CODE]:
+                        if peak_r >= 8.0:
+                            locked_r = max(locked_r, peak_r * 0.80)
+                        elif peak_r >= 6.0:
+                            locked_r = max(locked_r, peak_r * 0.75)
+                        elif peak_r >= 4.0:
                             locked_r = max(locked_r, peak_r * 0.65)
+                        # =============================================================================
                     else:
                         # Standard Mechanical Ratchet for Choppy / Non-Runner Trades
                         tight_ladder = getattr(settings, "bot_tight_ladder", False) if settings else False
