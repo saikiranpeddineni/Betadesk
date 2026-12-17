@@ -80,9 +80,22 @@ PARAM_BOUNDS: dict[str, tuple[float, float, float]] = {
     # "orb_min_vol_z": (0.0, 2.50, 1.00),
     # "orb_max_ext_vwap_atr": (1.00, 4.00, 2.50),
     # -------------------------------------------------------------------------
+    # =========================================================================
+    # [MODIFIED 2026-12-18]: Align Self-Improve ORB Defaults & Bounds to Option 1 (0.00 / 10.00)
+    # ORIGINAL INTENT: Held orb_min_vol_z default 0.50 and orb_max_ext_vwap_atr (1.00, 6.00, 4.50).
+    # REASON FOR CHANGE: Option 1 (G_C_PLUS_SYM_10AM) sets active ORB min_vol_z=0.0 and
+    # max_ext_vwap_atr=10.0. Keeping ceiling=6.00 clamped 10.0 down via ParamSet.__post_init__,
+    # and holding defaults at 0.50/4.50 caused settings_sync & self_improve shadows to diverge
+    # from the active preset and risk re-tightening ORB on retune cycles.
+    # SAFE ROLLBACK: Restore (0.50) and (1.00, 6.00, 4.50) preserved below.
+    # -------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # "orb_min_vol_z": (0.0, 2.50, 0.50),
+    # "orb_max_ext_vwap_atr": (1.00, 6.00, 4.50),
+    # -------------------------------------------------------------------------
     # [NEW CODE]:
-    "orb_min_vol_z": (0.0, 2.50, 0.50),
-    "orb_max_ext_vwap_atr": (1.00, 6.00, 4.50),
+    "orb_min_vol_z": (0.0, 2.50, 0.00),
+    "orb_max_ext_vwap_atr": (1.00, 10.00, 10.00),
     # =========================================================================
     "harvest_giveback_peak_r": (0.30, 1.50, 0.50),
     "harvest_giveback_frac": (0.25, 0.75, 0.50),
@@ -112,9 +125,19 @@ class ParamSet:
     # orb_min_vol_z: float = 1.00
     # orb_max_ext_vwap_atr: float = 2.50
     # -------------------------------------------------------------------------
+    # =========================================================================
+    # [MODIFIED 2026-12-18]: Align ParamSet Field Defaults with PARAM_BOUNDS (Option 1: 0.00 / 10.00)
+    # ORIGINAL INTENT: Held 0.50 and 4.50 matching previous PARAM_BOUNDS defaults.
+    # REASON FOR CHANGE: Keep ParamSet() direct construction aligned with ParamSet.defaults().
+    # SAFE ROLLBACK: Restore 0.50 and 4.50 preserved below.
+    # -------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # orb_min_vol_z: float = 0.50
+    # orb_max_ext_vwap_atr: float = 4.50
+    # -------------------------------------------------------------------------
     # [NEW CODE]:
-    orb_min_vol_z: float = 0.50
-    orb_max_ext_vwap_atr: float = 4.50
+    orb_min_vol_z: float = 0.00
+    orb_max_ext_vwap_atr: float = 10.00
     # =========================================================================
     harvest_giveback_peak_r: float = 0.50
     harvest_giveback_frac: float = 0.50

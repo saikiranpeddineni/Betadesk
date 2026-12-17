@@ -222,6 +222,11 @@ class PaperBroker(Broker):
             reason=req.reason,
             status=OrderStatus.SUBMITTED,
             submitted_at=self._now,
+            # [MODIFIED 2026-12-17]: Propagate Entry TTL onto Submitted Paper Orders
+            # ORIGINAL INTENT: Order omitted entry_ttl_seconds (defaulting to 0, never expiring).
+            # REASON FOR CHANGE: Enforce entry_ttl_seconds lifetime for resting entry limits.
+            # SAFE ROLLBACK: Remove entry_ttl_seconds keyword below.
+            entry_ttl_seconds=req.entry_ttl_seconds if leg == "entry" else 0,
             ai_verdict=req.ai_verdict,
             ai_confidence=req.ai_confidence,
             ai_reason=req.ai_reason,
@@ -904,15 +909,40 @@ class PaperBroker(Broker):
             if sub is None:
                 continue
             sub_et = (sub if sub.tzinfo else sub.replace(tzinfo=UTC)).astimezone(et)
-            if now_et.date() > sub_et.date() or (
+            # =====================================================================
+            # [MODIFIED 2026-12-17]: Enforce Pending-Entry TTL Expiry in PaperBroker
+            # ORIGINAL INTENT: Only expired resting day orders at EOD (>= 16:00 ET or prior date),
+            # allowing unfilled limit entries to execute hours after signal invalidation.
+            # REASON FOR CHANGE: Expire unfilled/remaining working entries past entry_ttl_seconds
+            # cleanly while marking order canceled and persisting state.
+            # SAFE ROLLBACK: Original session-end condition preserved below as comments.
+            # ---------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if now_et.date() > sub_et.date() or (
+            #         now_et.date() == sub_et.date()
+            #         and sub_et.time() < dtime(16, 0) <= now_et.time()):
+            #     self._resting.remove(oid)
+            #     self._resting_meta.pop(oid, None)
+            #     if order is not None:
+            #         order.status = OrderStatus.CANCELED
+            #         order.reason += " | day order expired at session end"
+            #     changed = True
+            # ---------------------------------------------------------------------
+            # [NEW CODE]:
+            # The bar ending exactly at the deadline still represents the
+            # first eligible minute. Never fill from a later bar.
+            stale = (order is not None and order.leg == "entry" and order.entry_ttl_seconds
+                     and (now - sub_et.astimezone(UTC)).total_seconds() > order.entry_ttl_seconds)
+            if stale or now_et.date() > sub_et.date() or (
                     now_et.date() == sub_et.date()
                     and sub_et.time() < dtime(16, 0) <= now_et.time()):
                 self._resting.remove(oid)
                 self._resting_meta.pop(oid, None)
                 if order is not None:
                     order.status = OrderStatus.CANCELED
-                    order.reason += " | day order expired at session end"
+                    order.reason += " | stale entry expired" if stale else " | day order expired at session end"
                 changed = True
+            # =====================================================================
         if changed:
             self._persist()
 

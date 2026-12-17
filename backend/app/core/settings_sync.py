@@ -209,6 +209,43 @@ def import_active_preset(db: Database, mode: str, path: Path | None = None,
         # the preset must clear them in the DB, not leave stale rows.
         if key in data and data[key] is not None:
             db.set_setting(key, data[key], mode=mode)
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Reset Stale self_improve ORB Overrides on Preset Import
+    # ORIGINAL INTENT: import_active_preset wrote strategies/risk_config without aligning
+    # persisted risk_state['self_improve']['champion'], allowing startup to revert ORB
+    # params back to stale champion values (e.g. min_vol_z=1.0, max_ext_vwap_atr=2.5).
+    # REASON FOR CHANGE: Explicit preset import must take effect cleanly for ORB fields
+    # while keeping non-ORB self-improvement history, shadows, and prior strength intact.
+    # SAFE ROLLBACK: Remove the risk_state champion ORB alignment block below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # # (no self_improve champion ORB reset on import_active_preset)
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    try:
+        _rs = db.get_setting("risk_state", mode=mode)
+        if isinstance(_rs, dict) and isinstance(_rs.get("self_improve"), dict):
+            _si = _rs["self_improve"]
+            _champ = _si.get("champion")
+            if isinstance(_champ, dict):
+                from app.core.self_improve import ParamSet
+                _defs = ParamSet.defaults()
+                if (
+                    _champ.get("orb_min_vol_z") != _defs.orb_min_vol_z
+                    or _champ.get("orb_max_ext_vwap_atr") != _defs.orb_max_ext_vwap_atr
+                ):
+                    _champ["orb_min_vol_z"] = _defs.orb_min_vol_z
+                    _champ["orb_max_ext_vwap_atr"] = _defs.orb_max_ext_vwap_atr
+                    _si["champion"] = _champ
+                    for _sh in _si.get("shadows") or []:
+                        if isinstance(_sh, dict) and _sh.get("name") == "champion" and isinstance(_sh.get("params"), dict):
+                            _sh["params"]["orb_min_vol_z"] = _defs.orb_min_vol_z
+                            _sh["params"]["orb_max_ext_vwap_atr"] = _defs.orb_max_ext_vwap_atr
+                    db.set_setting("risk_state", _rs, mode=mode)
+                    applog.info("settings_sync", "Aligned persisted self_improve champion ORB fields to defaults on preset import")
+    except Exception as exc:  # noqa: BLE001
+        applog.warning("settings_sync", f"self_improve ORB alignment during preset import skipped: {exc}")
+    # =============================================================================
     db.set_setting("preset_hash", actual, mode=mode)
     applog.info("settings_sync", f"Imported active preset from {target_path} into "
                                  f"mode '{mode}' (hash {actual})")

@@ -116,6 +116,7 @@ class OrderRequest(BaseModel):
 
     # A capped entry is approved only at this limit with its original stop.
     fixed_stop_budget: bool = False
+    entry_ttl_seconds: int = Field(0, ge=0)
     symbol: str
     side: OrderSide
     qty: float = Field(gt=0)
@@ -146,6 +147,7 @@ class OrderRequest(BaseModel):
 
 
 class Order(BaseModel):
+    entry_ttl_seconds: int = Field(0, ge=0)
     id: str = Field(default_factory=new_id)
     client_order_id: str = ""
     symbol: str

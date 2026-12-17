@@ -248,4 +248,12 @@ async def test_anti_panic_consolidation_and_runner_breathing_room(monkeypatch):
     eng.broker.update_stop_loss.assert_awaited_once()
     call_args = eng.broker.update_stop_loss.call_args[0]
     assert call_args[0] == "NVDA"
-    assert call_args[1] == pytest.approx(102.0, abs=0.01)
+    # [MODIFIED 2026-12-17]: Extended-runner 2.0R tier locks 65% (1.30R -> 102.60)
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert call_args[1] == pytest.approx(102.0, abs=0.01)
+    # [NEW CODE]:
+    # [MODIFIED 2026-12-17]: bar high=104.2 -> peak_r=2.10R, 65% tier locks 1.365R -> 102.73
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert call_args[1] == pytest.approx(102.60, abs=0.01)
+    # [NEW CODE]:
+    assert call_args[1] == pytest.approx(102.73, abs=0.01)

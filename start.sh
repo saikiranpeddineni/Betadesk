@@ -39,9 +39,20 @@ load_env_file
 export BOT_RUNNER_LADDER="${BOT_RUNNER_LADDER:-1}"
 export BOT_ALL_OR_NOTHING_EXIT="${BOT_ALL_OR_NOTHING_EXIT:-0}"
 export BOT_BANK_1R="${BOT_BANK_1R:-1}"
-export BOT_LADDER_ARM_R="${BOT_LADDER_ARM_R:-1.20}"
-export BOT_LADDER_BUFFER_R="${BOT_LADDER_BUFFER_R:-0.40}"
-export BOT_BE_ARM_R="${BOT_BE_ARM_R:-0.60}"
+# =============================================================================
+# [MODIFIED 2026-12-17]: Harmonize Launcher Trail Defaults With .env and start.ps1
+# ORIGINAL INTENT: BOT_LADDER_ARM_R=1.20, BOT_LADDER_BUFFER_R=0.40, BOT_BE_ARM_R=0.60.
+# REASON FOR CHANGE: Eliminate drift vs .env / start.ps1 (2.00 / 1.00 / 1.20 / 0.20).
+# SAFE ROLLBACK: Uncomment the 3 preserved lines below.
+# [PREVIOUS CODE - PRESERVED]:
+# export BOT_LADDER_ARM_R="${BOT_LADDER_ARM_R:-1.20}"
+# export BOT_LADDER_BUFFER_R="${BOT_LADDER_BUFFER_R:-0.40}"
+# export BOT_BE_ARM_R="${BOT_BE_ARM_R:-0.60}"
+# [NEW CODE]:
+export BOT_LADDER_ARM_R="${BOT_LADDER_ARM_R:-2.00}"
+export BOT_LADDER_BUFFER_R="${BOT_LADDER_BUFFER_R:-1.00}"
+export BOT_BE_ARM_R="${BOT_BE_ARM_R:-1.20}"
+# =============================================================================
 export BOT_EXTRA_POOL="${BOT_EXTRA_POOL:-1}"
 export BOT_RELOCK_MIN="${BOT_RELOCK_MIN:-5}"
 export BOT_RELOCK_LOSS_MIN="${BOT_RELOCK_LOSS_MIN:-20}"
@@ -49,7 +60,12 @@ export BOT_FULL_DISCOVERY="${BOT_FULL_DISCOVERY:-1}"
 export BOT_INCUBATION_MINUTES="${BOT_INCUBATION_MINUTES:-15.0}"
 export BOT_TIME_STOP_MIN="${BOT_TIME_STOP_MIN:-30.0}"
 export BOT_PROOF_R="${BOT_PROOF_R:-0.50}"
-export BOT_GREEN_FLOOR_R="${BOT_GREEN_FLOOR_R:-0.35}"
+# [MODIFIED 2026-12-17]: Harmonize BOT_GREEN_FLOOR_R=0.20 and BOT_MIN_BANK_PROFIT_USD=0.0
+# [PREVIOUS CODE - PRESERVED]:
+# export BOT_GREEN_FLOOR_R="${BOT_GREEN_FLOOR_R:-0.35}"
+# [NEW CODE]:
+export BOT_GREEN_FLOOR_R="${BOT_GREEN_FLOOR_R:-0.20}"
+export BOT_MIN_BANK_PROFIT_USD="${BOT_MIN_BANK_PROFIT_USD:-0.0}"
 export BOT_ADAPTIVE_REENTRY="${BOT_ADAPTIVE_REENTRY:-1}"
 export BOT_TRAIL_AFTER_PROOF="${BOT_TRAIL_AFTER_PROOF:-1}"
 export AUTO_SYNC_SETTINGS_FROM_PRESET="${AUTO_SYNC_SETTINGS_FROM_PRESET:-true}"

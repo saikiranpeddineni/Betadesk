@@ -836,9 +836,46 @@ class GeminiAgentCouncil:
             signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
         )
         prefix = f"[{degraded_label} fallback] " if degraded else ""
+        # =============================================================================
+        # [MODIFIED 2026-12-16]: Allow Degraded Gemini Fallback to DERISK Instead of Hard-Reject
+        # ORIGINAL INTENT: Set council_rejected=True even during degraded=True (Gemini outage/429).
+        # REASON FOR CHANGE: During Gemini timeouts/429s, fallback should derisk to 0.30x rather
+        # than hard-blocking ORB setups, while keeping live LLM REJECTED and mechanical_invalid blocked.
+        # SAFE ROLLBACK: Original 3 lines preserved below as comments.
+        # [PREVIOUS CODE - PRESERVED]:
+        # if dec.verdict == "REJECTED":
+        #     dec.reason = prefix + dec.reason
+        #     return derisk_floor(dec)  # mechanical stays REJECTED, else floored DERISK
+        # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Keep Non-Mechanical Deterministic Traps as DERISK (0.30x)
+        # ORIGINAL INTENT: Only cleared council_rejected=False when degraded=True, leaving
+        # non-mechanical _deterministic_entry_rules rejections stamped council_rejected=True.
+        # REASON FOR CHANGE: Oct 14 replay ablation proved allow_gemini_hard_reject=True
+        # hard-blocking deterministic heuristic traps turned +$1,017.94 (25 trades, PF 2.03,
+        # ORB +$721.89) into -$490.40 (19 trades, PF 0.57, ORB -$413.03) — a -$1,508.34 swing.
+        # Live LLM explicit REJECTED vetoes (line 548) and mechanical_invalid (lines 75-77)
+        # still set council_rejected=True and remain hard-rejected; derisk_floor() called
+        # directly also keeps council_rejected=True.
+        # SAFE ROLLBACK: Restore `if degraded and out.verdict != "REJECTED":` below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if dec.verdict == "REJECTED":
+        #     dec.reason = prefix + dec.reason
+        #     out = derisk_floor(dec)  # mechanical stays REJECTED, else floored DERISK
+        #     if degraded and out.verdict != "REJECTED":
+        #         out.council_rejected = False
+        #     return out
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         if dec.verdict == "REJECTED":
             dec.reason = prefix + dec.reason
-            return derisk_floor(dec)  # mechanical stays REJECTED, else floored DERISK
+            out = derisk_floor(dec)  # mechanical stays REJECTED, else floored DERISK
+            if out.verdict != "REJECTED":
+                out.council_rejected = False
+            return out
+        # =============================================================================
+        # =============================================================================
         t = self._extract_entry_telemetry(
             signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
         )

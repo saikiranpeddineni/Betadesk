@@ -284,7 +284,11 @@ class TestTier1FeatureCoverage:
         pos.market_price = 102.15
         await eng._protect_open_winners([pos], {"NVDA": make_bars(5, price=102.15)})
         # Runner remains protected without being choked
-        assert pos.stop_loss is not None and pos.stop_loss <= 101.50
+        # [MODIFIED 2026-12-17]: At +2.50R peak, 65% tier locks 1.625R -> 101.62 (still below 102.15 pullback)
+        # [PREVIOUS CODE - PRESERVED]:
+        # assert pos.stop_loss is not None and pos.stop_loss <= 101.50
+        # [NEW CODE]:
+        assert pos.stop_loss is not None and pos.stop_loss <= 101.63
         assert pos.market_price > pos.stop_loss
 
     @pytest.mark.asyncio

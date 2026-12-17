@@ -417,7 +417,37 @@ def test_preset_paper_ten_strategies_pinned():
     assert len(enabled) == 10
     assert data["content_hash"] == preset_hash(data)
     rc = data["risk_config"]
-    assert rc["max_correlated_sector_positions"] == 4
+    # =========================================================================
+    # [MODIFIED 2026-12-17]: Align Pinned Sector Cap to P1 Correlated Short Exposure Fix
+    # ORIGINAL INTENT: Pinned max_correlated_sector_positions == 4 from Nov/Dec unclamping.
+    # REASON FOR CHANGE: Dec 16 forensic review identified correlated tech/semi short
+    # stop-out clustering (-$502.02 across NBIS/AMD/AVGO in 1s); tightened preset cap to 2.
+    # SAFE ROLLBACK: Restore `== 4` below alongside preset rollback.
+    # -------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert rc["max_correlated_sector_positions"] == 4
+    # -------------------------------------------------------------------------
+    # [NEW CODE]:
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Restore max_correlated_sector_positions == 4
+    # ORIGINAL INTENT: Temporarily lowered to 2 during Dec 17 remediation.
+    # REASON FOR CHANGE: 2 blocked multi-winner tech breadth days (Run 4 / Oct 14);
+    # 4 preserves profitable diversification while keeping $250/$1800 strict caps.
+    # SAFE ROLLBACK: Restore `assert rc["max_correlated_sector_positions"] == 2`.
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert rc["max_correlated_sector_positions"] == 2
+    # =========================================================================
+    # [MODIFIED 2026-12-18]: Align Pinned Sector Cap to Option 1 (6)
+    # ORIGINAL INTENT: Restored max_correlated_sector_positions == 4 on Dec 17.
+    # REASON FOR CHANGE: Option 1 widens correlated sector cap to 6 for multi-winner tech breadth.
+    # SAFE ROLLBACK: Restore `assert rc["max_correlated_sector_positions"] == 4`.
+    # -------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert rc["max_correlated_sector_positions"] == 4
+    # -------------------------------------------------------------------------
+    # [NEW CODE]:
+    assert rc["max_correlated_sector_positions"] == 6
+    # =========================================================================
     assert rc["enable_ai_agent_gate"] is True
     assert rc["enable_premarket_trading"] is False
     assert rc["enable_anti_panic_mode"] is True

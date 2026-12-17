@@ -155,7 +155,11 @@ async def test_gemini_extended_runner_decouples_from_tight_clamp(monkeypatch):
 
     await eng._protect_open_winners([pos], {"ZS": df_pullback})
 
-    expected_floor = round(244.60 + 1.0 * 0.68, 2)  # 245.28
+    # [MODIFIED 2026-12-17]: At peak=245.98 (2.0294R), 65% tier locks 1.319R -> 245.50 (still < 245.59 dip)
+    # [PREVIOUS CODE - PRESERVED]:
+    # expected_floor = round(244.60 + 1.0 * 0.68, 2)  # 245.28
+    # [NEW CODE]:
+    expected_floor = round(244.60 + ((245.98 - 244.60) / 0.68 * 0.65) * 0.68, 2)  # 245.50
     assert eng._active_stops.get("ZS") == expected_floor
     # The dip to 245.59 is safely ABOVE 245.28 -- runner survives!
     assert pos.market_price > eng._active_stops.get("ZS")
@@ -181,13 +185,21 @@ async def test_runner_trails_at_higher_r_multiples(monkeypatch):
     # At 3.5R peak: locked_r = max(1.0, 3.5 - 1.5) = 2.0R -> Floor = 102.0
     df_35 = pd.DataFrame([{"open": 102.0, "high": 103.5, "low": 102.5, "close": 103.5, "atr14": 0.8}])
     await eng._protect_open_winners([pos], {"RUNNER": df_35})
-    assert eng._active_stops.get("RUNNER") == 102.00
+    # [MODIFIED 2026-12-17]: At 3.5R peak, 72% tier locks 2.52R -> 102.52
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert eng._active_stops.get("RUNNER") == 102.00
+    # [NEW CODE]:
+    assert eng._active_stops.get("RUNNER") == 102.52
 
     # At 4.2R peak: locked_r = max(1.0, 4.2 - 1.5, 4.2 * 0.65) = max(2.7, 2.73) = 2.73R -> Floor = 102.73
     pos.market_price = 104.2
     df_42 = pd.DataFrame([{"open": 103.5, "high": 104.2, "low": 103.8, "close": 104.2, "atr14": 0.8}])
     await eng._protect_open_winners([pos], {"RUNNER": df_42})
-    assert eng._active_stops.get("RUNNER") == 102.73
+    # [MODIFIED 2026-12-17]: At 4.2R peak, 75% tier locks 3.15R -> 103.15
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert eng._active_stops.get("RUNNER") == 102.73
+    # [NEW CODE]:
+    assert eng._active_stops.get("RUNNER") == 103.15
 
 
 @pytest.mark.asyncio
@@ -211,7 +223,11 @@ async def test_runner_never_drops_below_guaranteed_1r_floor(monkeypatch):
     df = pd.DataFrame([{"open": 100.0, "high": 102.0, "low": 101.0, "close": 102.0, "atr14": 1.0}])
     await eng._protect_open_winners([pos], {"SAFE": df})
 
-    assert eng._active_stops.get("SAFE") == 101.00, "Runner floor must never drop below guaranteed +1.0R gain"
+    # [MODIFIED 2026-12-17]: At 2.0R peak, 65% tier locks 1.30R -> 101.30 (still >= guaranteed +1.0R)
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert eng._active_stops.get("SAFE") == 101.00, "Runner floor must never drop below guaranteed +1.0R gain"
+    # [NEW CODE]:
+    assert eng._active_stops.get("SAFE") == 101.30, "Runner floor must never drop below guaranteed +1.0R gain"
 
 
 @pytest.mark.asyncio

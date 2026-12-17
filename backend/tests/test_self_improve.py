@@ -89,7 +89,19 @@ def test_paramset_clamps_to_bounds_and_defaults_reproduce_live():
     # [MODIFIED 2026-12-15]: Match relaxed ORB ParamSet defaults (0.5, 4.5)
     # [PREVIOUS CODE - PRESERVED]:
     # assert (d.quality_threshold, d.orb_min_vol_z, d.orb_max_ext_vwap_atr) == (0.4, 1.0, 2.5)
-    assert (d.quality_threshold, d.orb_min_vol_z, d.orb_max_ext_vwap_atr) == (0.4, 0.5, 4.5)
+    # =========================================================================
+    # [MODIFIED 2026-12-18]: Align ParamSet Defaults Assertion to Option 1 (0.0, 10.0)
+    # ORIGINAL INTENT: Pinned previous relaxed ORB ParamSet defaults (0.5, 4.5).
+    # REASON FOR CHANGE: Option 1 sets self_improve defaults to (0.0, 10.0) so settings sync &
+    # shadow evaluations match the active ORB preset cleanly.
+    # SAFE ROLLBACK: Restore `(0.4, 0.5, 4.5)` commented below.
+    # -------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert (d.quality_threshold, d.orb_min_vol_z, d.orb_max_ext_vwap_atr) == (0.4, 0.5, 4.5)
+    # -------------------------------------------------------------------------
+    # [NEW CODE]:
+    assert (d.quality_threshold, d.orb_min_vol_z, d.orb_max_ext_vwap_atr) == (0.4, 0.0, 10.0)
+    # =========================================================================
     assert d.expectancy_prior_strength == 12.0
     assert ParamSet.from_dict({"quality_threshold": "junk"}).quality_threshold == 0.4
     assert ParamSet.from_dict(None).fingerprint() == d.fingerprint()

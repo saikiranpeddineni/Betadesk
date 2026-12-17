@@ -14,6 +14,7 @@ behavior validated offline is the behavior that trades.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from collections import deque
 from collections.abc import Callable
@@ -28,7 +29,18 @@ from app.ai.model import SignalModel
 from app.ai.regime import detect_regime, DynamicMarketRegimeEngine
 from app.backtest.metrics import compute_metrics
 from app.brokers.alpaca import AlpacaBroker
-from app.brokers.base import Broker, StopUpdateResult, StopUpdateStatus, make_broker
+# =============================================================================
+# [MODIFIED 2026-12-17]: Import Fill Type for _quarantine_foreign_fill Annotation
+# ORIGINAL INTENT: Imported broker base symbols without Fill.
+# REASON FOR CHANGE: _quarantine_foreign_fill annotates `fill: Fill` (ruff F821).
+# SAFE ROLLBACK: Restore single-line import preserved below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# from app.brokers.base import Broker, StopUpdateResult, StopUpdateStatus, make_broker
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+from app.brokers.base import Broker, Fill, StopUpdateResult, StopUpdateStatus, make_broker
+# =============================================================================
 from app.brokers.paper import PaperBroker
 from app.config import DATA_DIR, MODELS_DIR, RiskConfig, Settings
 from app.core.clock import MarketClock
@@ -843,15 +855,71 @@ class TradingEngine:
                         self.risk.symbol_cooldowns[sym_upper] = max(curr_cd, cd_until) if curr_cd else cd_until
         # =============================================================================
 
-        # 3. Restore Past Orders
-        db_orders = self.db.recent_orders(mode, limit=200)
+        # 3. Restore Past Orders + Reconcile Live Open Broker Orders (Dec 16 P0-1/P0-2)
+        # =====================================================================
+        # [MODIFIED 2026-12-17]: Merge Live Broker Open Orders & Raise Restore Limit
+        # ORIGINAL INTENT: Loaded only db.recent_orders(mode, limit=200) and passed them to
+        # restore_working_entries without querying live broker open_orders() or preserving order IDs
+        # beyond 200 recent DB rows.
+        # REASON FOR CHANGE: Ensure restarts never lose ownership of working DAY entries or their
+        # TTL/strategy metadata across busy >200-order days or unpersisted submissions.
+        # SAFE ROLLBACK: Original 8 lines preserved below as comments.
+        # ---------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # db_orders = self.db.recent_orders(mode, limit=200)
+        # for o_dict in reversed(db_orders):
+        #     try:
+        #         self.recent_orders.appendleft(Order(**o_dict))
+        #     except Exception as exc:  # noqa: BLE001
+        #         applog.warning("engine", f"skipping corrupt stored order row: {exc}")
+        # if isinstance(self.broker, AlpacaBroker):
+        #     self.broker.restore_working_entries(list(self.recent_orders))
+        # ---------------------------------------------------------------------
+        # [NEW CODE]:
+        db_orders = self.db.recent_orders(mode, limit=500)
         for o_dict in reversed(db_orders):
             try:
                 self.recent_orders.appendleft(Order(**o_dict))
             except Exception as exc:  # noqa: BLE001
                 applog.warning("engine", f"skipping corrupt stored order row: {exc}")
+        recent_by_id = {o.id: o for o in self.recent_orders}
+        if self.broker is not None and hasattr(self.broker, "open_orders"):
+            try:
+                live_open = list(await self.broker.open_orders() or [])
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("engine", f"startup open-orders reconcile failed: {exc}")
+                live_open = []
+            for bo in live_open:
+                local_o = recent_by_id.get(bo.id)
+                if local_o is None and hasattr(self.db, "get_order_by_id"):
+                    try:
+                        raw_db = self.db.get_order_by_id(bo.id, mode)
+                        if isinstance(raw_db, Order):
+                            local_o = raw_db
+                        elif isinstance(raw_db, dict):
+                            local_o = Order(**raw_db)
+                        if local_o is not None:
+                            recent_by_id[local_o.id] = local_o
+                            self.recent_orders.appendleft(local_o)
+                    except Exception:  # noqa: BLE001
+                        local_o = None
+                if local_o is not None:
+                    local_o.filled_qty = max(float(local_o.filled_qty or 0.0), float(getattr(bo, "filled_qty", 0.0) or 0.0))
+                    if getattr(bo, "filled_avg_price", None):
+                        local_o.filled_avg_price = bo.filled_avg_price
+                    if local_o.entry_ttl_seconds and not getattr(bo, "entry_ttl_seconds", 0):
+                        bo.entry_ttl_seconds = local_o.entry_ttl_seconds
+                else:
+                    self.recent_orders.appendleft(bo)
+                    recent_by_id[bo.id] = bo
+                    if hasattr(self.db, "save_order"):
+                        try:
+                            self.db.save_order(bo, mode)
+                        except Exception:  # noqa: BLE001
+                            pass
         if isinstance(self.broker, AlpacaBroker):
             self.broker.restore_working_entries(list(self.recent_orders))
+        # =====================================================================
 
         # =============================================================================
         # [MODIFIED 2026-10-23]: Reconcile Offline / Downtime Executions from Broker on Startup
@@ -1090,6 +1158,12 @@ class TradingEngine:
 
         self.portfolio.peak_equity = max(self.portfolio.peak_equity, account.equity)
         self.portfolio.mark_equity(account.equity, utcnow())
+        # Revalidate any carried-over working entries immediately after startup reconciliation.
+        if hasattr(self, "_manage_pending_entries"):
+            try:
+                await self._manage_pending_entries(utcnow(), on_startup=True)
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("engine", f"startup pending-entry revalidation skipped: {exc}")
 
     # =============================================================================
     # [MODIFIED 2026-10-23]: Implement _reconcile_offline_trades for Broker Fill Gap Recovery
@@ -1836,11 +1910,33 @@ class TradingEngine:
         if applied is None and fingerprint == ParamSet.defaults().fingerprint():
             self._self_improve_applied_fp = fingerprint
             return
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Field-Scoped self_improve ORB Overrides
+        # ORIGINAL INTENT: Overwrote min_vol_z, max_ext_vwap_atr, and max_ext_vwap_atr_long
+        # whenever champion.fingerprint() != ParamSet.defaults().fingerprint().
+        # REASON FOR CHANGE: Drift in unrelated fields (e.g. expectancy_prior_strength=5.0
+        # in live data/alphadesk.db) changed the fingerprint and silently clobbered manual/
+        # preset ORB params back to stale champion values (1.0 / 2.5). Compare each ORB
+        # field against ParamSet.defaults() so only explicitly promoted ORB changes apply.
+        # SAFE ROLLBACK: Restore the unconditional 3-line assignment block preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # for strat in getattr(self, "strategies", []):
+        #     if strat.name == "orb":
+        #         strat.params["min_vol_z"] = champion.orb_min_vol_z
+        #         strat.params["max_ext_vwap_atr"] = champion.orb_max_ext_vwap_atr
+        #         strat.params["max_ext_vwap_atr_long"] = champion.orb_max_ext_vwap_atr
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        defaults = ParamSet.defaults()
         for strat in getattr(self, "strategies", []):
             if strat.name == "orb":
-                strat.params["min_vol_z"] = champion.orb_min_vol_z
-                strat.params["max_ext_vwap_atr"] = champion.orb_max_ext_vwap_atr
-                strat.params["max_ext_vwap_atr_long"] = champion.orb_max_ext_vwap_atr
+                if champion.orb_min_vol_z != defaults.orb_min_vol_z:
+                    strat.params["min_vol_z"] = champion.orb_min_vol_z
+                if champion.orb_max_ext_vwap_atr != defaults.orb_max_ext_vwap_atr:
+                    strat.params["max_ext_vwap_atr"] = champion.orb_max_ext_vwap_atr
+                    strat.params["max_ext_vwap_atr_long"] = champion.orb_max_ext_vwap_atr
+        # =============================================================================
         self._self_improve_applied_fp = fingerprint
         applog.info("self_improve", f"applied champion params {champion.to_dict()}")
 
@@ -2087,6 +2183,12 @@ class TradingEngine:
 
         # 2b. ratchet trailing stops on newly closed bars universally across all brokers
         await self._isolated("ratchet_trails", lambda: self._ratchet_trails(new_closed, positions, now=now))
+
+        # 2c. expire or cancel stale/invalidated working entry orders before building AccountContext
+        await self._isolated(
+            "manage_pending_entries",
+            lambda: self._manage_pending_entries(now, positions=positions),
+        )
 
         # =============================================================================
         # [MODIFIED 2026-10-14]: Populate session_peak_equity, rolling_day_trades, & pending symbols in _tick (P0-7 / P1-18)
@@ -2468,10 +2570,38 @@ class TradingEngine:
             #     be_stop = round(position.avg_entry_price + (direction * 0.05 * risk), 2)
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
-            if peak_r >= 3.0:
-                be_stop = round(position.avg_entry_price + (direction * 2.00 * risk), 2)
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Align _trail_candidate BE Locks With Progressive Peak-R Tiers
+            # ORIGINAL INTENT: Capped be_stop at 2.00R for all peaks >= 3.0R (and 1.25R at >= 2.0R).
+            # REASON FOR CHANGE: Align with _protect_open_winners extended-runner progressive
+            # harvest tiers (65%/72%/75%/80%/85% at 2/3/4/5/8R) so multi-R winners never stall
+            # at a flat 2.00R breakeven lock during 3R-10R expansions.
+            # SAFE ROLLBACK: Uncomment the 8 preserved lines below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # if peak_r >= 3.0:
+            #     be_stop = round(position.avg_entry_price + (direction * 2.00 * risk), 2)
+            # elif peak_r >= 2.0:
+            #     be_stop = round(position.avg_entry_price + (direction * 1.25 * risk), 2)
+            # elif peak_r >= 1.5:
+            #     be_stop = round(position.avg_entry_price + (direction * 0.75 * risk), 2)
+            # elif peak_r >= 1.0:
+            #     # +0.20R lock: breakeven+0.05R still loses net of
+            #     # ~0.15R round-trip costs; sub-1R peaks get no
+            #     # ratchet inside the initial stop (noise churn).
+            #     be_stop = round(position.avg_entry_price + (direction * 0.20 * risk), 2)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if peak_r >= 8.0:
+                be_stop = round(position.avg_entry_price + (direction * (peak_r * 0.85) * risk), 2)
+            elif peak_r >= 5.0:
+                be_stop = round(position.avg_entry_price + (direction * (peak_r * 0.80) * risk), 2)
+            elif peak_r >= 4.0:
+                be_stop = round(position.avg_entry_price + (direction * (peak_r * 0.75) * risk), 2)
+            elif peak_r >= 3.0:
+                be_stop = round(position.avg_entry_price + (direction * (peak_r * 0.72) * risk), 2)
             elif peak_r >= 2.0:
-                be_stop = round(position.avg_entry_price + (direction * 1.25 * risk), 2)
+                be_stop = round(position.avg_entry_price + (direction * (peak_r * 0.65) * risk), 2)
             elif peak_r >= 1.5:
                 be_stop = round(position.avg_entry_price + (direction * 0.75 * risk), 2)
             elif peak_r >= 1.0:
@@ -2479,6 +2609,7 @@ class TradingEngine:
                 # ~0.15R round-trip costs; sub-1R peaks get no
                 # ratchet inside the initial stop (noise churn).
                 be_stop = round(position.avg_entry_price + (direction * 0.20 * risk), 2)
+            # =============================================================================
             # =============================================================================
         # =============================================================================
 
@@ -4340,7 +4471,22 @@ class TradingEngine:
                 #     applog.warning("engine", f"GEMINI DERISK (veto) {symbol} {sig.strategy}: {ai_dec.reason}")
                 # -----------------------------------------------------------------------------
                 # [NEW CODE]:
-                _allow_hard_reject = bool(getattr(getattr(getattr(self, "risk", None), "config", None), "allow_gemini_hard_reject", False))
+                # =====================================================================
+                # [MODIFIED 2026-12-17]: Use Identity Boolean Check for allow_gemini_hard_reject
+                # ORIGINAL INTENT: Coerced getattr(..., "allow_gemini_hard_reject", False) via bool().
+                # REASON FOR CHANGE: Unit tests with mock risk objects (e.g. test_gemini_agent.py)
+                # treat MagicMock attributes as truthy under bool(), falsely triggering hard reject.
+                # Using `is True` honors explicit boolean True (preset/RiskConfig) without mock drift.
+                # SAFE ROLLBACK: Original line preserved below as comment.
+                # ---------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # _allow_hard_reject = bool(getattr(getattr(getattr(self, "risk", None), "config", None), "allow_gemini_hard_reject", False))
+                # ---------------------------------------------------------------------
+                # [NEW CODE]:
+                _allow_hard_reject = (
+                    getattr(getattr(getattr(self, "risk", None), "config", None), "allow_gemini_hard_reject", False) is True
+                )
+                # =====================================================================
                 # =============================================================================
                 # [MODIFIED 2026-12-16]: Use Structured council_rejected Field (Exec Review P1)
                 # ORIGINAL INTENT: Matched "[council_rejected]" / "[derisked at " in reason string.
@@ -4581,50 +4727,354 @@ class TradingEngine:
             self.publish("orders", self.orders_payload())
         self._note_entry_results(symbol, session, accepted, approved_names)
 
+    # =====================================================================
+    # [MODIFIED 2026-12-17]: Pending-Entry Lifecycle, Invalidation & Restart Revalidation
+    # ORIGINAL INTENT: Once submitted, working DAY limit orders remained open until EOD
+    # regardless of TTL expiry, session rollover, restart, or thesis reversal (SNOW -$337.88).
+    # REASON FOR CHANGE: Expire aged pending entries by entry_ttl_seconds, cancel entries
+    # whose cutoff/stop/directional VWAP thesis invalidated, sync PaperBroker expiries,
+    # and revalidate working orders on engine startup.
+    # SAFE ROLLBACK: Remove _manage_pending_entries calls in _restore_state and _tick.
+    # ---------------------------------------------------------------------
+    # [NEW CODE]:
+    def _release_canceled_entry_state(self, order: Order, reason: str, now: datetime) -> None:
+        sym_u = order.symbol.upper()
+        filled_so_far = float(getattr(order, "filled_qty", 0.0) or 0.0)
+        portfolio = getattr(self, "portfolio", None)
+        has_lot = bool(portfolio is not None and portfolio.has_lot(sym_u))
+        if filled_so_far > 1e-9 or has_lot:
+            return
+        rb_set = getattr(self, "_rejection_rolled_back", None)
+        if rb_set is None:
+            rb_set = self._rejection_rolled_back = set()
+        if order.id not in rb_set:
+            rb_set.add(order.id)
+            risk = getattr(self, "risk", None)
+            if risk is not None:
+                if hasattr(risk, "record_broker_rejection"):
+                    risk.record_broker_rejection(sym_u, reason, now=now, order_id=order.id)
+                if hasattr(risk, "rollback_submitted"):
+                    risk.rollback_submitted(order.strategy, sym_u)
+        if hasattr(self, "_active_stops"):
+            self._active_stops.pop(sym_u, None)
+        if hasattr(self, "_scale_out_targets"):
+            self._scale_out_targets.pop(sym_u, None)
+
+    async def _manage_pending_entries(
+        self,
+        now: datetime,
+        positions: list | None = None,
+        on_startup: bool = False,
+    ) -> None:
+        """Expire stale working entries and cancel invalidated breakouts safely."""
+        broker = getattr(self, "broker", None)
+        if broker is None:
+            return
+        now_aware = now if getattr(now, "tzinfo", None) else now.replace(tzinfo=UTC)
+        now_et = now_aware.astimezone(ET)
+        mode = getattr(self, "mode", "paper")
+        has_save = hasattr(self, "db") and hasattr(self.db, "save_order")
+
+        # Sync any entry already expired inside PaperBroker.process_bar to DB/risk state.
+        if isinstance(broker, PaperBroker) and hasattr(broker, "_orders"):
+            for local_o in list(getattr(self, "recent_orders", ())):
+                if getattr(local_o, "leg", "entry") != "entry" or local_o.status != OrderStatus.SUBMITTED:
+                    continue
+                b_ord = broker._orders.get(local_o.id)
+                if b_ord is not None and b_ord.status == OrderStatus.CANCELED:
+                    local_o.status = OrderStatus.CANCELED
+                    local_o.reason = b_ord.reason or local_o.reason
+                    if b_ord.filled_qty:
+                        local_o.filled_qty = max(float(local_o.filled_qty or 0.0), float(b_ord.filled_qty))
+                    if has_save:
+                        try:
+                            self.db.save_order(local_o, mode)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self._release_canceled_entry_state(local_o, local_o.reason or "stale entry expired", now_aware)
+
+        if not hasattr(broker, "open_orders") or not hasattr(broker, "cancel"):
+            return
+        try:
+            open_orders = list(await broker.open_orders() or [])
+        except Exception as exc:  # noqa: BLE001
+            applog.debug("engine", f"pending-entry open_orders check skipped: {exc}")
+            return
+        if not open_orders:
+            return
+        if positions is None and hasattr(broker, "positions"):
+            try:
+                positions = list(await broker.positions() or [])
+            except Exception:  # noqa: BLE001
+                positions = []
+
+        order_by_id = {o.id: o for o in getattr(self, "recent_orders", ())}
+        clock = getattr(self, "clock", None)
+        session = clock.session_date(now_aware) if clock and hasattr(clock, "session_date") else now_et.date()
+        strategies_map = {
+            st.name: st for st in (getattr(self, "strategies", None) or [])
+            if getattr(st, "name", None)
+        }
+        cfg = getattr(self, "risk_config", None) or getattr(getattr(self, "risk", None), "config", None)
+        _ttl_raw = getattr(cfg, "entry_ttl_seconds", 0)
+        default_ttl = int(_ttl_raw) if isinstance(_ttl_raw, (int, float)) and not isinstance(_ttl_raw, bool) else 0
+        _pm_flag = getattr(cfg, "enable_premarket_trading", False) is True
+        pm_allowed = bool(_pm_flag and clock and hasattr(clock, "is_premarket") and clock.is_premarket(now_aware))
+        data_mgr = getattr(self, "data", None)
+        breakout_strats = {"orb", "gap_and_go", "momentum", "bear_momentum", "trend_pullback", "bb_squeeze"}
+
+        for o in open_orders:
+            if not isinstance(o, Order) or o.status != OrderStatus.SUBMITTED:
+                continue
+            if getattr(o, "leg", "entry") != "entry" or not is_entry_order(o, positions or []):
+                continue
+            local_o = order_by_id.get(o.id)
+            sub_at = getattr(o, "submitted_at", None) or getattr(local_o, "submitted_at", None)
+            sub_aware = (sub_at if sub_at.tzinfo else sub_at.replace(tzinfo=UTC)) if sub_at is not None else None
+            ttl_val = getattr(o, "entry_ttl_seconds", 0) or getattr(local_o, "entry_ttl_seconds", 0) or default_ttl
+            ttl = int(ttl_val) if isinstance(ttl_val, (int, float)) and not isinstance(ttl_val, bool) else 0
+            strat_name = o.strategy if o.strategy and o.strategy != "alpaca" else getattr(local_o, "strategy", o.strategy)
+
+            cancel_reason: str | None = None
+            if sub_aware is not None:
+                sub_session = clock.session_date(sub_aware) if clock and hasattr(clock, "session_date") else sub_aware.astimezone(ET).date()
+                if isinstance(sub_session, date) and isinstance(session, date) and sub_session < session:
+                    cancel_reason = "stale entry from prior session"
+            if cancel_reason is None and ttl > 0 and sub_aware is not None:
+                if (now_aware - sub_aware).total_seconds() > ttl:
+                    cancel_reason = f"stale entry expired ({ttl}s TTL)"
+            if cancel_reason is None and not pm_allowed and strat_name in strategies_map:
+                st_obj = strategies_map[strat_name]
+                if hasattr(st_obj, "entry_window_ok") and st_obj.entry_window_ok(now_et.time()) is False:
+                    cancel_reason = f"entry window closed ({strat_name})"
+            if cancel_reason is None and data_mgr is not None and hasattr(data_mgr, "frame"):
+                try:
+                    df = data_mgr.frame(o.symbol, "1Min", limit=60)
+                    if isinstance(df, pd.DataFrame) and not df.empty and "close" in df.columns:
+                        if "vwap" not in df.columns and len(df) >= 15:
+                            df = enrich(df)
+                        last = df.iloc[-1]
+                        close_val = float(last["close"])
+                        if math.isfinite(close_val) and close_val > 0:
+                            is_long = o.side == OrderSide.BUY
+                            stop_px = (
+                                getattr(o, "stop_loss", None)
+                                or getattr(local_o, "stop_loss", None)
+                                or (getattr(self, "_active_stops", {}) or {}).get(o.symbol.upper())
+                            )
+                            if stop_px and stop_px > 0 and (
+                                (is_long and close_val <= float(stop_px))
+                                or (not is_long and close_val >= float(stop_px))
+                            ):
+                                cancel_reason = "entry stop level breached before fill"
+                            elif strat_name in breakout_strats and "vwap" in df.columns:
+                                vwap_val = float(last["vwap"]) if pd.notna(last["vwap"]) else 0.0
+                                atr_val = float(last["atr14"]) if "atr14" in df.columns and pd.notna(last["atr14"]) else 0.0
+                                buf = 0.25 * atr_val if math.isfinite(atr_val) and atr_val > 0 else 0.0
+                                if math.isfinite(vwap_val) and vwap_val > 0 and (
+                                    (is_long and close_val < vwap_val - buf)
+                                    or (not is_long and close_val > vwap_val + buf)
+                                ):
+                                    cancel_reason = "entry directional VWAP thesis invalidated"
+                except Exception as exc:  # noqa: BLE001 - bar lookup must not halt engine
+                    applog.debug("engine", f"pending-entry bar check skipped for {o.symbol}: {exc}")
+
+            if cancel_reason is None:
+                continue
+            try:
+                canceled = await broker.cancel(o.id)
+            except Exception as exc:  # noqa: BLE001
+                applog.warning("engine", f"{o.symbol}: failed canceling stale entry {o.id}: {exc}")
+                canceled = False
+            if not canceled:
+                continue
+            target_o = local_o or o
+            target_o.status = OrderStatus.CANCELED
+            target_o.reason = f"{target_o.reason} | {cancel_reason}" if target_o.reason else cancel_reason
+            if local_o is None:
+                self.recent_orders.appendleft(target_o)
+            if has_save:
+                try:
+                    self.db.save_order(target_o, mode)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._release_canceled_entry_state(target_o, cancel_reason, now_aware)
+            applog.warning(
+                "engine",
+                f"{o.symbol.upper()}: canceled working entry {str(o.id)[:8]} "
+                f"({cancel_reason}, on_startup={on_startup})",
+            )
+    # =====================================================================
+
+    def _quarantine_foreign_fill(self, fill: Fill, reason: str) -> None:
+        """Record an unlinked fill for forensic audit without mutating portfolio/learning."""
+        q_list = getattr(self, "_quarantined_fills", None)
+        if q_list is None:
+            q_list = self._quarantined_fills = []
+        ts_iso = fill.ts.isoformat() if getattr(fill, "ts", None) is not None else ""
+        dedup_key = (str(fill.order_id), ts_iso, float(fill.qty), float(fill.price))
+        seen = getattr(self, "_quarantined_fill_keys", None)
+        if seen is None:
+            seen = self._quarantined_fill_keys = set()
+        if dedup_key in seen:
+            return
+        seen.add(dedup_key)
+        entry = {
+            "order_id": str(fill.order_id),
+            "symbol": str(fill.symbol).upper(),
+            "side": fill.side.value if hasattr(fill.side, "value") else str(fill.side),
+            "qty": float(fill.qty),
+            "price": float(fill.price),
+            "strategy": str(getattr(fill, "strategy", "") or ""),
+            "reason": reason,
+            "fill_reason": str(getattr(fill, "reason", "") or ""),
+            "ts": ts_iso,
+            "parent_id": getattr(getattr(fill, "order_snapshot", None), "parent_id", None),
+        }
+        q_list.append(entry)
+        if len(q_list) > 500:
+            del q_list[:-500]
+        if hasattr(self, "db") and hasattr(self.db, "get_setting") and hasattr(self.db, "set_setting"):
+            try:
+                mode = getattr(self, "mode", "paper")
+                existing = self.db.get_setting("quarantined_fills", default=[], mode=mode)
+                persisted = list(existing) if isinstance(existing, list) else []
+                existing_keys = {
+                    (str(r.get("order_id", "")), str(r.get("ts", "")),
+                     float(r.get("qty", 0.0) or 0.0), float(r.get("price", 0.0) or 0.0))
+                    for r in persisted if isinstance(r, dict)
+                }
+                if dedup_key not in existing_keys:
+                    persisted.append(entry)
+                    self.db.set_setting("quarantined_fills", persisted[-500:], mode=mode)
+            except Exception as exc:  # noqa: BLE001 - quarantine persistence must never halt engine
+                applog.warning("engine", f"failed persisting quarantined fill {fill.order_id}: {exc}")
+
     async def _drain_fills(self, now: datetime) -> None:
         assert self.broker and self.portfolio and self.risk
         fills = self.broker.drain_fills()
         if not fills:
             return
+        # =====================================================================
+        # [MODIFIED 2026-12-17]: Recover Aged DB Orders, Quarantine Foreign Fills, Guard Partial Cancel Rollback
+        # ORIGINAL INTENT: Looked up orders only in 200-item recent_orders deque, dropped
+        # foreign fills with only a warning log, and rolled back _active_stops on any qty<=0 notice.
+        # REASON FOR CHANGE: Orders >200 rows old were dropped (P0-1); unlinked fills need
+        # structured quarantine without contaminating P&L/learning; partial-fill cancels must
+        # preserve stops for already-filled shares (P0-2).
+        # SAFE ROLLBACK: Original lines preserved below as comments.
+        # ---------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # order_by_id = {o.id: o for o in self.recent_orders}
+        # for fill in fills:
+        #     try:
+        #         order = order_by_id.get(fill.order_id)
+        #         # Save linked broker children for restart recovery, using the
+        #         # current lot's opening order to verify ownership.
+        #         linked = fill.order_snapshot
+        #         if order is None and linked is not None:
+        #             lot = self.portfolio._lots.get(fill.symbol.upper())
+        #             if (lot is not None and lot.entry_order_id
+        #                     and linked.parent_id == lot.entry_order_id and linked.id == fill.order_id):
+        #                 order = linked
+        #                 order_by_id[order.id] = order
+        #                 self.recent_orders.appendleft(order)
+        #         if order is None:
+        #             _lot = self.portfolio._lots.get(fill.symbol.upper())
+        #             _reduces = (
+        #                 _lot is not None and _lot.qty != 0
+        #                 and ((fill.side == OrderSide.SELL and _lot.qty > 0)
+        #                      or (fill.side == OrderSide.BUY and _lot.qty < 0)))
+        #             if not _reduces:
+        #                 applog.warning(
+        #                     "engine",
+        #                     f"Ignoring foreign fill {fill.side.value} {fill.qty:g} {fill.symbol} "
+        #                     f"@ {fill.price:.2f} -- no local order, not reducing a lot",
+        #                 )
+        #                 continue
+        # ---------------------------------------------------------------------
+        # [NEW CODE]:
         order_by_id = {o.id: o for o in self.recent_orders}
+        mode = getattr(self, "mode", "paper")
+        has_db_lookup = hasattr(self, "db") and hasattr(self.db, "get_order_by_id")
         for fill in fills:
             try:
                 order = order_by_id.get(fill.order_id)
+                if order is None and has_db_lookup:
+                    try:
+                        db_row = self.db.get_order_by_id(fill.order_id, mode)
+                        if isinstance(db_row, Order):
+                            order = db_row
+                        elif isinstance(db_row, dict):
+                            order = Order(**db_row)
+                        if order is not None:
+                            order_by_id[order.id] = order
+                            self.recent_orders.appendleft(order)
+                    except Exception:  # noqa: BLE001 - mock/DB tolerance
+                        pass
                 # Save linked broker children for restart recovery, using the
-                # current lot's opening order to verify ownership.
+                # current lot's opening order or known parent order to verify ownership.
                 linked = fill.order_snapshot
-                if order is None and linked is not None:
+                if order is None and linked is not None and linked.id == fill.order_id:
                     lot = self.portfolio._lots.get(fill.symbol.upper())
-                    if (lot is not None and lot.entry_order_id
-                            and linked.parent_id == lot.entry_order_id and linked.id == fill.order_id):
+                    parent_known = False
+                    if lot is not None and lot.entry_order_id and linked.parent_id == lot.entry_order_id:
+                        parent_known = True
+                    elif linked.parent_id:
+                        if linked.parent_id in order_by_id:
+                            parent_known = True
+                        elif has_db_lookup:
+                            try:
+                                p_row = self.db.get_order_by_id(linked.parent_id, mode)
+                                p_ord = p_row if isinstance(p_row, Order) else (Order(**p_row) if isinstance(p_row, dict) else None)
+                                if p_ord is not None:
+                                    order_by_id[p_ord.id] = p_ord
+                                    parent_known = True
+                            except Exception:  # noqa: BLE001
+                                pass
+                    if parent_known:
                         order = linked
                         order_by_id[order.id] = order
                         self.recent_orders.appendleft(order)
                 # Foreign-fill guard: a fill with no local order AND no local lot
                 # belongs to someone else trading this account (a second bot
                 # instance, or a leftover bracket leg from a previous session).
-                # Feeding it to the portfolio synthesizes phantom round-trips whose
-                # losses corrupt cooldowns and loss-streak pauses (measured live
-                # 2026-08-25 14:06 UTC: SPY/QQQ/AVGO/TSLA/MSFT/RIVN "losses" with
-                # no corresponding orders paused entries on symbols never traded).
                 if order is None:
-                    # Foreign-fill guard: an unlinked fill is only ours if
-                    # it reduces an existing lot (bracket/exit leg aged
-                    # out of recent_orders). A known strategy string alone
-                    # is not provenance -- external/manual fills on the
-                    # same account must not pollute the ledger/learning.
                     _lot = self.portfolio._lots.get(fill.symbol.upper())
                     _reduces = (
                         _lot is not None and _lot.qty != 0
                         and ((fill.side == OrderSide.SELL and _lot.qty > 0)
                              or (fill.side == OrderSide.BUY and _lot.qty < 0)))
+                    # =============================================================================
+                    # [MODIFIED 2026-12-17]: Skip Foreign-Fill Quarantine for Zero-Qty Status Notifications
+                    # ORIGINAL INTENT: Quarantined any unattributed broker Fill before checking qty <= 0.
+                    # REASON FOR CHANGE: alpaca.py emits synthetic Fill(qty=0, price=0, order_status=CANCELED)
+                    # notifications for terminal canceled/expired orders, bloating paper:quarantined_fills
+                    # (198 entries / 55 KB including canceled AMD 2026-12-17). Only quarantine real executions.
+                    # SAFE ROLLBACK: Remove the `if fill.qty > 0:` guard below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if not _reduces:
+                    #     self._quarantine_foreign_fill(fill, reason="no local order and not reducing an open lot")
+                    #     applog.warning(
+                    #         "engine",
+                    #         f"Ignoring & quarantining foreign fill {fill.side.value} {fill.qty:g} {fill.symbol} "
+                    #         f"@ {fill.price:.2f} -- no local order, not reducing a lot",
+                    #     )
+                    #     continue
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     if not _reduces:
-                        applog.warning(
-                            "engine",
-                            f"Ignoring foreign fill {fill.side.value} {fill.qty:g} {fill.symbol} "
-                            f"@ {fill.price:.2f} -- no local order, not reducing a lot",
-                        )
+                        if fill.qty > 0:
+                            self._quarantine_foreign_fill(fill, reason="no local order and not reducing an open lot")
+                            applog.warning(
+                                "engine",
+                                f"Ignoring & quarantining foreign fill {fill.side.value} {fill.qty:g} {fill.symbol} "
+                                f"@ {fill.price:.2f} -- no local order, not reducing a lot",
+                            )
                         continue
+                    # =============================================================================
+        # =====================================================================
                 # [MODIFIED 2026-12-09]: A broker fill is an execution delta.
                 # Preserve cumulative broker quantity and pending status on
                 # partials; the portfolio still receives only new shares.
@@ -4665,15 +5115,41 @@ class TradingEngine:
                     self.db.save_order(order, self.mode)
                 if fill.qty <= 0:
                     _st = fill.order_status or (order.status if order is not None else None)
+                    _rb_set = getattr(self, "_rejection_rolled_back", None)
+                    if _rb_set is None:
+                        _rb_set = self._rejection_rolled_back = set()
+                    # [MODIFIED 2026-12-17]: Preserve Active Stops on Partial-Fill Cancellations
+                    # ORIGINAL INTENT: Rolled back counters and popped _active_stops unconditionally.
+                    # REASON FOR CHANGE: Expiring the unfilled remainder of a partially-filled entry
+                    # must NOT erase _active_stops or roll back submitted participation for filled shares.
+                    # SAFE ROLLBACK: Original condition preserved below as comments.
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if _st in (OrderStatus.REJECTED, OrderStatus.CANCELED) and order is not None \
+                    #         and getattr(order, "leg", "entry") == "entry" \
+                    #         and order.id not in self._rejection_rolled_back:
+                    #     self._rejection_rolled_back.add(order.id)
+                    #     self.risk.record_broker_rejection(
+                    #         fill.symbol, order.reason or "broker rejected entry",
+                    #         now=now, order_id=order.id)
+                    #     self.risk.rollback_submitted(order.strategy, fill.symbol)
+                    #     self._active_stops.pop(fill.symbol.upper(), None)
+                    # [NEW CODE]:
+                    _filled_so_far = float(getattr(order, "filled_qty", 0.0) or 0.0) if order is not None else 0.0
                     if _st in (OrderStatus.REJECTED, OrderStatus.CANCELED) and order is not None \
                             and getattr(order, "leg", "entry") == "entry" \
-                            and order.id not in self._rejection_rolled_back:
-                        self._rejection_rolled_back.add(order.id)
+                            and _filled_so_far <= 1e-9 \
+                            and not self.portfolio.has_lot(fill.symbol) \
+                            and order.id not in _rb_set:
+                        _rb_set.add(order.id)
                         self.risk.record_broker_rejection(
                             fill.symbol, order.reason or "broker rejected entry",
                             now=now, order_id=order.id)
                         self.risk.rollback_submitted(order.strategy, fill.symbol)
-                        self._active_stops.pop(fill.symbol.upper(), None)
+                        if hasattr(self, "_active_stops"):
+                            self._active_stops.pop(fill.symbol.upper(), None)
+                        if hasattr(self, "_scale_out_targets"):
+                            self._scale_out_targets.pop(fill.symbol.upper(), None)
+                    # =====================================================================
                     continue
                 sym = fill.symbol.upper()
                 prior_lot = self.portfolio._lots.get(sym)
@@ -4920,12 +5396,33 @@ class TradingEngine:
                     # is_partial_reduction = any(k in (trade.exit_reason or "").lower() for k in ("scale", "bank", "partial"))
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
+                    # =============================================================================
+                    # [MODIFIED 2026-12-17]: Skip Runner Protection on Partial Stop / Liquidation Fills
+                    # ORIGINAL INTENT: Triggered _apply_runner_protection -> update_stop_loss on EVERY
+                    # non-reversing partial fill, including partial fills of stop_loss or EOD closes
+                    # (causing AVGO 43/51 partial stop to race with the 8-sh market close and place
+                    # an accidental 1-sh buy_to_open stop on a flat position).
+                    # REASON FOR CHANGE: Only partial profit-taking/trim exits should arm runner breakeven.
+                    # SAFE ROLLBACK: Original line 5299 preserved below as comment.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # remaining_lot = self.portfolio._lots.get(sym)
+                    # reversed_lot = remaining_lot is not None and remaining_lot.qty * prior_qty < 0
+                    # is_partial_reduction = remaining_lot is not None and not reversed_lot
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     remaining_lot = self.portfolio._lots.get(sym)
                     reversed_lot = remaining_lot is not None and remaining_lot.qty * prior_qty < 0
-                    # Any same-direction remainder after a closing trade is
-                    # a partial reduction, whatever the exit reason text
-                    # (keyword matching missed e.g. DERISK-leak reasons).
-                    is_partial_reduction = remaining_lot is not None and not reversed_lot
+                    _ord_leg = str(getattr(order, "leg", "") or "").lower() if order is not None else ""
+                    _exit_txt = str(
+                        trade.exit_reason or getattr(fill, "reason", "")
+                        or (getattr(order, "reason", "") if order is not None else "") or ""
+                    ).lower()
+                    _is_closing_liq = (
+                        _ord_leg in ("stop", "stop_loss")
+                        or any(k in _exit_txt for k in ("stop_loss", "synthetic stop", "end of day", "eod", "emergency"))
+                    ) and not any(k in _exit_txt for k in ("scale", "take_profit", "harvest", "target", "partial", "derisk"))
+                    is_partial_reduction = remaining_lot is not None and not reversed_lot and not _is_closing_liq
                     # =============================================================================
                     if is_partial_reduction:
                         await self._apply_runner_protection(fill.symbol, now)
@@ -6626,12 +7123,35 @@ class TradingEngine:
                         # if peak_r >= 4.0:
                         #     locked_r = max(locked_r, peak_r * 0.65)
                         # [NEW CODE]:
+                        # =============================================================================
+                        # [MODIFIED 2026-12-17]: Progressive Extended-Runner Peak-R Profit Locks (2R-8R+)
+                        # ORIGINAL INTENT: Only protected 65% at >=4R, 75% at >=6R, 80% at >=8R, leaving
+                        # a 2.0R-4.0R gap on flat 1.50R buffer (40-59% giveback on CRWD/LRCX/NVDA/NBIS).
+                        # REASON FOR CHANGE: Eliminate peak-R profit giveback above 2.0R while keeping
+                        # full 1.50R / 1.5x ATR breathing room below 2.0R. Dec 14-16 1m sim showed
+                        # +$803.50 improvement at BE=1.20 with 65/72/75/80/85% tiers.
+                        # SAFE ROLLBACK: Restore the 3-tier 4/6/8R block preserved below.
+                        # -----------------------------------------------------------------------------
+                        # [PREVIOUS CODE - PRESERVED]:
+                        # if peak_r >= 8.0:
+                        #     locked_r = max(locked_r, peak_r * 0.80)
+                        # elif peak_r >= 6.0:
+                        #     locked_r = max(locked_r, peak_r * 0.75)
+                        # elif peak_r >= 4.0:
+                        #     locked_r = max(locked_r, peak_r * 0.65)
+                        # -----------------------------------------------------------------------------
+                        # [NEW CODE]:
                         if peak_r >= 8.0:
+                            locked_r = max(locked_r, peak_r * 0.85)
+                        elif peak_r >= 5.0:
                             locked_r = max(locked_r, peak_r * 0.80)
-                        elif peak_r >= 6.0:
-                            locked_r = max(locked_r, peak_r * 0.75)
                         elif peak_r >= 4.0:
+                            locked_r = max(locked_r, peak_r * 0.75)
+                        elif peak_r >= 3.0:
+                            locked_r = max(locked_r, peak_r * 0.72)
+                        elif peak_r >= 2.0:
                             locked_r = max(locked_r, peak_r * 0.65)
+                        # =============================================================================
                         # =============================================================================
                     else:
                         # Standard Mechanical Ratchet for Choppy / Non-Runner Trades

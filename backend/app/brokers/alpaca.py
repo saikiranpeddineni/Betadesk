@@ -154,6 +154,20 @@ class AlpacaBroker(Broker):
         d.setdefault("_order_parent_ids", {}); d.setdefault("_symbol_strategies", {})
         d.setdefault("_order_leg", {}); d.setdefault("_known_positions", {})
         d.setdefault("_position_meta", {}); d.setdefault("_poll_cursor", None)
+        # =====================================================================
+        # [MODIFIED 2026-12-17]: Track Working Orders, TTLs, and Execution Activities
+        # ORIGINAL INTENT: Poll relied solely on submission-windowed GetOrdersRequest
+        # without tracking per-order TTL, submission timestamp, or fill activities.
+        # REASON FOR CHANGE: Prevent Dec 16 SNOW/AVGO missing fills and stale DAY fills.
+        # SAFE ROLLBACK: Lazy-initialized dicts/sets; safe for object.__new__ mocks.
+        # ---------------------------------------------------------------------
+        # [NEW CODE]:
+        d.setdefault("_tracked_order_ids", set())
+        d.setdefault("_order_submitted_at", {})
+        d.setdefault("_order_ttl", {})
+        d.setdefault("_emitted_activity_ids", set())
+        d.setdefault("_activity_cursor", None)
+        # =====================================================================
 
     def _register_leg(self, oid, parent_id, strategy: str, reason: str, leg: str) -> None:  # noqa: ANN001
         self._ensure_state()
@@ -164,6 +178,7 @@ class AlpacaBroker(Broker):
             self._order_parent_ids[oid] = str(parent_id)
         self._meta[oid] = (strategy or "alpaca", reason)
         self._order_leg[oid] = leg
+        self._tracked_order_ids.add(oid)
 
     def _register_children(self, raw, strategy: str) -> None:  # noqa: ANN001
         self._ensure_state()
@@ -571,6 +586,7 @@ class AlpacaBroker(Broker):
         self._order_leg[str(o.id)] = leg
         return Order(
             id=str(o.id),
+            entry_ttl_seconds=int(self._order_ttl.get(str(o.id), 0) or 0) if leg == "entry" else 0,
             client_order_id=str(o.client_order_id or ""),
             symbol=o.symbol,
             side=OrderSide.BUY if _resolve_side(o.side) == "buy" else OrderSide.SELL,
@@ -1021,9 +1037,29 @@ class AlpacaBroker(Broker):
                 )
         self._meta[str(raw.id)] = (req.strategy, req.reason)
         self._order_leg[str(raw.id)] = leg
+        # =====================================================================
+        # [MODIFIED 2026-12-17]: Track Entry TTL, Submission Time, and Non-Entry Order IDs
+        # ORIGINAL INTENT: Only tracked _working_entry_ids without TTL or child tracking.
+        # REASON FOR CHANGE: Support pending-entry TTL expiry and direct order-ID polling.
+        # SAFE ROLLBACK: Original 3 lines preserved below as comments.
+        # ---------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if leg == "entry":
+        #     self._working_entry_ids.add(str(raw.id))
+        #     self._symbol_meta[req.symbol.upper()] = (req.strategy, req.reason)
+        # ---------------------------------------------------------------------
+        # [NEW CODE]:
+        self._ensure_state()
+        raw_id = str(raw.id)
+        raw_sub = getattr(raw, "submitted_at", None) or datetime.now(UTC)
+        self._order_submitted_at[raw_id] = raw_sub if getattr(raw_sub, "tzinfo", None) else raw_sub.replace(tzinfo=UTC)
+        self._tracked_order_ids.add(raw_id)
         if leg == "entry":
-            self._working_entry_ids.add(str(raw.id))
+            self._working_entry_ids.add(raw_id)
+            if getattr(req, "entry_ttl_seconds", 0):
+                self._order_ttl[raw_id] = int(req.entry_ttl_seconds)
             self._symbol_meta[req.symbol.upper()] = (req.strategy, req.reason)
+        # =====================================================================
         # Best-effort position provenance for positions() restoration.
         _sym = req.symbol.upper()
         _signed = qty if req.side == OrderSide.BUY else -qty
@@ -1067,6 +1103,7 @@ class AlpacaBroker(Broker):
         # =============================================================================
         order = self._to_order(raw, stop_loss=effective_stop, take_profit=req.take_profit)
         order.leg = leg
+        order.entry_ttl_seconds = int(getattr(req, "entry_ttl_seconds", 0) or 0) if leg == "entry" else 0
         order.client_order_id = cid
         order.scale_out_target = req.scale_out_target
         order.trail_stop_dist = req.trail_stop_dist
@@ -1080,17 +1117,113 @@ class AlpacaBroker(Broker):
         applog.trade("broker.alpaca", f"Submitted {req.side.upper()} {qty} {req.symbol} ({req.strategy})")
         return order
 
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Multi-Source Working Order & Fill Recovery (Dec 16 Forensic P0-1 & P0-2)
+    # ORIGINAL INTENT: restore_working_entries only re-queued OrderStatus.SUBMITTED entries;
+    # poll_fills computed `after = _poll_cursor - 1h` using `submitted_at`, causing orders submitted
+    # earlier in the day (e.g. SNOW 10:42 -> 13:47 after QQQ 11:48) and closing legs to disappear.
+    # REASON FOR CHANGE: Poll earliest working order watermark, fetch every tracked working/child ID
+    # explicitly via get_order_by_id, query /account/activities/FILL when available, and seed
+    # cumulative emitted qty/notional across restarts to prevent both missed fills and double counting.
+    # SAFE ROLLBACK: Original restore_working_entries and poll_fills header preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def restore_working_entries(self, orders: list[Order]) -> None:
+    #     """Resume polling unfinished entry orders restored from this bot's ledger."""
+    #     self._ensure_state()
+    #     for order in orders:
+    #         self._order_leg[order.id] = order.leg
+    #         if order.leg == "entry":
+    #             self._meta.setdefault(order.id, (order.strategy, order.reason))
+    #     self._working_entry_ids.update(
+    #         order.id for order in orders
+    #         if order.leg == "entry" and order.status == OrderStatus.SUBMITTED
+    #     )
+    #
+    # async def poll_fills(self, limit: int = 500) -> None:
+    #     """Detect newly (partially-)filled orders; call once per engine tick."""
+    #     from alpaca.common.enums import Sort
+    #     from alpaca.trading.enums import QueryOrderStatus
+    #     from alpaca.trading.requests import GetOrdersRequest
+    #
+    #     self._ensure_state()
+    #     # Cursor-based window: a poll gap longer than 24h must not lose fills.
+    #     after = (self._poll_cursor - timedelta(hours=1)) if self._poll_cursor \
+    #         else datetime.now(UTC) - timedelta(hours=24)
+    #     try:
+    #         raw = await self._fetch_orders_paginated(
+    #             lambda cur, lim: GetOrdersRequest(
+    #                 status=QueryOrderStatus.ALL, after=cur or after, limit=lim,
+    #                 nested=True, direction=Sort.ASC),
+    #             page_limit=max(1, min(int(limit or 500), 500)))
+    #     except Exception as exc:  # noqa: BLE001
+    #         applog.warning("broker.alpaca", f"fill poll failed: {exc}")
+    #         return
+    #     stamps = [getattr(o, "submitted_at", None) or getattr(o, "updated_at", None)
+    #               for o in raw]
+    #     stamps = [s for s in stamps if s is not None]
+    #     if stamps:
+    #         newest = max(stamps)
+    #         if self._poll_cursor is None or newest > self._poll_cursor:
+    #             self._poll_cursor = newest
+    #     for o in raw:
+    #         strat = self._meta.get(str(getattr(o, "id", "")), (None, ""))[0] \
+    #             or self._symbol_strategies.get(str(getattr(o, "symbol", "")).upper(), "alpaca")
+    #         self._register_children(o, strat)
+    #     for o in sorted(self._execution_orders(raw), key=lambda order: order.filled_at or getattr(order, "updated_at", None) or datetime.max.replace(tzinfo=UTC)):
+    #         oid = str(o.id)
+    #         status = str(o.status).split(".")[-1].lower()
+    #         terminal = status in {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day", "calculated"}
+    #         # self._working_entry_ids.discard(oid)
+    #         was_working = oid in self._working_entry_ids
+    #         parent_id = self._order_parent_ids.get(oid)
+    #         if terminal:
+    #             self._working_entry_ids.discard(oid)
+    #         # elif not was_working or o.filled_qty is None:
+    #         # Known bracket children can also execute partially while open.
+    #         elif (not was_working and not parent_id) or o.filled_qty is None:
+    #             continue
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     def restore_working_entries(self, orders: list[Order]) -> None:
-        """Resume polling unfinished entry orders restored from this bot's ledger."""
+        """Resume polling unfinished entry and exit/child orders from ledger/broker."""
         self._ensure_state()
         for order in orders:
-            self._order_leg[order.id] = order.leg
+            oid = str(order.id)
+            if not oid:
+                continue
+            self._order_leg.setdefault(oid, order.leg)
+            self._meta.setdefault(oid, (order.strategy or "alpaca", order.reason or ""))
+            if order.parent_id:
+                self._order_parent_ids.setdefault(oid, str(order.parent_id))
+            if order.submitted_at is not None:
+                sub = order.submitted_at if order.submitted_at.tzinfo else order.submitted_at.replace(tzinfo=UTC)
+                self._order_submitted_at.setdefault(oid, sub)
             if order.leg == "entry":
-                self._meta.setdefault(order.id, (order.strategy, order.reason))
-        self._working_entry_ids.update(
-            order.id for order in orders
-            if order.leg == "entry" and order.status == OrderStatus.SUBMITTED
-        )
+                self._symbol_meta.setdefault(order.symbol.upper(), (order.strategy or "alpaca", order.reason or ""))
+                if order.strategy and order.strategy != "alpaca":
+                    self._symbol_strategies.setdefault(order.symbol.upper(), order.strategy)
+                if getattr(order, "entry_ttl_seconds", 0):
+                    self._order_ttl.setdefault(oid, int(order.entry_ttl_seconds))
+            fqty = float(getattr(order, "filled_qty", 0.0) or 0.0)
+            if fqty > 0 and oid not in self._emitted_qty:
+                self._emitted_qty[oid] = fqty
+                favg = getattr(order, "filled_avg_price", None)
+                if favg is not None and float(favg) > 0:
+                    self._emitted_notional[oid] = Decimal(str(fqty)) * Decimal(str(favg))
+            if order.status == OrderStatus.SUBMITTED:
+                self._tracked_order_ids.add(oid)
+                if order.leg == "entry":
+                    self._working_entry_ids.add(oid)
+
+    async def _fetch_order_nested(self, oid: str):  # noqa: ANN202
+        from alpaca.trading.requests import GetOrderByIdRequest
+
+        try:
+            return await asyncio.to_thread(
+                self._client.get_order_by_id, oid, GetOrderByIdRequest(nested=True))
+        except TypeError:
+            return await asyncio.to_thread(self._client.get_order_by_id, oid)
 
     async def poll_fills(self, limit: int = 500) -> None:
         """Detect newly (partially-)filled orders; call once per engine tick."""
@@ -1099,9 +1232,17 @@ class AlpacaBroker(Broker):
         from alpaca.trading.requests import GetOrdersRequest
 
         self._ensure_state()
-        # Cursor-based window: a poll gap longer than 24h must not lose fills.
         after = (self._poll_cursor - timedelta(hours=1)) if self._poll_cursor \
             else datetime.now(UTC) - timedelta(hours=24)
+        open_subs = [
+            self._order_submitted_at[oid]
+            for oid in (self._working_entry_ids | self._tracked_order_ids)
+            if oid in self._order_submitted_at and self._order_submitted_at[oid] is not None
+        ]
+        if open_subs:
+            earliest_open = min(open_subs) - timedelta(minutes=1)
+            if earliest_open < after:
+                after = earliest_open
         try:
             raw = await self._fetch_orders_paginated(
                 lambda cur, lim: GetOrdersRequest(
@@ -1111,39 +1252,99 @@ class AlpacaBroker(Broker):
         except Exception as exc:  # noqa: BLE001
             applog.warning("broker.alpaca", f"fill poll failed: {exc}")
             return
-        stamps = [getattr(o, "submitted_at", None) or getattr(o, "updated_at", None)
-                  for o in raw]
-        stamps = [s for s in stamps if s is not None]
-        if stamps:
-            newest = max(stamps)
-            if self._poll_cursor is None or newest > self._poll_cursor:
-                self._poll_cursor = newest
+
+        seen_raw_ids = {str(getattr(o, "id", "")) for o in raw}
+        missing_tracked = sorted(
+            oid for oid in (self._working_entry_ids | self._tracked_order_ids)
+            if oid and oid not in seen_raw_ids
+        )
+        for oid in missing_tracked:
+            try:
+                fetched = await self._fetch_order_nested(oid)
+                if fetched is not None:
+                    raw.append(fetched)
+                    seen_raw_ids.add(str(getattr(fetched, "id", oid)))
+            except Exception as exc:  # noqa: BLE001
+                applog.debug("broker.alpaca", f"tracked order fetch skipped for {oid}: {exc}")
+
+        activity_extras: list[dict] = []
+        if hasattr(self._client, "get"):
+            try:
+                act_since = self._activity_cursor or (
+                    (self._poll_cursor - timedelta(hours=1)) if self._poll_cursor
+                    else (datetime.now(UTC) - timedelta(hours=24))
+                )
+                acts = await asyncio.to_thread(
+                    self._client.get, "/account/activities/FILL",
+                    {"direction": "asc", "page_size": 100, "after": act_since.isoformat()})
+                if isinstance(acts, list):
+                    for act in acts:
+                        if not isinstance(act, dict):
+                            continue
+                        aid = str(act.get("id") or "")
+                        if aid and aid in self._emitted_activity_ids:
+                            continue
+                        tx_raw = act.get("transaction_time")
+                        if isinstance(tx_raw, str):
+                            try:
+                                tx_ts = datetime.fromisoformat(tx_raw.replace("Z", "+00:00"))
+                                if self._activity_cursor is None or tx_ts > self._activity_cursor:
+                                    self._activity_cursor = tx_ts
+                            except ValueError:
+                                pass
+                        a_oid = str(act.get("order_id") or "")
+                        if a_oid and a_oid not in seen_raw_ids:
+                            try:
+                                fetched = await self._fetch_order_nested(a_oid)
+                                if fetched is not None:
+                                    raw.append(fetched)
+                                    seen_raw_ids.add(str(getattr(fetched, "id", a_oid)))
+                                    if aid:
+                                        self._emitted_activity_ids.add(aid)
+                                    continue
+                            except Exception:  # noqa: BLE001
+                                pass
+                            activity_extras.append(act)
+                        if aid:
+                            self._emitted_activity_ids.add(aid)
+            except Exception:  # noqa: BLE001
+                pass
+
         for o in raw:
             strat = self._meta.get(str(getattr(o, "id", "")), (None, ""))[0] \
                 or self._symbol_strategies.get(str(getattr(o, "symbol", "")).upper(), "alpaca")
             self._register_children(o, strat)
-        # [MODIFIED 2026-12-09]: The original loop consumed broker response
-        # order, which is sorted by submission time, newest first by default.
-        # Apply fills in execution order so an exit cannot open a phantom lot
-        # before a corresponding entry from the same poll is processed.
-        # for o in raw:
-        # [MODIFIED 2026-12-09]: Include open partials from our working
-        # entries, keeping ownership until terminal status. Preserve closed
-        # order polling and ignore unrelated open orders.
-        # for o in sorted(raw, key=lambda order: order.filled_at or datetime.max.replace(tzinfo=UTC)):
-        for o in sorted(self._execution_orders(raw), key=lambda order: order.filled_at or getattr(order, "updated_at", None) or datetime.max.replace(tzinfo=UTC)):
+
+        all_exec_orders = list(self._execution_orders(raw))
+        exec_stamps = []
+        for o in all_exec_orders:
+            for attr in ("filled_at", "updated_at", "submitted_at"):
+                ts_val = getattr(o, attr, None)
+                if ts_val is not None:
+                    exec_stamps.append(ts_val if getattr(ts_val, "tzinfo", None) else ts_val.replace(tzinfo=UTC))
+        if exec_stamps:
+            newest = max(exec_stamps)
+            if self._poll_cursor is None or newest > self._poll_cursor:
+                self._poll_cursor = newest
+
+        for o in sorted(
+            all_exec_orders,
+            key=lambda order: getattr(order, "filled_at", None) or getattr(order, "updated_at", None) or datetime.max.replace(tzinfo=UTC),
+        ):
             oid = str(o.id)
             status = str(o.status).split(".")[-1].lower()
             terminal = status in {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day", "calculated"}
-            # self._working_entry_ids.discard(oid)
-            was_working = oid in self._working_entry_ids
+            was_working = oid in self._working_entry_ids or oid in self._tracked_order_ids
             parent_id = self._order_parent_ids.get(oid)
             if terminal:
                 self._working_entry_ids.discard(oid)
-            # elif not was_working or o.filled_qty is None:
-            # Known bracket children can also execute partially while open.
+                self._tracked_order_ids.discard(oid)
+                self._order_submitted_at.pop(oid, None)
+                self._order_ttl.pop(oid, None)
             elif (not was_working and not parent_id) or o.filled_qty is None:
                 continue
+            else:
+                self._tracked_order_ids.add(oid)
             filled_qty = float(o.filled_qty or 0)
             already = self._emitted_qty.get(oid, 0.0)
             delta_qty = filled_qty - already
@@ -1218,6 +1419,57 @@ class AlpacaBroker(Broker):
 
                 )
             )
+
+        # Fallback: emit activity fills when get_order_by_id failed and cumulative qty grew.
+        for act in activity_extras:
+            a_oid = str(act.get("order_id") or "")
+            if not a_oid:
+                continue
+            try:
+                act_qty = float(act.get("qty") or 0.0)
+                cum_qty = float(act.get("cum_qty") or act_qty or 0.0)
+                act_px = float(act.get("price") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if act_qty <= 0 or act_px <= 0:
+                continue
+            already = self._emitted_qty.get(a_oid, 0.0)
+            delta = max(0.0, cum_qty - already) if cum_qty > already else act_qty
+            if delta <= 1e-9 or cum_qty <= already + 1e-9:
+                continue
+            self._emitted_qty[a_oid] = already + delta
+            prev_n = self._emitted_notional.get(a_oid, Decimal(0))
+            self._emitted_notional[a_oid] = prev_n + Decimal(str(delta)) * Decimal(str(act_px))
+            sym = str(act.get("symbol") or "").upper()
+            side_raw = str(act.get("side") or "").lower()
+            side = OrderSide.BUY if side_raw.startswith("buy") else OrderSide.SELL
+            strat, reason = self._meta.get(
+                a_oid,
+                (self._symbol_strategies.get(sym, "alpaca"), "alpaca_activity_fill"),
+            )
+            tx_ts = datetime.now(UTC)
+            if isinstance(act.get("transaction_time"), str):
+                try:
+                    tx_ts = datetime.fromisoformat(act["transaction_time"].replace("Z", "+00:00"))
+                except ValueError:
+                    pass
+            ost = str(act.get("order_status") or "filled").lower()
+            self._fills.append(
+                Fill(
+                    order_id=a_oid,
+                    symbol=sym,
+                    side=side,
+                    qty=delta,
+                    price=act_px,
+                    strategy=strat,
+                    reason=reason,
+                    ts=tx_ts,
+                    order_filled_qty=already + delta,
+                    order_filled_avg_price=act_px,
+                    order_status=_STATUS_MAP.get(ost, OrderStatus.FILLED),
+                )
+            )
+    # =============================================================================
 
     def _fill_meta(self, o) -> tuple[str, str]:  # noqa: ANN001
         """Attribute a fill to (strategy, reason), recovering server-side bracket legs."""
@@ -1575,14 +1827,37 @@ class AlpacaBroker(Broker):
             )
             for _o in raw or []:
                 self._register_children(_o, self._meta.get(str(getattr(_o, "id", "")), ("alpaca", ""))[0])
+            # =====================================================================
+            # [MODIFIED 2026-12-17]: Fail Closed on Flat / Unverified Position in resize_protective_orders
+            # ORIGINAL INTENT: Caught all get_open_position exceptions silently as held=None.
+            # REASON FOR CHANGE: If position already flattened (404), resizing/unlocking
+            # protective legs must abort cleanly instead of risking opening orders.
+            # SAFE ROLLBACK: Original try/except preserved below as comments.
+            # ---------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # held = None
+            # pos_qty = None
+            # try:
+            #     pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+            #     pos_qty = float(pos.qty)
+            #     held = int(abs(pos_qty))
+            # except Exception:  # noqa: BLE001 - position gone/unknown
+            #     held = None
+            # ---------------------------------------------------------------------
+            # [NEW CODE]:
             held = None
             pos_qty = None
             try:
                 pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
                 pos_qty = float(pos.qty)
                 held = int(abs(pos_qty))
-            except Exception:  # noqa: BLE001 - position gone/unknown
+            except Exception as pos_exc:  # noqa: BLE001
+                if _is_not_found(pos_exc):
+                    applog.warning("broker.alpaca", f"{symbol}: resize aborted -- position does not exist")
+                    return False
+                applog.warning("broker.alpaca", f"{symbol}: resize position verification failed ({pos_exc})")
                 held = None
+            # =====================================================================
             protective = self._protective_legs(list(raw or []), pos_qty)
             if not protective or not any("stop" in _resolve_type(o.type) or "trail" in _resolve_type(o.type)
                                          for o in protective):
@@ -1649,6 +1924,49 @@ class AlpacaBroker(Broker):
                              f"{symbol}: bracket unlock aborted, stop leg cancel failed; "
                              f"original stop remains live")
                 return False
+            # =====================================================================
+            # [MODIFIED 2026-12-17]: Re-verify Live Position Before Unlock Replacement Placement
+            # ORIGINAL INTENT: Placed replacement/restore protective legs unconditionally after cancel.
+            # REASON FOR CHANGE: Prevent opening unintended opposite position if position closed during unlock.
+            # SAFE ROLLBACK: Original placement calls preserved below as comments.
+            # ---------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # placed, _used, detail = await self._place_protective(
+            #     symbol, whole_qty, exit_side, current_stop, current_take)
+            # if placed:
+            #     applog.info("broker.alpaca",
+            #                 f"Unlocked bracket, runner protection for {symbol}: "
+            #                 f"{whole_qty} sh stop {current_stop:.4f}")
+            #     return True
+            # # Restore original protection at original qty -- do not leave naked.
+            # applog.error("broker.alpaca",
+            #              f"CRITICAL: {symbol} replacement protection failed ({detail}); "
+            #              f"restoring original stop {current_stop:.4f} x{orig_qty}")
+            # restored, _u, r_detail = await self._place_protective(
+            #     symbol, min(orig_qty, held or orig_qty), exit_side, current_stop, current_take)
+            # ---------------------------------------------------------------------
+            # [NEW CODE]:
+            try:
+                live_pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+                live_qty = float(live_pos.qty)
+                want_long = exit_side == ASide.SELL
+                if abs(live_qty) < 1 or (live_qty > 0) != want_long:
+                    applog.warning("broker.alpaca",
+                                   f"{symbol}: resize replacement aborted -- position flat/flipped ({live_qty})")
+                    return False
+                held = int(abs(live_qty))
+                avail = getattr(live_pos, "qty_available", None)
+                if avail is not None and int(abs(float(avail))) < 1:
+                    applog.warning("broker.alpaca",
+                                   f"{symbol}: resize replacement aborted -- shares locked by active exit ({avail})")
+                    return False
+                if avail is not None:
+                    whole_qty = min(whole_qty, int(abs(float(avail))))
+                whole_qty = min(whole_qty, held)
+            except Exception as re_exc:  # noqa: BLE001
+                applog.warning("broker.alpaca",
+                               f"{symbol}: resize unlock re-read failed ({re_exc}); aborting placement")
+                return False
             placed, _used, detail = await self._place_protective(
                 symbol, whole_qty, exit_side, current_stop, current_take)
             if placed:
@@ -1656,12 +1974,21 @@ class AlpacaBroker(Broker):
                             f"Unlocked bracket, runner protection for {symbol}: "
                             f"{whole_qty} sh stop {current_stop:.4f}")
                 return True
-            # Restore original protection at original qty -- do not leave naked.
+            # Verify position still open before attempting protective restore.
+            try:
+                r_pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+                r_qty = float(r_pos.qty)
+                if abs(r_qty) < 1 or (r_qty > 0) != (exit_side == ASide.SELL):
+                    return False
+                held = int(abs(r_qty))
+            except Exception:  # noqa: BLE001
+                return False
             applog.error("broker.alpaca",
                          f"CRITICAL: {symbol} replacement protection failed ({detail}); "
                          f"restoring original stop {current_stop:.4f} x{orig_qty}")
             restored, _u, r_detail = await self._place_protective(
-                symbol, min(orig_qty, held or orig_qty), exit_side, current_stop, current_take)
+                symbol, min(orig_qty, held), exit_side, current_stop, current_take)
+            # =====================================================================
             if not restored:
                 applog.error("broker.alpaca",
                              f"CRITICAL: {symbol} is UNHEDGED -- restore also failed: {r_detail}")
@@ -1869,23 +2196,87 @@ class AlpacaBroker(Broker):
                                    f"{symbol}: protective cancellations still pending {sorted(pending_ids)}")
                 # Re-read live size: a fill during cancellation must not
                 # leave an oversized/undersized replacement (master).
+                # =====================================================================
+                # [MODIFIED 2026-12-17]: Abort Replacement Stop on Flat/404/Reserved Shares (AVGO P0-3)
+                # ORIGINAL INTENT: Caught all get_open_position exceptions and fell through using
+                # stale prior `qty` (causing AVGO `404 position does not exist` -> `buy_to_open 1 sh`).
+                # REASON FOR CHANGE: Confirmed missing/flat/flipped position returns NO_POSITION without
+                # submitting any order; unverified re-read or zero qty_available aborts placement safely.
+                # SAFE ROLLBACK: Original lines 2124-2161 preserved below as comments.
+                # ---------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # try:
+                #     pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+                #     position_qty = float(pos.qty)
+                #     if position_qty == 0 or (position_qty > 0) != is_long:
+                #         return StopUpdateResult(False, StopUpdateStatus.NO_POSITION, symbol,
+                #                                 stop_price, hedged=False,
+                #                                 detail="position flat/flipped during stop unlock")
+                #     qty = int(abs(position_qty))
+                #     available = getattr(pos, "qty_available", None)
+                #     if available is not None and abs(float(available)) < qty:
+                #         applog.warning("broker.alpaca",
+                #                        f"{symbol}: shares still reserved after cancellation "
+                #                        f"(available {available} of {qty}); attempting placement anyway")
+                #         if abs(float(available)) >= 1:
+                #             qty = int(abs(float(available)))
+                # except Exception as exc:  # noqa: BLE001 - keep prior qty
+                #     applog.warning("broker.alpaca", f"{symbol}: position re-read failed: {exc}")
+                # placed, used, detail = await self._place_protective(
+                #     symbol, qty, exit_side, stop_price, current_take)
+                # if placed:
+                #     applog.info("broker.alpaca",
+                #                 f"Set clean protective stop for {symbol}: {qty} sh @ {used:.4f}")
+                #     return StopUpdateResult(True, StopUpdateStatus.UPDATED, symbol, used,
+                #                             hedged=True, detail=detail)
+                # if orig_stop is not None:
+                #     applog.error("broker.alpaca",
+                #                  f"CRITICAL: {symbol} new stop failed ({detail}); "
+                #                  f"restoring original stop {orig_stop:.4f}")
+                #     restored, _u, r_detail = await self._place_protective(
+                #         symbol, qty, exit_side, orig_stop, current_take)
+                #     if restored:
+                #         return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                #                                 stop_price, hedged=True,
+                #                                 detail=f"placement failed, original restored: {detail}")
+                #     applog.error("broker.alpaca",
+                #                  f"CRITICAL: {symbol} UNHEDGED -- restore failed: {r_detail}")
+                #     return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                #                             stop_price, hedged=False, detail=r_detail)
+                # ---------------------------------------------------------------------
+                # [NEW CODE]:
                 try:
                     pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
                     position_qty = float(pos.qty)
-                    if position_qty == 0 or (position_qty > 0) != is_long:
+                    if position_qty == 0 or abs(position_qty) < 1 or (position_qty > 0) != is_long:
                         return StopUpdateResult(False, StopUpdateStatus.NO_POSITION, symbol,
                                                 stop_price, hedged=False,
                                                 detail="position flat/flipped during stop unlock")
                     qty = int(abs(position_qty))
                     available = getattr(pos, "qty_available", None)
-                    if available is not None and abs(float(available)) < qty:
-                        applog.warning("broker.alpaca",
-                                       f"{symbol}: shares still reserved after cancellation "
-                                       f"(available {available} of {qty}); attempting placement anyway")
-                        if abs(float(available)) >= 1:
-                            qty = int(abs(float(available)))
-                except Exception as exc:  # noqa: BLE001 - keep prior qty
+                    if available is not None:
+                        avail_qty = int(abs(float(available)))
+                        if avail_qty < 1:
+                            applog.warning("broker.alpaca",
+                                           f"{symbol}: aborting protective stop -- 0 shares available "
+                                           f"(all {qty} locked by active closing order)")
+                            return StopUpdateResult(
+                                False, StopUpdateStatus.FAILED, symbol, stop_price,
+                                hedged=False, hedged_unknown=True,
+                                detail=f"shares reserved ({available} of {qty}); aborted protective placement")
+                        if avail_qty < qty:
+                            qty = avail_qty
+                except Exception as exc:  # noqa: BLE001
+                    if _is_not_found(exc):
+                        applog.warning("broker.alpaca", f"{symbol}: position closed during unlock (404): {exc}")
+                        return StopUpdateResult(False, StopUpdateStatus.NO_POSITION, symbol,
+                                                stop_price, hedged=False,
+                                                detail=f"position not found during unlock: {exc}")
                     applog.warning("broker.alpaca", f"{symbol}: position re-read failed: {exc}")
+                    return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                                            stop_price, hedged=False, hedged_unknown=True,
+                                            detail=f"position re-read failed during unlock: {exc}")
+
                 placed, used, detail = await self._place_protective(
                     symbol, qty, exit_side, stop_price, current_take)
                 if placed:
@@ -1894,11 +2285,32 @@ class AlpacaBroker(Broker):
                     return StopUpdateResult(True, StopUpdateStatus.UPDATED, symbol, used,
                                             hedged=True, detail=detail)
                 if orig_stop is not None:
+                    # Confirm position still exists and matches side before restore placement.
+                    try:
+                        r_pos = await asyncio.to_thread(self._client.get_open_position, symbol.upper())
+                        r_qty = float(r_pos.qty)
+                        if r_qty == 0 or abs(r_qty) < 1 or (r_qty > 0) != is_long:
+                            return StopUpdateResult(False, StopUpdateStatus.NO_POSITION, symbol,
+                                                    stop_price, hedged=False,
+                                                    detail="position closed before stop restore")
+                        restore_qty = int(abs(r_qty))
+                        r_avail = getattr(r_pos, "qty_available", None)
+                        if r_avail is not None:
+                            if int(abs(float(r_avail))) < 1:
+                                return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
+                                                        stop_price, hedged=False, hedged_unknown=True,
+                                                        detail="shares reserved before stop restore")
+                            restore_qty = min(restore_qty, int(abs(float(r_avail))))
+                    except Exception as r_exc:  # noqa: BLE001
+                        st = StopUpdateStatus.NO_POSITION if _is_not_found(r_exc) else StopUpdateStatus.FAILED
+                        return StopUpdateResult(False, st, symbol, stop_price, hedged=False,
+                                                hedged_unknown=(st != StopUpdateStatus.NO_POSITION),
+                                                detail=f"restore aborted ({r_exc})")
                     applog.error("broker.alpaca",
                                  f"CRITICAL: {symbol} new stop failed ({detail}); "
                                  f"restoring original stop {orig_stop:.4f}")
                     restored, _u, r_detail = await self._place_protective(
-                        symbol, qty, exit_side, orig_stop, current_take)
+                        symbol, restore_qty, exit_side, orig_stop, current_take)
                     if restored:
                         return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
                                                 stop_price, hedged=True,
@@ -1907,6 +2319,7 @@ class AlpacaBroker(Broker):
                                  f"CRITICAL: {symbol} UNHEDGED -- restore failed: {r_detail}")
                     return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,
                                             stop_price, hedged=False, detail=r_detail)
+                # =====================================================================
                 applog.error("broker.alpaca",
                              f"CRITICAL: {symbol} UNHEDGED -- stop placement failed: {detail}")
                 return StopUpdateResult(False, StopUpdateStatus.FAILED, symbol,

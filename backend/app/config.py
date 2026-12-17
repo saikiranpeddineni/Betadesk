@@ -85,6 +85,7 @@ class RiskConfig(BaseModel):
         description="After reaching this session return, fund new risk only from surplus above it. Zero disables.",
     )
     strict_account_limits: bool = False
+    entry_ttl_seconds: int = Field(0, ge=0, le=23400, description="Lifetime of a working entry limit, zero disables expiry")
     confirm_momentum_break: bool = False
     confirm_gap_long_break: bool = False
     max_initial_position_usd: float = Field(0, ge=0, allow_inf_nan=False)
@@ -1069,7 +1070,20 @@ class Settings(BaseSettings):
     # SAFE ROLLBACK: Set min_bank_profit_usd = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD").
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    min_bank_profit_usd: float = Field(100.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    # =============================================================================
+    # [MODIFIED 2026-12-17]: Restore min_bank_profit_usd = 0.0 for $250 Risk Cap Compatibility
+    # ORIGINAL INTENT: min_bank_profit_usd=100.0 skipped sub-$100 partial banks to reduce fees.
+    # REASON FOR CHANGE: Under max_initial_position_usd=250.0, a +1R 1/3 bank yields <=$83.33,
+    # so the $100 floor silently blocked 100% of +1R partial profit banks and runner promotions,
+    # forcing full-size exposure through pullbacks. Setting 0.0 restores active +1R harvesting.
+    # SAFE ROLLBACK: Restore min_bank_profit_usd = Field(100.0, validation_alias="BOT_MIN_BANK_PROFIT_USD").
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # min_bank_profit_usd: float = Field(100.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    min_bank_profit_usd: float = Field(0.0, validation_alias="BOT_MIN_BANK_PROFIT_USD")
+    # =============================================================================
     # =============================================================================
 
     # Paper simulator

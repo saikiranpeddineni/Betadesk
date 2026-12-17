@@ -90,9 +90,22 @@ $defaults = [ordered]@{
     # "BOT_BE_ARM_R"            = "1.00"
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    "BOT_LADDER_ARM_R"        = "1.20"
-    "BOT_LADDER_BUFFER_R"     = "0.40"
-    "BOT_BE_ARM_R"            = "0.60"
+    # [MODIFIED 2026-12-17]: Harmonize Launcher Trail Defaults With .env and Progressive Peak-R Tiers
+    # ORIGINAL INTENT: BOT_LADDER_ARM_R=1.20, BOT_LADDER_BUFFER_R=0.40, BOT_BE_ARM_R=0.60.
+    # REASON FOR CHANGE: Eliminate drift vs .env (1.20 / 2.00 / 1.00 / 0.20) so shell launches
+    # behave identically and don't choke winners at +0.60R.
+    # SAFE ROLLBACK: Uncomment the 3 preserved lines below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # "BOT_LADDER_ARM_R"        = "1.20"
+    # "BOT_LADDER_BUFFER_R"     = "0.40"
+    # "BOT_BE_ARM_R"            = "0.60"
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    "BOT_LADDER_ARM_R"        = "2.00"
+    "BOT_LADDER_BUFFER_R"     = "1.00"
+    "BOT_BE_ARM_R"            = "1.20"
+    # =============================================================================
     # =============================================================================
     "BOT_EXTRA_POOL"          = "1"
     # =============================================================================
@@ -113,7 +126,16 @@ $defaults = [ordered]@{
     "BOT_INCUBATION_MINUTES"  = "15.0"
     "BOT_TIME_STOP_MIN"       = "30.0"
     "BOT_PROOF_R"             = "0.50"
-    "BOT_GREEN_FLOOR_R"       = "0.35"
+    # [MODIFIED 2026-12-17]: Harmonize BOT_GREEN_FLOOR_R=0.20 With .env
+    # ORIGINAL INTENT: "BOT_GREEN_FLOOR_R" = "0.35".
+    # REASON FOR CHANGE: Match .env (0.20R covers ~0.15R round-trip fees/slippage without
+    # crowding entry stop too tightly on normal intraday pullbacks).
+    # SAFE ROLLBACK: Restore "0.35" below.
+    # [PREVIOUS CODE - PRESERVED]:
+    # "BOT_GREEN_FLOOR_R"       = "0.35"
+    # [NEW CODE]:
+    "BOT_GREEN_FLOOR_R"       = "0.20"
+    "BOT_MIN_BANK_PROFIT_USD" = "0.0"
     "BOT_ADAPTIVE_REENTRY"    = "1"
     "BOT_TRAIL_AFTER_PROOF"   = "1"
     "AUTO_SYNC_SETTINGS_FROM_PRESET" = "true"

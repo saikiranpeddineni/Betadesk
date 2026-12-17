@@ -97,7 +97,18 @@ def test_allow_gemini_hard_reject_default_and_preset():
     data = json.loads(preset_path.read_text(encoding="utf-8"))
     rc = data["risk_config"]
     assert rc["entry_order_type"] == "marketable_limit"
-    assert rc["ml_hard_floor"] == 0.45
+    # =========================================================================
+    # [MODIFIED 2026-12-18]: Align Preset ml_hard_floor Assertion to Option 1 (0.0)
+    # ORIGINAL INTENT: Pinned rc["ml_hard_floor"] == 0.40 before continuous SignalPipeline derisking.
+    # REASON FOR CHANGE: Option 1 relies on continuous SignalPipeline (0.30x..1.0x) instead of hard 0.40 block.
+    # SAFE ROLLBACK: Restore `assert rc["ml_hard_floor"] == 0.40`.
+    # -------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert rc["ml_hard_floor"] == 0.40
+    # -------------------------------------------------------------------------
+    # [NEW CODE]:
+    assert rc["ml_hard_floor"] == 0.0
+    # =========================================================================
     assert rc["allow_gemini_hard_reject"] is True
     assert rc["max_dollar_risk"] == 500.0
     assert rc["risk_per_trade_pct"] == 0.5

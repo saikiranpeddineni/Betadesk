@@ -151,14 +151,22 @@ def test_runner_survives_pullback_and_keeps_upside(monkeypatch):
         b.process_bar("T", big, t0 + timedelta(minutes=2))
         await eng._protect_open_winners(await b.positions(), {"T": pd.DataFrame([big])})
         pos = (await b.positions())[0]
-        assert pos.stop_loss == pytest.approx(106.0), "partial banked -> extended-runner buffer floor"
+        # [MODIFIED 2026-12-17]: At 4.5R peak (risk=2), 75% tier locks 3.375R -> 106.75
+        # [PREVIOUS CODE - PRESERVED]:
+        # assert pos.stop_loss == pytest.approx(106.0), "partial banked -> extended-runner buffer floor"
+        # [NEW CODE]:
+        assert pos.stop_loss == pytest.approx(106.75), "partial banked -> extended-runner progressive floor"
 
         # Routine pullback to the locked floor banks profit instead of giving back.
         b.process_bar("T", _bar(107.5, 107.6, 105.8, 106.9), t0 + timedelta(minutes=3))
         await eng._drain_fills(t0 + timedelta(minutes=3))
         assert not (await b.positions())
         # scale-out +6 (2 @ +3), runner +14.4 (2 @ entry100 -> ladder exit 107.2)
-        assert eng.portfolio.realized_pnl == pytest.approx(18.0, abs=0.01)  # scale +6, runner 2 @ 106 floor
+        # [MODIFIED 2026-12-17]: scale +6, runner 2 @ 106.75 floor (+13.50) = 19.50
+        # [PREVIOUS CODE - PRESERVED]:
+        # assert eng.portfolio.realized_pnl == pytest.approx(18.0, abs=0.01)  # scale +6, runner 2 @ 106 floor
+        # [NEW CODE]:
+        assert eng.portfolio.realized_pnl == pytest.approx(19.50, abs=0.01)  # scale +6, runner 2 @ 106.75 floor
         return True
 
     assert asyncio.run(run())

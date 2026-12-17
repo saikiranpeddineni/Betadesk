@@ -359,3 +359,24 @@ def test_p0_4_benchmark_episode_risk_and_persistence_order():
 
     src = Path("scripts/run_standard_3_backtests.py").read_text(encoding="utf-8")
     assert src.index("build_reproducibility_metadata(") < src.index("db.save_backtest(")
+
+
+def test_degraded_gemini_fallback_derisks_without_hard_reject():
+    from app.ai.gemini_agent import GeminiAgentCouncil
+
+    council = GeminiAgentCouncil(api_key="", enabled=True)
+    df = _make_reversal_df(close_px=100.0, vwap_px=101.0, atr_px=1.0)
+    df["vol_z"] = -0.2
+    sig = Signal(
+        symbol="AMD",
+        action=SignalAction.ENTER_SHORT,
+        confidence=0.75,
+        strategy="orb",
+        reason="ORB breakdown",
+        price=100.0,
+        stop_loss=101.5,
+        take_profit=96.0,
+    )
+    dec = council._deterministic_evaluate_entry(sig, "AMD", df, degraded=True)
+    assert dec.verdict == "DERISK"
+    assert dec.council_rejected is False

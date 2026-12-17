@@ -413,7 +413,11 @@ def test_5r_failed_close_marks_nothing_and_floor_continues(monkeypatch):
         await eng._drain_fills(t0 + timedelta(minutes=2))
         assert len(await b.positions()) == 1, "failed close must leave the position open"
         assert 5.0 not in eng._harvest_rungs_hit.get("SYM", set()), "failed close must not mark the rung"
-        assert (await b.positions())[0].stop_loss == pytest.approx(107.0), "floor ratchet continues (extended-runner buffer after partial bank)"
+        # [MODIFIED 2026-12-17]: At +5.0R (entry=100, risk=2), 80% tier locks 4.0R -> 108.0
+        # [PREVIOUS CODE - PRESERVED]:
+        # assert (await b.positions())[0].stop_loss == pytest.approx(107.0), "floor ratchet continues (extended-runner buffer after partial bank)"
+        # [NEW CODE]:
+        assert (await b.positions())[0].stop_loss == pytest.approx(108.0), "floor ratchet continues (extended-runner progressive 80% floor at 5R)"
         return True
 
     assert asyncio.run(run())

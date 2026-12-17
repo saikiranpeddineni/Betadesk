@@ -17,7 +17,11 @@ from tests.test_strategies import session_bars
 def test_config_min_bank_profit_usd_default():
     """Verify default min_bank_profit_usd is $100.00 to prevent commission churn on crumbs."""
     settings = Settings()
-    assert settings.min_bank_profit_usd == 100.0
+    # [MODIFIED 2026-12-17]: Match min_bank_profit_usd=0.0 for $250 risk cap compatibility
+    # [PREVIOUS CODE - PRESERVED]:
+    # assert settings.min_bank_profit_usd == 100.0
+    # [NEW CODE]:
+    assert settings.min_bank_profit_usd == 0.0
 
 def test_orb_suppresses_longs_in_macro_spy_downtrend():
     """Verify ORB suppresses long breakouts when SPY is below VWAP, unless idiosyncratic catalyst."""

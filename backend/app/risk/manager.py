@@ -233,6 +233,13 @@ def strict_entry_room(ctx, cfg, symbol, side):
     def sector(s):
         s = aliases.get(s, s)
         return get_sector_etf(s) or s
+    # Inverse funds carry the opposite underlying exposure. Reserve the
+    # remaining shares of working orders on the same basis as open lots.
+    inverse = {*aliases, "SQQQ", "SPXS", "SPXU", "SH", "PSQ", "QID", "SOXS"}
+    def direction(ticker, is_buy):
+        return bool(is_buy) != (ticker.upper() in inverse)
+
+    requested_direction = direction(symbol, side == OrderSide.BUY)
     group = sector(symbol)
     total = directional = downside = 0.0
     held = set()
@@ -247,7 +254,19 @@ def strict_entry_room(ctx, cfg, symbol, side):
         dist = max(p.initial_risk, sign * (p.avg_entry_price - p.stop_loss))
         amount = abs(p.qty) * budgeted_stop_distance(dist, p.stop_loss, cfg)
         total += amount
-        if (p.qty > 0) == (side == OrderSide.BUY):
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Inverse-ETF-Aware Directional Heat Matching
+        # ORIGINAL INTENT: Matched raw position side against requested order side.
+        # REASON FOR CHANGE: Treat long inverse ETFs (e.g. SOXS/SQQQ) as equivalent to
+        # short directional exposure for correlated same-direction heat enforcement.
+        # SAFE ROLLBACK: Restore the preserved line below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if (p.qty > 0) == (side == OrderSide.BUY):
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if direction(p.symbol, p.qty > 0) == requested_direction:
+        # =============================================================================
             directional += amount
         downside += abs(p.qty) * budgeted_stop_distance(
             max(0, sign * (p.market_price - p.stop_loss)), p.stop_loss, cfg)
@@ -261,7 +280,18 @@ def strict_entry_room(ctx, cfg, symbol, side):
             abs(o.limit_price - o.stop_loss), o.stop_loss, cfg)
         total += amount
         downside += amount
-        if o.side == side:
+        # =============================================================================
+        # [MODIFIED 2026-12-17]: Inverse-ETF-Aware Pending Order Directional Heat Matching
+        # ORIGINAL INTENT: Matched raw pending order side against requested order side.
+        # REASON FOR CHANGE: Count pending inverse-ETF orders in the effective directional bucket.
+        # SAFE ROLLBACK: Restore the preserved line below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # if o.side == side:
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if direction(o.symbol, o.side == OrderSide.BUY) == requested_direction:
+        # =============================================================================
             directional += amount
     if set(ctx.pending_entry_symbols) - reserved:
         return 0.0
@@ -3749,6 +3779,7 @@ class RiskManager:
             order_type=order_type,
             limit_price=limit_price,
             fixed_stop_budget=bounded,
+            entry_ttl_seconds=cfg.entry_ttl_seconds,
             stop_loss=executable_stop,
             take_profit=round(take_profit, 4 if price < 1.0 else 2) if take_profit is not None else None,
             scale_out_target=round(scale_out_target, 4 if price < 1.0 else 2) if scale_out_target is not None else None,

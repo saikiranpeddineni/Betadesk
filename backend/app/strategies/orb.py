@@ -89,7 +89,20 @@ class OpeningRangeBreakout(Strategy):
         "max_ext_vwap_atr": 2.5,               # fix-branch quality filter: anti-chase extension cap (master was 10.0)
         "max_ext_vwap_atr_long": 2.5,          # fix-branch quality filter: anti-chase extension cap (master was 10.0)
         "min_vol_z": 1.0,                      # fix-branch quality filter: institutional participation (master was 0.0)
-        "vwap_fade_atr_mult": 0.5,             # fix-branch fade ATR buffer (master param name; preset may set 0.85)
+        # =====================================================================
+        # [MODIFIED 2026-12-18]: Widen ORB 1m VWAP Fade ATR Buffer to 0.85 (Option 1: G_C_PLUS_SYM_10AM)
+        # ORIGINAL INTENT: Defaulted vwap_fade_atr_mult to 0.5 with a note that presets may set 0.85.
+        # REASON FOR CHANGE: Empirical DB audit (112 trades, 0% WR, -$12,112.46) and 24-run ablations
+        # show 0.5 ATR triggers premature noise stop-outs on 1m bars whereas 0.85 preserves winners
+        # across Oct (Run 4) and Dec chop without losing downside protection.
+        # SAFE ROLLBACK: Restore 0.5 commented below.
+        # ---------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "vwap_fade_atr_mult": 0.5,             # fix-branch fade ATR buffer (master param name; preset may set 0.85)
+        # ---------------------------------------------------------------------
+        # [NEW CODE]:
+        "vwap_fade_atr_mult": 0.85,            # Calibrated 0.85 ATR VWAP fade buffer (Option 1: G_C_PLUS_SYM_10AM)
+        # =====================================================================
         "max_dist_orb_atr": 0.0,               # 0 = disabled (allows boundary expansions)
         "max_dist_orb_atr_short": 0.0,         # 0 = unrestricted short breakdowns (>1.5 ATR edge)
         "max_stretch_atr": 3.5,                # fix-branch quality filter: stretch cap (master was 10.0)
@@ -1432,8 +1445,37 @@ class OpeningRangeBreakout(Strategy):
             # Acceptance = prior RTH close already above the OR high.
             # Read it from the RTH frame, not today_df: premarket bars in
             # today_df can contaminate the "previous close" anchor.
+            # =============================================================================
+            # [MODIFIED 2026-12-18]: Symmetric Pre-10:00 ET Confirmation on ORB Longs (Option 1: G_C_PLUS_SYM_10AM)
+            # ORIGINAL INTENT: default_params['early_confirmation_until'] = "10:00" documented
+            # "both sides pre-10:00 (09:30 bucket toxic)", yet was enforced only in _check_short (L1833-1838).
+            # When long_confirmation=False, 09:45-09:59 LONG breakouts entered unconfirmed and bled
+            # (-$1,013.78, 0/8 wins in dec7_11), whereas long_confirmation=True starved ORB longs all day.
+            # REASON FOR CHANGE: Enforce early_confirmation_until symmetrically on LONG breakouts so
+            # pre-10:00 chases require prior RTH bar acceptance above OR high or institutional volume (vol_z >= _inst),
+            # while post-10:00 longs rely on dynamic long_base_size_multiplier sizing unless long_confirmation=True.
+            # SAFE ROLLBACK: Restore the preserved unguarded _check_long confirmation block below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # _prev_rth_close = float(rth_df["close"].iloc[-2]) if len(rth_df) >= 2 else close
+            # _long_accepted = _prev_rth_close > or_high
+            # if self.params.get("long_confirmation", False):
+            #     _inst = float(self.params.get("institutional_vol_z", 2.0) or 2.0)
+            #     _accepted = _long_accepted  # retest-hold above range
+            #     if not _accepted and vol_z < _inst:
+            #         return None  # first-break chase: wait for acceptance
+            #     _rs = self._finite(getattr(ctx, "rs_score", None))
+            #     if _rs is not None and float(_rs) < float(self.params.get("long_min_rs_score", 0.45) or 0.0) and vol_z < _inst:
+            #         return None  # weak vs SPY: not a leader, wait
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             _prev_rth_close = float(rth_df["close"].iloc[-2]) if len(rth_df) >= 2 else close
             _long_accepted = _prev_rth_close > or_high
+            _early_until = self.params.get("early_confirmation_until")
+            if _early_until and now_time < time.fromisoformat(str(_early_until)):
+                _inst = float(self.params.get("institutional_vol_z", 2.0) or 2.0)
+                if not _long_accepted and vol_z < _inst:
+                    return None  # 09:30 bucket: wait for acceptance above range
             if self.params.get("long_confirmation", False):
                 _inst = float(self.params.get("institutional_vol_z", 2.0) or 2.0)
                 _accepted = _long_accepted  # retest-hold above range
@@ -1442,6 +1484,7 @@ class OpeningRangeBreakout(Strategy):
                 _rs = self._finite(getattr(ctx, "rs_score", None))
                 if _rs is not None and float(_rs) < float(self.params.get("long_min_rs_score", 0.45) or 0.0) and vol_z < _inst:
                     return None  # weak vs SPY: not a leader, wait
+            # =============================================================================
             bar_high = float(last["high"])
             bar_low = float(last["low"])
             bar_range = bar_high - bar_low
@@ -1836,10 +1879,24 @@ class OpeningRangeBreakout(Strategy):
                 _prev_close = float(rth_df["close"].iloc[-2]) if len(rth_df) >= 2 else close
                 if _prev_close >= or_low and vol_z < _inst:
                     return None  # 09:30 bucket: wait for acceptance below range
-            leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ",
-                                   "NVD", "SQQQ", "SOXS", "TLRY", "MSTZ", "SNDQ", "PLTD", "SPXU", "UVXY"}
-            if symbol.upper() in leveraged_bull_etfs:
-                return None  # never short leveraged bull ETFs on an ORB breakdown
+            # =============================================================================
+            # [MODIFIED 2026-12-17]: Comment Out Contradictory Active Leveraged ETF Short Block
+            # ORIGINAL INTENT: Hardcoded a set of leveraged/inverse ETFs to skip ORB shorts.
+            # REASON FOR CHANGE: Lines 1864-1878 already document decommissioning this block
+            # (forfeited +$2,175.24 on TQQQ), and RiskManager enforces NON_SHORTABLE_SYMBOLS
+            # systematically. Leaving lines 1839-1842 active silently blocked valid ORB shorts.
+            # SAFE ROLLBACK: Uncomment the 4 preserved lines below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # leveraged_bull_etfs = {"TQQQ", "UPRO", "SOXL", "SPXL", "FAS", "TECL", "NVDL", "LABU", "BULZ",
+            #                        "NVD", "SQQQ", "SOXS", "TLRY", "MSTZ", "SNDQ", "PLTD", "SPXU", "UVXY"}
+            # if symbol.upper() in leveraged_bull_etfs:
+            #     return None  # never short leveraged bull ETFs on an ORB breakdown
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            # Systematic risk controls (RiskManager NON_SHORTABLE_SYMBOLS, dollar caps, stops)
+            # govern short eligibility; see decommissioning note below (lines 1864-1878).
+            # =============================================================================
             bar_high = float(last["high"])
             bar_low = float(last["low"])
             bar_range = bar_high - bar_low
