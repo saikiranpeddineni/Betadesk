@@ -86,6 +86,21 @@ class BearMomentum(Strategy):
         "afternoon_derisk_floor_time": "15:30",
         "derisk_floor": 0.30,
         # =============================================================================
+        # [MODIFIED 2026-12-18]: Opt-in counter-SPY, above-open & 10:00-10:30 ET reversal guards
+        # ORIGINAL INTENT: BearMomentum had no preset switches for counter-SPY, green-stock,
+        # or 10:00-10:30 ET AM reversal windows.
+        # REASON FOR CHANGE: Add skip_10am_reversal=False alongside prior 2026-12-18 opt-in flags.
+        # SAFE ROLLBACK: Leave defaults False/None; prior lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "block_counter_spy_vwap": False,
+        # "block_short_above_open_pct": None,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "block_counter_spy_vwap": False,
+        "block_short_above_open_pct": None,
+        "skip_10am_reversal": False,
+        # =============================================================================
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -436,6 +451,22 @@ class BearMomentum(Strategy):
         cutoff_t = time.fromisoformat(p["entry_cutoff_time"])
         if now_time > cutoff_t:
             return None
+        # =============================================================================
+        # [MODIFIED 2026-12-18]: Opt-in 10:00-10:30 ET Opening Reversal Skip Guard
+        # ORIGINAL INTENT: BearMomentum allowed short entries during the 10:00-10:30 ET
+        # macro/reversal whipsaw window without any window exclusion.
+        # REASON FOR CHANGE: 4-cohort audit showed 10:00-10:30 ET bear_momentum shorts lost
+        # heavily across Run 3, Run 1, and Dec 18 with zero trades in Run 4.
+        # SAFE ROLLBACK: Leave skip_10am_reversal=False (default).
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # (no 10:00-10:30 ET skip guard in bear_momentum)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if (p.get("skip_10am_reversal") is True
+                and time(10, 0) <= now_time < time(10, 30)):
+            return None
+        # =============================================================================
         # Emission dedup: continuation_short re-fires every bar in a
         # downtrend and rejection does not consume the day gate; same
         # symbol within 5m is the same setup (pipeline/Gemini load).
@@ -645,10 +676,42 @@ class BearMomentum(Strategy):
             # [NEW CODE]:
             rs = getattr(ctx, "rs_score", None)
             is_idiosyncratic_weakness = (rs is not None and rs <= 0.35)
+            # =============================================================================
+            # [MODIFIED 2026-12-18]: Opt-in Counter-SPY VWAP & Above-RTH-Open Short Guards
+            # ORIGINAL INTENT: SPY-bull only derisked 0.50x when SPY was TREND_UP; stocks up
+            # strongly above RTH open (CRWV +5.3%, ANET +1.9% on 2026-12-18) still shorted on
+            # intraday VWAP pullbacks while SPY held above VWAP in SIDEWAYS_CHOP.
+            # REASON FOR CHANGE: When enabled via preset params, block shorts fighting SPY > VWAP
+            # or green stocks above RTH open unless confirmed idiosyncratic weakness (rs <= 0.35).
+            # SAFE ROLLBACK: Leave block_counter_spy_vwap=False / block_short_above_open_pct=None.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # spy_factor = 0.50 if (spy_bullish and not is_idiosyncratic_weakness) else 1.0
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if (p.get("block_counter_spy_vwap") is True
+                    and getattr(ctx, "spy_vwap_bias", None) == "above"
+                    and not is_idiosyncratic_weakness):
+                return None
+            _max_above_open_pct = p.get("block_short_above_open_pct")
+            if _max_above_open_pct is not None and not is_idiosyncratic_weakness:
+                try:
+                    _pct_lim = float(_max_above_open_pct)
+                except (TypeError, ValueError):
+                    _pct_lim = None
+                if _pct_lim is not None and math.isfinite(_pct_lim):
+                    _idx_et = df.index.tz_convert(ET) if getattr(df.index, "tz", None) is not None else df.index.tz_localize("UTC").tz_convert(ET)
+                    _today_d = _idx_et[-1].date()
+                    _rth = df[(_idx_et.date == _today_d) & (_idx_et.time >= time(9, 30))]
+                    if not _rth.empty:
+                        _rth_open = float(_rth.iloc[0]["open"])
+                        if math.isfinite(_rth_open) and _rth_open > 0 and close > _rth_open * (1.0 + _pct_lim / 100.0):
+                            return None
             # SPY-bull is a derisk, not a veto (2026-12-11, no-halt
             # policy): counter-trend shorts participate at half size;
             # confirmed idiosyncratic weakness (rs <= 0.35) keeps full size.
             spy_factor = 0.50 if (spy_bullish and not is_idiosyncratic_weakness) else 1.0
+            # =============================================================================
             # =============================================================================
 
             # Floored risk: risk manager widens stops to >=0.45% of price;

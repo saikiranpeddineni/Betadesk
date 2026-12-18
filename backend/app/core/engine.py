@@ -3263,12 +3263,38 @@ class TradingEngine:
         valid_entries = []
         for sig in entries:
             if regime_engine.is_strategy_quarantined(sig.strategy, macro_regime):
+                # =============================================================================
+                # [MODIFIED 2026-12-18]: Honor Opt-in enforce_regime_quarantine Flag
+                # ORIGINAL INTENT: Always converted regime quarantines to 0.50x derisk (no-halt).
+                # REASON FOR CHANGE: On 2026-12-18, momentum was quarantined in HIGH_VOLATILITY
+                # yet still traded at 0.50x (losing -$529.16 on 4/4 shorts while SPY > VWAP).
+                # Using `is True` preserves legacy/mock behavior when disabled.
+                # SAFE ROLLBACK: Restore unconditional 0.50x derisk below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # # No-halt: regime-unfit strategy derisks, never quarantined.
+                # sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, 0.50)
+                # applog.info(
+                #     "engine",
+                #     f"{symbol}: derisking {sig.strategy} entry 0.50x -- regime-unfit in {macro_regime} (no quarantine)"
+                # )
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                if getattr(getattr(getattr(self, "risk", None), "config", None), "enforce_regime_quarantine", False) is True:
+                    if getattr(self, "risk", None) is not None and hasattr(self.risk, "participation"):
+                        self.risk.participation.note_gate_rejection(sig.strategy, f"regime: quarantined in {macro_regime}")
+                    applog.info(
+                        "engine",
+                        f"{symbol}: gating {sig.strategy} entry -- quarantined in {macro_regime} (enforce_regime_quarantine=True)"
+                    )
+                    continue
                 # No-halt: regime-unfit strategy derisks, never quarantined.
                 sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, 0.50)
                 applog.info(
                     "engine",
                     f"{symbol}: derisking {sig.strategy} entry 0.50x -- regime-unfit in {macro_regime} (no quarantine)"
                 )
+                # =============================================================================
             # Symbol vs. Tape Concordance Gate:
             if macro_regime == "BEAR_TREND" and sig.action == SignalAction.ENTER_LONG and sig.strategy in ("orb", "gap_and_go", "momentum"):
                 rvol = getattr(sctx, "mover_rvol", 1.0) or 1.0

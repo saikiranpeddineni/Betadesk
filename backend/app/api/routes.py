@@ -564,7 +564,9 @@ async def get_gemini_settings(request: Request) -> dict:
     engine = _engine(request)
     council = getattr(engine, "gemini_council", None)
     if council is None:
-        return {"enabled": False, "model": engine.settings.gemini_model or "gemini-3.5-flash", "has_key": False, "mode": "disabled"}
+        # [MODIFIED 2026-12-18]: Fallback model aligned to gemini-3-flash-preview (was gemini-3.5-flash)
+        # return {"enabled": False, "model": engine.settings.gemini_model or "gemini-3.5-flash", "has_key": False, "mode": "disabled"}
+        return {"enabled": False, "model": engine.settings.gemini_model or "gemini-3-flash-preview", "has_key": False, "mode": "disabled"}
     return {
         "enabled": council.enabled,
         "model": council.model,

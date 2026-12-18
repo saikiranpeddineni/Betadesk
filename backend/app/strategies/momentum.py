@@ -36,6 +36,21 @@ class MomentumCross(Strategy):
         "entry_cutoff_time": "15:58",
         "short_rsi_floor": 30.0,         # no climax shorts below this RSI
         "derisk_floor": 0.30,            # dynamic_size_multiplier floor (never a veto)
+        # =============================================================================
+        # [MODIFIED 2026-12-18]: Opt-in counter-SPY VWAP (long & short) & above-RTH-open guards
+        # ORIGINAL INTENT: MomentumCross had only soft spy_adverse_long/short 0.50x derisking.
+        # REASON FOR CHANGE: Add block_counter_spy_vwap_long=False alongside existing short flags.
+        # SAFE ROLLBACK: Leave defaults False/None; prior lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "block_counter_spy_vwap": False,
+        # "block_short_above_open_pct": None,
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        "block_counter_spy_vwap": False,
+        "block_counter_spy_vwap_long": False,
+        "block_short_above_open_pct": None,
+        # =============================================================================
     }
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -519,6 +534,25 @@ class MomentumCross(Strategy):
             and float(last["macd_hist"]) > float(prev["macd_hist"])
             and p["rsi_min"] <= rsi <= eff_rsi_max
         ):
+            # =============================================================================
+            # [MODIFIED 2026-12-18]: Opt-in Counter-SPY VWAP Long Guard
+            # ORIGINAL INTENT: spy_adverse_long only derisked 0.50x when SPY was TREND_DOWN.
+            # REASON FOR CHANGE: 4-cohort audit showed momentum longs with SPY < VWAP lost
+            # across Run 4, Run 3, and Run 1 with zero drag on Dec 18; idiosyncratic leaders
+            # (rs_score >= 0.65) bypass the guard.
+            # SAFE ROLLBACK: Leave block_counter_spy_vwap_long=False (default).
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # (no hard counter-SPY VWAP guard on long entries; only 0.50x spy_adverse_long derisk)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            _rs_l = getattr(ctx, "rs_score", None)
+            _idio_strong_l = (_rs_l is not None and _rs_l >= 0.65)
+            if (p.get("block_counter_spy_vwap_long") is True
+                    and getattr(ctx, "spy_vwap_bias", None) == "below"
+                    and not _idio_strong_l):
+                return None
+            # =============================================================================
             # Structural-downtrend / VWAP-stretch / adverse-SPY are derisks
             # with a floor, not vetoes: the setup still participates.
             size_mult = _size_mult(
@@ -564,6 +598,37 @@ class MomentumCross(Strategy):
             and float(last["macd_hist"]) < float(prev["macd_hist"])
             and _short_rsi_floor <= rsi <= (100.0 - p["rsi_min"])
         ):
+            # =============================================================================
+            # [MODIFIED 2026-12-18]: Opt-in Counter-SPY VWAP & Above-RTH-Open Short Guards
+            # ORIGINAL INTENT: momentum.py short_trigger checked only 1m bar open (close <= last["open"]),
+            # and spy_adverse_short only derisked 0.50x (AMD -$192.78, SKHY -$163.03, MU -$155.07, GLD -$18.28
+            # all lost shorting while SPY > VWAP on 2026-12-18).
+            # REASON FOR CHANGE: When enabled in preset params, skip momentum shorts against SPY > VWAP
+            # or green stocks above RTH open unless confirmed idiosyncratic weakness (rs <= 0.35).
+            # SAFE ROLLBACK: Leave block_counter_spy_vwap=False / block_short_above_open_pct=None.
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            _rs_s = getattr(ctx, "rs_score", None)
+            _idio_weak_s = (_rs_s is not None and _rs_s <= 0.35)
+            if (p.get("block_counter_spy_vwap") is True
+                    and getattr(ctx, "spy_vwap_bias", None) == "above"
+                    and not _idio_weak_s):
+                return None
+            _max_above_open_s = p.get("block_short_above_open_pct")
+            if _max_above_open_s is not None and not _idio_weak_s:
+                try:
+                    _pct_lim_s = float(_max_above_open_s)
+                except (TypeError, ValueError):
+                    _pct_lim_s = None
+                if _pct_lim_s is not None and math.isfinite(_pct_lim_s):
+                    _idx_et_s = df.index.tz_convert(ZoneInfo("America/New_York")) if getattr(df.index, "tz", None) is not None else df.index.tz_localize("UTC").tz_convert(ZoneInfo("America/New_York"))
+                    _today_d_s = _idx_et_s[-1].date()
+                    _rth_s = df[(_idx_et_s.date == _today_d_s) & (_idx_et_s.time >= time(9, 30))]
+                    if not _rth_s.empty:
+                        _rth_open_s = float(_rth_s.iloc[0]["open"])
+                        if math.isfinite(_rth_open_s) and _rth_open_s > 0 and close > _rth_open_s * (1.0 + _pct_lim_s / 100.0):
+                            return None
+            # =============================================================================
         # =============================================================================
             _rsi_factor = (1.0 if rsi >= 35.0 else
                            0.5 + 0.5 * max(0.0, (rsi - _short_rsi_floor)

@@ -182,19 +182,54 @@ class GeminiAgentCouncil:
         # ]
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+        # =============================================================================
+        # [MODIFIED 2026-12-18]: Replace Dead gemini-3.5-flash With Verified Fast Waterfall
+        # ORIGINAL INTENT: Used gemini-3.5-flash -> gemini-3.1-flash-lite -> gemini-3-flash-preview.
+        # REASON FOR CHANGE: Live Friday 2026-12-18 audit showed gemini-3.5-flash had 0 successes
+        # (18 timeouts, 5x 429, 1x 503), stalling ticks 8s and starving fallbacks. Live probes
+        # confirmed gemini-3-flash-preview (0.80s), gemini-3.1-flash-lite (0.96s, 214 live OKs),
+        # and gemini-3.5-flash-lite (0.63s) all return 200 OK sub-second.
+        # SAFE ROLLBACK: Restore previous self.model and self._fallback_models below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+        # self.timeout_sec = timeout_sec
+        # self.enabled = enabled
+        # self._client: httpx.AsyncClient | None = None
+        # # Ordered waterfall of models to try when the primary returns 503/429.
+        # # Only models confirmed 200 OK on this API key tier are listed.
+        # self._fallback_models: list[str] = [
+        #     "gemini-3.1-flash-lite",
+        #     "gemini-3-flash-preview",
+        # ]
+        # # In-memory circuit breaker: model -> cooldown expiration timestamp (time.time())
+        # self._model_cooldown: dict[str, float] = {}
+        # self._last_circuit_log_ts: float = 0.0
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview")
         self.timeout_sec = timeout_sec
         self.enabled = enabled
         self._client: httpx.AsyncClient | None = None
-        # Ordered waterfall of models to try when the primary returns 503/429.
-        # Only models confirmed 200 OK on this API key tier are listed.
+        # Ordered waterfall of models confirmed 200 OK (<1.1s) on this API key tier.
+        # [MODIFIED 2026-12-18]: 2-model waterfall (3/3 OK in stability probe; 4.0s slice each on 8.0s budget).
+        # gemini-3.5-flash-lite scored 0/3 (2x ReadTimeout, 1x 503) so removed from active waterfall:
+        # self._fallback_models: list[str] = [
+        #     "gemini-3.1-flash-lite",
+        #     "gemini-3.5-flash-lite",
+        # ]
         self._fallback_models: list[str] = [
             "gemini-3.1-flash-lite",
-            "gemini-3-flash-preview",
         ]
         # In-memory circuit breaker: model -> cooldown expiration timestamp (time.time())
         self._model_cooldown: dict[str, float] = {}
+        self._model_timeout_strikes: dict[str, int] = {}
         self._last_circuit_log_ts: float = 0.0
+        # Tracks recent explicit LIVE-LLM rejections (symbol, strategy, side) -> wall-clock ts.
+        # Used ONLY in degraded=True outage fallback so a timeout cannot override a fresh LLM veto
+        # (e.g. Friday 2026-12-18 IREN orb rejected at 09:47 ET then entered on fallback at 09:50 ET).
+        self._recent_llm_rejections: dict[tuple[str, str, str], float] = {}
+        # =============================================================================
         # Bounded concurrency: at most 2 in-flight Gemini calls; extra
         # evaluations degrade to the deterministic council instead of
         # queueing behind network latency. Created per event loop.
@@ -299,47 +334,95 @@ class GeminiAgentCouncil:
         last_exc: Exception | None = None
 
         for i, model in enumerate(available_models):
-            # Total cascade deadline: 3 models x per-request timeout blew
-            # the engine budget (8s x3 vs 8.5s), so slow primaries always
-            # ended in engine cancel + degraded derisk instead of a
-            # bounded fallback answer.
+            # =============================================================================
+            # [MODIFIED 2026-12-18]: Slice Cascade Deadline Across Models + Escalating Cooldown
+            # ORIGINAL INTENT: Passed full `_remaining` (e.g. 8.0s) to model #0.
+            # REASON FOR CHANGE: When model #0 hung for 8s, `_remaining` hit ~0.001s before
+            # model #1 ran, triggering "Gemini cascade deadline exhausted" (21x on 2026-12-18)
+            # without ever calling healthy fallbacks. Splitting budget across remaining models
+            # guarantees every fallback model gets a fair attempt inside self.timeout_sec,
+            # while escalating cooldown (60s->120s->240s->480s->900s) avoids polling dead endpoints.
+            # SAFE ROLLBACK: Restore previous single-timeout loop body below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # _remaining = (deadline - time.time()) if deadline else float(self.timeout_sec)
+            # if _remaining <= 0.25:
+            #     applog.info("gemini_agent",
+            #                 f"[{label}] Gemini cascade deadline exhausted -- deterministic council")
+            #     return None
+            # url = GEMINI_API_URL.format(model=model)
+            # try:
+            #     resp = await client.post(
+            #         url, json=payload, headers={"x-goog-api-key": self.api_key},
+            #         timeout=_remaining)
+            # except asyncio.CancelledError:
+            #     self._model_cooldown[model] = max(
+            #         self._model_cooldown.get(model, 0.0), time.time() + 60.0)
+            #     raise
+            # except (TimeoutError, httpx.TimeoutException, httpx.ReadTimeout) as exc:
+            #     last_exc = exc
+            #     self._model_cooldown[model] = time.time() + 60.0
+            #     ...
+            # except Exception as exc:  # noqa: BLE001
+            #     last_exc = exc
+            #     self._model_cooldown[model] = time.time() + 60.0
+            #     ...
+            # if resp.status_code == 200:
+            #     self._model_cooldown.pop(model, None)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             _remaining = (deadline - time.time()) if deadline else float(self.timeout_sec)
             if _remaining <= 0.25:
                 applog.info("gemini_agent",
                             f"[{label}] Gemini cascade deadline exhausted -- deterministic council")
                 return None
+            _models_left = len(available_models) - i
+            # Preserve exact remaining timeout for single-model or tiny unit-test budgets (<1.5s).
+            if _models_left > 1 and _remaining > 1.5:
+                _attempt_timeout = min(_remaining, max(1.5, _remaining / _models_left))
+            else:
+                _attempt_timeout = _remaining
             url = GEMINI_API_URL.format(model=model)
             try:
                 # API key in a header, not the query string: URLs end up
                 # in exception messages and proxy logs, headers do not.
                 resp = await client.post(
                     url, json=payload, headers={"x-goog-api-key": self.api_key},
-                    timeout=_remaining)
+                    timeout=_attempt_timeout)
             except asyncio.CancelledError:
                 # A cancelled call (engine timeout/shutdown) must still
                 # cool the model down, else the next signal retries a
                 # hanging endpoint at full latency. CancelledError is a
                 # BaseException: the generic handler below never saw it.
+                _strikes = self._model_timeout_strikes.get(model, 0) + 1
+                self._model_timeout_strikes[model] = _strikes
+                _cd = min(900.0, 60.0 * (2 ** min(_strikes - 1, 4)))
                 self._model_cooldown[model] = max(
-                    self._model_cooldown.get(model, 0.0), time.time() + 60.0)
+                    self._model_cooldown.get(model, 0.0), time.time() + _cd)
                 raise
             except (TimeoutError, httpx.TimeoutException, httpx.ReadTimeout) as exc:
                 last_exc = exc
-                self._model_cooldown[model] = time.time() + 60.0
+                _strikes = self._model_timeout_strikes.get(model, 0) + 1
+                self._model_timeout_strikes[model] = _strikes
+                _cd = min(900.0, 60.0 * (2 ** min(_strikes - 1, 4)))
+                self._model_cooldown[model] = time.time() + _cd
                 applog.info(
                     "gemini_agent",
-                    f"[{label}] {model} latency exceeded {self.timeout_sec:.0f}s "
-                    "(cooling down 60s)"
+                    f"[{label}] {model} latency exceeded {_attempt_timeout:.1f}s "
+                    f"(strike {_strikes}, cooling down {_cd:.0f}s)"
                     + (f" -- cascading to {available_models[i + 1]}"
                        if i + 1 < len(available_models)
                        else " -- engaging deterministic quant council"))
                 continue
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
-                self._model_cooldown[model] = time.time() + 60.0
+                _strikes = self._model_timeout_strikes.get(model, 0) + 1
+                self._model_timeout_strikes[model] = _strikes
+                _cd = min(900.0, 60.0 * (2 ** min(_strikes - 1, 4)))
+                self._model_cooldown[model] = time.time() + _cd
                 applog.info(
                     "gemini_agent",
-                    f"[{label}] {model} error ({type(exc).__name__})"
+                    f"[{label}] {model} error ({type(exc).__name__}, strike {_strikes}, cd {_cd:.0f}s)"
                     + (f" -- cascading to {available_models[i + 1]}"
                        if i + 1 < len(available_models)
                        else " -- engaging deterministic quant council"))
@@ -347,9 +430,11 @@ class GeminiAgentCouncil:
 
             if resp.status_code == 200:
                 self._model_cooldown.pop(model, None)
+                self._model_timeout_strikes.pop(model, None)
                 if i > 0 or model != self.model:
                     applog.info("gemini_agent", f"[{label}] {model} succeeded after failover")
                 return resp
+            # =============================================================================
 
             cooldown = self._STATUS_COOLDOWN.get(resp.status_code, 60.0)
             self._model_cooldown[model] = time.time() + cooldown
@@ -541,11 +626,35 @@ class GeminiAgentCouncil:
             #     mult = DERISK_FLOOR
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
+            # =============================================================================
+            # [MODIFIED 2026-12-18]: Record Live-LLM Rejection for Degraded Outage Guard
+            # ORIGINAL INTENT: Did not retain live LLM rejections; outages could immediately
+            # override a live LLM veto (Friday IREN orb rejected 09:47, entered 09:50 -$181.92).
+            # REASON FOR CHANGE: Cache explicit LLM REJECTED verdicts (symbol, strategy, side)
+            # for 15 minutes so ONLY degraded=True fallbacks refuse to override fresh vetoes.
+            # Healthy live-LLM re-evaluations clear the cache on approval and are never blocked.
+            # SAFE ROLLBACK: Remove cache update lines below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # llm_rejected = False
+            # if verdict == "REJECTED":
+            #     verdict = "DERISK"  # council veto = floored derisk unless allow_gemini_hard_reject=True
+            #     mult = DERISK_FLOOR
+            #     llm_rejected = True
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
             llm_rejected = False
+            _rej_key = (
+                sym_upper,
+                str(getattr(signal, "strategy", "") or "").lower(),
+                "LONG" if signal.action == SignalAction.ENTER_LONG else "SHORT",
+            )
             if verdict == "REJECTED":
                 verdict = "DERISK"  # council veto = floored derisk unless allow_gemini_hard_reject=True
                 mult = DERISK_FLOOR
                 llm_rejected = True
+                self._recent_llm_rejections[_rej_key] = time.time()
+            # =============================================================================
             # =============================================================================
             elif verdict == "DERISK":
                 mult = 0.5 if mult is None else max(DERISK_FLOOR, min(0.5, mult))
@@ -556,6 +665,8 @@ class GeminiAgentCouncil:
                     reason = f"[downgraded: inconsistent approval] {reason}"
                 else:
                     mult = min(1.0, mult)
+            if not llm_rejected:
+                self._recent_llm_rejections.pop(_rej_key, None)
 
             # =============================================================================
             # [MODIFIED 2026-11-06]: Hard Quantitative Invariant Guardrail for LLM Approvals
@@ -832,10 +943,51 @@ class GeminiAgentCouncil:
         degraded_label: str = "Gemini unavailable",
     ) -> GeminiDecision:
         """Trap rules + quality gate; degraded mode sizes down or fails closed."""
+        # =============================================================================
+        # [MODIFIED 2026-12-18]: Block Degraded Fallback From Overriding Recent Live LLM Rejections
+        # ORIGINAL INTENT: Outage fallback (_deterministic_evaluate_entry degraded=True) checked
+        # only deterministic traps, allowing IREN orb (rejected by Gemini 3m earlier) to enter.
+        # REASON FOR CHANGE: During Gemini timeout/429/circuit-breaker outages, honor any explicit
+        # live-LLM rejection on the same (symbol, strategy, side) within the last 15 minutes (900s).
+        # Live healthy LLM evaluations remain unblocked (preserving Nov 19 bar-by-bar re-entry).
+        # SAFE ROLLBACK: Remove the recent-rejection check below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # dec = self._deterministic_entry_rules(
+        #     signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
+        # )
+        # prefix = f"[{degraded_label} fallback] " if degraded else ""
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        prefix = f"[{degraded_label} fallback] " if degraded else ""
+        if degraded:
+            _side_k = "LONG" if signal.action == SignalAction.ENTER_LONG else "SHORT"
+            _rej_key = (
+                str(symbol or "").upper(),
+                str(getattr(signal, "strategy", "") or "").lower(),
+                _side_k,
+            )
+            _rej_ts = getattr(self, "_recent_llm_rejections", {}).get(_rej_key)
+            if _rej_ts is not None:
+                _age_s = time.time() - _rej_ts
+                if 0.0 <= _age_s <= 900.0:
+                    return GeminiDecision(
+                        verdict="REJECTED",
+                        confidence=0.90,
+                        trap_risk="HIGH",
+                        reason=(
+                            f"{prefix}Blocked degraded re-entry: live Gemini rejected "
+                            f"{_rej_key[0]} {_rej_key[1]} {_side_k} {_age_s:.0f}s ago"
+                        ),
+                        recommended_size_multiplier=0.0,
+                        key_observation=MECHANICAL_INVALID + ": recent_llm_rejection_in_degraded_mode",
+                        council_rejected=True,
+                    )
+                self._recent_llm_rejections.pop(_rej_key, None)
         dec = self._deterministic_entry_rules(
             signal, symbol, df, account_equity, spy_regime, spy_vwap_bias, prior_ticker_loss
         )
-        prefix = f"[{degraded_label} fallback] " if degraded else ""
+        # =============================================================================
         # =============================================================================
         # [MODIFIED 2026-12-16]: Allow Degraded Gemini Fallback to DERISK Instead of Hard-Reject
         # ORIGINAL INTENT: Set council_rejected=True even during degraded=True (Gemini outage/429).

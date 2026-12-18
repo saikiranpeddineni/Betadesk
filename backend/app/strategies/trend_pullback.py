@@ -143,8 +143,21 @@ class TrendPullback(Strategy):
         "stop_atr_buffer": 0.25,  # ATR buffer beyond pullback swing extreme
         "start_time": "10:15",    # active after morning ORB expansion window
         "end_time": "14:30",
+        # =============================================================================
+        # [MODIFIED 2026-12-18]: Add opt-in block_counter_spy_vwap default param
+        # ORIGINAL INTENT: trend_pullback had no hard counter-SPY VWAP gate default.
+        # REASON FOR CHANGE: Support preset-driven counter-SPY VWAP filtering (default False).
+        # SAFE ROLLBACK: Leave False (default); prior closing lines preserved below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # "entry_cutoff_time": "14:30",  # preset sets this; must exist in defaults
+        # }
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         "entry_cutoff_time": "14:30",  # preset sets this; must exist in defaults
+        "block_counter_spy_vwap": False,
     }
+    # =============================================================================
     # =============================================================================
 
     def __init__(self, params: dict | None = None, enabled: bool = True) -> None:
@@ -691,6 +704,27 @@ class TrendPullback(Strategy):
                         return None
                 except TypeError:
                     pass
+            # =============================================================================
+            # [MODIFIED 2026-12-18]: Opt-in Counter-SPY VWAP Entry Guard
+            # ORIGINAL INTENT: _direction_mult() only soft-derisked counter-SPY entries via
+            # htf_mult (and levered-macro for ETFs) rather than blocking them.
+            # REASON FOR CHANGE: 4-cohort audit showed counter-SPY trend_pullback entries
+            # lost across Run 3 and Run 1 with zero drag on Run 4 or Dec 18; idiosyncratic
+            # strength/weakness (rs >= 0.65 long / rs <= 0.35 short) bypasses the block.
+            # SAFE ROLLBACK: Leave block_counter_spy_vwap=False (default).
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # (no hard counter-SPY VWAP guard in _emit; only soft htf_mult derisk)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if p.get("block_counter_spy_vwap") is True:
+                _spy_b = getattr(ctx, "spy_vwap_bias", None)
+                _rs_tp = getattr(ctx, "rs_score", None)
+                if is_long and _spy_b == "below" and not (_rs_tp is not None and _rs_tp >= 0.65):
+                    return None
+                if (not is_long) and _spy_b == "above" and not (_rs_tp is not None and _rs_tp <= 0.35):
+                    return None
+            # =============================================================================
             mult, notes = _direction_mult(is_long)
             q_mult, conf_delta, q_notes = _quality(is_long, wick_ratio)
             mult *= q_mult

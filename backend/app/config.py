@@ -296,6 +296,29 @@ class RiskConfig(BaseModel):
     symbol_quarantine_minutes: int = Field(60, ge=0, le=1440)
     strategy_consecutive_loss_limit: int = Field(1000, ge=1, le=10000)
     strategy_cooldown_minutes: int = Field(0, ge=0, le=1440)
+    # =============================================================================
+    # [MODIFIED 2026-12-18]: Opt-in Regime Quarantine & Strategy Streak Cooldown Gates
+    # ORIGINAL INTENT: 2026-12-11 no-halt mode converted regime quarantines to 0.50x derisk
+    # (absorbed by min(appetite, dyn)) and left is_strategy_in_cooldown() uncalled, allowing
+    # momentum shorts in HIGH_VOLATILITY (-$529.16) and bear_momentum WULF at streak 4 (-$65.12).
+    # REASON FOR CHANGE: Provide explicit config switches (default False for legacy tests)
+    # so presets can enforce DynamicMarketRegimeEngine quarantines and strategy cooldowns.
+    # SAFE ROLLBACK: Leave False (default) or remove switches below.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    enforce_regime_quarantine: bool = Field(False, description="When True, block entries for strategies quarantined in the active macro_regime")
+    enforce_strategy_streak_cooldown: bool = Field(False, description="When True, block entries for a strategy during its cooldown window after hitting strategy_consecutive_loss_limit")
+    # =============================================================================
+    # [MODIFIED 2026-12-18]: Opt-in ORB Long Minimum Effective Quality Floor
+    # ORIGINAL INTENT: ORB longs within nominal capacity/probe slots had no eff_quality floor.
+    # REASON FOR CHANGE: Allow preset to filter weak ORB longs (< 0.50) proven unprofitable
+    # across Run 3, Run 1, and Dec 18 while keeping Run 4 untouched (0.0 disables).
+    # SAFE ROLLBACK: Leave 0.0 (default).
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    orb_long_min_eff_quality: float = Field(0.0, ge=0.0, le=2.0, description="Minimum effective quality required for ORB long entries; 0.0 disables")
+    # =============================================================================
+    # =============================================================================
     max_daily_trades: int = Field(1000, ge=1, le=100000)
     midday_liquidity_gate: bool = Field(False)
     midday_min_confidence: float = Field(0.0, ge=0.0, le=1.0)
@@ -835,6 +858,9 @@ class Settings(BaseSettings):
     symbol_quarantine_minutes: int = Field(60, ge=0, le=1440, validation_alias="SYMBOL_QUARANTINE_MINUTES")
     strategy_consecutive_loss_limit: int = Field(1000, validation_alias="STRATEGY_CONSECUTIVE_LOSS_LIMIT")
     strategy_cooldown_minutes: int = Field(0, validation_alias="STRATEGY_COOLDOWN_MINUTES")
+    enforce_regime_quarantine: bool = Field(False, validation_alias="ENFORCE_REGIME_QUARANTINE")
+    enforce_strategy_streak_cooldown: bool = Field(False, validation_alias="ENFORCE_STRATEGY_STREAK_COOLDOWN")
+    orb_long_min_eff_quality: float = Field(0.0, ge=0.0, le=2.0, validation_alias="ORB_LONG_MIN_EFF_QUALITY")
     max_daily_trades: int = Field(1000, validation_alias="MAX_DAILY_TRADES")
     # =============================================================================
     # [MODIFIED 2026-10-14]: Restore 5-Minute Pre-Close Entry Gate in Settings (Audit Finding P0-4, 5.2)
@@ -1169,7 +1195,19 @@ class Settings(BaseSettings):
     ml_confidence_threshold: float = Field(0.48, ge=0.0, le=1.0, validation_alias="ML_CONFIDENCE_THRESHOLD")
     ml_horizon_bars: int = Field(15, ge=1, le=500, validation_alias="ML_HORIZON_BARS")
     gemini_api_key: str = Field("", validation_alias="GEMINI_API_KEY")
-    gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
+    # =============================================================================
+    # [MODIFIED 2026-12-18]: Default gemini_model to Verified Fast gemini-3-flash-preview
+    # ORIGINAL INTENT: Defaulted to gemini-3.5-flash.
+    # REASON FOR CHANGE: Live Friday 2026-12-18 logs showed gemini-3.5-flash succeeded 0 times
+    # (18 timeouts, 5x 429, 1x 503); gemini-3-flash-preview responded in 0.80s-1.10s.
+    # SAFE ROLLBACK: Restore gemini-3.5-flash below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    gemini_model: str = Field("gemini-3-flash-preview", validation_alias="GEMINI_MODEL")
+    # =============================================================================
     enable_ai_agent_gate: bool = Field(True, validation_alias="ENABLE_AI_AGENT_GATE")
     gemini_exit_veto_max: int = Field(5, ge=0, le=50, validation_alias=AliasChoices("GEMINI_EXIT_VETO_MAX", "BOT_GEMINI_EXIT_VETO_MAX"))
     gemini_exit_veto_max_minutes: float = Field(20.0, ge=0.0, le=240.0, validation_alias=AliasChoices("GEMINI_EXIT_VETO_MAX_MINUTES", "BOT_GEMINI_EXIT_VETO_MAX_MINUTES"))
@@ -1410,6 +1448,9 @@ class Settings(BaseSettings):
             max_bar_age_minutes=getattr(self, "max_bar_age_minutes", 10.0),
             symbol_max_daily_loss_dollars=getattr(self, "symbol_max_daily_loss_dollars", 0.0),
             rejection_cooldown_minutes=getattr(self, "rejection_cooldown_minutes", 15.0),
+            enforce_regime_quarantine=bool(getattr(self, "enforce_regime_quarantine", False)),
+            enforce_strategy_streak_cooldown=bool(getattr(self, "enforce_strategy_streak_cooldown", False)),
+            orb_long_min_eff_quality=float(getattr(self, "orb_long_min_eff_quality", 0.0) or 0.0),
             self_improve_enabled=self.self_improve_enabled,
             self_improve_auto_promote_paper=self.self_improve_auto_promote_paper,
             self_improve_auto_promote_live=self.self_improve_auto_promote_live,

@@ -1,14 +1,52 @@
 {
-  "_comment": "Version-controlled preset. ALL 10 strategies enabled. NO-HALT dynamic mode (2026-12-11) + strategy-research upgrades (docs/STRATEGY-RESEARCH.md): loss/drawdown/streak/cooldown/capacity limits and weak setups derisk sizing toward floors, never stop trading. Sync/reset DB settings from this preset.",
+  "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
   "version": "2.0",
-  "updated_at": "2026-12-17T21:10:00+00:00",
+  "updated_at": "2026-12-18T16:45:17.065063+00:00",
   "mode": "paper",
   "risk_config": {
+    "regular_entry_minutes": 90,
+    "ml_hard_floor": 0.0,
+    "enable_gemini_advisory_cut": false,
+    "daily_profit_reserve_pct": 0.0,
+    "strict_account_limits": true,
+    "entry_ttl_seconds": 300,
+    "confirm_momentum_break": false,
+    "confirm_gap_long_break": false,
+    "max_initial_position_usd": 250.0,
+    "max_initial_portfolio_usd": 1800.0,
+    "include_stop_costs_in_budget": false,
+    "defer_runner_partials": true,
+    "keep_trend_partials": true,
+    "hold_orb_short_scratch": false,
+    "confirm_trend_long": false,
+    "avoid_failed_reentry": false,
+    "vwap_long_reclaim": false,
+    "vwap_short_break": false,
+    "rsi2_min_net_reward_risk": 0.0,
     "entry_order_type": "marketable_limit",
     "risk_per_trade_pct": 0.5,
     "max_dollar_risk": 500.0,
+    "min_reward_risk": 1.0,
     "max_position_pct": 20.0,
     "max_open_positions": 12,
+    "max_portfolio_heat_pct": 3.0,
+    "max_same_direction_heat_pct": 3.0,
+    "risk_appetite_floor": 0.3,
+    "soft_capacity_min_confidence": 0.65,
+    "max_spread_pct": 1.0,
+    "max_spread_atr_mult": 0.75,
+    "economics_slippage_bps": 5.0,
+    "economics_commission_per_share": 0.0035,
+    "min_stop_cost_multiple": 6.0,
+    "min_economic_risk_pct": 0.1,
+    "economic_quality_bar": 0.6,
+    "max_bar_age_minutes": 10.0,
+    "symbol_max_daily_loss_dollars": 600.0,
+    "rejection_cooldown_minutes": 15.0,
+    "data_feed": "iex",
+    "iex_volume_fraction": 0.5,
+    "bot_time_stop_min": 30.0,
+    "bot_proof_r": 0.5,
     "max_correlated_sector_positions": 6,
     "enable_strategy_risk_multipliers": false,
     "strategy_risk_multipliers": {
@@ -52,9 +90,15 @@
     "daily_profit_target_pct": 2.0,
     "ml_confidence_threshold": 0.5,
     "enable_ai_agent_gate": true,
+    "gemini_exit_veto_max": 5,
+    "gemini_exit_veto_max_minutes": 20.0,
     "enable_ai_size_multiplier": true,
+    "allow_gemini_hard_reject": true,
+    "enable_conviction_sizing": false,
     "allow_short_trades": true,
     "bot_incubation_minutes": 15.0,
+    "enable_native_bracket_targets": false,
+    "enable_anti_panic_mode": true,
     "enable_premarket_analysis": true,
     "enable_premarket_trading": false,
     "premarket_min_volume": 25000.0,
@@ -62,10 +106,9 @@
     "max_correlated_entries_per_window": 1,
     "max_unresolved_directional_losses": 2,
     "orb_excluded_symbols": [],
-    "max_portfolio_heat_pct": 3.0,
-    "risk_appetite_floor": 0.3,
-    "soft_capacity_min_confidence": 0.65,
-    "max_same_direction_heat_pct": 3.0,
+    "enforce_regime_quarantine": false,
+    "enforce_strategy_streak_cooldown": false,
+    "orb_long_min_eff_quality": 0.5,
     "self_improve_enabled": true,
     "self_improve_auto_promote_paper": true,
     "self_improve_auto_promote_live": false,
@@ -74,35 +117,7 @@
     "self_improve_min_shadow_trades": 30,
     "self_improve_rollback_threshold_r": -0.15,
     "self_improve_retune_every_trades": 50,
-    "self_improve_retune_every_hours": 24.0,
-    "enable_anti_panic_mode": true,
-    "bot_time_stop_min": 30.0,
-    "bot_proof_r": 0.5,
-    "min_reward_risk": 1.0,
-    "max_spread_pct": 1.0,
-    "max_spread_atr_mult": 0.75,
-    "max_bar_age_minutes": 10.0,
-    "rejection_cooldown_minutes": 15.0,
-    "gemini_exit_veto_max": 5,
-    "gemini_exit_veto_max_minutes": 20.0,
-    "data_feed": "iex",
-    "iex_volume_fraction": 0.5,
-    "enable_conviction_sizing": false,
-    "enable_native_bracket_targets": false,
-    "defer_runner_partials": true,
-    "keep_trend_partials": true,
-    "symbol_max_daily_loss_dollars": 600.0,
-    "economics_slippage_bps": 5.0,
-    "economics_commission_per_share": 0.0035,
-    "min_stop_cost_multiple": 6.0,
-    "min_economic_risk_pct": 0.1,
-    "economic_quality_bar": 0.6,
-    "max_initial_position_usd": 250.0,
-    "max_initial_portfolio_usd": 1800.0,
-    "ml_hard_floor": 0.0,
-    "allow_gemini_hard_reject": true,
-    "entry_ttl_seconds": 300,
-    "strict_account_limits": true
+    "self_improve_retune_every_hours": 24.0
   },
   "strategies": {
     "bb_squeeze": {
@@ -194,7 +209,9 @@
         "reward_risk": 2.5,
         "incubation_minutes": 10.0,
         "entry_cutoff_time": "15:30",
-        "entry_delay_minutes": 10.0
+        "entry_delay_minutes": 10.0,
+        "block_counter_spy_vwap": true,
+        "block_counter_spy_vwap_long": true
       }
     },
     "trend_pullback": {
@@ -208,7 +225,8 @@
         "start_time": "10:15",
         "end_time": "14:30",
         "entry_cutoff_time": "14:30",
-        "max_stop_atr": 1.25
+        "max_stop_atr": 1.25,
+        "block_counter_spy_vwap": true
       }
     },
     "rsi2_reversion": {
@@ -269,7 +287,8 @@
         "vol_z_min": 0.5,
         "atr_stop_mult": 2.0,
         "reward_risk": 2.2,
-        "entry_cutoff_time": "15:55"
+        "entry_cutoff_time": "15:55",
+        "skip_10am_reversal": true
       }
     }
   },
@@ -279,7 +298,7 @@
   ],
   "gemini_settings": {
     "enabled": true,
-    "model": "gemini-3.5-flash"
+    "model": "gemini-3-flash-preview"
   },
-  "content_hash": "9dccbdd2ff88023c"
+  "content_hash": "aae32422cdcb780b"
 }

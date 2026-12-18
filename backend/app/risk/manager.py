@@ -1595,6 +1595,23 @@ class RiskManager:
         _rej = self.rejection_block(symbol, signal.action == SignalAction.ENTER_SHORT, now)
         if _rej:
             return RiskDecision(False, _rej)
+        # =============================================================================
+        # [MODIFIED 2026-12-18]: Honor Opt-in enforce_strategy_streak_cooldown
+        # ORIGINAL INTENT: is_strategy_in_cooldown() had zero callers; cooldowns only applied
+        # a minor appetite factor (e.g. WULF bear_momentum still entered at streak 4 on 2026-12-18).
+        # REASON FOR CHANGE: When enforce_strategy_streak_cooldown=True, pause the cooling
+        # strategy cleanly while healthy strategies continue trading.
+        # SAFE ROLLBACK: Leave enforce_strategy_streak_cooldown=False (default).
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        if getattr(cfg, "enforce_strategy_streak_cooldown", False) is True:
+            _strat_name = signal.strategy or "manual"
+            if self.is_strategy_in_cooldown(_strat_name, now):
+                return RiskDecision(
+                    False,
+                    f"strategy cooldown: {_strat_name} paused after {self.strategy_consecutive_losses.get(_strat_name, 0)} consecutive losses",
+                )
+        # =============================================================================
         if not getattr(self.clock, "always_open", False):
             now_dt = _aware(now)
             allow_pm = bool(getattr(cfg, "enable_premarket_trading", False))
@@ -2792,6 +2809,29 @@ class RiskManager:
         # bar 0.60 = de facto ban beyond nominal capacity, trend 1,164
         # selection-suppressed. Quality = learned allocation only.
         _eff_quality = _quality_mult / max(_reentry_factor, 1e-9)
+        # =============================================================================
+        # [MODIFIED 2026-12-18]: Opt-in ORB Long Minimum Effective Quality Floor
+        # ORIGINAL INTENT: ORB longs within nominal capacity/probe slots were admitted
+        # regardless of learned _eff_quality (allowing weak longs like CIFR 0.495 / WULF 0.30).
+        # REASON FOR CHANGE: 4-cohort audit showed ORB longs with eff_quality < 0.50 lost
+        # across Run 3, Run 1, and Dec 18 with zero trades in Run 4, while keeping strong
+        # ORB longs (SPY 0.835, HUT 0.528) and all ORB shorts.
+        # SAFE ROLLBACK: Leave orb_long_min_eff_quality=0.0 (default).
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # # (no orb_long_min_eff_quality floor; _eff_quality only gated overflow/share/re-entry)
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        _orb_l_min_q = float(getattr(cfg, "orb_long_min_eff_quality", 0.0) or 0.0)
+        if (_orb_l_min_q > 0.0
+                and _strat == "orb"
+                and signal.action == SignalAction.ENTER_LONG
+                and _eff_quality < _orb_l_min_q):
+            return RiskDecision(
+                False,
+                f"selection: orb long effective quality {_eff_quality:.2f} below floor "
+                f"{_orb_l_min_q:.2f} -- weak opening-range long selected out")
+        # =============================================================================
         _is_probe_sel = _submitted < PROBE_SLOTS_PER_STRATEGY
         # Honest denominator: day_trades_today counts completed
         # episodes and lags open positions/partial legs, so selection
