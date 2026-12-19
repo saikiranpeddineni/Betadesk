@@ -1904,39 +1904,45 @@ class TradingEngine:
 
         champion = risk.self_improve.champion
         fingerprint = champion.fingerprint()
-        applied = getattr(self, "_self_improve_applied_fp", None)
-        if fingerprint == applied:
+        orbs = [s for s in getattr(self, "strategies", []) if s.name == "orb"]
+        previous = getattr(self, "_orb_champion_state", {})
+        if (fingerprint == getattr(self, "_self_improve_applied_fp", None)
+                and len(previous) == len(orbs)
+                and all(id(s) in previous and previous[id(s)][1] is s.params for s in orbs)):
             return
-        if applied is None and fingerprint == ParamSet.defaults().fingerprint():
-            self._self_improve_applied_fp = fingerprint
-            return
-        # =============================================================================
-        # [MODIFIED 2026-12-17]: Field-Scoped self_improve ORB Overrides
-        # ORIGINAL INTENT: Overwrote min_vol_z, max_ext_vwap_atr, and max_ext_vwap_atr_long
-        # whenever champion.fingerprint() != ParamSet.defaults().fingerprint().
-        # REASON FOR CHANGE: Drift in unrelated fields (e.g. expectancy_prior_strength=5.0
-        # in live data/alphadesk.db) changed the fingerprint and silently clobbered manual/
-        # preset ORB params back to stale champion values (1.0 / 2.5). Compare each ORB
-        # field against ParamSet.defaults() so only explicitly promoted ORB changes apply.
-        # SAFE ROLLBACK: Restore the unconditional 3-line assignment block preserved below.
-        # -----------------------------------------------------------------------------
-        # [PREVIOUS CODE - PRESERVED]:
-        # for strat in getattr(self, "strategies", []):
-        #     if strat.name == "orb":
-        #         strat.params["min_vol_z"] = champion.orb_min_vol_z
-        #         strat.params["max_ext_vwap_atr"] = champion.orb_max_ext_vwap_atr
-        #         strat.params["max_ext_vwap_atr_long"] = champion.orb_max_ext_vwap_atr
-        # -----------------------------------------------------------------------------
-        # [NEW CODE]:
+
         defaults = ParamSet.defaults()
-        for strat in getattr(self, "strategies", []):
-            if strat.name == "orb":
-                if champion.orb_min_vol_z != defaults.orb_min_vol_z:
-                    strat.params["min_vol_z"] = champion.orb_min_vol_z
-                if champion.orb_max_ext_vwap_atr != defaults.orb_max_ext_vwap_atr:
-                    strat.params["max_ext_vwap_atr"] = champion.orb_max_ext_vwap_atr
-                    strat.params["max_ext_vwap_atr_long"] = champion.orb_max_ext_vwap_atr
-        # =============================================================================
+        fields = {
+            "min_vol_z": (champion.orb_min_vol_z, defaults.orb_min_vol_z),
+            "max_ext_vwap_atr": (champion.orb_max_ext_vwap_atr, defaults.orb_max_ext_vwap_atr),
+            "max_ext_vwap_atr_long": (champion.orb_max_ext_vwap_atr, defaults.orb_max_ext_vwap_atr),
+        }
+        # Keep the original preset per instance, including absent keys. A
+        # manual edit after promotion takes precedence on rollback.
+        state = {}
+        for strat in orbs:
+            params = strat.params
+            old = previous.get(id(strat))
+            overrides = old[2] if old and old[1] is params else {}
+            for key, (value, default) in fields.items():
+                saved = overrides.get(key)
+                if saved and params.get(key) != saved[2]:
+                    overrides.pop(key)
+                    if value == saved[2]:
+                        continue
+                    saved = None
+                if value != default:
+                    baseline = saved[:2] if saved else (key in params, params.get(key))
+                    overrides[key] = (*baseline, value)
+                    params[key] = value
+                elif saved:
+                    existed, original, _ = overrides.pop(key)
+                    if existed:
+                        params[key] = original
+                    else:
+                        params.pop(key, None)
+            state[id(strat)] = (strat, params, overrides)
+        self._orb_champion_state = state
         self._self_improve_applied_fp = fingerprint
         applog.info("self_improve", f"applied champion params {champion.to_dict()}")
 
@@ -4600,6 +4606,82 @@ class TradingEngine:
                 )
                 continue
 
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Populate Entry-Feature Telemetry on Approved Orders
+            # ORIGINAL INTENT: engine.py:5666-5669 copied order.vol_z/ext_vwap_atr/features
+            # to portfolio.note_telemetry(), but _handle_entries never populated those fields
+            # on decision.order — leaving every closed Dec 18 trade blank (None / {}).
+            # REASON FOR CHANGE: Restore full post-trade attribution & ML drift observability.
+            # SAFE ROLLBACK: Remove this snapshot block below; order submission unaffected.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # # (decision.order.vol_z / ext_vwap_atr / features were never populated here)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            if decision.order is not None:
+                try:
+                    _feats: dict[str, float] = {}
+                    _vol_z_val: float | None = None
+                    _ext_vwap_val: float | None = None
+                    if df is not None and not df.empty:
+                        _last_row = df.iloc[-1]
+                        for _col in (
+                            "close", "vwap", "atr14", "rsi14", "rsi2",
+                            "ema9", "ema20", "ema50", "er20", "macd_hist", "vol_z",
+                        ):
+                            _raw = _last_row.get(_col) if hasattr(_last_row, "get") else None
+                            if _raw is not None:
+                                try:
+                                    _fv = float(_raw)
+                                    if math.isfinite(_fv):
+                                        _feats[_col] = round(_fv, 5)
+                                except (TypeError, ValueError):
+                                    pass
+                        _vol_z_val = _feats.get("vol_z")
+                        _c_px = _feats.get("close")
+                        _v_px = _feats.get("vwap")
+                        _atr_v = _feats.get("atr14")
+                        if _c_px is not None and _v_px is not None and _atr_v and _atr_v > 0:
+                            _ext_vwap_val = round((_c_px - _v_px) / _atr_v, 4)
+                            _feats["ext_vwap_atr"] = _ext_vwap_val
+                    _sig_conf = getattr(sig, "confidence", None)
+                    if _sig_conf is not None:
+                        try:
+                            _cf = float(_sig_conf)
+                            if math.isfinite(_cf):
+                                _feats["signal_confidence"] = round(_cf, 4)
+                        except (TypeError, ValueError):
+                            pass
+                    # [MODIFIED 2026-12-19]: Read rs_score from self._mover_meta (Signal has no rs_score field)
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # _sig_rs = getattr(sig, "rs_score", None)
+                    # [NEW CODE]:
+                    _sig_rs = getattr(sig, "rs_score", None)
+                    if _sig_rs is None:
+                        _mv = (getattr(self, "_mover_meta", None) or {}).get(sym_key) or {}
+                        _sig_rs = _mv.get("rs_score")
+                    if _sig_rs is not None:
+                        try:
+                            _rsf = float(_sig_rs)
+                            if math.isfinite(_rsf):
+                                _feats["rs_score"] = round(_rsf, 4)
+                        except (TypeError, ValueError):
+                            pass
+                    _spy_df_t = self._spy_df(now) if hasattr(self, "_spy_df") else None
+                    if _spy_df_t is not None and not _spy_df_t.empty and "close" in _spy_df_t.columns and "vwap" in _spy_df_t.columns:
+                        _sc = float(_spy_df_t["close"].iloc[-1])
+                        _sv = float(_spy_df_t["vwap"].iloc[-1])
+                        if math.isfinite(_sc) and math.isfinite(_sv) and _sv > 0:
+                            _feats["spy_above_vwap"] = 1.0 if _sc >= _sv else 0.0
+                    elif spy_vwap_bias in ("above", "below"):
+                        _feats["spy_above_vwap"] = 1.0 if spy_vwap_bias == "above" else 0.0
+                    decision.order.vol_z = _vol_z_val
+                    decision.order.ext_vwap_atr = _ext_vwap_val
+                    decision.order.features = _feats
+                except Exception as _tel_exc:  # noqa: BLE001 - telemetry must never block order
+                    applog.debug("engine", f"{symbol}: entry telemetry snapshot skipped: {_tel_exc}")
+            # =============================================================================
+
             if ai_dec and decision.order:
                 decision.order.ai_verdict = ai_dec.verdict
                 decision.order.ai_confidence = ai_dec.confidence
@@ -4744,7 +4826,30 @@ class TradingEngine:
             if decision.order.scale_out_target:
                 self._scale_out_targets[sym_key] = float(decision.order.scale_out_target)
                 self._scale_out_fired.discard(sym_key)
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Propagate Entry Telemetry onto Returned Broker Order
+            # ORIGINAL INTENT: broker.submit(decision.order) returns a fresh Order from Alpaca/Paper
+            # without vol_z/ext_vwap_atr/features/decay, so recent_orders and db.save_order lost them.
+            # REASON FOR CHANGE: Preserve entry telemetry across both PaperBroker and AlpacaBroker.
+            # SAFE ROLLBACK: Remove the copy block below.
+            # -----------------------------------------------------------------------------
+            # [PREVIOUS CODE - PRESERVED]:
+            # self.recent_orders.appendleft(order)
+            # -----------------------------------------------------------------------------
+            # [NEW CODE]:
+            try:
+                if getattr(order, "vol_z", None) is None:
+                    order.vol_z = getattr(decision.order, "vol_z", None)
+                if getattr(order, "ext_vwap_atr", None) is None:
+                    order.ext_vwap_atr = getattr(decision.order, "ext_vwap_atr", None)
+                if not getattr(order, "features", None) and getattr(decision.order, "features", None):
+                    order.features = dict(decision.order.features)
+                if getattr(order, "decay", None) is None:
+                    order.decay = getattr(decision.order, "decay", None)
+            except Exception:  # noqa: BLE001 - telemetry must never block persistence
+                pass
             self.recent_orders.appendleft(order)
+            # =============================================================================
             if hasattr(self, "db") and hasattr(self.db, "save_order"):
                 self.db.save_order(order, getattr(self, "mode", "paper"))
             self._persist_runtime_state()

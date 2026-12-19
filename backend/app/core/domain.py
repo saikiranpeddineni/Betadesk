@@ -175,7 +175,23 @@ class Order(BaseModel):
     ml_probability: float | None = None
     quality_multiplier: float | None = None
     eff_quality: float | None = None  # selection eff-quality at entry (telemetry)
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Add Entry-Feature Telemetry Fields to Order
+    # ORIGINAL INTENT: OrderRequest and TradeRecord declared vol_z/ext_vwap_atr/features/decay,
+    # while Order omitted them — silently dropping telemetry at broker.submit() and fill time.
+    # REASON FOR CHANGE: Ensure Order carries entry context through recent_orders and DB JSON.
+    # SAFE ROLLBACK: Remove the 4 additive defaulted fields below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # predicted_peak: float | None = None
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
     predicted_peak: float | None = None
+    vol_z: float | None = None
+    ext_vwap_atr: float | None = None
+    features: dict[str, float] = Field(default_factory=dict)
+    decay: float | None = None
+    # =============================================================================
 
 
 class Position(BaseModel):

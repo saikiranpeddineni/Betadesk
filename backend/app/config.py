@@ -318,6 +318,37 @@ class RiskConfig(BaseModel):
     # [NEW CODE]:
     orb_long_min_eff_quality: float = Field(0.0, ge=0.0, le=2.0, description="Minimum effective quality required for ORB long entries; 0.0 disables")
     # =============================================================================
+    # [MODIFIED 2026-12-19]: Opt-out Switch for ML Probability Position Sizing
+    # ORIGINAL INTENT: RiskManager unconditionally scaled sizing by 0.8 + 0.4 * ml_probability.
+    # REASON FOR CHANGE: Dec 19 OOS audit proved the Oct 23 model collapsed to AUC 0.509/0.496
+    # (TRUE_DIR_AUC 0.504-0.515, inverted on Dec 7-18 live trades: <0.35 +$5.84/t vs 0.55-0.65 -$57.90/t),
+    # driving +17% to +30% excess risk on losing trades. Default True keeps legacy tests unchanged.
+    # SAFE ROLLBACK: Set use_ml_in_sizing=true in active_settings.json.
+    # [NEW CODE]:
+    use_ml_in_sizing: bool = Field(True, description="When False, treat ml_probability as neutral (1.0x) inside RiskManager quality sizing")
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Additive Audit Remediation Switches (Default Legacy-Safe)
+    # ORIGINAL INTENT: No knobs existed for Gemini entry shadow-only mode, general
+    # same_loss / flip_loss dynamic sizing, opening-discovery dynamic sizing,
+    # periodic broker order reconciliation, or the SIP Stocks-in-Play ORB shadow lane.
+    # REASON FOR CHANGE: Dec 19 ChatGPT forensic audit proved:
+    #  - Non-fallback Gemini APPROVED lost -0.270R vs DERISK +0.109R (shadow until OOS wins).
+    #  - flip_loss -$2,359.65 (PF 0.45) and same_loss -$4,109.10 (PF 0.69).
+    #  - 09:45-09:59 ET lost -$9,822.83 All-DB / -$6,960.72 broker (36.8-38.2% WR).
+    #  - Startup-only reconciliation missed SNOW (-$166.32) & left 144 orders 'submitted'.
+    # All defaults preserve legacy behavior so existing unit tests stay green; active
+    # values are opted-in via active_settings.json (never hard-banning trades).
+    # SAFE ROLLBACK: Restore defaults in active_settings.json.
+    # [NEW CODE]:
+    gemini_entry_shadow_only: bool = Field(False, description="When True, Gemini logs entry verdicts/sizing in shadow without hard-rejecting discretionary vetoes or distorting size")
+    same_loss_reentry_size_mult: float = Field(1.0, ge=0.1, le=1.0, description="Dynamic size multiplier on same-symbol same-side re-entry after a real loss today (1.0 disables)")
+    flip_loss_reentry_size_mult: float = Field(1.0, ge=0.1, le=1.0, description="Dynamic size multiplier on same-symbol opposite-side flip after a real loss today (1.0 disables)")
+    opening_discovery_size_mult: float = Field(1.0, ge=0.1, le=1.0, description="Dynamic size multiplier for unaccepted/low-vol entries during 09:45-09:59 ET (1.0 disables)")
+    reconcile_interval_seconds: float = Field(300.0, ge=0.0, le=3600.0, description="Periodic intraday broker order/trade reconciliation interval in seconds (0 disables)")
+    enable_sip_orb_shadow: bool = Field(True, description="Run shadow-only 5-min Stocks-in-Play ORB tracker (zero orders placed)")
+    # =============================================================================
+    # =============================================================================
+    # =============================================================================
     # =============================================================================
     max_daily_trades: int = Field(1000, ge=1, le=100000)
     midday_liquidity_gate: bool = Field(False)
@@ -861,6 +892,13 @@ class Settings(BaseSettings):
     enforce_regime_quarantine: bool = Field(False, validation_alias="ENFORCE_REGIME_QUARANTINE")
     enforce_strategy_streak_cooldown: bool = Field(False, validation_alias="ENFORCE_STRATEGY_STREAK_COOLDOWN")
     orb_long_min_eff_quality: float = Field(0.0, ge=0.0, le=2.0, validation_alias="ORB_LONG_MIN_EFF_QUALITY")
+    use_ml_in_sizing: bool = Field(True, validation_alias="USE_ML_IN_SIZING")
+    gemini_entry_shadow_only: bool = Field(False, validation_alias="GEMINI_ENTRY_SHADOW_ONLY")
+    same_loss_reentry_size_mult: float = Field(1.0, ge=0.1, le=1.0, validation_alias="SAME_LOSS_REENTRY_SIZE_MULT")
+    flip_loss_reentry_size_mult: float = Field(1.0, ge=0.1, le=1.0, validation_alias="FLIP_LOSS_REENTRY_SIZE_MULT")
+    opening_discovery_size_mult: float = Field(1.0, ge=0.1, le=1.0, validation_alias="OPENING_DISCOVERY_SIZE_MULT")
+    reconcile_interval_seconds: float = Field(300.0, ge=0.0, le=3600.0, validation_alias="RECONCILE_INTERVAL_SECONDS")
+    enable_sip_orb_shadow: bool = Field(True, validation_alias="ENABLE_SIP_ORB_SHADOW")
     max_daily_trades: int = Field(1000, validation_alias="MAX_DAILY_TRADES")
     # =============================================================================
     # [MODIFIED 2026-10-14]: Restore 5-Minute Pre-Close Entry Gate in Settings (Audit Finding P0-4, 5.2)
@@ -1206,7 +1244,19 @@ class Settings(BaseSettings):
     # gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
-    gemini_model: str = Field("gemini-3-flash-preview", validation_alias="GEMINI_MODEL")
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Promote gemini-3.1-flash-lite to Primary Default
+    # ORIGINAL INTENT: Defaulted gemini_model to gemini-3-flash-preview (2026-12-18).
+    # REASON FOR CHANGE: Dec 18 post-restart telemetry showed 8x 429 on 3-flash-preview
+    # vs 31/31 clean failovers (0 errors) on gemini-3.1-flash-lite.
+    # SAFE ROLLBACK: Restore gemini-3-flash-preview below.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # gemini_model: str = Field("gemini-3-flash-preview", validation_alias="GEMINI_MODEL")
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    gemini_model: str = Field("gemini-3.1-flash-lite", validation_alias="GEMINI_MODEL")
+    # =============================================================================
     # =============================================================================
     enable_ai_agent_gate: bool = Field(True, validation_alias="ENABLE_AI_AGENT_GATE")
     gemini_exit_veto_max: int = Field(5, ge=0, le=50, validation_alias=AliasChoices("GEMINI_EXIT_VETO_MAX", "BOT_GEMINI_EXIT_VETO_MAX"))
@@ -1451,6 +1501,13 @@ class Settings(BaseSettings):
             enforce_regime_quarantine=bool(getattr(self, "enforce_regime_quarantine", False)),
             enforce_strategy_streak_cooldown=bool(getattr(self, "enforce_strategy_streak_cooldown", False)),
             orb_long_min_eff_quality=float(getattr(self, "orb_long_min_eff_quality", 0.0) or 0.0),
+            use_ml_in_sizing=(getattr(self, "use_ml_in_sizing", True) is not False),
+            gemini_entry_shadow_only=(getattr(self, "gemini_entry_shadow_only", False) is True),
+            same_loss_reentry_size_mult=float(getattr(self, "same_loss_reentry_size_mult", 1.0) or 1.0),
+            flip_loss_reentry_size_mult=float(getattr(self, "flip_loss_reentry_size_mult", 1.0) or 1.0),
+            opening_discovery_size_mult=float(getattr(self, "opening_discovery_size_mult", 1.0) or 1.0),
+            reconcile_interval_seconds=float(getattr(self, "reconcile_interval_seconds", 300.0) if getattr(self, "reconcile_interval_seconds", 300.0) is not None else 300.0),
+            enable_sip_orb_shadow=(getattr(self, "enable_sip_orb_shadow", True) is not False),
             self_improve_enabled=self.self_improve_enabled,
             self_improve_auto_promote_paper=self.self_improve_auto_promote_paper,
             self_improve_auto_promote_live=self.self_improve_auto_promote_live,

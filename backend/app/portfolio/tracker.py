@@ -254,6 +254,46 @@ class PortfolioTracker:
         # )
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Pass Entry-Feature Telemetry Directly Into TradeRecord
+        # ORIGINAL INTENT: Passed vol_z/ext_vwap_atr/features/decay only via object.__setattr__
+        # with an outdated comment claiming TradeRecord lacked those fields.
+        # REASON FOR CHANGE: TradeRecord declares all 4 fields in domain.py:305-308; passing
+        # them directly ensures Pydantic validation and model_dump(mode="json") persist them
+        # cleanly into data/alphadesk.db on every closed trade.
+        # SAFE ROLLBACK: Restore previous TradeRecord(...) block below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # trade = TradeRecord(
+        #     symbol=symbol,
+        #     side="long" if direction > 0 else "short",
+        #     qty=closed_qty,
+        #     entry_price=round(lot.avg_price, 4),
+        #     exit_price=round(fill.price, 4),
+        #     entry_at=lot.entry_ts,
+        #     exit_at=fill.ts,
+        #     pnl=round(pnl, 2),
+        #     pnl_pct=round(pnl / basis * 100.0, 3) if basis else 0.0,
+        #     r_multiple=r_multiple,
+        #     initial_risk_per_share=round(lot.initial_risk_per_share, 4) if lot.initial_risk_per_share else None,
+        #     peak_r=round(lot.peak_r, 2) if getattr(lot, "peak_r", 0.0) else None,
+        #     strategy=lot.strategy,
+        #     exit_reason=fill.reason or f"broker_exit_unattributed:{fill.side.value}",
+        #     ai_verdict=(getattr(lot, "telemetry", None) or {}).get("ai_verdict"),
+        #     ai_confidence=(getattr(lot, "telemetry", None) or {}).get("ai_confidence"),
+        #     ml_probability=(getattr(lot, "telemetry", None) or {}).get("ml_probability"),
+        #     quality_multiplier=(getattr(lot, "telemetry", None) or {}).get("quality_multiplier"),
+        #     eff_quality=(getattr(lot, "telemetry", None) or {}).get("eff_quality"),
+        #     predicted_peak=(getattr(lot, "telemetry", None) or {}).get("predicted_peak"),
+        #     mfe_r=round(lot.peak_r, 3) if lot.peak_r else None,
+        #     mae_r=round(lot.mae_r, 3) if getattr(lot, "mae_r", 0.0) else None,
+        #     capture_ratio=(round(r_multiple / lot.peak_r, 3)
+        #                    if r_multiple is not None and lot.peak_r > 0.05 else None),
+        #     exit_order_id=fill.order_id,
+        # )
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        _tele_in = dict(getattr(lot, "telemetry", None) or {})
         trade = TradeRecord(
             symbol=symbol,
             side="long" if direction > 0 else "short",
@@ -269,18 +309,23 @@ class PortfolioTracker:
             peak_r=round(lot.peak_r, 2) if getattr(lot, "peak_r", 0.0) else None,
             strategy=lot.strategy,
             exit_reason=fill.reason or f"broker_exit_unattributed:{fill.side.value}",
-            ai_verdict=(getattr(lot, "telemetry", None) or {}).get("ai_verdict"),
-            ai_confidence=(getattr(lot, "telemetry", None) or {}).get("ai_confidence"),
-            ml_probability=(getattr(lot, "telemetry", None) or {}).get("ml_probability"),
-            quality_multiplier=(getattr(lot, "telemetry", None) or {}).get("quality_multiplier"),
-            eff_quality=(getattr(lot, "telemetry", None) or {}).get("eff_quality"),
-            predicted_peak=(getattr(lot, "telemetry", None) or {}).get("predicted_peak"),
+            ai_verdict=_tele_in.get("ai_verdict"),
+            ai_confidence=_tele_in.get("ai_confidence"),
+            ml_probability=_tele_in.get("ml_probability"),
+            quality_multiplier=_tele_in.get("quality_multiplier"),
+            eff_quality=_tele_in.get("eff_quality"),
+            predicted_peak=_tele_in.get("predicted_peak"),
+            vol_z=_tele_in.get("vol_z"),
+            ext_vwap_atr=_tele_in.get("ext_vwap_atr"),
+            features=dict(_tele_in.get("features") or {}),
+            decay=_tele_in.get("decay"),
             mfe_r=round(lot.peak_r, 3) if lot.peak_r else None,
             mae_r=round(lot.mae_r, 3) if getattr(lot, "mae_r", 0.0) else None,
             capture_ratio=(round(r_multiple / lot.peak_r, 3)
                            if r_multiple is not None and lot.peak_r > 0.05 else None),
             exit_order_id=fill.order_id,
         )
+        # =============================================================================
         # =============================================================================
 
         # [MODIFIED 2026-12-09]: Save the incremental close before merging.

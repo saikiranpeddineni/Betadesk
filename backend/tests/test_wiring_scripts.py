@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 BOT_DEFAULTS = [
@@ -68,7 +70,26 @@ def test_cmd_wrappers_forward_args_and_exit_code():
         assert "%*" in text and "exit /b %EXITCODE%" in text, rel
 
 
+def _has_working_bash() -> bool:
+    try:
+        return subprocess.run(["bash", "-c", "true"], capture_output=True, timeout=5).returncode == 0
+    except Exception:
+        return False
+
+
+# =============================================================================
+# [MODIFIED 2026-12-19]: Skip POSIX bash test cleanly when no working bash exists
+# ORIGINAL INTENT: Ran bash -c unconditionally; failed on stock Windows (WSL stub exit 1).
+# REASON FOR CHANGE: Allow full `pytest backend/tests` to run with zero -k exclusions on Windows.
+# SAFE ROLLBACK: Remove @pytest.mark.skipif decorator below.
+# -----------------------------------------------------------------------------
+# [PREVIOUS CODE - PRESERVED]:
+# def test_sh_env_parser_quoted_hash_and_opt_out(tmp_path):
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+@pytest.mark.skipif(not _has_working_bash(), reason="Working bash interpreter unavailable on this host")
 def test_sh_env_parser_quoted_hash_and_opt_out(tmp_path):
+# =============================================================================
     (tmp_path / ".env").write_text(
         'ALPHADESK_PORT="8742" # trailing\n'
         'QUOTED_HASH="a#b c"\n'

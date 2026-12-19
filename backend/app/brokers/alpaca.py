@@ -1545,6 +1545,47 @@ class AlpacaBroker(Broker):
             applog.warning("broker.alpaca", f"cancel {order_id} failed: {exc}")
             return False
 
+    async def _wait_orders_cleared(self, symbol: str | None = None, max_wait: float = 3.0) -> bool:
+        """Poll briefly after canceling orders until open orders clear / qty_available releases.
+
+        [MODIFIED 2026-12-19]: Eliminates Alpaca 40310000 held_for_orders race noise during
+        close_position / EOD flatten when cancel_order_by_id returns HTTP 200 asynchronously.
+        """
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        sym_u = symbol.upper() if symbol else None
+        deadline = asyncio.get_running_loop().time() + max(0.0, float(max_wait))
+        delay = 0.15
+        while True:
+            try:
+                req = (
+                    GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym_u], nested=True)
+                    if sym_u
+                    else GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500, nested=True)
+                )
+                remaining = await asyncio.to_thread(self._client.get_orders, req)
+                if not remaining:
+                    return True
+            except Exception as exc:  # noqa: BLE001 - best-effort settle poll
+                applog.debug("broker.alpaca", f"_wait_orders_cleared({sym_u or 'ALL'}): {exc}")
+            if sym_u:
+                try:
+                    pos = await asyncio.to_thread(self._client.get_open_position, sym_u)
+                    qty = abs(float(getattr(pos, "qty", 0.0) or 0.0))
+                    avail_raw = getattr(pos, "qty_available", None)
+                    if qty < 1e-9:
+                        return True
+                    if avail_raw is not None and abs(float(avail_raw)) >= qty - 1e-9:
+                        return True
+                except Exception as p_exc:  # noqa: BLE001
+                    if _is_not_found(p_exc):
+                        return True
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(delay)
+            delay = min(0.40, delay * 1.5)
+
     async def close_position(self, symbol: str, reason: str = "manual", leg: str = "exit") -> Order | None:
         """Cancel protective legs (verified) then close; retry the pair.
 
@@ -1564,17 +1605,45 @@ class AlpacaBroker(Broker):
                 req = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol], nested=True)
                 open_orders = await asyncio.to_thread(self._client.get_orders, req)
                 cancel_failed = []
+                # =============================================================================
+                # [MODIFIED 2026-12-19]: Wait for Canceled Orders / held_for_orders Release
+                # ORIGINAL INTENT: Only slept 0.15*attempt when cancel_failed was non-empty;
+                # successful async cancels immediately invoked close_position with 0s wait.
+                # REASON FOR CHANGE: Dec 18 EOD flatten logged 27x 40310000 held_for_orders
+                # (16 ERROR/CRITICAL lines) across NOK, QQQ, and SPY while stops were releasing.
+                # SAFE ROLLBACK: Restore previous cancel_failed-only sleep below.
+                # -----------------------------------------------------------------------------
+                # [PREVIOUS CODE - PRESERVED]:
+                # for o in open_orders:
+                #     try:
+                #         await asyncio.to_thread(self._client.cancel_order_by_id, o.id)
+                #     except Exception as c_exc:  # noqa: BLE001
+                #         if _is_not_found(c_exc):
+                #             continue
+                #         cancel_failed.append(str(o.id))
+                #         applog.warning("broker.alpaca",
+                #                        f"close {symbol}: cancel {o.id} failed (attempt {attempt}): {c_exc}")
+                # if cancel_failed:
+                #     await asyncio.sleep(0.15 * attempt)
+                # -----------------------------------------------------------------------------
+                # [NEW CODE]:
+                canceled_any = False
                 for o in open_orders:
                     try:
                         await asyncio.to_thread(self._client.cancel_order_by_id, o.id)
+                        canceled_any = True
                     except Exception as c_exc:  # noqa: BLE001
                         if _is_not_found(c_exc):
                             continue
                         cancel_failed.append(str(o.id))
                         applog.warning("broker.alpaca",
                                        f"close {symbol}: cancel {o.id} failed (attempt {attempt}): {c_exc}")
-                if cancel_failed:
-                    await asyncio.sleep(0.15 * attempt)
+                if canceled_any or cancel_failed:
+                    cleared = await self._wait_orders_cleared(symbol, max_wait=3.0)
+                    if not cleared:
+                        applog.debug("broker.alpaca",
+                                     f"close {symbol}: orders still settling after wait (attempt {attempt})")
+                # =============================================================================
                 raw = await asyncio.to_thread(self._client.close_position, symbol)
                 self._meta[str(raw.id)] = (strategy, reason)
                 self._order_leg[str(raw.id)] = leg or "exit"
@@ -1604,7 +1673,11 @@ class AlpacaBroker(Broker):
                 applog.warning("broker.alpaca",
                                f"close {symbol} attempt {attempt}/3 failed: {exc}")
                 if attempt < 3:
-                    await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+                    _exc_s = str(exc).lower()
+                    if "40310000" in _exc_s or "held_for_orders" in _exc_s:
+                        await self._wait_orders_cleared(symbol, max_wait=2.0)
+                    else:
+                        await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
         applog.error("broker.alpaca",
                      f"CRITICAL: close {symbol} failed after 3 attempts: {last_exc} -- position may still be open")
         raise RuntimeError(f"close_position {symbol} failed: {last_exc}") from last_exc
@@ -1617,11 +1690,26 @@ class AlpacaBroker(Broker):
         """
         # Cancel-before-close quiescence (master): resting bracket legs
         # filling concurrently with the flatten burst could flip a position.
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Poll Open Orders Cleared Instead of Fixed 0.35s Sleep
+        # ORIGINAL INTENT: Slept a fixed 0.35s after cancel_orders() before closing.
+        # REASON FOR CHANGE: 0.35s was too short on Dec 18 OPEX close, triggering 40310000 retries.
+        # SAFE ROLLBACK: Restore await asyncio.sleep(0.35) below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # try:
+        #     await asyncio.to_thread(self._client.cancel_orders)
+        #     await asyncio.sleep(0.35)
+        # except Exception as c_exc:  # noqa: BLE001
+        #     applog.debug("broker.alpaca", f"Pre-flatten cancel exception: {c_exc}")
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
         try:
             await asyncio.to_thread(self._client.cancel_orders)
-            await asyncio.sleep(0.35)
+            await self._wait_orders_cleared(None, max_wait=3.0)
         except Exception as c_exc:  # noqa: BLE001
             applog.debug("broker.alpaca", f"Pre-flatten cancel exception: {c_exc}")
+        # =============================================================================
         orders: list[Order] = []
         for attempt in range(1, 4):
             try:

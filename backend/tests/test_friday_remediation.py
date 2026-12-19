@@ -99,11 +99,11 @@ async def test_gemini_cascade_slices_timeout_and_escalates_cooldown():
 
     async def fake_post(self_c, url, json=None, headers=None, timeout=None):
         seen.append(float(timeout or 0.0))
-        if "gemini-3-flash-preview" in url:
+        if "gemini-3.1-flash-lite" in url:
             raise httpx.ReadTimeout("primary hang")
         return ok
 
-    c = GeminiAgentCouncil(api_key="k", model="gemini-3-flash-preview", timeout_sec=8.0, enabled=True)
+    c = GeminiAgentCouncil(api_key="k", model="gemini-3.1-flash-lite", timeout_sec=8.0, enabled=True)
     sig = Signal(symbol="SPY", action=SignalAction.ENTER_LONG, confidence=0.85, strategy="orb", price=100.8, stop_loss=99.8)
     with patch.object(httpx.AsyncClient, "post", fake_post):
         dec = await c.evaluate_entry(sig, "SPY", _sample_df())
@@ -112,11 +112,11 @@ async def test_gemini_cascade_slices_timeout_and_escalates_cooldown():
     # 8.0s wall-clock budget sliced across 2 models leaves ~half per attempt (allow CPU load jitter)
     assert 2.0 <= seen[0] <= 4.2
     assert seen[1] >= 1.5
-    cd1 = c._model_cooldown["gemini-3-flash-preview"] - time.time()
-    c._model_cooldown.pop("gemini-3-flash-preview", None)
+    cd1 = c._model_cooldown["gemini-3.1-flash-lite"] - time.time()
+    c._model_cooldown.pop("gemini-3.1-flash-lite", None)
     with patch.object(httpx.AsyncClient, "post", fake_post):
         await c.evaluate_entry(sig, "SPY", _sample_df())
-    cd2 = c._model_cooldown["gemini-3-flash-preview"] - time.time()
+    cd2 = c._model_cooldown["gemini-3.1-flash-lite"] - time.time()
     assert cd2 > cd1 + 45.0
     await c.close()
 
@@ -127,7 +127,7 @@ async def test_gemini_degraded_outage_honors_recent_live_rejection():
     rej.json = MagicMock(return_value={
         "candidates": [{"content": {"parts": [{"text": '{"verdict":"REJECTED","confidence":0.95,"trap_risk":"HIGH","reason":"Parabolic exhaustion","recommended_size_multiplier":0.0}'}]}}],
     })
-    c = GeminiAgentCouncil(api_key="k", model="gemini-3-flash-preview", timeout_sec=8.0, enabled=True)
+    c = GeminiAgentCouncil(api_key="k", model="gemini-3.1-flash-lite", timeout_sec=8.0, enabled=True)
     sig = Signal(symbol="IREN", action=SignalAction.ENTER_LONG, confidence=0.8, strategy="orb", price=100.8, stop_loss=99.8)
     with patch.object(httpx.AsyncClient, "post", AsyncMock(return_value=rej)):
         live_dec = await c.evaluate_entry(sig, "IREN", _sample_df())
@@ -465,3 +465,182 @@ def test_risk_manager_orb_long_min_eff_quality():
     assert d_ok.approved
     assert d_hi.approved
     assert d_short.approved
+
+
+@pytest.mark.asyncio
+async def test_alpaca_close_position_waits_for_held_orders_release():
+    from app.brokers.alpaca import AlpacaBroker
+
+    b = object.__new__(AlpacaBroker)
+    b._ensure_state = lambda: None
+    b._meta = {}
+    b._order_leg = {}
+    b._emitted_qty = {}
+    b._known_positions = {"NOK": 1118.0}
+    b._symbol_strategies = {"NOK": "orb"}
+    b._symbol_meta = {}
+    b._working_entry_ids = set()
+    b._order_parent_ids = {}
+    b._trail_meta = {}
+    b._position_meta = {}
+
+    state = {"polls": 0, "close_calls": 0}
+
+    def get_orders(req):
+        state["polls"] += 1
+        return [SimpleNamespace(id="stop-1", symbol="NOK")] if state["polls"] <= 2 else []
+
+    def close_pos(sym):
+        state["close_calls"] += 1
+        if state["polls"] <= 2:
+            raise RuntimeError('{"code":40310000,"held_for_orders":"1118"}')
+        return SimpleNamespace(
+            id="close-1", symbol=sym, side="sell", qty=1118, filled_qty=0,
+            filled_avg_price=None, type="market", status="accepted",
+            limit_price=None, stop_price=None, submitted_at=None,
+            filled_at=None, client_order_id="s_orb_1", legs=None,
+        )
+
+    cli = MagicMock()
+    cli.get_orders.side_effect = get_orders
+    cli.cancel_order_by_id.return_value = None
+    cli.get_open_position.return_value = SimpleNamespace(qty="1118", qty_available="0")
+    cli.close_position.side_effect = close_pos
+    b._client = cli
+
+    ord_out = await b.close_position("NOK", reason="end of day")
+    assert ord_out is not None and ord_out.symbol == "NOK"
+    assert state["close_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_entry_telemetry_roundtrips_order_to_traderecord():
+    from collections import deque
+    from app.brokers.base import Fill
+    from app.core.domain import Order, OrderRequest, OrderSide, OrderStatus, OrderType
+    from app.core.engine import TradingEngine
+    from app.portfolio.tracker import PortfolioTracker
+    from app.risk.manager import RiskDecision
+
+    eng = object.__new__(TradingEngine)
+    eng.mode = "paper"
+    eng.silent = True
+    eng.clock = MagicMock(session_date=lambda dt: "2026-12-18")
+    eng.recent_orders = deque(maxlen=50)
+    eng.strategies = []
+    eng._regimes = {"SPY": Regime.TREND_UP}
+    eng._spy_vwap_bias = "above"
+    eng._mover_meta = {"SPY": {"rs_score": 0.73}}
+    eng._session_ticker_losses = {}
+    eng._recent_entries = []
+    eng._gemini_circuit_cooldown = 0.0
+    eng._active_stops = {}
+    eng._scale_out_targets = {}
+    eng._scale_out_fired = set()
+    eng._note_entry_results = MagicMock()
+    eng._persist_runtime_state = MagicMock()
+    eng.orders_payload = MagicMock(return_value=[])
+    eng._build_entry_ctx = AsyncMock(return_value=SimpleNamespace(equity=100_000.0, cash=100_000.0, positions=[]))
+    eng.risk_config = RiskConfig(allow_gemini_hard_reject=True, max_dollar_risk=500.0)
+    eng.insights = MagicMock()
+    eng.publish = MagicMock()
+    eng.scanner = None
+    eng.gemini_council = None
+    eng.pipeline = MagicMock()
+    eng.pipeline.process = MagicMock(side_effect=lambda sym, frame, ents, reg, strategies=None: (list(ents), []))
+    eng._current_position = AsyncMock(return_value=None)
+    eng.portfolio = PortfolioTracker()
+    eng.db = MagicMock()
+    eng.broker = MagicMock()
+    eng.broker.submit = AsyncMock(side_effect=lambda req: Order(
+        id="ord-1", symbol=req.symbol, side=req.side, qty=req.qty,
+        order_type=req.order_type, limit_price=req.limit_price,
+        stop_loss=req.stop_loss, strategy=req.strategy, reason=req.reason,
+        status=OrderStatus.SUBMITTED,
+    ))
+    eng.risk = MagicMock()
+    eng.risk.config = eng.risk_config
+    eng.risk.evaluate_entry = MagicMock(return_value=RiskDecision(
+        approved=True, reason="ok",
+        order=OrderRequest(
+            symbol="SPY", side=OrderSide.BUY, qty=10,
+            order_type=OrderType.MARKET, limit_price=101.0,
+            stop_loss=100.0, strategy="orb", reason="orb long",
+        ),
+    ))
+    idx = pd.date_range(start=pd.Timestamp("2026-12-18 09:30", tz=ET), periods=30, freq="1min")
+    df = pd.DataFrame({
+        "open": [100.0] * 30, "high": [101.5] * 30, "low": [99.5] * 30,
+        "close": [101.0] * 30, "volume": [50_000.0] * 30, "vwap": [100.0] * 30,
+        "atr14": [0.5] * 30, "rsi14": [62.0] * 30, "rsi2": [80.0] * 30,
+        "ema9": [100.8] * 30, "ema20": [100.4] * 30, "ema50": [99.9] * 30,
+        "er20": [0.45] * 30, "macd_hist": [0.12] * 30, "vol_z": [1.85] * 30,
+    }, index=idx)
+    eng._spy_df = MagicMock(return_value=df)
+    sig = Signal(symbol="SPY", action=SignalAction.ENTER_LONG, confidence=0.82, strategy="orb", price=101.0, stop_loss=100.0)
+    now = datetime(2026, 12, 18, 15, 0, tzinfo=UTC)
+    await eng._handle_entries("SPY", [sig], df, Regime.TREND_UP, now, spy_regime=Regime.TREND_UP, spy_vwap_bias="above")
+    saved = eng.recent_orders[0]
+    assert saved.vol_z == 1.85 and saved.ext_vwap_atr == 2.0
+    assert saved.features["rs_score"] == 0.73 and saved.features["spy_above_vwap"] == 1.0
+    eng.portfolio.on_fill(Fill(order_id="ord-1", symbol="SPY", side=OrderSide.BUY, qty=10, price=101.0, commission=0.0, ts=now, strategy="orb"))
+    eng.portfolio.note_stop("SPY", 100.0)
+    eng.portfolio.note_telemetry("SPY", {"vol_z": saved.vol_z, "ext_vwap_atr": saved.ext_vwap_atr, "features": saved.features})
+    tr = eng.portfolio.on_fill(Fill(order_id="ord-2", symbol="SPY", side=OrderSide.SELL, qty=10, price=102.0, commission=0.0, ts=now, strategy="orb", reason="take_profit"))
+    dumped = tr.model_dump(mode="json")
+    assert dumped["vol_z"] == 1.85 and dumped["ext_vwap_atr"] == 2.0 and dumped["features"]["ema9"] == 100.8
+
+
+def test_bar_cache_read_filters_ms_epoch(tmp_path):
+    import sqlite3
+    from app.data.store import BarCache
+
+    dbp = tmp_path / "cache.db"
+    bc = BarCache(dbp)
+    valid_ts = int(datetime(2026, 8, 25, 14, 0, tzinfo=UTC).timestamp())
+    raw = sqlite3.connect(str(dbp))
+    try:
+        raw.execute("INSERT INTO bars VALUES ('alpaca','TST','1Min',?,10,11,9,10.5,1000)", (valid_ts,))
+        raw.execute("INSERT INTO bars VALUES ('alpaca','TST','1Min',?,10,11,9,10.5,1000)", (valid_ts * 1000,))
+        raw.commit()
+    finally:
+        raw.close()
+    assert len(bc.query("TST", "1Min", provider="alpaca")) == 1
+    assert bc.coverage("TST", "1Min", provider="alpaca")[1].year == 2026
+    bc.close()
+
+
+def test_signal_model_refuses_volatility_proxy_model(tmp_path):
+    import numpy as np
+    from app.ai.features import FEATURE_COLUMNS
+    from app.ai.model import SignalModel
+
+    rng = np.random.default_rng(11)
+    n_rows = 600
+    idx = pd.date_range("2026-10-01 13:30", periods=n_rows, freq="1min", tz="UTC")
+    X_s = pd.DataFrame(np.zeros((n_rows, len(FEATURE_COLUMNS))), index=idx, columns=FEATURE_COLUMNS)
+    y_vals = np.array([0 if i % 3 == 0 else (1 if rng.random() > 0.5 else -1) for i in range(n_rows)])
+    y_s = pd.Series(y_vals, index=idx)
+    fake_clf = MagicMock()
+    fake_clf.classes_ = np.array([-1, 0, 1])
+    fake_clf.fit = MagicMock(return_value=fake_clf)
+    fake_clf.predict = MagicMock(side_effect=lambda arr: np.zeros(len(arr), dtype=int))
+    fake_clf.predict_proba = MagicMock(side_effect=lambda arr: np.array([
+        [0.05, 0.90, 0.05] if v == 0 else [0.475, 0.05, 0.475] for v in y_vals[-len(arr):]
+    ]))
+    bars = pd.DataFrame({"open": [100.0] * (n_rows + 30), "high": [100.5] * (n_rows + 30), "low": [99.5] * (n_rows + 30), "close": [100.2] * (n_rows + 30), "volume": [10000.0] * (n_rows + 30)}, index=pd.date_range("2026-10-01 13:30", periods=n_rows + 30, freq="1min", tz="UTC"))
+    with patch("app.ai.model.build_training_set", return_value=(X_s, y_s)), \
+            patch("sklearn.ensemble.HistGradientBoostingClassifier", return_value=fake_clf):
+        res = SignalModel(tmp_path).train({"TST": bars}, horizon_bars=15, threshold_pct=0.25)
+    assert res["promoted"] is False and "Directional AUC" in res["promotion_refused"]
+    assert res["validation_directional_auc"] == 0.50 and res["validation_volatility_auc"] == 1.0
+
+
+def test_risk_manager_use_ml_in_sizing_flag():
+    clock = MarketClock()
+    sig_lo = Signal(symbol="SPY", action=SignalAction.ENTER_LONG, confidence=0.75, strategy="orb", price=100.0, ml_probability=0.20, regime=Regime.TREND_UP)
+    sig_hi = Signal(symbol="SPY", action=SignalAction.ENTER_LONG, confidence=0.75, strategy="orb", price=100.0, ml_probability=0.80, regime=Regime.TREND_UP)
+    rm_off = RiskManager(RiskConfig(use_ml_in_sizing=False), clock)
+    rm_on = RiskManager(RiskConfig(use_ml_in_sizing=True), clock)
+    assert rm_off.learned_quality_multiplier(sig_lo, None, None) == rm_off.learned_quality_multiplier(sig_hi, None, None)
+    assert rm_on.learned_quality_multiplier(sig_hi, None, None) > rm_on.learned_quality_multiplier(sig_lo, None, None)

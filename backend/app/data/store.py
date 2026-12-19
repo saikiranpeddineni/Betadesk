@@ -89,7 +89,19 @@ class BarCache:
         end: datetime | None = None,
         provider: str = "default",
     ) -> pd.DataFrame:
-        sql = "SELECT ts, open, high, low, close, volume FROM bars WHERE provider=? AND symbol=? AND tf=?"
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Filter Out Legacy Corrupt ms-Epoch Rows on Read
+        # ORIGINAL INTENT: query() and coverage() assumed all rows had epoch-second ts.
+        # REASON FOR CHANGE: 17,137 legacy ms-epoch duplicate rows (ts > 10**11) existed
+        # in bars_cache.db, causing year-58621 crashes when queried without bounds.
+        # SAFE ROLLBACK: Remove AND ts < 100000000000 below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # sql = "SELECT ts, open, high, low, close, volume FROM bars WHERE provider=? AND symbol=? AND tf=?"
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        sql = "SELECT ts, open, high, low, close, volume FROM bars WHERE provider=? AND symbol=? AND tf=? AND ts < 100000000000"
+        # =============================================================================
         params: list[object] = [provider.lower(), symbol.upper(), timeframe]
         if start is not None:
             sql += " AND ts >= ?"
@@ -110,7 +122,7 @@ class BarCache:
     def coverage(self, symbol: str, timeframe: str, provider: str = "default") -> tuple[datetime, datetime] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT MIN(ts), MAX(ts) FROM bars WHERE provider=? AND symbol=? AND tf=?",
+                "SELECT MIN(ts), MAX(ts) FROM bars WHERE provider=? AND symbol=? AND tf=? AND ts < 100000000000",
                 (provider.lower(), symbol.upper(), timeframe),
             ).fetchone()
         if not row or row[0] is None:

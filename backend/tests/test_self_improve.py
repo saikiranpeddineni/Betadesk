@@ -422,6 +422,32 @@ def test_engine_applies_champion_orb_params_only_after_change():
     assert orb.params["min_vol_z"] == 1.8 and orb.params["max_ext_vwap_atr_long"] == 2.0
 
 
+def test_orb_rebuild_and_partial_champion_rollback():
+    from app.core.engine import TradingEngine
+
+    engine = TradingEngine.__new__(TradingEngine)
+    loop = SelfImprovementEngine(fast_config())
+    engine.risk = SimpleNamespace(self_improve=loop)
+    loop.champion = ParamSet(orb_min_vol_z=1.8, orb_max_ext_vwap_atr=2.0)
+    for baseline in ({"min_vol_z": 0.1}, {"min_vol_z": 0, "max_ext_vwap_atr": 10}):
+        orb = SimpleNamespace(name="orb", params=baseline.copy())
+        engine.strategies = [orb]
+        engine._apply_self_improve_params()
+        assert orb.params["min_vol_z"] == 1.8
+    loop.champion = ParamSet(orb_min_vol_z=1.8)
+    engine._apply_self_improve_params()
+    assert orb.params == {**baseline, "min_vol_z": 1.8}
+    loop.champion = ParamSet.defaults()
+    engine._apply_self_improve_params()
+    assert orb.params == baseline
+    loop.champion = ParamSet(orb_min_vol_z=1.8)
+    engine._apply_self_improve_params()
+    orb.params["min_vol_z"] = 0.2
+    loop.champion = ParamSet.defaults()
+    engine._apply_self_improve_params()
+    assert orb.params["min_vol_z"] == 0.2
+
+
 # ---------------------------------------------------------------------------
 # ML retraining hook
 # ---------------------------------------------------------------------------

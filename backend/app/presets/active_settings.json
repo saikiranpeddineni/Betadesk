@@ -1,7 +1,7 @@
 {
   "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
   "version": "2.0",
-  "updated_at": "2026-12-18T16:45:17.065063+00:00",
+  "updated_at": "2026-12-19T10:13:41.059396+00:00",
   "mode": "paper",
   "risk_config": {
     "regular_entry_minutes": 90,
@@ -109,6 +109,7 @@
     "enforce_regime_quarantine": false,
     "enforce_strategy_streak_cooldown": false,
     "orb_long_min_eff_quality": 0.5,
+    "use_ml_in_sizing": false,
     "self_improve_enabled": true,
     "self_improve_auto_promote_paper": true,
     "self_improve_auto_promote_live": false,
@@ -298,7 +299,7 @@
   ],
   "gemini_settings": {
     "enabled": true,
-    "model": "gemini-3-flash-preview"
+    "model": "gemini-3.1-flash-lite"
   },
-  "content_hash": "aae32422cdcb780b"
+  "content_hash": "6ccd1dd1ce545958"
 }

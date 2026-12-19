@@ -1832,7 +1832,11 @@ class RiskManager:
 
 
     @staticmethod
-    def static_quality_prior(signal, bars, now_et_time, weekday=None) -> float:
+    # [MODIFIED 2026-12-19]: Add use_ml: bool = True parameter (static method has no self)
+    # [PREVIOUS CODE - PRESERVED]:
+    # def static_quality_prior(signal, bars, now_et_time, weekday=None) -> float:
+    # [NEW CODE]:
+    def static_quality_prior(signal, bars, now_et_time, weekday=None, use_ml: bool = True) -> float:
         """Expectancy/quality score scaling risk 0.4x-1.6x (2026-12-11).
 
         Log priors: shorts +$1,188 (62% WR) vs longs -$3,490 (51%); morning
@@ -1864,9 +1868,30 @@ class RiskManager:
             mult *= {0: 0.65, 1: 0.95, 2: 0.85, 3: 1.05, 4: 1.1}.get(weekday, 1.0)
         conf = _fin(getattr(signal, "confidence", 0.5), 0.0)  # NaN conf derisks
         mult *= 0.7 + 0.6 * max(0.0, min(1.0, conf))          # 0.7-1.3
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Respect use_ml_in_sizing Switch (Neutralize Overfit ML Sizing)
+        # ORIGINAL INTENT: Unconditionally scaled mult by 0.8 + 0.4 * ml_probability.
+        # REASON FOR CHANGE: Stale Oct 23 model collapsed to AUC 0.509/0.496 OOS (inverted on
+        # Dec 7-18 live trades: +17% to +30% more initial risk on losers). When disabled in
+        # preset, treat ML factor as neutral 1.0x while keeping ml_probability logged.
+        # SAFE ROLLBACK: Leave use_ml_in_sizing=True (default).
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # ml = getattr(signal, "ml_probability", None)
+        # if ml is not None:
+        #     mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))  # 0.8-1.2
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        # [MODIFIED 2026-12-19]: Fix NameError in @staticmethod by checking use_ml parameter
+        # [PREVIOUS CODE - PRESERVED]:
+        # ml = getattr(signal, "ml_probability", None)
+        # if ml is not None and (getattr(self.config, "use_ml_in_sizing", True) is not False):
+        #     mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))  # 0.8-1.2
+        # [NEW CODE]:
         ml = getattr(signal, "ml_probability", None)
-        if ml is not None:
+        if ml is not None and use_ml:
             mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))  # 0.8-1.2
+        # =============================================================================
         if bars is not None and not bars.empty:
             last = bars.iloc[-1]
             if "vol_z" in bars.columns:
@@ -1916,12 +1941,18 @@ class RiskManager:
         return max(0.4, min(1.6, mult)) if math.isfinite(mult) else 0.4
 
     @staticmethod
-    def _setup_factor(signal, bars) -> float:
+    def _setup_factor(signal, bars, use_ml: bool = True) -> float:
         """Setup-quality component only (confidence/ML/vol/VWAP/regime)."""
         conf = _fin(getattr(signal, "confidence", 0.5), 0.0)  # NaN conf derisks
         mult = 0.7 + 0.6 * max(0.0, min(1.0, conf))
+        # [MODIFIED 2026-12-19]: Optional use_ml guard matching learned_quality_multiplier
+        # [PREVIOUS CODE - PRESERVED]:
+        # ml = getattr(signal, "ml_probability", None)
+        # if ml is not None:
+        #     mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))
+        # [NEW CODE]:
         ml = getattr(signal, "ml_probability", None)
-        if ml is not None:
+        if ml is not None and use_ml:
             mult *= 0.8 + 0.4 * max(0.0, min(1.0, _fin(ml, 0.0)))
         if bars is not None and not bars.empty:
             last = bars.iloc[-1]
@@ -1971,7 +2002,10 @@ class RiskManager:
             weekday=weekday, symbol=getattr(signal, "symbol", None), now=now)
         self._last_expectancy_mult = learned  # economics size-up gate
         mult = allocation_multiplier(
-            learned, self._setup_factor(signal, bars),
+            learned, self._setup_factor(
+                signal, bars,
+                use_ml=(getattr(self.config, "use_ml_in_sizing", True) is not False),
+            ),
             submitted_today=self.participation.submitted_today.get(strat, 0),
             total_submitted_today=sum(self.participation.submitted_today.values()),
             n_enabled=max(1, len(self.enabled_strategies)))

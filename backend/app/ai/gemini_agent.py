@@ -207,20 +207,43 @@ class GeminiAgentCouncil:
         # self._last_circuit_log_ts: float = 0.0
         # -----------------------------------------------------------------------------
         # [NEW CODE]:
-        self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview")
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Promote gemini-3.1-flash-lite to Primary Model
+        # ORIGINAL INTENT: Defaulted to gemini-3-flash-preview -> gemini-3.1-flash-lite (2026-12-18).
+        # REASON FOR CHANGE: Full Friday 2026-12-18 post-restart telemetry showed gemini-3-flash-preview
+        # hit HTTP 429 eight times (every ~15-20m on cooldown expiry) plus 1 brief circuit breaker,
+        # while gemini-3.1-flash-lite succeeded 31/31 times with 0 real 429/503/timeouts (~1s latency).
+        # Live probe on 2026-12-19 confirmed both return 200 OK (~1.15-1.32s). Swapping order eliminates
+        # wasted 429 round-trips while keeping gemini-3-flash-preview as failover backup.
+        # SAFE ROLLBACK: Restore previous self.model and self._fallback_models below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview")
+        # self.timeout_sec = timeout_sec
+        # self.enabled = enabled
+        # self._client: httpx.AsyncClient | None = None
+        # # Ordered waterfall of models confirmed 200 OK (<1.1s) on this API key tier.
+        # # [MODIFIED 2026-12-18]: 2-model waterfall (3/3 OK in stability probe; 4.0s slice each on 8.0s budget).
+        # # gemini-3.5-flash-lite scored 0/3 (2x ReadTimeout, 1x 503) so removed from active waterfall:
+        # # self._fallback_models: list[str] = [
+        # #     "gemini-3.1-flash-lite",
+        # #     "gemini-3.5-flash-lite",
+        # # ]
+        # self._fallback_models: list[str] = [
+        #     "gemini-3.1-flash-lite",
+        # ]
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        self.model = model if model is not None else os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
         self.timeout_sec = timeout_sec
         self.enabled = enabled
         self._client: httpx.AsyncClient | None = None
-        # Ordered waterfall of models confirmed 200 OK (<1.1s) on this API key tier.
-        # [MODIFIED 2026-12-18]: 2-model waterfall (3/3 OK in stability probe; 4.0s slice each on 8.0s budget).
-        # gemini-3.5-flash-lite scored 0/3 (2x ReadTimeout, 1x 503) so removed from active waterfall:
-        # self._fallback_models: list[str] = [
-        #     "gemini-3.1-flash-lite",
-        #     "gemini-3.5-flash-lite",
-        # ]
+        # 2-model waterfall: 3.1-flash-lite primary (0 errors / 31/31 live Dec 18),
+        # 3-flash-preview failover (4.0s slice each on 8.0s budget).
         self._fallback_models: list[str] = [
-            "gemini-3.1-flash-lite",
+            "gemini-3-flash-preview",
         ]
+        # =============================================================================
         # In-memory circuit breaker: model -> cooldown expiration timestamp (time.time())
         self._model_cooldown: dict[str, float] = {}
         self._model_timeout_strikes: dict[str, int] = {}

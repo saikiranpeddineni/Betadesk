@@ -420,8 +420,41 @@ class SignalModel:
         _m_pos = _metrics_for(1)
         _m_neg = _metrics_for(-1)
         _brier_val = _m_pos.brier if _m_pos else 1.0
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Conditional Directional AUC Gate (+1 vs -1 Only)
+        # ORIGINAL INTENT: Dual-class gate checked OvR AUC >= 0.55 for +1 and -1 separately.
+        # REASON FOR CHANGE: Dec 19 walk-forward audit on 202k held-out Nov 15-Dec 18 bars
+        # proved 3-class OvR AUC reached 0.60-0.67 purely via volatility (VOL_AUC=0.83-0.87)
+        # while true directional AUC (+1 vs -1) was 0.504-0.515 (coin flip). Require genuine
+        # directional separation (dir_auc >= 0.55) before promoting any model.
+        # SAFE ROLLBACK: Remove the _dir_auc check inside _gate_failures below.
+        # -----------------------------------------------------------------------------
+        # [PREVIOUS CODE - PRESERVED]:
+        # _gate_failures = []
+        # for _label, _m in (("+1", _m_pos), ("-1", _m_neg)):
+        # -----------------------------------------------------------------------------
+        # [NEW CODE]:
+        from app.ai.retrain import auc_score as _auc_score
+
+        _dir_auc: float | None = None
+        _vol_auc: float | None = None
+        if 1 in _classes and -1 in _classes:
+            _y_arr = np.asarray(_y_list, dtype=int)
+            _p_pos = proba[:, _classes.index(1)]
+            _p_neg = proba[:, _classes.index(-1)]
+            _mask_dir = (_y_arr == 1) | (_y_arr == -1)
+            if len(set(_y_arr[_mask_dir].tolist())) == 2:
+                _y_dir = (_y_arr[_mask_dir] == 1).astype(int)
+                _p_dir = _p_pos[_mask_dir] / np.maximum(_p_pos[_mask_dir] + _p_neg[_mask_dir], 1e-9)
+                _dir_auc = round(_auc_score(_y_dir.tolist(), _p_dir.tolist()), 4)
+            if len(set(_mask_dir.astype(int).tolist())) == 2:
+                _vol_auc = round(_auc_score(_mask_dir.astype(int).tolist(), (_p_pos + _p_neg).tolist()), 4)
+
         _gate_failures = []
+        if _dir_auc is not None and _dir_auc < 0.55:
+            _gate_failures.append(f"Directional AUC (+1 vs -1) {_dir_auc:.3f} < 0.55 (vol_auc={_vol_auc})")
         for _label, _m in (("+1", _m_pos), ("-1", _m_neg)):
+        # =============================================================================
             if _m is None:
                 _gate_failures.append(f"{_label} class absent from model/validation")
                 continue
@@ -443,6 +476,8 @@ class SignalModel:
                     "promotion_refused": "; ".join(_gate_failures),
                     "validation_auc": _m_pos.auc if _m_pos else None,
                     "validation_auc_negative": _m_neg.auc if _m_neg else None,
+                    "validation_directional_auc": _dir_auc,
+                    "validation_volatility_auc": _vol_auc,
                     "validation_brier": round(_brier_val, 4),
                     "samples": int(len(X))}
         # Retain incumbent for one-step rollback, then persist atomically
@@ -468,6 +503,8 @@ class SignalModel:
             "validation_label_end": chronological_label_ends.iloc[split:].max().isoformat(),
             "validation_auc": _m_pos.auc if _m_pos else None,
             "validation_auc_negative": _m_neg.auc if _m_neg else None,
+            "validation_directional_auc": _dir_auc,
+            "validation_volatility_auc": _vol_auc,
             "validation_brier": _m_pos.brier if _m_pos else None,
             "validation_brier_negative": _m_neg.brier if _m_neg else None,
             "validation_calibration_error": _m_pos.calibration_error if _m_pos else None,
