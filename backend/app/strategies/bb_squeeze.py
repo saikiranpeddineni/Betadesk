@@ -197,15 +197,32 @@ class BollingerBandSqueeze(Strategy):
             from zoneinfo import ZoneInfo
             ET = ZoneInfo("America/New_York")
             now_time = df.index[-1].astimezone(ET).time()
-            if now_time >= time(15, 55):
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Exit
+            # ORIGINAL INTENT: Hardcoded time(15, 55) missed NYSE 13:00 ET early closes.
+            # REASON FOR CHANGE: Flatten at 12:55 ET on early closes and 15:55 ET on regular days.
+            # SAFE ROLLBACK: Restore `if now_time >= time(15, 55):` below.
+            # [PREVIOUS CODE - PRESERVED]:
+            # if now_time >= time(15, 55):
+            #     return Signal(
+            #         symbol=symbol,
+            #         action=SignalAction.EXIT,
+            #         confidence=1.0,
+            #         strategy=self.name,
+            #         reason="End of day exit (15:55 ET)",
+            #         price=float(last["close"]),
+            #     )
+            # [NEW CODE]:
+            if self.is_eod_bar(df.index[-1]):
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=1.0,
                     strategy=self.name,
-                    reason="End of day exit (15:55 ET)",
+                    reason="End of day exit",
                     price=float(last["close"]),
                 )
+            # =============================================================================
 
             initial = ctx.position.initial_qty
             entry_px = ctx.position.avg_entry_price

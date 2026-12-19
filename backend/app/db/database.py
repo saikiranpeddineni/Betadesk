@@ -222,12 +222,77 @@ class Database:
                     return payload.get("strategy", "alpaca")
         return "alpaca"
 
-    def save_trade(self, trade: TradeRecord, mode: str) -> None:
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Idempotent Trade Persistence & Stuck-Order Lookup
+    # ORIGINAL INTENT: save_trade() merged solely by random UUID trade.id, allowing
+    # identical duplicate executions (24 duplicate rows on 2026-11-06, +$377.36 overstated)
+    # to be inserted when live fill recording and offline reconciliation overlapped.
+    # No query helper existed to locate orders stuck in 'submitted' status.
+    # REASON FOR CHANGE: Prevent future duplicate trade rows while preserving distinct
+    # partial fills (different exit_at/qty/price), and enable periodic broker sync of
+    # stuck 'submitted' orders (144 historical paper rows including SNOW Dec 16).
+    # SAFE ROLLBACK: Restore previous save_trade() preserved below as comments.
+    # -----------------------------------------------------------------------------
+    # [PREVIOUS CODE - PRESERVED]:
+    # def save_trade(self, trade: TradeRecord, mode: str) -> None:
+    #     with self._session() as s:
+    #         s.merge(
+    #             TradeRow(
+    #                 id=trade.id,
+    #                 exit_at=_utc_naive(trade.exit_at),
+    #                 symbol=trade.symbol,
+    #                 pnl=trade.pnl,
+    #                 mode=mode,
+    #                 payload=trade.model_dump_json(),
+    #             )
+    #         )
+    #         s.commit()
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def get_orders_by_status(self, statuses: tuple[str, ...] | list[str], mode: str, limit: int = 500) -> list[Order]:
+        """Return orders in `mode` whose JSON status matches any value in `statuses`."""
+        wanted = {str(st).lower() for st in statuses}
+        out: list[Order] = []
         with self._session() as s:
+            stmt = select(OrderRow).where(OrderRow.mode == mode).order_by(OrderRow.ts.desc()).limit(limit)
+            for row in s.scalars(stmt):
+                try:
+                    ord_obj = Order.model_validate_json(row.payload)
+                except Exception:  # noqa: BLE001 - corrupt row must not halt sync
+                    continue
+                st_val = ord_obj.status.value if hasattr(ord_obj.status, "value") else str(ord_obj.status)
+                if st_val.lower() in wanted:
+                    out.append(ord_obj)
+        return out
+
+    def save_trade(self, trade: TradeRecord, mode: str) -> None:
+        exit_naive = _utc_naive(trade.exit_at)
+        with self._session() as s:
+            existing = s.get(TradeRow, trade.id)
+            if existing is None:
+                # Duplicate-execution guard: reject exact twin with a different UUID.
+                cands = s.scalars(
+                    select(TradeRow).where(
+                        TradeRow.mode == mode,
+                        TradeRow.symbol == trade.symbol,
+                        TradeRow.exit_at == exit_naive,
+                        TradeRow.pnl == trade.pnl,
+                    )
+                ).all()
+                for row in cands:
+                    prev = _loads_dict(row.payload) or {}
+                    if (
+                        str(prev.get("side", "")) == str(trade.side)
+                        and str(prev.get("strategy", "")) == str(trade.strategy)
+                        and round(float(prev.get("qty", 0.0) or 0.0), 6) == round(float(trade.qty), 6)
+                        and round(float(prev.get("entry_price", 0.0) or 0.0), 4) == round(float(trade.entry_price), 4)
+                        and round(float(prev.get("exit_price", 0.0) or 0.0), 4) == round(float(trade.exit_price), 4)
+                    ):
+                        return
             s.merge(
                 TradeRow(
                     id=trade.id,
-                    exit_at=_utc_naive(trade.exit_at),
+                    exit_at=exit_naive,
                     symbol=trade.symbol,
                     pnl=trade.pnl,
                     mode=mode,
@@ -235,6 +300,7 @@ class Database:
                 )
             )
             s.commit()
+    # =============================================================================
 
     def recent_trades(self, mode: str | None = None, limit: int = 200) -> list[dict]:
         with self._session() as s:

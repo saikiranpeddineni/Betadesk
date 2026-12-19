@@ -225,7 +225,23 @@ class GapAndGo(Strategy):
 
         if ctx.position is not None:
             if ctx.position.strategy == self.name:
-                if now_time >= time(15, 55):
+                # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Exit (was hardcoded time(15, 55))
+                # [PREVIOUS CODE - PRESERVED]:
+                # if now_time >= time(15, 55):
+                #     _close = self._finite(df.iloc[-1].get("close"))
+                #     _px = _close if (_close is not None and _close > 0) else (
+                #         self._finite(getattr(ctx.position, "market_price", None))
+                #         or ctx.position.avg_entry_price)
+                #     return Signal(
+                #         symbol=symbol,
+                #         action=SignalAction.EXIT,
+                #         confidence=1.0,
+                #         strategy=self.name,
+                #         reason="End of day exit (15:55 ET)",
+                #         price=float(_px),
+                #     )
+                # [NEW CODE]:
+                if self.is_eod_bar(df.index[-1]):
                     _close = self._finite(df.iloc[-1].get("close"))
                     _px = _close if (_close is not None and _close > 0) else (
                         self._finite(getattr(ctx.position, "market_price", None))
@@ -235,7 +251,7 @@ class GapAndGo(Strategy):
                         action=SignalAction.EXIT,
                         confidence=1.0,
                         strategy=self.name,
-                        reason="End of day exit (15:55 ET)",
+                        reason="End of day exit",
                         price=float(_px),
                     )
             return None

@@ -20,6 +20,7 @@ preset was a root cause of the loss forensic -- live DB ran 20 positions /
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -317,3 +318,80 @@ def seed_or_sync_settings(db: Database, mode: str) -> None:
                        f"{preset_file} (hash {file_hash}); differing risk keys: {diff}. "
                        "DB values are live. Set AUTO_SYNC_SETTINGS_FROM_PRESET=true or "
                        "sync from the preset to apply it -- do not trade on stale settings.")
+
+
+# =============================================================================
+# [MODIFIED 2026-12-19]: Startup Config-Drift, IEX-Share & ML-Gate Audit Helper
+# ORIGINAL INTENT: seed_or_sync_settings() only checked DB-vs-preset hash drift;
+# it never alerted when active_settings.json silently loosened strategy default_params
+# safety guards, overestimated iex_volume_fraction (0.5 vs empirical 4.07% share),
+# or enabled ML sizing without directional AUC validation.
+# REASON FOR CHANGE: Make every silent override loudly visible on startup and in tests.
+# SAFE ROLLBACK: Remove audit_config_drift() call in engine.py; helper is read-only.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_ORB_GUARD_DIRECTIONS: dict[str, str] = {
+    "max_ext_vwap_atr": "max",
+    "max_ext_vwap_atr_long": "max",
+    "max_stretch_atr": "max",
+    "min_vol_z": "min",
+    "short_volume_z_min": "min",
+    "long_confirmation": "bool_true",
+    "avoid_counter_trend_regime": "bool_true",
+}
+
+
+def audit_config_drift(
+    risk_config: Any = None,
+    strategies: list[Any] | None = None,
+    model_meta: dict[str, Any] | None = None,
+) -> list[str]:
+    """Inspect live risk config, strategy overrides, and ML meta; log & return warnings."""
+    warnings: list[str] = []
+    if risk_config is not None:
+        feed = str(getattr(risk_config, "data_feed", "iex") or "iex").lower()
+        iex_frac = float(getattr(risk_config, "iex_volume_fraction", 0.25) or 0.25)
+        if feed == "iex" and iex_frac > 0.10:
+            msg = (
+                f"IEX VOLUME CALIBRATION DRIFT: data_feed='iex' with iex_volume_fraction={iex_frac:.3f} "
+                "(empirical IEX share is ~2-5%, median 4.07%). Consider calibrating iex_volume_fraction "
+                "alongside min_avg_dollar_volume or upgrading live data_feed to 'sip'."
+            )
+            warnings.append(msg)
+            applog.warning("settings_sync.audit", msg)
+        if getattr(risk_config, "use_ml_in_sizing", True) is not False and isinstance(model_meta, dict) and model_meta:
+            dir_auc = model_meta.get("validation_directional_auc")
+            if dir_auc is None or float(dir_auc) < 0.55:
+                msg = (
+                    f"ML SIZING WARNING: use_ml_in_sizing=True but model lacks validation_directional_auc>=0.55 "
+                    f"(got {dir_auc!r}). Set use_ml_in_sizing=false until directional AUC clears 0.55."
+                )
+                warnings.append(msg)
+                applog.warning("settings_sync.audit", msg)
+
+    for strat in strategies or []:
+        sname = getattr(strat, "name", "")
+        defaults = getattr(strat, "default_params", None)
+        params = getattr(strat, "params", None)
+        if not isinstance(defaults, dict) or not isinstance(params, dict):
+            continue
+        if sname == "orb":
+            for key, rule in _ORB_GUARD_DIRECTIONS.items():
+                if key not in defaults or key not in params:
+                    continue
+                dv, pv = defaults[key], params[key]
+                loosened = False
+                if rule == "max":
+                    with contextlib.suppress(TypeError, ValueError):
+                        loosened = float(pv) > float(dv)
+                elif rule == "min":
+                    with contextlib.suppress(TypeError, ValueError):
+                        loosened = float(pv) < float(dv)
+                elif rule == "bool_true":
+                    loosened = bool(dv) is True and bool(pv) is False
+                if loosened:
+                    msg = f"PRESET OVERRIDE DRIFT: {sname}.{key}={pv!r} loosens code default {dv!r}"
+                    warnings.append(msg)
+                    applog.warning("settings_sync.audit", msg)
+    return warnings
+# =============================================================================

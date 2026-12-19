@@ -259,13 +259,25 @@ class BearMomentum(Strategy):
             vwap_val = _fin("vwap")
             if vwap_val is None or vwap_val <= 0:
                 vwap_val = close
-            if now_time >= time(15, 55):
+            # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Exit (was hardcoded time(15, 55))
+            # [PREVIOUS CODE - PRESERVED]:
+            # if now_time >= time(15, 55):
+            #     return Signal(
+            #         symbol=symbol,
+            #         action=SignalAction.EXIT,
+            #         confidence=1.0,
+            #         strategy=self.name,
+            #         reason="End of day exit (15:55 ET)",
+            #         price=close,
+            #     )
+            # [NEW CODE]:
+            if self.is_eod_bar(df.index[-1]):
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=1.0,
                     strategy=self.name,
-                    reason="End of day exit (15:55 ET)",
+                    reason="End of day exit",
                     price=close,
                 )
 

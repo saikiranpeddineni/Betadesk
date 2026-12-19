@@ -178,10 +178,18 @@ class RelativeStrength(Strategy):
         if ctx.position is not None and ctx.position.strategy == self.name:
             self._note_own_position(symbol)
             # EOD Exit
-            if now_time >= time(15, 55):
+            # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Exit (was hardcoded time(15, 55))
+            # [PREVIOUS CODE - PRESERVED]:
+            # if now_time >= time(15, 55):
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
+            #     )
+            # [NEW CODE]:
+            if self.is_eod_bar(df.index[-1]):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="End of day exit (15:55 ET)", price=close_px
+                    strategy=self.name, reason="End of day exit", price=close_px
                 )
             # RS-decay scale-out: the lag thesis is rs extremity; once
             # rs decays through 0.5 the catch-up edge is gone, so bank

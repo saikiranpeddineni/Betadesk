@@ -105,6 +105,10 @@ class VwapReversion(Strategy):
         "end_time": "14:30",
         "entry_cutoff_time": "14:30",  # alias of end_time; in defaults so preset values validate
         "allow_trend_regime": True,    # False in active_settings.json confines fades to Regime.RANGE
+        # [MODIFIED 2026-12-19]: Opt-in dynamic derisk parameters (enabled in active_settings.json)
+        "high_vol_z_derisk_threshold": 0.0,   # 0.0 disables; preset sets 2.0
+        "trend_er20_derisk_threshold": 0.0,   # 0.0 disables; preset sets 0.35
+        "opening_fade_derisk_mult": 1.0,      # 1.0 disables; preset sets 0.55 pre-10:00
     }
     # =============================================================================
     # =============================================================================
@@ -200,10 +204,18 @@ class VwapReversion(Strategy):
             today = df.index[-1].tz_convert(ET).date()
 
             # EOD Exit
-            if now_time >= time(15, 55):
+            # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Exit (was hardcoded time(15, 55))
+            # [PREVIOUS CODE - PRESERVED]:
+            # if now_time >= time(15, 55):
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason="End of day exit (15:55 ET)", price=close
+            #     )
+            # [NEW CODE]:
+            if self.is_eod_bar(df.index[-1]):
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="End of day exit (15:55 ET)", price=close
+                    strategy=self.name, reason="End of day exit", price=close
                 )
 
             # =============================================================================
@@ -467,6 +479,37 @@ class VwapReversion(Strategy):
         _max_vol_z = self.params.get("max_entry_vol_z")
         if _max_vol_z is not None and math.isfinite(_vol_z) and _vol_z > float(_max_vol_z):
             quality_mult *= 0.50  # volume climax = falling blade: half size
+        # =============================================================================
+        # [MODIFIED 2026-12-19]: Dynamic Context Derisk (Opt-In Params, Enabled in Preset)
+        # ORIGINAL INTENT: Only derisked vol_z > 6.0 and applied er20 <= 0.32 to quant setups only.
+        # REASON FOR CHANGE: Dec 14-18 audit showed 7 vwap_reversion trades lost -$1,046.32 (95% of
+        # the week's loss), including NET short fading a 3.62x RVOL breakout (-$433.80) and AAOI
+        # long dying in 4.9m (-$317.35). Defaults keep legacy unit tests intact; active_settings.json
+        # enables (2.0, 0.35, 0.55) to smoothly shrink size without banning any trade.
+        # SAFE ROLLBACK: Leave defaults (0.0, 0.0, 1.0) in active_settings.json.
+        # [PREVIOUS CODE - PRESERVED]:
+        # elif math.isfinite(_vol_z) and _vol_z >= 2.0:
+        #     quality_mult *= 0.55
+        # ... (unconditional er20 > 0.35 and now_time < 10:00 checks)
+        # [NEW CODE]:
+        else:
+            _hvz = float(self.params.get("high_vol_z_derisk_threshold", 0.0) or 0.0)
+            if _hvz > 0.0 and math.isfinite(_vol_z) and _vol_z >= _hvz:
+                quality_mult *= 0.55  # elevated volume drive: fade smaller, never ban
+        _er_thr = float(self.params.get("trend_er20_derisk_threshold", 0.0) or 0.0)
+        if _er_thr > 0.0:
+            _er20_raw = last.get("er20")
+            if _er20_raw is not None and pd.notna(_er20_raw):
+                try:
+                    _er20_v = float(_er20_raw)
+                    if math.isfinite(_er20_v) and _er20_v > _er_thr:
+                        quality_mult *= 0.60  # directional efficiency expanding: reduce fade size
+                except (TypeError, ValueError):
+                    pass
+        _open_fade_mult = float(self.params.get("opening_fade_derisk_mult", 1.0) or 1.0)
+        if 0.0 < _open_fade_mult < 1.0 and now_time < time(10, 0):
+            quality_mult *= _open_fade_mult  # pre-10:00 VWAP still stabilizing: fade smaller
+        # =============================================================================
         # Stacked EMA trend against the fade (AlphaBot parity, derisked).
         ema9 = float(last.get("ema9", 0.0) or 0.0)
         ema20 = float(last.get("ema20", 0.0) or 0.0)

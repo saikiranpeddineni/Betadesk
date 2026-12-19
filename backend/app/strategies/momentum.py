@@ -205,13 +205,25 @@ class MomentumCross(Strategy):
             already_reduced = self._note_qty(
                 symbol, ctx.position.qty, ctx.position.initial_qty)
 
-            if now_time >= time(15, 55):
+            # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Exit (was hardcoded time(15, 55))
+            # [PREVIOUS CODE - PRESERVED]:
+            # if now_time >= time(15, 55):
+            #     return Signal(
+            #         symbol=symbol,
+            #         action=SignalAction.EXIT,
+            #         confidence=1.0,
+            #         strategy=self.name,
+            #         reason="End of day exit (15:55 ET)",
+            #         price=close,
+            #     )
+            # [NEW CODE]:
+            if self.is_eod_bar(df.index[-1]):
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=1.0,
                     strategy=self.name,
-                    reason="End of day exit (15:55 ET)",
+                    reason="End of day exit",
                     price=close,
                 )
 

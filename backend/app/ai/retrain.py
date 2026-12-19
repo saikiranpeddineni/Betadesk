@@ -857,3 +857,195 @@ def telemetry_dataset(
     if not rows:
         return np.empty((0, len(names))), np.empty(0, dtype=int), []
     return np.array(rows), np.array(labels), stamps
+
+
+# =============================================================================
+# [MODIFIED 2026-12-19]: Deflated Sharpe Ratio, Purged Walk-Forward & Meta-Labeler
+# ORIGINAL INTENT: MLRetrainer only evaluated a single chronological holdout and
+# 3-class probabilities; the live model achieved OvR AUC 0.60-0.67 from volatility
+# while live directional AUC collapsed to 0.4331, and 633 fixed-universe backtests
+# lacked multiple-testing correction.
+# REASON FOR CHANGE: Add Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR),
+# purged/embargoed walk-forward splits, and a binary meta-labeling evaluator
+# P(net_R > 0 | entry context) gated by OOS AUC >= 0.55 and DSR >= 0.95.
+# SAFE ROLLBACK: Strictly additive helpers; existing MLRetrainer API unchanged.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+_EULER_GAMMA = 0.5772156649015329
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    """Acklam approximation for inverse standard normal CDF (no scipy dependency)."""
+    p = min(max(float(p), 1e-12), 1.0 - 1e-12)
+    a = (-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
+         1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00)
+    b = (-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
+         6.680131188771972e+01, -1.328068155288572e+01)
+    c = (-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+         -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00)
+    d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
+         3.754408661907416e+00)
+    plow, phigh = 0.02425, 1.0 - 0.02425
+    if p < plow:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q) + 1.0)
+    if p > phigh:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q) + 1.0)
+    q = p - 0.5
+    r = q * q
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+        (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r) + 1.0)
+
+
+def deflated_sharpe_ratio(
+    returns: Sequence[float],
+    n_trials: int = 1,
+    benchmark_sr: float = 0.0,
+) -> float | None:
+    """Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio probability in [0, 1].
+
+    Uses unannualized per-period returns (e.g. daily returns or trade R-multiples).
+    Returns None when fewer than 5 finite observations or zero variance.
+    """
+    arr = np.asarray([float(x) for x in returns if x is not None and math.isfinite(float(x))], dtype=float)
+    n = len(arr)
+    if n < 5:
+        return None
+    std = float(arr.std(ddof=1))
+    if std <= 1e-12:
+        return None
+    mean = float(arr.mean())
+    sr = mean / std
+    z = (arr - mean) / std
+    skew = float(np.mean(z ** 3))
+    kurt = float(np.mean(z ** 4))  # non-excess kurtosis (normal = 3)
+    # Expected max SR under null across n_trials independent strategies (SR variance scaled by 1/(n-1))
+    trials = max(1, int(n_trials))
+    if trials > 1:
+        sr_std = math.sqrt(1.0 / max(1, n - 1))
+        e_max = sr_std * (
+            (1.0 - _EULER_GAMMA) * _norm_ppf(1.0 - 1.0 / trials)
+            + _EULER_GAMMA * _norm_ppf(1.0 - 1.0 / (trials * math.e))
+        )
+        sr_star = max(float(benchmark_sr), e_max)
+    else:
+        sr_star = float(benchmark_sr)
+    denom_sq = 1.0 - skew * sr + ((kurt - 1.0) / 4.0) * (sr ** 2)
+    if denom_sq <= 1e-12:
+        return None
+    stat = ((sr - sr_star) * math.sqrt(n - 1)) / math.sqrt(denom_sq)
+    return round(float(_norm_cdf(stat)), 4)
+
+
+def purged_walk_forward_splits(
+    timestamps: Sequence[float],
+    label_ends: Sequence[float] | None = None,
+    n_splits: int = 5,
+    embargo: int = 5,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Chronological walk-forward folds with purge of overlapping labels and embargo gap."""
+    n = len(timestamps)
+    splits = max(1, int(n_splits))
+    if n < splits + 2:
+        return []
+    ts_arr = np.asarray(timestamps, dtype=float)
+    end_arr = np.asarray(label_ends if label_ends is not None else timestamps, dtype=float)
+    order = np.argsort(ts_arr, kind="mergesort")
+    fold_size = max(1, n // (splits + 1))
+    emb = max(0, int(embargo))
+    out: list[tuple[np.ndarray, np.ndarray]] = []
+    for k in range(splits):
+        val_start_pos = (k + 1) * fold_size
+        val_end_pos = n if k == splits - 1 else min(n, val_start_pos + fold_size)
+        if val_start_pos >= n or val_end_pos <= val_start_pos:
+            break
+        val_idx = order[val_start_pos:val_end_pos]
+        val_min_ts = float(ts_arr[val_idx].min())
+        train_candidates = order[: max(0, val_start_pos - emb)]
+        # Purge any train observation whose label window overlaps validation start.
+        train_idx = np.asarray([i for i in train_candidates if float(end_arr[i]) < val_min_ts], dtype=int)
+        if len(train_idx) >= 5 and len(val_idx) >= 2:
+            out.append((train_idx, val_idx))
+    return out
+
+
+def evaluate_meta_labeler(
+    records: Sequence[Any],
+    feature_names: Sequence[str] | None = None,
+    n_splits: int = 4,
+    embargo: int = 3,
+    min_samples: int = 40,
+    n_trials: int = 1,
+) -> dict[str, Any]:
+    """Evaluate a binary meta-labeler P(net_R > 0 | entry telemetry) via purged walk-forward.
+
+    Never mutates live models; returns honest OOS AUC, Brier score, simulated R DSR,
+    and `promotion_eligible` (requires OOS AUC >= 0.55, Brier < 0.25, DSR >= 0.95).
+    """
+    X, y, ts = telemetry_dataset(records, feature_names=feature_names)
+    if len(X) < min_samples or len(set(y.tolist())) < 2:
+        return {
+            "status": "insufficient_samples",
+            "samples": int(len(X)),
+            "oos_auc": None,
+            "brier": None,
+            "dsr": None,
+            "promotion_eligible": False,
+        }
+    splits = purged_walk_forward_splits(ts, n_splits=n_splits, embargo=embargo)
+    if not splits:
+        return {
+            "status": "insufficient_folds",
+            "samples": int(len(X)),
+            "oos_auc": None,
+            "brier": None,
+            "dsr": None,
+            "promotion_eligible": False,
+        }
+    oos_y: list[int] = []
+    oos_p: list[float] = []
+    for train_idx, val_idx in splits:
+        y_tr = y[train_idx]
+        if len(set(y_tr.tolist())) < 2:
+            continue
+        model = NumpyLogistic(l2=2.0).fit(X[train_idx], y_tr)
+        probs = model.predict_proba(X[val_idx])[:, 1]
+        oos_y.extend(int(v) for v in y[val_idx].tolist())
+        oos_p.extend(_finite_prob(v) for v in probs.tolist())
+    if len(oos_y) < 10 or len(set(oos_y)) < 2:
+        return {
+            "status": "degenerate_oos",
+            "samples": int(len(X)),
+            "oos_samples": int(len(oos_y)),
+            "oos_auc": None,
+            "brier": None,
+            "dsr": None,
+            "promotion_eligible": False,
+        }
+    auc = round(float(auc_score(oos_y, oos_p)), 4)
+    brier = round(float(brier_score(oos_y, oos_p)), 4)
+    # Probability-weighted signed unit edge proxy for DSR check (avoids leaking unstored sizing).
+    edge_series = [
+        (1.0 if yt == 1 else -1.0) * max(0.0, (pr - 0.5) * 2.0)
+        for yt, pr in zip(oos_y, oos_p, strict=True)
+    ]
+    dsr = deflated_sharpe_ratio(edge_series, n_trials=n_trials)
+    eligible = bool(auc >= 0.55 and brier < 0.25 and (dsr is not None and dsr >= 0.95))
+    return {
+        "status": "evaluated",
+        "samples": int(len(X)),
+        "oos_samples": int(len(oos_y)),
+        "folds": len(splits),
+        "oos_auc": auc,
+        "brier": brier,
+        "dsr": dsr,
+        "promotion_eligible": eligible,
+    }
+# =============================================================================

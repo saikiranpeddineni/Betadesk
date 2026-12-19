@@ -410,13 +410,25 @@ class OpeningRangeBreakout(Strategy):
             entry_px = ctx.position.avg_entry_price
             # EOD flatten first: a scale-out at/after 15:55 would bank
             # half and leave the runner overnight against policy.
-            if now_time >= time(15, 55):
+            # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Exit (was hardcoded time(15, 55))
+            # [PREVIOUS CODE - PRESERVED]:
+            # if now_time >= time(15, 55):
+            #     _px = close if math.isfinite(close) and close > 0 else (
+            #         self._finite(getattr(ctx.position, "market_price", None))
+            #         or entry_px)
+            #     return Signal(
+            #         symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
+            #         strategy=self.name, reason="End of day exit (15:55 ET)",
+            #         price=float(_px),
+            #     )
+            # [NEW CODE]:
+            if self.is_eod_bar(df.index[-1]):
                 _px = close if math.isfinite(close) and close > 0 else (
                     self._finite(getattr(ctx.position, "market_price", None))
                     or entry_px)
                 return Signal(
                     symbol=symbol, action=SignalAction.EXIT, confidence=1.0,
-                    strategy=self.name, reason="End of day exit (15:55 ET)",
+                    strategy=self.name, reason="End of day exit",
                     price=float(_px),
                 )
             if not (math.isfinite(close) and close > 0):

@@ -171,6 +171,32 @@ def compute_metrics(
     _ep_wins = [x for x in _ep_pnls if x > 0]
     _ep_losses = [x for x in _ep_pnls if x < 0]
 
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Add Cost-Stressed Expectancy & Deflated Sharpe Ratio (DSR)
+    # ORIGINAL INTENT: compute_metrics() reported headline dollars, PF, and raw Sharpe
+    # without friction stress (+1bp/+5bp+fees) or multiple-testing deflation.
+    # REASON FOR CHANGE: 633 fixed-universe backtests overstated edge without cost stress
+    # or DSR. Report avg_bps, stress_1bp_net, stress_5bp_fees_net, and dsr additively.
+    # SAFE ROLLBACK: Additive dictionary keys; all existing keys unchanged.
+    # [NEW CODE]:
+    _entry_notional = sum(float(t.entry_price) * float(t.qty) for t in trades if t.entry_price and t.qty)
+    _turnover = sum((float(t.entry_price) + float(t.exit_price)) * float(t.qty) for t in trades if t.entry_price and t.exit_price and t.qty)
+    _shares = sum(abs(float(t.qty)) for t in trades if t.qty)
+    _net_pnl = gross_win - gross_loss
+    _avg_bps = round(_net_pnl * 10000.0 / _entry_notional, 2) if _entry_notional > 0 else None
+    _stress_1bp_net = round(_net_pnl - _turnover * 0.0001, 2) if trades else 0.0
+    _stress_5bp_fees_net = round(_net_pnl - _turnover * 0.0005 - _shares * 0.007, 2) if trades else 0.0
+    _dsr = None
+    try:
+        from app.ai.retrain import deflated_sharpe_ratio
+        if not equity.empty and len(rets) >= 5:
+            _dsr = deflated_sharpe_ratio(rets.to_numpy().tolist(), n_trials=1)
+        elif len(_ep_pnls) >= 5:
+            _dsr = deflated_sharpe_ratio(_ep_pnls, n_trials=1)
+    except Exception:  # noqa: BLE001 - optional diagnostic must never break metrics
+        _dsr = None
+    # =============================================================================
+
     return {
         "per_strategy_telemetry": _per_strategy,
         "episodes": len(_ep_pnls),
@@ -183,6 +209,10 @@ def compute_metrics(
         "cagr_pct": cagr_pct,
         "sharpe": sharpe,
         "sortino": sortino,
+        "dsr": _dsr,
+        "avg_bps": _avg_bps,
+        "stress_1bp_net": _stress_1bp_net,
+        "stress_5bp_fees_net": _stress_5bp_fees_net,
         "max_drawdown_pct": round(max_drawdown_pct(equity), 2),
         "total_trades": len(trades),
         "breakeven_trades": len(breakeven),

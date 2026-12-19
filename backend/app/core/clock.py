@@ -125,6 +125,33 @@ def nyse_early_close(d: date) -> bool:
     return d == _nth_weekday(d.year, 11, 3, 4) + timedelta(days=1)
 
 
+# =============================================================================
+# [MODIFIED 2026-12-19]: Shared Early-Close-Aware EOD Helper for Engine & Strategies
+# ORIGINAL INTENT: Strategies and engine.py:3370 hardcoded time(15, 55), missing
+# NYSE 13:00 ET early-close sessions (e.g. Black Friday 2026-11-27 when META carried
+# $21,535 overnight). MarketClock already computed EARLY_CLOSE properly.
+# REASON FOR CHANGE: Provide one canonical helper returning True at 15:55 on regular
+# sessions and 12:55 on early-close sessions (given minutes_before_close=5).
+# SAFE ROLLBACK: Callers can revert to time(15, 55); helper itself is additive.
+# -----------------------------------------------------------------------------
+# [NEW CODE]:
+def eod_exit_time(d: date, minutes_before_close: int = 5) -> time:
+    """Return ET wall-clock EOD exit time for trading date `d`."""
+    close_t = EARLY_CLOSE if nyse_early_close(d) else MARKET_CLOSE
+    close_dt = datetime(d.year, d.month, d.day, close_t.hour, close_t.minute, tzinfo=ET)
+    return (close_dt - timedelta(minutes=max(0, int(minutes_before_close)))).time()
+
+
+def is_eod_bar(ts: datetime, minutes_before_close: int = 5) -> bool:
+    """True when bar/clock timestamp `ts` is at or past the session's EOD exit time."""
+    if ts is None:
+        return False
+    dt = ts if getattr(ts, "tzinfo", None) is not None else ts.replace(tzinfo=UTC)
+    et = dt.astimezone(ET)
+    return et.time() >= eod_exit_time(et.date(), minutes_before_close=minutes_before_close)
+# =============================================================================
+
+
 class MarketClock:
     def __init__(self, always_open: bool = False) -> None:
         self.always_open = always_open

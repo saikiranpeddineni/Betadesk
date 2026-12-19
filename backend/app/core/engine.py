@@ -309,6 +309,9 @@ class TradingEngine:
         self._last_pending_entry_symbols: list[str] = []
         self._last_pending_orders: list = []
         self._overnight_last_persist = 0.0
+        self._last_reconcile_ts: float = 0.0
+        self._reconcile_requested: bool = False
+        self._sip_orb_last_persist: float = 0.0
         # Shadow-only overnight candidates (EOD flatten stays; no real
         # overnight holding -- evidence for a possible future sleeve).
         from app.core.overnight_shadow import OvernightShadowTracker
@@ -318,6 +321,14 @@ class TradingEngine:
                 db.get_setting("overnight_shadow", mode=settings.mode))
         except Exception as exc:  # noqa: BLE001
             applog.warning("engine", f"overnight shadow state load failed: {exc}")
+        # [MODIFIED 2026-12-19]: Shadow-only 5-min Stocks-in-Play ORB tracker (zero orders).
+        from app.core.sip_orb_shadow import SipOrbShadowTracker
+        self.sip_orb_shadow = SipOrbShadowTracker()
+        try:
+            self.sip_orb_shadow.load_state(
+                db.get_setting("sip_orb_shadow", mode=settings.mode))
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("engine", f"sip orb shadow state load failed: {exc}")
 
     @property
     def recent_orders(self) -> deque[Order]:
@@ -592,6 +603,17 @@ class TradingEngine:
             self.scanner = None
             self.premarket_engine = None
         self._sync_data_feed()
+        # [MODIFIED 2026-12-19]: Loud Startup Config-Drift, IEX-Share & ML-Gate Audit
+        try:
+            from app.core.settings_sync import audit_config_drift
+            _model_meta = getattr(getattr(self, "signal_model", None), "meta", None)
+            audit_config_drift(
+                risk_config=getattr(self, "risk_config", None),
+                strategies=list(getattr(self, "strategies", None) or []),
+                model_meta=_model_meta if isinstance(_model_meta, dict) else None,
+            )
+        except Exception as exc:  # noqa: BLE001 - audit logging must never block start
+            applog.debug("engine", f"config drift audit skipped: {exc}")
 
         await self.data.warmup(self.watchlist)
         if isinstance(self.broker, PaperBroker):
@@ -1173,6 +1195,59 @@ class TradingEngine:
     # SAFE ROLLBACK: Remove this method and its call in _restore_state.
     # -----------------------------------------------------------------------------
     # [NEW CODE]:
+    async def _reconcile_stuck_orders(self, mode: str) -> int:
+        """Sync DB orders stuck in 'submitted' status with authoritative broker state.
+
+        [MODIFIED 2026-12-19]: Resolves the 144 stuck 'submitted' paper orders &
+        missing filled_at timestamps (e.g. SNOW Dec 16 order 90267288...).
+        """
+        broker = getattr(self, "broker", None)
+        db = getattr(self, "db", None)
+        import inspect as _inspect
+        _gob = getattr(broker, "get_order_by_id", None)
+        if broker is None or db is None or not callable(_gob) or not _inspect.iscoroutinefunction(_gob) or not hasattr(db, "get_orders_by_status"):
+            return 0
+        stuck = db.get_orders_by_status(("submitted",), mode, limit=200)
+        if not stuck:
+            return 0
+        updated = 0
+        recent_by_id = {o.id: o for o in getattr(self, "recent_orders", ())}
+        for local_o in stuck:
+            try:
+                bo = await broker.get_order_by_id(local_o.id)
+            except Exception:  # noqa: BLE001
+                continue
+            if bo is None:
+                continue
+            changed = (
+                bo.status != local_o.status
+                or float(bo.filled_qty or 0.0) > float(local_o.filled_qty or 0.0) + 1e-9
+                or (bo.filled_at is not None and local_o.filled_at is None)
+                or (bo.filled_avg_price is not None and local_o.filled_avg_price is None)
+            )
+            if not changed:
+                continue
+            local_o.status = bo.status
+            local_o.filled_qty = max(float(local_o.filled_qty or 0.0), float(bo.filled_qty or 0.0))
+            if bo.filled_avg_price:
+                local_o.filled_avg_price = bo.filled_avg_price
+            if bo.filled_at:
+                local_o.filled_at = bo.filled_at
+            try:
+                db.save_order(local_o, mode)
+            except Exception:  # noqa: BLE001
+                pass
+            if local_o.id in recent_by_id:
+                ro = recent_by_id[local_o.id]
+                ro.status = local_o.status
+                ro.filled_qty = local_o.filled_qty
+                ro.filled_avg_price = local_o.filled_avg_price
+                ro.filled_at = local_o.filled_at
+            updated += 1
+        if updated:
+            applog.info("engine.reconcile", f"Synced {updated} stuck submitted order(s) from broker")
+        return updated
+
     async def _reconcile_offline_trades(self, today: date, mode: str) -> None:
         """Reconcile orders filled on broker during process downtime/restart that are missing from DB."""
         if not hasattr(self.broker, "get_session_closed_orders"):
@@ -2195,6 +2270,24 @@ class TradingEngine:
             "manage_pending_entries",
             lambda: self._manage_pending_entries(now, positions=positions),
         )
+        # [MODIFIED 2026-12-19]: Periodic Intraday Broker Reconciliation (Fixes SNOW-class gaps & stuck 'submitted' orders)
+        _rec_iv = float(getattr(getattr(self, "risk_config", None), "reconcile_interval_seconds", 300.0) or 0.0)
+        _loop_now = asyncio.get_running_loop().time()
+        _due_rec = bool(
+            getattr(self, "_reconcile_requested", False)
+            or (_rec_iv > 0 and (_loop_now - float(getattr(self, "_last_reconcile_ts", 0.0) or 0.0)) >= _rec_iv)
+        )
+        if _due_rec and hasattr(self.broker, "get_session_closed_orders"):
+            self._last_reconcile_ts = _loop_now
+            self._reconcile_requested = False
+            await self._isolated(
+                "reconcile_stuck_orders",
+                lambda: self._reconcile_stuck_orders(self.mode),
+            )
+            await self._isolated(
+                "reconcile_offline_trades",
+                lambda: self._reconcile_offline_trades(session, self.mode),
+            )
 
         # =============================================================================
         # [MODIFIED 2026-10-14]: Populate session_peak_equity, rolling_day_trades, & pending symbols in _tick (P0-7 / P1-18)
@@ -2365,6 +2458,16 @@ class TradingEngine:
                     "engine",
                     f"EOD flatten partial: {len(remaining_positions)} position(s) still open. Will retry next tick.",
                 )
+            # [MODIFIED 2026-12-19]: Reconcile broker orders/trades right after EOD flatten completes
+            if hasattr(self.broker, "get_session_closed_orders"):
+                await self._isolated(
+                    "eod_reconcile_stuck_orders",
+                    lambda: self._reconcile_stuck_orders(self.mode),
+                )
+                await self._isolated(
+                    "eod_reconcile_offline_trades",
+                    lambda: self._reconcile_offline_trades(session, self.mode),
+                )
             # =============================================================================
 
         if session in self._flattened_sessions and positions:
@@ -2419,6 +2522,22 @@ class TradingEngine:
                         self.pipeline.shadow_book.update(_sym, _px)
                     if self.overnight_shadow.observe(_sym, _px, session, now=now):
                         _observed = True
+                    # [MODIFIED 2026-12-19]: Feed completed 1m bars to shadow-only 5m SIP ORB evaluator
+                    if (
+                        getattr(self, "sip_orb_shadow", None) is not None
+                        and getattr(getattr(self, "risk_config", None), "enable_sip_orb_shadow", True) is not False
+                    ):
+                        _last_ts = _bars.index[-1]
+                        _last_r = _bars.iloc[-1]
+                        _atr_d = float(_last_r["atr14"]) * 6.0 if ("atr14" in _bars.columns and pd.notna(_last_r["atr14"])) else None
+                        _res_orb = self.sip_orb_shadow.observe_bar(
+                            _sym, _last_ts.to_pydatetime() if hasattr(_last_ts, "to_pydatetime") else _last_ts,
+                            _last_r.get("open"), _last_r.get("high"), _last_r.get("low"),
+                            _last_r.get("close"), _last_r.get("volume"), daily_atr_proxy=_atr_d,
+                        )
+                        if _res_orb is not None:
+                            self.db.set_setting("sip_orb_shadow", self.sip_orb_shadow.to_state(), mode=self.mode)
+                            self._sip_orb_last_persist = asyncio.get_running_loop().time()
             for _pos in positions:
                 if self.overnight_shadow.observe(_pos.symbol, _pos.market_price, session, now=now):
                     _observed = True
@@ -3367,7 +3486,19 @@ class TradingEngine:
                 continue
 
             now_et = now.astimezone(ET).time()
-            is_eod = now_et >= time(15, 55)
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Flag in Exit Handler
+            # ORIGINAL INTENT: Hardcoded time(15, 55) missed NYSE 13:00 ET early closes.
+            # REASON FOR CHANGE: Use shared clock.is_eod_bar(now) so early closes act as EOD at 12:55 ET.
+            # SAFE ROLLBACK: Restore `is_eod = now_et >= time(15, 55)` below.
+            # [PREVIOUS CODE - PRESERVED]:
+            # is_eod = now_et >= time(15, 55)
+            # [NEW CODE]:
+            from app.core.clock import is_eod_bar as _is_eod_bar
+            _fm_raw = getattr(getattr(self, "risk_config", None), "flatten_minutes_before_close", 5)
+            _fm_val = 5 if _fm_raw is None else int(_fm_raw)
+            is_eod = _is_eod_bar(now, minutes_before_close=max(1, _fm_val))
+            # =============================================================================
             lot = self.portfolio._lots.get(symbol.upper()) if getattr(self, "portfolio", None) else None
             entry_ts = getattr(lot, "entry_ts", None) if lot else getattr(position, "opened_at", None)
             trade_age_mins = (now - entry_ts).total_seconds() / 60.0 if entry_ts else 999.0
@@ -4180,6 +4311,47 @@ class TradingEngine:
             # -----------------------------------------------------------------------------
             # [NEW CODE]:
             loss_info = self._session_ticker_losses.get(sym_key)
+            # [MODIFIED 2026-12-19]: Track prior symbol outcome & apply smooth dynamic re-entry/opening sizing (NO hard bans)
+            _prior_outcome = "first"
+            _prior_outcome_code = 0.0
+            _cfg_dyn = getattr(self, "risk_config", None) or getattr(getattr(self, "risk", None), "config", None)
+            _sig_side_dyn = "long" if sig.action == SignalAction.ENTER_LONG else "short"
+            if loss_info and loss_info.get("last_loss_at") is not None:
+                _f_side = loss_info.get("failed_side")
+                if _f_side and _f_side != _sig_side_dyn:
+                    _prior_outcome = "flip_loss"
+                    _prior_outcome_code = -2.0
+                    _flip_mult = float(getattr(_cfg_dyn, "flip_loss_reentry_size_mult", 1.0) or 1.0)
+                    if 0.0 < _flip_mult < 1.0:
+                        sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, _flip_mult)
+                        applog.info("engine", f"{sym_key}: dynamic flip_loss derisk {_flip_mult:.2f}x (no ban)")
+                else:
+                    _prior_outcome = "same_loss"
+                    _prior_outcome_code = -1.0
+                    _same_mult = float(getattr(_cfg_dyn, "same_loss_reentry_size_mult", 1.0) or 1.0)
+                    if 0.0 < _same_mult < 1.0:
+                        sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, _same_mult)
+                        applog.info("engine", f"{sym_key}: dynamic same_loss derisk {_same_mult:.2f}x (no ban)")
+            _now_et_t = now.astimezone(ET).time()
+            _entry_win_code = (
+                0.0 if _now_et_t < time(9, 45) else
+                1.0 if _now_et_t < time(10, 0) else
+                2.0 if _now_et_t < time(11, 0) else
+                3.0 if _now_et_t < time(14, 0) else
+                4.0
+            )
+            _od_mult = float(getattr(_cfg_dyn, "opening_discovery_size_mult", 1.0) or 1.0)
+            if 0.0 < _od_mult < 1.0 and time(9, 45) <= _now_et_t < time(10, 0):
+                _vz_od = 0.0
+                if df is not None and not df.empty and "vol_z" in df.columns:
+                    try:
+                        _vz_raw = float(df["vol_z"].iloc[-1])
+                        _vz_od = _vz_raw if math.isfinite(_vz_raw) else 0.0
+                    except (TypeError, ValueError):
+                        _vz_od = 0.0
+                if _vz_od < 1.5:
+                    sig.dynamic_size_multiplier = min(sig.dynamic_size_multiplier, _od_mult)
+                    applog.info("engine", f"{sym_key}: opening-discovery (09:45-09:59) derisk {_od_mult:.2f}x (vol_z={_vz_od:.2f}, no ban)")
             if loss_info and getattr(getattr(self, "risk_config", None), "avoid_failed_reentry", False):
                 last = loss_info.get("last_loss_at")
                 failed_price = loss_info.get("failed_entry_price")
@@ -4536,16 +4708,47 @@ class TradingEngine:
                     or bool(getattr(ai_dec, "council_rejected", False))
                 )
                 # =============================================================================
+                # =============================================================================
+                # [MODIFIED 2026-12-19]: Gemini Entry Shadow-Only Mode (Audit Remediation)
+                # ORIGINAL INTENT: Hard-rejected discretionary LLM vetoes when allow_gemini_hard_reject=True
+                # and fed ai_size_multiplier directly into RiskManager.
+                # REASON FOR CHANGE: Dec 19 reconciled audit showed non-fallback APPROVED lost -0.270R
+                # (-47.62 bps, 34.0% WR, -$1,914.50) vs non-fallback DERISK +0.109R (+10.58 bps, 50.7% WR).
+                # When gemini_entry_shadow_only=True, log verdict & hypothetical veto/sizing in shadow
+                # telemetry without blocking entries or distorting size (mechanical invalid checks stay active).
+                # SAFE ROLLBACK: Set gemini_entry_shadow_only=false in active_settings.json.
+                # [PREVIOUS CODE - PRESERVED]:
+                # if _is_council_rejected:
+                #     if str(getattr(ai_dec, "key_observation", "")).startswith("mechanical_invalid") or _allow_hard_reject:
+                #         if getattr(self, "risk", None) is not None:
+                #             self.risk.participation.note_gate_rejection(sig.strategy, f"gemini: {ai_dec.reason}")
+                #         applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason}")
+                #         continue
+                #     # Council veto = floored derisk, never a blanket block.
+                #     ai_dec.verdict = "DERISK"
+                #     ai_dec.recommended_size_multiplier = 0.30
+                #     applog.warning("engine", f"GEMINI DERISK (veto) {symbol} {sig.strategy}: {ai_dec.reason}")
+                # [NEW CODE]:
+                _gemini_shadow = (
+                    getattr(getattr(getattr(self, "risk", None), "config", None), "gemini_entry_shadow_only", False) is True
+                )
+                _shadow_rejected = 0.0
                 if _is_council_rejected:
-                    if str(getattr(ai_dec, "key_observation", "")).startswith("mechanical_invalid") or _allow_hard_reject:
+                    _is_mech = str(getattr(ai_dec, "key_observation", "")).startswith("mechanical_invalid")
+                    if _is_mech or (_allow_hard_reject and not _gemini_shadow):
                         if getattr(self, "risk", None) is not None:
                             self.risk.participation.note_gate_rejection(sig.strategy, f"gemini: {ai_dec.reason}")
                         applog.warning("engine", f"GEMINI REJECTED {symbol} {sig.strategy}: {ai_dec.reason}")
                         continue
-                    # Council veto = floored derisk, never a blanket block.
-                    ai_dec.verdict = "DERISK"
-                    ai_dec.recommended_size_multiplier = 0.30
-                    applog.warning("engine", f"GEMINI DERISK (veto) {symbol} {sig.strategy}: {ai_dec.reason}")
+                    if _gemini_shadow:
+                        _shadow_rejected = 1.0
+                        applog.info("engine", f"GEMINI [SHADOW REJECT] {symbol} {sig.strategy}: {ai_dec.reason}")
+                    else:
+                        # Council veto = floored derisk, never a blanket block.
+                        ai_dec.verdict = "DERISK"
+                        ai_dec.recommended_size_multiplier = 0.30
+                        applog.warning("engine", f"GEMINI DERISK (veto) {symbol} {sig.strategy}: {ai_dec.reason}")
+                # =============================================================================
                 # =============================================================================
                 # =============================================================================
 
@@ -4566,9 +4769,12 @@ class TradingEngine:
                 # Keep the existing DERISK fallback before computing the order.
                 # sig.ai_size_multiplier = ai_dec.recommended_size_multiplier
                 mult = ai_dec.recommended_size_multiplier
-                sig.ai_size_multiplier = (
-                    min(0.5, max(0.30, mult)) if ai_dec.verdict == "DERISK" else mult
+                _gemini_shadow_sz = (
+                    getattr(getattr(getattr(self, "risk", None), "config", None), "gemini_entry_shadow_only", False) is True
                 )
+                _shadow_ai_mult = min(0.5, max(0.30, mult)) if ai_dec.verdict == "DERISK" else mult
+                # [MODIFIED 2026-12-19]: Neutralize Gemini sizing in shadow-only mode while preserving shadow telemetry.
+                sig.ai_size_multiplier = 1.0 if _gemini_shadow_sz else _shadow_ai_mult
                 # =============================================================================
 
             # Propagate scanner quote/asset metadata into the signal so the
@@ -4675,6 +4881,22 @@ class TradingEngine:
                             _feats["spy_above_vwap"] = 1.0 if _sc >= _sv else 0.0
                     elif spy_vwap_bias in ("above", "below"):
                         _feats["spy_above_vwap"] = 1.0 if spy_vwap_bias == "above" else 0.0
+                    # [MODIFIED 2026-12-19]: Persist context/shadow fields for future meta-labeling & audits
+                    _feats["entry_window_code"] = float(locals().get("_entry_win_code", -1.0))
+                    _feats["prior_outcome_code"] = float(locals().get("_prior_outcome_code", 0.0))
+                    _cfg_tel = getattr(self, "risk_config", None) or getattr(getattr(self, "risk", None), "config", None)
+                    _feats["is_iex_feed"] = 1.0 if str(getattr(_cfg_tel, "data_feed", "iex") or "iex").lower() == "iex" else 0.0
+                    if ai_dec is not None:
+                        _feats["ai_shadow_mult"] = round(float(locals().get("_shadow_ai_mult", 1.0) or 1.0), 4)
+                        _feats["ai_shadow_rejected"] = float(locals().get("_shadow_rejected", 0.0))
+                    _e_px = float(decision.order.limit_price or sig.price or 0.0)
+                    _s_px = float(decision.order.stop_loss or 0.0)
+                    if _e_px > 0 and _s_px > 0:
+                        _raw_sp = round(abs(_e_px - _s_px) / _e_px * 100.0, 4)
+                        _feats["raw_stop_pct"] = _raw_sp
+                        _max_sp = float(getattr(_cfg_tel, "max_stop_pct", 0.0) or 0.0)
+                        if _max_sp > 0 and _raw_sp > _max_sp * 1.5:
+                            applog.warning("engine", f"{sym_key}: ANOMALOUS stop distance {_raw_sp:.2f}% > 1.5x max_stop_pct ({_max_sp:.2f}%)")
                     decision.order.vol_z = _vol_z_val
                     decision.order.ext_vwap_atr = _ext_vwap_val
                     decision.order.features = _feats
@@ -4724,7 +4946,9 @@ class TradingEngine:
                 # [NEW CODE]:
                 cfg_risk_obj = getattr(getattr(self, "risk", None), "config", None)
                 if ai_dec.verdict == "DERISK":
-                    if getattr(cfg_risk_obj, "enable_ai_size_multiplier", False):
+                    if getattr(cfg_risk_obj, "gemini_entry_shadow_only", False) is True:
+                        applog.info("engine", f"GEMINI [SHADOW DERISK] {symbol}: full size executed ({decision.order.qty} sh, shadow-only) -- {ai_dec.reason}")
+                    elif getattr(cfg_risk_obj, "enable_ai_size_multiplier", False):
                         # orig_qty = decision.order.qty
                         # mult = ai_dec.recommended_size_multiplier if 0.0 < ai_dec.recommended_size_multiplier < 1.0 else 0.5
                         # decision.order.qty = max(1, int(orig_qty * mult))
@@ -5012,13 +5236,58 @@ class TradingEngine:
 
             if cancel_reason is None:
                 continue
+            # =============================================================================
+            # [MODIFIED 2026-12-19]: Verify Cancel vs Fill Race in _manage_pending_entries
+            # ORIGINAL INTENT: Marked orders CANCELED whenever broker.cancel() returned True,
+            # ignoring cancel-vs-fill races (e.g. SNOW Dec 16 order filling 185m after submit).
+            # REASON FOR CHANGE: Use broker.cancel_and_verify() when available; if the order
+            # actually filled/partially filled, update local fill state instead of marking CANCELED.
+            # SAFE ROLLBACK: Restore previous broker.cancel() call preserved below.
+            # [PREVIOUS CODE - PRESERVED]:
+            # try:
+            #     canceled = await broker.cancel(o.id)
+            # except Exception as exc:  # noqa: BLE001
+            #     applog.warning("engine", f"{o.symbol}: failed canceling stale entry {o.id}: {exc}")
+            #     canceled = False
+            # if not canceled:
+            #     continue
+            # [NEW CODE]:
+            verified_ord = None
             try:
-                canceled = await broker.cancel(o.id)
+                # [MODIFIED 2026-12-19]: Require an actual async cancel_and_verify callable
+                # so MagicMock brokers in unit tests fall through to broker.cancel().
+                # [PREVIOUS CODE - PRESERVED]:
+                # if hasattr(broker, "cancel_and_verify"):
+                #     canceled, verified_ord = await broker.cancel_and_verify(o.id)
+                # [NEW CODE]:
+                import inspect as _inspect
+                _cav = getattr(broker, "cancel_and_verify", None)
+                if callable(_cav) and _inspect.iscoroutinefunction(_cav):
+                    canceled, verified_ord = await _cav(o.id)
+                else:
+                    canceled = await broker.cancel(o.id)
             except Exception as exc:  # noqa: BLE001
                 applog.warning("engine", f"{o.symbol}: failed canceling stale entry {o.id}: {exc}")
                 canceled = False
+            if verified_ord is not None and (
+                verified_ord.status == OrderStatus.FILLED or float(verified_ord.filled_qty or 0.0) > 0
+            ):
+                _t_ord = local_o or o
+                _t_ord.status = verified_ord.status
+                _t_ord.filled_qty = max(float(_t_ord.filled_qty or 0.0), float(verified_ord.filled_qty or 0.0))
+                if verified_ord.filled_avg_price:
+                    _t_ord.filled_avg_price = verified_ord.filled_avg_price
+                if verified_ord.filled_at:
+                    _t_ord.filled_at = verified_ord.filled_at
+                if has_save:
+                    try:
+                        self.db.save_order(_t_ord, mode)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._reconcile_requested = True
             if not canceled:
                 continue
+            # =============================================================================
             target_o = local_o or o
             target_o.status = OrderStatus.CANCELED
             target_o.reason = f"{target_o.reason} | {cancel_reason}" if target_o.reason else cancel_reason
@@ -5198,6 +5467,7 @@ class TradingEngine:
                     if not _reduces:
                         if fill.qty > 0:
                             self._quarantine_foreign_fill(fill, reason="no local order and not reducing an open lot")
+                            self._reconcile_requested = True
                             applog.warning(
                                 "engine",
                                 f"Ignoring & quarantining foreign fill {fill.side.value} {fill.qty:g} {fill.symbol} "
@@ -8267,6 +8537,8 @@ class TradingEngine:
             "shadow": (self.pipeline.shadow_book.summary() if getattr(self,"pipeline",None) else None),
             "overnight_shadow": (self.overnight_shadow.summary()
                                  if getattr(self, "overnight_shadow", None) else None),
+            "sip_orb_shadow": (self.sip_orb_shadow.summary()
+                               if getattr(self, "sip_orb_shadow", None) else None),
         }
 
     # ------------------------------------------------------------------
@@ -8479,6 +8751,17 @@ class TradingEngine:
         if getattr(self, "premarket_engine", None) is not None:
             self.premarket_engine.risk_config = self.risk_config
         self._sync_data_feed()
+        # [MODIFIED 2026-12-19]: Loud Startup Config-Drift, IEX-Share & ML-Gate Audit
+        try:
+            from app.core.settings_sync import audit_config_drift
+            _model_meta = getattr(getattr(self, "signal_model", None), "meta", None)
+            audit_config_drift(
+                risk_config=getattr(self, "risk_config", None),
+                strategies=list(getattr(self, "strategies", None) or []),
+                model_meta=_model_meta if isinstance(_model_meta, dict) else None,
+            )
+        except Exception as exc:  # noqa: BLE001 - audit logging must never block start
+            applog.debug("engine", f"config drift audit skipped: {exc}")
         if self.pipeline is not None:
             self.pipeline.ml_threshold = self.risk_config.ml_confidence_threshold
         if getattr(self, "gemini_council", None) is not None:

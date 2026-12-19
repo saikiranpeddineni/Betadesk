@@ -1545,6 +1545,52 @@ class AlpacaBroker(Broker):
             applog.warning("broker.alpaca", f"cancel {order_id} failed: {exc}")
             return False
 
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Single-Order Read-Back & Verified Cancel-vs-Fill Check
+    # ORIGINAL INTENT: cancel() returned True immediately on HTTP 200 without verifying
+    # whether Alpaca canceled the order or raced into a fill (leaving SNOW Dec 16 order
+    # 90267288... filling 185m later and 144 paper orders stuck in 'submitted').
+    # REASON FOR CHANGE: Let _manage_pending_entries and periodic reconciliation read back
+    # true broker order state (status, filled_qty, filled_avg_price, filled_at).
+    # SAFE ROLLBACK: Additive helpers; cancel() contract preserved unchanged.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    async def get_order_by_id(self, order_id: str) -> Order | None:
+        """Read back exact broker order state by id (None on not-found / error)."""
+        try:
+            raw = await asyncio.to_thread(self._client.get_order_by_id, order_id)
+            if raw is None:
+                return None
+            self._ensure_state()
+            self._register_children(raw, self._meta.get(str(raw.id), ("alpaca", ""))[0])
+            return self._to_order(raw)
+        except Exception as exc:  # noqa: BLE001
+            applog.debug("broker.alpaca", f"get_order_by_id({order_id}) failed: {exc}")
+            return None
+
+    async def cancel_and_verify(self, order_id: str, max_wait: float = 2.0) -> tuple[bool, Order | None]:
+        """Cancel an order and confirm terminal state so raced fills are never marked CANCELED."""
+        # Delegate through self.cancel() so overrides/hooks/mocks on cancel() always run.
+        cancel_sent = await self.cancel(order_id)
+        deadline = asyncio.get_running_loop().time() + max(0.0, float(max_wait))
+        delay = 0.15
+        last_ord: Order | None = None
+        while True:
+            last_ord = await self.get_order_by_id(order_id)
+            if last_ord is not None:
+                if last_ord.status == OrderStatus.CANCELED:
+                    return True, last_ord
+                if last_ord.status in (OrderStatus.FILLED, OrderStatus.REJECTED):
+                    return False, last_ord
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(delay)
+            delay = min(0.40, delay * 1.5)
+        if last_ord is not None:
+            return (last_ord.status == OrderStatus.CANCELED), last_ord
+        return cancel_sent, None
+    # =============================================================================
+
     async def _wait_orders_cleared(self, symbol: str | None = None, max_wait: float = 3.0) -> bool:
         """Poll briefly after canceling orders until open orders clear / qty_available releases.
 

@@ -1,7 +1,7 @@
 {
   "_comment": "Version-controlled preset. Keep in Git to synchronize bots.",
   "version": "2.0",
-  "updated_at": "2026-12-19T10:13:41.059396+00:00",
+  "updated_at": "2026-12-19T10:35:00.696107+00:00",
   "mode": "paper",
   "risk_config": {
     "regular_entry_minutes": 90,
@@ -44,7 +44,7 @@
     "symbol_max_daily_loss_dollars": 600.0,
     "rejection_cooldown_minutes": 15.0,
     "data_feed": "iex",
-    "iex_volume_fraction": 0.5,
+    "iex_volume_fraction": 0.05,
     "bot_time_stop_min": 30.0,
     "bot_proof_r": 0.5,
     "max_correlated_sector_positions": 6,
@@ -72,7 +72,7 @@
     "entry_block_windows": "09:30-09:45",
     "min_price": 5.0,
     "max_price": 0.0,
-    "min_avg_dollar_volume": 25000.0,
+    "min_avg_dollar_volume": 250000.0,
     "min_stop_pct": 0.3,
     "reject_sub_floor_stops": false,
     "max_stop_pct": 2.5,
@@ -118,7 +118,13 @@
     "self_improve_min_shadow_trades": 30,
     "self_improve_rollback_threshold_r": -0.15,
     "self_improve_retune_every_trades": 50,
-    "self_improve_retune_every_hours": 24.0
+    "self_improve_retune_every_hours": 24.0,
+    "gemini_entry_shadow_only": true,
+    "same_loss_reentry_size_mult": 0.55,
+    "flip_loss_reentry_size_mult": 0.45,
+    "opening_discovery_size_mult": 0.6,
+    "reconcile_interval_seconds": 300.0,
+    "enable_sip_orb_shadow": true
   },
   "strategies": {
     "bb_squeeze": {
@@ -259,7 +265,10 @@
         "max_entry_vol_z": 6.0,
         "short_min_target_atr": 2.0,
         "end_time": "14:30",
-        "allow_trend_regime": false
+        "allow_trend_regime": false,
+        "high_vol_z_derisk_threshold": 2.0,
+        "trend_er20_derisk_threshold": 0.35,
+        "opening_fade_derisk_mult": 0.55
       }
     },
     "relative_strength": {
@@ -301,5 +310,5 @@
     "enabled": true,
     "model": "gemini-3.1-flash-lite"
   },
-  "content_hash": "6ccd1dd1ce545958"
+  "content_hash": "2a61801eb8a5b5f2"
 }

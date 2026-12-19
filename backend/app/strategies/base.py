@@ -250,6 +250,13 @@ class Strategy(ABC):
             else:
                 self.params[key] = value
 
+    @staticmethod
+    def is_eod_bar(ts, minutes_before_close: int = 5) -> bool:
+        """Early-close-aware EOD exit check (15:55 regular, 12:55 NYSE early close)."""
+        from app.core.clock import is_eod_bar as _is_eod_bar
+
+        return _is_eod_bar(ts, minutes_before_close=minutes_before_close)
+
     def _clamp_params(self) -> None:
         """Preset/DB params cannot widen the hard window or invert R:R.
 

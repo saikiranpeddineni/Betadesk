@@ -284,13 +284,25 @@ class TrendPullback(Strategy):
                     and float(_pos.market_price or 0) > 0) else None
                 if close_px is None:
                     return None
-            if now_time >= time(15, 55):
+            # [MODIFIED 2026-12-19]: Early-Close-Aware EOD Exit (was hardcoded time(15, 55))
+            # [PREVIOUS CODE - PRESERVED]:
+            # if now_time >= time(15, 55):
+            #     return Signal(
+            #         symbol=symbol,
+            #         action=SignalAction.EXIT,
+            #         confidence=1.0,
+            #         strategy=self.name,
+            #         reason="End of day exit (15:55 ET)",
+            #         price=close_px,
+            #     )
+            # [NEW CODE]:
+            if self.is_eod_bar(df.index[-1]):
                 return Signal(
                     symbol=symbol,
                     action=SignalAction.EXIT,
                     confidence=1.0,
                     strategy=self.name,
-                    reason="End of day exit (15:55 ET)",
+                    reason="End of day exit",
                     price=close_px,
                 )
             initial = ctx.position.initial_qty
