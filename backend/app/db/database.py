@@ -302,6 +302,44 @@ class Database:
             s.commit()
     # =============================================================================
 
+    # =============================================================================
+    # [MODIFIED 2026-12-19]: Add get_booked_trade_qty_for_order Helper
+    # ORIGINAL INTENT: Database provided save_trade() dedupe and get_orders_by_status(),
+    # but no helper to check how many shares of a broker order_id were already booked
+    # in persisted TradeRecord rows (entry or exit).
+    # REASON FOR CHANGE: Dec 14-16 forensic audit proved 34/34 real qty>0 entries in
+    # paper:quarantined_fills were already booked in trades.exit_order_id (AAOI 4e9d949b,
+    # NET d1e4ad85, CRWV 6550c394). Comparing booked qty vs fill/cumulative qty prevents
+    # false-alarm quarantine entries and spurious reconciliation storms while still
+    # catching genuine foreign fills and unbooked partial-fill residuals.
+    # SAFE ROLLBACK: Remove get_booked_trade_qty_for_order() below.
+    # -----------------------------------------------------------------------------
+    # [NEW CODE]:
+    def get_booked_trade_qty_for_order(self, order_id: str, mode: str, limit: int = 1000) -> float:
+        """Return total trade qty already persisted for `order_id` in `mode`."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            return 0.0
+        total = 0.0
+        with self._session() as s:
+            stmt = (
+                select(TradeRow)
+                .where(TradeRow.mode == mode)
+                .order_by(TradeRow.exit_at.desc())
+                .limit(limit)
+            )
+            for row in s.scalars(stmt):
+                prev = _loads_dict(row.payload)
+                if not prev:
+                    continue
+                if str(prev.get("exit_order_id") or "") == oid or str(prev.get("entry_order_id") or "") == oid:
+                    try:
+                        total += float(prev.get("qty", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+        return total
+    # =============================================================================
+
     def recent_trades(self, mode: str | None = None, limit: int = 200) -> list[dict]:
         with self._session() as s:
             stmt = select(TradeRow).order_by(TradeRow.exit_at.desc()).limit(limit)

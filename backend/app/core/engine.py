@@ -4878,7 +4878,21 @@ class TradingEngine:
                         _sc = float(_spy_df_t["close"].iloc[-1])
                         _sv = float(_spy_df_t["vwap"].iloc[-1])
                         if math.isfinite(_sc) and math.isfinite(_sv) and _sv > 0:
+                            # =============================================================================
+                            # [MODIFIED 2026-12-19]: Record Continuous spy_vwap_bps Telemetry
+                            # ORIGINAL INTENT: Only recorded binary spy_above_vwap (1.0/0.0).
+                            # REASON FOR CHANGE: Continuation audit flagged vwap_reversion losses
+                            # under bearish tape (spy_bps < -20: n=17, -$768.83 vs >=-20: n=48, -$19.32).
+                            # Persisting signed bps lets future OOS sessions validate without overfitting n=17.
+                            # SAFE ROLLBACK: Remove the spy_vwap_bps assignment below.
+                            # -----------------------------------------------------------------------------
+                            # [PREVIOUS CODE - PRESERVED]:
+                            # _feats["spy_above_vwap"] = 1.0 if _sc >= _sv else 0.0
+                            # -----------------------------------------------------------------------------
+                            # [NEW CODE]:
                             _feats["spy_above_vwap"] = 1.0 if _sc >= _sv else 0.0
+                            _feats["spy_vwap_bps"] = round((_sc - _sv) / _sv * 10000.0, 2)
+                            # =============================================================================
                     elif spy_vwap_bias in ("above", "below"):
                         _feats["spy_above_vwap"] = 1.0 if spy_vwap_bias == "above" else 0.0
                     # [MODIFIED 2026-12-19]: Persist context/shadow fields for future meta-labeling & audits
@@ -5464,8 +5478,49 @@ class TradingEngine:
                     #     continue
                     # -----------------------------------------------------------------------------
                     # [NEW CODE]:
+                    # =============================================================================
+                    # [MODIFIED 2026-12-19]: Suppress False Quarantine for Already-Booked Duplicate Fills
+                    # ORIGINAL INTENT: Any qty>0 fill with no local order and not reducing an open lot
+                    # was immediately quarantined and flagged _reconcile_requested = True.
+                    # REASON FOR CHANGE: All 34/34 real qty>0 entries in Dec 14-16 paper:quarantined_fills
+                    # were already booked in trades.exit_order_id (duplicate/late replay after lot hit 0).
+                    # Compare persisted booked_qty against max(fill.qty, fill.order_filled_qty) so
+                    # unbooked foreign fills and partial-fill residuals still quarantine & reconcile.
+                    # SAFE ROLLBACK: Restore the commented-out block below.
+                    # -----------------------------------------------------------------------------
+                    # [PREVIOUS CODE - PRESERVED]:
+                    # if not _reduces:
+                    #     if fill.qty > 0:
+                    #         self._quarantine_foreign_fill(fill, reason="no local order and not reducing an open lot")
+                    #         self._reconcile_requested = True
+                    #         applog.warning(
+                    #             "engine",
+                    #             f"Ignoring & quarantining foreign fill {fill.side.value} {fill.qty:g} {fill.symbol} "
+                    #             f"@ {fill.price:.2f} -- no local order, not reducing a lot",
+                    #         )
+                    #     continue
+                    # -----------------------------------------------------------------------------
+                    # [NEW CODE]:
                     if not _reduces:
                         if fill.qty > 0:
+                            _booked_qty = 0.0
+                            _db_obj = getattr(self, "db", None)
+                            if _db_obj is not None and hasattr(_db_obj, "get_booked_trade_qty_for_order"):
+                                try:
+                                    _booked_qty = float(_db_obj.get_booked_trade_qty_for_order(fill.order_id, mode) or 0.0)
+                                except Exception:  # noqa: BLE001 - mock/DB tolerance must fail open to quarantine
+                                    _booked_qty = 0.0
+                            _required_qty = max(
+                                float(fill.qty),
+                                float(fill.order_filled_qty) if getattr(fill, "order_filled_qty", None) is not None else 0.0,
+                            )
+                            if _booked_qty > 0.0 and _booked_qty + 1e-6 >= _required_qty:
+                                applog.info(
+                                    "engine",
+                                    f"Skipping already-booked duplicate fill {fill.side.value} {fill.qty:g} {fill.symbol} "
+                                    f"@ {fill.price:.2f} (order {fill.order_id[:8]}, booked_qty={_booked_qty:g})",
+                                )
+                                continue
                             self._quarantine_foreign_fill(fill, reason="no local order and not reducing an open lot")
                             self._reconcile_requested = True
                             applog.warning(
@@ -5474,6 +5529,7 @@ class TradingEngine:
                                 f"@ {fill.price:.2f} -- no local order, not reducing a lot",
                             )
                         continue
+                    # =============================================================================
                     # =============================================================================
         # =====================================================================
                 # [MODIFIED 2026-12-09]: A broker fill is an execution delta.
